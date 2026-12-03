@@ -183,9 +183,11 @@ docker compose up -d
 A "Name reservation" panel on the service page, operator-only:
 
 - State line, filled by Check now (KEY lookup at `ns_name` over the NS admin API):
-  - "Reserved by install token (<time>)" when `registered_by == "gateway-token"`;
-  - "Reserved manually (bootstrap)" when `registered_by == "zone-authority"`;
+  - "Reserved for key <first 12>..." when a KEY exists;
   - "Not reserved yet" when there is no KEY.
+  (Which path made the reservation cannot be shown: the gateway's first self-publish replaces
+  the record data, and the NS sets `registered_by` to the signer, so "gateway-token" /
+  "zone-authority" survive only until the gateway starts.)
 - When not reserved: a single field "Gateway key (64 hex)", filled from the install script's
   output. On submit the panel checks the format and shows the exact command to copy, for
   example:

@@ -2765,12 +2765,12 @@ async fn handle_tcp_connection_with_tls(
 ///   byte. The caller bare-closes the retained write half.
 pub enum DialOutcome {
     Complete {
-        /// Client read half (exhausted on EOF, or still valid).
-        client_read: tokio::net::tcp::OwnedReadHalf,
+        /// The client → tunnel pump, started by the dial phase and still
+        /// running: the bridge waits for it instead of starting its own
+        /// (it owns the client read half and the tunnel write side).
+        upstream: UpstreamPump,
         /// Tunnel read side (backend → client direction).
         tunnel_read: quinn::RecvStream,
-        /// Tunnel write side (client → backend direction).
-        tunnel_write: quinn::SendStream,
         /// The first backend frame's payload, held by the dial phase.
         /// The bridge MUST write this to the client before reading more
         /// from `tunnel_read` — the tunnel may be closed after the first
@@ -2784,6 +2784,127 @@ pub enum DialOutcome {
     },
     /// The client or tunnel/backend closed before a first response byte.
     ClientClosedBeforeFirstByte,
+}
+
+/// The client → tunnel pump of one proxied connection.
+///
+/// It runs from the first request byte to the end of the connection, the
+/// dial phase and the steady-state bridge sharing the SAME task. The dial
+/// phase used to forward one client read (65,000 bytes) and then wait for
+/// the backend's first byte: a request with a larger body (an upload
+/// without `Expect: 100-continue`) never reached the backend whole, the
+/// backend never answered, and the client got the first-byte 504 (field
+/// report: 64,000 bytes answered in 0.15 s, 108,000 bytes timed out).
+/// Stopping a pump at the first backend byte and starting another is not
+/// safe either: a backend may answer early (401/413 before reading the
+/// body) while the pump is blocked writing a frame into a full send
+/// window, and cutting it there corrupts the length-prefixed frame
+/// stream. So the pump is never stopped while the connection is in use.
+///
+/// Dropping the handle aborts the task: when the dial phase fails or its
+/// deadline expires (the dial task is aborted), nothing is left holding
+/// the client read half or the tunnel stream.
+pub struct UpstreamPump {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl UpstreamPump {
+    /// Start pumping `client_read` into `q_send` in ZTLP frames; the
+    /// stream is finished when the client closes its sending side.
+    ///
+    /// `sent_any`: request bytes were already forwarded (by
+    /// `reconnect::first_exchange`). `client_eof`: the client already
+    /// closed and `q_send` was finished, so there is nothing to pump.
+    ///
+    /// The receiver resolves to `Ok(())` when the client closed before
+    /// sending a single byte (the dial phase's
+    /// `ClientClosedBeforeFirstByte`); a half-close AFTER the request
+    /// only finishes the stream — the answer is still owed.
+    fn spawn(
+        mut client_read: tokio::net::tcp::OwnedReadHalf,
+        mut q_send: quinn::SendStream,
+        mut sent_any: bool,
+        client_eof: bool,
+    ) -> (Self, tokio::sync::oneshot::Receiver<()>) {
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            #[cfg(test)]
+            let _live = upstream_pump_count::Live::new();
+            if client_eof {
+                return;
+            }
+            // 65,000-byte reads keep every frame under MAX_FRAME_SIZE.
+            let mut buf = vec![0u8; 65000];
+            loop {
+                match client_read.read(&mut buf).await {
+                    Ok(n) if n > 0 => {
+                        sent_any = true;
+                        if crate::quic_transport::noise_stream::write_ztlp_frame(
+                            &mut q_send,
+                            &buf[..n],
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    _ if !sent_any => {
+                        let _ = closed_tx.send(());
+                        return;
+                    }
+                    _ => break,
+                }
+            }
+            let _ = q_send.finish();
+        });
+        (Self { task }, closed_rx)
+    }
+
+    /// Wait until the client closed its sending side (or the tunnel
+    /// refused more bytes).
+    async fn finished(&mut self) {
+        let _ = (&mut self.task).await;
+    }
+}
+
+impl Drop for UpstreamPump {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Upstream pumps alive on this thread, for tests that check none is left
+/// behind. Thread-local because every wiring test runs on its own
+/// current-thread runtime (its tasks never move to another thread).
+#[cfg(test)]
+pub(crate) mod upstream_pump_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIVE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) struct Live;
+
+    impl Live {
+        pub(crate) fn new() -> Self {
+            LIVE.with(|n| n.set(n.get() + 1));
+            Self
+        }
+    }
+
+    impl Drop for Live {
+        fn drop(&mut self) {
+            // try_with: a runtime torn down with the thread must not panic.
+            let _ = LIVE.try_with(|n| n.set(n.get() - 1));
+        }
+    }
+
+    pub(crate) fn live() -> usize {
+        LIVE.with(Cell::get)
+    }
 }
 
 /// Establish the tunnel dial phase (Option A, PR #108): NS resolve → QUIC dial →
@@ -2817,15 +2938,13 @@ async fn proxy_dial_phase(
     // attempt — see `connect_tunnel`).
     deadline: Option<Duration>,
 ) -> Result<DialOutcome, Box<dyn std::error::Error + Send + Sync>> {
-    use tokio::io::AsyncReadExt;
-
     // ── Connect (direct-first plan, then relay) ─────────────────────────
     // See `connect_tunnel`: ranked direct candidates each get a short
     // timeout; the relay/last attempt is bounded by the accept-time
     // first-byte deadline.
     let OpenedTunnel {
         leased,
-        mut q_send,
+        q_send,
         mut q_recv,
     } = connect_and_open(
         ztlp_name,
@@ -2906,12 +3025,20 @@ async fn proxy_dial_phase(
                         ztlp_name, port
                     );
                 }
+                // `first_exchange` stops reading the client as soon as a
+                // replay is no longer possible (the request outgrew the
+                // replay buffer, or the gateway showed it is alive), which
+                // can be before the request is complete: keep forwarding
+                // it while the answer is awaited, or a large upload never
+                // reaches the backend and the deadline's 504 is all the
+                // client gets.
+                let (upstream, _) =
+                    UpstreamPump::spawn(client_read, handoff.send, true, handoff.client_eof);
                 let (tunnel_read, first) = handoff.first.await;
                 match first {
                     Ok(frame) => Ok(DialOutcome::Complete {
-                        client_read,
+                        upstream,
                         tunnel_read,
-                        tunnel_write: handoff.send,
                         first_frame: Some(frame),
                         keep: handoff.keep,
                     }),
@@ -2927,77 +3054,54 @@ async fn proxy_dial_phase(
         _lease: leased.lease,
     };
 
-    // Pump up: client → tunnel. Reads at most ONE client frame (the
-    // complete request) and forwards it to the backend. Owns
-    // `client_read` + `q_send`; returns both ends so the caller can hand
-    // them to the steady-state bridge.
-    let pump_up_task = tokio::spawn(async move {
-        use tokio::io::AsyncReadExt;
-        let mut buf = vec![0u8; 65000];
-        let client_eof = match client_read.read(&mut buf).await {
-            Ok(0) => true, // client closed before sending anything
-            Ok(n) => {
-                let _ =
-                    crate::quic_transport::noise_stream::write_ztlp_frame(&mut q_send, &buf[..n])
-                        .await
-                        .is_err();
-                false
-            }
-            Err(_) => true,
-        };
-        (client_read, q_send, client_eof)
-    });
+    // Pump up: client → tunnel, for the WHOLE connection (see
+    // `UpstreamPump`). It must keep going while the first backend byte
+    // is awaited: forwarding only the first client read stalled every
+    // request whose body did not fit in it into the deadline's 504.
+    let (upstream, mut closed_before_request) =
+        UpstreamPump::spawn(client_read, q_send, false, false);
 
-    // Pump down: tunnel → (held). Reads exactly ONE backend frame (the
-    // first response byte) and holds it — the steady-state bridge, run by
-    // the caller right after this phase, is what delivers backend bytes to
+    // Down: tunnel → (held). Reads exactly ONE backend frame (the first
+    // response byte) and holds it — the steady-state bridge, run by the
+    // caller right after this phase, is what delivers backend bytes to
     // the client. The dial phase NEVER writes to the client: the client's
     // write half stays with the caller for the whole connection lifetime
     // (Option A, PR #108) so the caller can write the branded 504 page
     // through it on deadline expiry instead of the socket dying with an
-    // aborted task.
-    let pump_down_task = tokio::spawn(async move {
-        info!("[DIAL] pump_down: waiting for first backend frame from tunnel");
-        let result = match crate::quic_transport::noise_stream::read_ztlp_frame(&mut q_recv).await {
-            Ok(payload) => {
-                info!(
-                    "[DIAL] pump_down: got first backend frame ({} bytes)",
-                    payload.len()
-                );
-                (true, Some(payload))
-            }
-            Err(e) => {
-                warn!("[DIAL] pump_down: tunnel read error: {}", e);
-                (false, None)
-            }
-        };
-        let (got, first_frame) = result;
-        (q_recv, got, first_frame)
-    });
+    // aborted task. Read here rather than in a task of its own: when the
+    // dial task is aborted at the deadline, this read and `upstream`
+    // (which aborts its task when dropped) go with it — nothing is left
+    // holding the client or the tunnel.
+    info!("[DIAL] waiting for first backend frame from tunnel");
+    let first = tokio::select! {
+        r = crate::quic_transport::noise_stream::read_ztlp_frame(&mut q_recv) => r,
+        // The client hung up before sending anything: there is no
+        // request to answer. (A half-close AFTER the request only
+        // finishes the stream; the answer is still awaited.)
+        Ok(()) = &mut closed_before_request => {
+            return Ok(DialOutcome::ClientClosedBeforeFirstByte);
+        }
+    };
 
-    // Wait for the first backend byte (pump_down finishing), then abort
-    // the upstream pump.
-    let (q_recv, got_first_byte, first_frame) =
-        pump_down_task.await.expect("pump_down task panicked");
-    pump_up_task.abort();
-    let (client_read, q_send, client_eof) = pump_up_task.await.expect("pump_up task panicked");
-
-    if got_first_byte && !client_eof {
-        // First backend byte received and held in the tunnel. The steady-
-        // state bridge (called by the caller) delivers it to the client
-        // and keeps pumping both directions.
-        Ok(DialOutcome::Complete {
-            client_read,
-            tunnel_read: q_recv,
-            tunnel_write: q_send,
-            first_frame,
-            keep,
-        })
-    } else {
-        // The client hung up during dial (EOF), or the tunnel/backend
-        // closed before the first response byte. The caller bare-closes
-        // the retained client write half.
-        Ok(DialOutcome::ClientClosedBeforeFirstByte)
+    match first {
+        Ok(payload) => {
+            info!("[DIAL] got first backend frame ({} bytes)", payload.len());
+            // First backend byte received and held. The steady-state
+            // bridge (called by the caller) delivers it to the client and
+            // runs the downstream pump next to the same `upstream`.
+            Ok(DialOutcome::Complete {
+                upstream,
+                tunnel_read: q_recv,
+                first_frame: Some(payload),
+                keep,
+            })
+        }
+        Err(e) => {
+            // The tunnel/backend closed before the first response byte.
+            // The caller bare-closes the retained client write half.
+            warn!("[DIAL] tunnel read error before the first byte: {}", e);
+            Ok(DialOutcome::ClientClosedBeforeFirstByte)
+        }
     }
 }
 
@@ -3007,34 +3111,13 @@ async fn proxy_dial_phase(
 /// Typed on the real QUIC stream types (a QUIC bidi stream is NOT splittable
 /// into TCP-style halves — `RecvStream`/`SendStream` are the halves).
 async fn proxy_bridge_streams(
-    mut client_read: tokio::net::tcp::OwnedReadHalf,
+    mut upstream: UpstreamPump,
     mut client_write: tokio::net::tcp::OwnedWriteHalf,
     mut tunnel_read: quinn::RecvStream,
-    mut tunnel_write: quinn::SendStream,
 ) {
-    let pump_up = tokio::spawn(async move {
-        use tokio::io::AsyncReadExt;
-        let mut buf = vec![0u8; 65000];
-        loop {
-            match client_read.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    if crate::quic_transport::noise_stream::write_ztlp_frame(
-                        &mut tunnel_write,
-                        &buf[..n],
-                    )
-                    .await
-                    .is_err()
-                    {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        let _ = tunnel_write.finish();
-    });
-
+    // The client → tunnel direction is already running: the dial phase
+    // started `upstream` with the request's first byte, and it is never
+    // stopped and restarted here (that could cut a frame mid-write).
     let pump_down = tokio::spawn(async move {
         use tokio::io::AsyncWriteExt;
         info!("[BRIDGE] pump_down starting: reading tunnel → writing client");
@@ -3077,7 +3160,7 @@ async fn proxy_bridge_streams(
         let _ = client_write.shutdown().await;
     });
 
-    let _ = tokio::join!(pump_up, pump_down);
+    let _ = tokio::join!(upstream.finished(), pump_down);
 }
 
 /// Option A (PR #108): the full accept → first-byte → bridge handler with
@@ -3229,9 +3312,8 @@ pub async fn proxy_dial_then_bridge(
 
     match dial_result {
         Ok(DialOutcome::Complete {
-            client_read,
+            upstream,
             tunnel_read,
-            tunnel_write,
             first_frame,
             keep: _keep,
         }) => {
@@ -3255,7 +3337,7 @@ pub async fn proxy_dial_then_bridge(
             // The steady-state bridge delivers any remaining backend bytes
             // to the client, then keeps pumping both directions with NO
             // deadline (long-lived flows).
-            proxy_bridge_streams(client_read, client_write, tunnel_read, tunnel_write).await;
+            proxy_bridge_streams(upstream, client_write, tunnel_read).await;
 
             debug!("tunnel closed: {} (port {})", ztlp_name, port);
             Ok(())
@@ -6862,6 +6944,487 @@ mod reconnect_wiring_tests {
             "dial attempt did not finish within 5s",
         ] {
             assert!(!dial_error_is_permanent(transient), "{transient}");
+        }
+    }
+
+    /// The FIRST request on a VIP connection whose body is larger than one
+    /// client read (field report: 64,000 bytes answered in 0.15 s, 108,000
+    /// and 1,000,000 bytes got the 504 after exactly 15 s). The backend
+    /// here behaves like a real HTTP server: it answers only once it has
+    /// read the whole Content-Length, so every request byte must reach it
+    /// before the first-byte deadline, on every path.
+    mod large_first_request {
+        use super::*;
+
+        /// What the backend behind the gateway does with one request.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Http {
+            /// Reads the whole body, then answers 200 with its length and hash.
+            ReadsWholeBody,
+            /// Answers 401 right after the head and stops reading (an auth
+            /// check before the upload).
+            Rejects401,
+            /// Never answers; reads whatever arrives.
+            NeverAnswers,
+        }
+
+        struct HttpGateway {
+            addr: SocketAddr,
+            /// (body length, body hash) of every request read to its end.
+            bodies: Arc<std::sync::Mutex<Vec<(usize, u64)>>>,
+            /// QUIC connections the agent has closed (or abandoned).
+            conns_closed: Arc<AtomicUsize>,
+            task: tokio::task::JoinHandle<()>,
+        }
+
+        impl Drop for HttpGateway {
+            fn drop(&mut self) {
+                self.task.abort();
+            }
+        }
+
+        fn hash(bytes: &[u8]) -> u64 {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut h);
+            h.finish()
+        }
+
+        fn content_length(head: &[u8]) -> usize {
+            String::from_utf8_lossy(head)
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())?
+                })
+                .unwrap_or(0)
+        }
+
+        async fn http_gateway(kind: Http) -> HttpGateway {
+            let ep = QuicEndpoint::bind(crate::quic_transport::QuicEndpointConfig {
+                bind: Some("127.0.0.1:0".parse().unwrap()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let addr = ep.inner.local_addr().unwrap();
+            let identity = NodeIdentity::generate().unwrap();
+            let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let conns_closed = Arc::new(AtomicUsize::new(0));
+            let (got, closed) = (bodies.clone(), conns_closed.clone());
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok(conn) = ep.accept().await else {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        continue;
+                    };
+                    let (identity, got, closed) = (identity.clone(), got.clone(), closed.clone());
+                    tokio::spawn(async move {
+                        if run_responder_handshake(&conn, &identity, NodeId::zero())
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                            let got = got.clone();
+                            tokio::spawn(async move {
+                                let mut buf = Vec::new();
+                                let split = loop {
+                                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        break i + 4;
+                                    }
+                                    match read_ztlp_frame(&mut recv).await {
+                                        Ok(f) => buf.extend_from_slice(&f),
+                                        Err(_) => return,
+                                    }
+                                };
+                                let want = content_length(&buf[..split]);
+                                let resp = match kind {
+                                    Http::NeverAnswers => {
+                                        while read_ztlp_frame(&mut recv).await.is_ok() {}
+                                        return;
+                                    }
+                                    Http::Rejects401 => {
+                                        // Never reads the body: stop the
+                                        // upload instead (what a gateway
+                                        // does when the backend closed).
+                                        let _ = recv.stop(0u32.into());
+                                        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\
+                                         Connection: close\r\n\r\n"
+                                            .to_string()
+                                    }
+                                    Http::ReadsWholeBody => {
+                                        while buf.len() - split < want {
+                                            match read_ztlp_frame(&mut recv).await {
+                                                Ok(f) => buf.extend_from_slice(&f),
+                                                Err(_) => return,
+                                            }
+                                        }
+                                        let body = &buf[split..split + want];
+                                        got.lock().unwrap().push((body.len(), hash(body)));
+                                        let text = format!("got {}", body.len());
+                                        format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\
+                                             Connection: close\r\n\r\n{}",
+                                            text.len(),
+                                            text
+                                        )
+                                    }
+                                };
+                                let _ = write_ztlp_frame(&mut send, resp.as_bytes()).await;
+                                let _ = send.finish();
+                                if kind == Http::ReadsWholeBody {
+                                    while read_ztlp_frame(&mut recv).await.is_ok() {}
+                                }
+                            });
+                        }
+                        closed.fetch_add(1, Ordering::SeqCst);
+                    });
+                }
+            });
+            HttpGateway {
+                addr,
+                bodies,
+                conns_closed,
+                task,
+            }
+        }
+
+        /// A body nothing could guess (so a lost or reordered chunk shows
+        /// in the hash).
+        fn body_of(len: usize) -> Vec<u8> {
+            let mut x: u32 = 0x9e37_79b9;
+            (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    x as u8
+                })
+                .collect()
+        }
+
+        fn post(name: &str, body: &[u8]) -> Vec<u8> {
+            // No `Expect: 100-continue`: the backend answers only after
+            // the whole body (curl -H 'Expect:' in the field report).
+            let mut r = format!(
+                "POST /upload HTTP/1.1\r\nHost: {name}\r\nContent-Type: \
+                 application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            r.extend_from_slice(body);
+            r
+        }
+
+        /// How the test client ends its side.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Client {
+            /// Sends the request, keeps its side open.
+            KeepsOpen,
+            /// Sends the request, then shuts its sending side down.
+            HalfCloses,
+        }
+
+        struct Upload {
+            response: String,
+            took: Duration,
+            /// The read ended with EOF (not a timeout or an error).
+            clean_eof: bool,
+            /// The client socket, still open (when the test wants it).
+            sock: Option<TcpStream>,
+        }
+
+        /// One client connection carried by the plain path (port 80,
+        /// `proxy_dial_then_bridge`) or the gated path (port 443 after the
+        /// local TLS handshake, `bridge_tunnel`). The request is written by
+        /// its own task WHILE the response is read: a client uploading a
+        /// large body must still see an early answer.
+        async fn upload(site: &Site, https: bool, request: Vec<u8>, how: Client) -> Upload {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let site = site.clone();
+            let server = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let r = if https {
+                    let policy = AgentConfig::default().tunnel.vip_ports_policy();
+                    handle_tcp_connection_gated(
+                        sock,
+                        &site.name,
+                        443,
+                        site.peer,
+                        None,
+                        &site.identity,
+                        "127.0.0.1:0",
+                        &site.ns,
+                        site.relay.as_deref(),
+                        true,
+                        &policy,
+                        site.deadline,
+                    )
+                    .await
+                } else {
+                    proxy_dial_then_bridge(
+                        sock,
+                        &site.name,
+                        80,
+                        site.peer,
+                        None,
+                        &site.identity,
+                        "127.0.0.1:0",
+                        &site.ns,
+                        site.relay.as_deref(),
+                        None,
+                        site.deadline,
+                        local_tls::TlsMode::Never,
+                        StallCloseStrategy::Deliver504,
+                    )
+                    .await
+                };
+                if let Err(e) = r {
+                    eprintln!("carrying the connection ended with: {e}");
+                }
+            });
+            let started = Instant::now();
+            let c = TcpStream::connect(addr).await.unwrap();
+            let std_sock = c.into_std().unwrap();
+            let writer_sock = TcpStream::from_std(std_sock.try_clone().unwrap()).unwrap();
+            let mut reader = TcpStream::from_std(std_sock).unwrap();
+            let writer = tokio::spawn(async move {
+                let mut w = writer_sock;
+                // An early answer may close the connection mid-upload.
+                let _ = w.write_all(&request).await;
+                if how == Client::HalfCloses {
+                    let _ = w.shutdown().await;
+                }
+                w
+            });
+            let mut out = Vec::new();
+            let read =
+                tokio::time::timeout(Duration::from_secs(20), reader.read_to_end(&mut out)).await;
+            let took = started.elapsed();
+            let clean_eof = matches!(read, Ok(Ok(_)));
+            writer.abort();
+            let mut server = server;
+            if tokio::time::timeout(Duration::from_millis(500), &mut server)
+                .await
+                .is_err()
+            {
+                server.abort();
+            }
+            Upload {
+                response: String::from_utf8_lossy(&out).into_owned(),
+                took,
+                clean_eof,
+                sock: Some(reader),
+            }
+        }
+
+        const DEADLINE: Duration = Duration::from_secs(3);
+
+        /// Fresh connection (desktop mode: every request dials its own).
+        async fn fresh_site(gw: &HttpGateway, name: &str) -> (Site, NetPath, NameServer) {
+            let net = path(gw.addr).await;
+            let ns = name_server(&[]).await;
+            let mut site = Site::new(name, Some(net.addr), &ns.addr);
+            site.deadline = Some(DEADLINE);
+            (site, net, ns)
+        }
+
+        fn assert_whole_body_answered(u: &Upload, gw: &HttpGateway, body: &[u8], what: &str) {
+            assert!(
+                u.response.starts_with("HTTP/1.1 200 OK"),
+                "{what}: {:?} after {:?}",
+                &u.response[..u.response.len().min(200)],
+                u.took
+            );
+            assert!(
+                u.response.ends_with(&format!("got {}", body.len())),
+                "{what}: {}",
+                u.response
+            );
+            assert!(u.took < DEADLINE, "{what}: {:?}", u.took);
+            assert!(
+                gw.bodies
+                    .lock()
+                    .unwrap()
+                    .contains(&(body.len(), hash(body))),
+                "{what}: the backend did not get every byte: {:?}",
+                gw.bodies.lock().unwrap()
+            );
+        }
+
+        // ---- a) fresh connection, bodies larger than one read ----
+
+        #[tokio::test]
+        async fn fresh_connection_first_request_with_a_large_body_reaches_the_backend_whole() {
+            let _mode = Mode::desktop().await;
+            let gw = http_gateway(Http::ReadsWholeBody).await;
+            let name = "upload.large-fresh.example.ztlp";
+            let (site, _net, _ns) = fresh_site(&gw, name).await;
+            for len in [200_000, 1_000_000] {
+                let body = body_of(len);
+                for https in [false, true] {
+                    let u = upload(&site, https, post(name, &body), Client::KeepsOpen).await;
+                    let what = format!("{len} bytes, https={https}");
+                    assert_whole_body_answered(&u, &gw, &body, &what);
+                }
+            }
+            forget_peer_candidates(name);
+        }
+
+        // ---- b) reused shared connection, body larger than REPLAY_CAP ----
+
+        #[tokio::test]
+        async fn reused_connection_first_request_with_a_large_body_reaches_the_backend_whole() {
+            let _mode = Mode::shared().await;
+            let gw = http_gateway(Http::ReadsWholeBody).await;
+            let name = "upload.large-reused.example.ztlp";
+            let (site, _net, _ns) = fresh_site(&gw, name).await;
+            for https in [false, true] {
+                // Warm the shared connection for this port: the uploads
+                // below are each the first request on a client connection
+                // whose tunnel stream rides a connection that existed.
+                let warm = body_of(10);
+                let u = upload(&site, https, post(name, &warm), Client::KeepsOpen).await;
+                assert_whole_body_answered(&u, &gw, &warm, "warm-up");
+                for len in [
+                    super::super::super::reconnect::REPLAY_CAP + 1,
+                    200_000,
+                    1_000_000,
+                ] {
+                    let body = body_of(len);
+                    let u = upload(&site, https, post(name, &body), Client::KeepsOpen).await;
+                    let what = format!("{len} bytes on a reused connection, https={https}");
+                    assert_whole_body_answered(&u, &gw, &body, &what);
+                }
+            }
+            assert_eq!(shared_tunnel_count(), 2, "one per port, never re-dialed");
+            forget_peer_candidates(name);
+        }
+
+        // ---- c) the backend answers before reading the body ----
+
+        #[tokio::test]
+        async fn an_early_answer_reaches_a_client_still_uploading_a_large_body() {
+            for shared in [false, true] {
+                let _mode = if shared {
+                    Mode::shared().await
+                } else {
+                    Mode::desktop().await
+                };
+                let gw = http_gateway(Http::Rejects401).await;
+                let name = "upload.early-401.example.ztlp";
+                let (site, _net, _ns) = fresh_site(&gw, name).await;
+                if shared {
+                    let u = upload(&site, false, post(name, b"x"), Client::KeepsOpen).await;
+                    assert!(u.response.starts_with("HTTP/1.1 401"), "{}", u.response);
+                }
+                let body = body_of(1_000_000);
+                for https in [false, true] {
+                    let u = upload(&site, https, post(name, &body), Client::KeepsOpen).await;
+                    let what = format!("shared={shared}, https={https}");
+                    assert!(
+                        u.response.starts_with("HTTP/1.1 401 Unauthorized"),
+                        "{what}: {:?} after {:?}",
+                        u.response,
+                        u.took
+                    );
+                    assert!(u.took < Duration::from_secs(2), "{what}: {:?}", u.took);
+                    assert!(u.clean_eof, "{what}: the connection did not end with a FIN");
+                }
+                forget_peer_candidates(name);
+            }
+        }
+
+        // ---- d) a body that fits in one read still works ----
+
+        #[tokio::test]
+        async fn a_64000_byte_first_request_still_works_fresh_and_reused() {
+            for shared in [false, true] {
+                let _mode = if shared {
+                    Mode::shared().await
+                } else {
+                    Mode::desktop().await
+                };
+                let gw = http_gateway(Http::ReadsWholeBody).await;
+                let name = "upload.small.example.ztlp";
+                let (site, _net, _ns) = fresh_site(&gw, name).await;
+                let body = body_of(64_000);
+                for https in [false, true] {
+                    // twice: in shared mode the second one is on a reused
+                    // connection
+                    for round in 0..2 {
+                        let u = upload(&site, https, post(name, &body), Client::KeepsOpen).await;
+                        let what = format!("shared={shared}, https={https}, round {round}");
+                        assert_whole_body_answered(&u, &gw, &body, &what);
+                    }
+                }
+                forget_peer_candidates(name);
+            }
+        }
+
+        // ---- e) no answer: the 504 page, and nothing is left running ----
+
+        #[tokio::test]
+        async fn no_answer_still_gets_the_504_and_the_upload_pump_is_stopped() {
+            let _mode = Mode::desktop().await;
+            let gw = http_gateway(Http::NeverAnswers).await;
+            let name = "upload.never.example.ztlp";
+            let (mut site, _net, _ns) = fresh_site(&gw, name).await;
+            site.deadline = Some(Duration::from_secs(2));
+            let body = body_of(200_000);
+            let u = upload(&site, false, post(name, &body), Client::KeepsOpen).await;
+            assert!(u.response.starts_with("HTTP/1.1 504 "), "{:?}", u.response);
+            assert!(u.took >= Duration::from_secs(2), "{:?}", u.took);
+            assert!(u.took < Duration::from_secs(4), "{:?}", u.took);
+            // The client still holds its socket open (its sending side
+            // too): a task left pumping it would keep the tunnel stream,
+            // and so the QUIC connection, alive. Everything of the
+            // connection is let go once the 504 is out.
+            let sock = u.sock;
+            let closed = gw.conns_closed.clone();
+            eventually(move || closed.load(Ordering::SeqCst) == 1).await;
+            // ...and no upload pump is left behind holding the client read
+            // half (the dial task was aborted at the deadline; the pump
+            // must go with it).
+            eventually(|| upstream_pump_count::live() == 0).await;
+            drop(sock);
+            forget_peer_candidates(name);
+        }
+
+        // ---- f) the client half-closes after a complete request ----
+
+        #[tokio::test]
+        async fn a_half_closed_client_still_gets_the_answer_fresh_and_reused() {
+            for shared in [true, false] {
+                let _mode = if shared {
+                    Mode::shared().await
+                } else {
+                    Mode::desktop().await
+                };
+                let gw = http_gateway(Http::ReadsWholeBody).await;
+                let name = "upload.half-close.example.ztlp";
+                let (site, _net, _ns) = fresh_site(&gw, name).await;
+                for https in [false, true] {
+                    if shared {
+                        // warm the shared connection for this port
+                        let warm = body_of(10);
+                        let u = upload(&site, https, post(name, &warm), Client::KeepsOpen).await;
+                        assert_whole_body_answered(&u, &gw, &warm, "warm-up");
+                    }
+                    for len in [1_000, 200_000] {
+                        let body = body_of(len);
+                        let u = upload(&site, https, post(name, &body), Client::HalfCloses).await;
+                        let what = format!("{len} bytes, shared={shared}, https={https}");
+                        assert_whole_body_answered(&u, &gw, &body, &what);
+                    }
+                }
+                forget_peer_candidates(name);
+            }
         }
     }
 }

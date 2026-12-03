@@ -31,9 +31,14 @@ module Ztlp
       list
     end
 
-    def self.script(gateway, relay_secret:, header_secret:)
+    # gateway_token: a `ztlp://enroll/...` gateway token bound to gateway.ns_name (docs/PLAN-gateway-tokens.md
+    # 4a). With it the script registers the name (`ztlp gateway enroll`) before it starts the gateway, and
+    # starts nothing when that fails. Without it the script prints the gateway's key and the filled-in
+    # `ztlp-bootstrap --allow-gateway` backup command. Pass one only when gateway_enroll?(gateway).
+    def self.script(gateway, relay_secret:, header_secret:, gateway_token: nil)
       check_secret!(relay_secret, "relay secret")
       check_secret!(header_secret, "header secret") if gateway.inject_headers
+      check_token!(gateway_token) unless gateway_token.nil?
       env = [ "#{relay_env(gateway)}=#{relay_secret}" ]
       env << "GATEWAY_HEADER_SECRET=#{header_secret}" if gateway.inject_headers
       image = safe!(gateway.effective_image)
@@ -71,7 +76,7 @@ module Ztlp
         ZTLP_POLICY
 
         [ -s data/identity.json ] || docker run --rm --user 0:0 -v "$DIR/data:/data" --entrypoint ztlp "$IMAGE" keygen --output /data/identity.json
-        chown -R 1000:1000 data
+        #{(gateway_token ? enroll_step(gateway, gateway_token) : "#{key_step(gateway)}chown -R 1000:1000 data\n").chomp}
 
         docker compose up -d
         sleep 8
@@ -96,6 +101,82 @@ module Ztlp
 
       [ "--ns-key", key ]
     end
+
+    # First ZTLP release that ships `ztlp gateway enroll` (docs/PLAN-gateway-tokens.md section 3). Older
+    # images do not know the subcommand, so their scripts keep the backup path.
+    GATEWAY_ENROLL_MIN_VERSION = "0.38.0"
+    # First release whose `ztlp listen` signs with the key `ztlp keygen` writes (ed25519_seed is read as the
+    # signing seed since v0.37.1). Older releases create a new signing key on first start, so the key in
+    # identity.json right after keygen is NOT the one the name server must reserve.
+    KEYGEN_SIGNING_KEY_MIN_VERSION = "0.37.1"
+    # A gateway token as the panel renders it (TokenMinter.to_uri): base64url, no padding.
+    TOKEN = %r{\Aztlp://enroll/[A-Za-z0-9_-]{40,2000}\z}
+
+    # The release version of the gateway image (ztlp-gateway-rust:vX.Y.Z), or nil for any other image.
+    def self.release_version(gateway)
+      version = gateway.effective_image[RELEASE_IMAGE, 1]
+      version && Gem::Version.new(version.delete_prefix("v"))
+    end
+
+    def self.release_at_least?(gateway, min)
+      version = release_version(gateway)
+      !version.nil? && version >= Gem::Version.new(min)
+    end
+
+    # Does the install script register the name with a gateway token? Needs an image with
+    # `ztlp gateway enroll` and a zone enrollment secret to mint the token with.
+    def self.gateway_enroll?(gateway)
+      release_at_least?(gateway, GATEWAY_ENROLL_MIN_VERSION) &&
+        gateway.zone.enrollment_secret_ct.to_s.match?(/\A\h{64}\z/)
+    end
+
+    # Write the token (quoted heredoc, mode 600, readable by uid 1000 in the container), reserve the name
+    # with it, and shred it on both paths. A failed reservation stops the script before anything starts:
+    # an unreserved gateway on a closed-registration name server only restart-loops.
+    def self.enroll_step(gateway, token)
+      enroll = [ "gateway", "enroll", "--token-file", "/data/gateway.token", "--key", "/data/identity.json",
+                 "--name", safe!(gateway.ns_name), "--ns-server", safe!(gateway.effective_ns_server) ].join(" ")
+      shred = "shred -u data/gateway.token 2>/dev/null || rm -f data/gateway.token"
+      <<~SH
+        cat > data/gateway.token <<'ZTLP_TOKEN'
+        #{token}
+        ZTLP_TOKEN
+        chmod 600 data/gateway.token
+        chown -R 1000:1000 data
+        if ! docker run --rm --user 1000:1000 -v "$DIR/data:/data" --entrypoint ztlp "$IMAGE" #{enroll}; then
+          #{shred}
+          echo "The gateway was not registered (see the message above). Nothing was started." >&2
+          exit 1
+        fi
+        #{shred}
+      SH
+    end
+
+    # Backup path (no token): print the key the name must be reserved for and the filled-in bootstrap
+    # command. Never fails the script. The key is public.
+    KEY_LINE = <<~'SH'
+      GW_KEY=$(sed -n 's/.*"ed25519_public_key": *"\([0-9a-f]\{64\}\)".*/\1/p' data/identity.json 2>/dev/null | head -n1 || true)
+    SH
+
+    def self.key_step(gateway)
+      name = safe!(gateway.ns_name)
+      unless release_at_least?(gateway, KEYGEN_SIGNING_KEY_MIN_VERSION)
+        return <<~SH
+          echo "Name reservation: this gateway image (older than v#{KEYGEN_SIGNING_KEY_MIN_VERSION}, or a custom build) creates its signing key on first start,"
+          echo "so the key a closed-registration name server must reserve for #{name} cannot be shown yet."
+          echo "If the name is not reserved, set the image to a release v#{KEYGEN_SIGNING_KEY_MIN_VERSION} or newer in the panel and run the new install script."
+        SH
+      end
+
+      <<~SH
+        #{KEY_LINE.chomp}
+        echo "Gateway key: ${GW_KEY:-<not found: open data/identity.json and copy ed25519_public_key>}"
+        echo "If this name is not reserved yet, run on the name server box:"
+        echo "  sudo ./ztlp-bootstrap --allow-gateway #{name}=${GW_KEY}"
+        echo "or paste the key on this service's page in the panel."
+      SH
+    end
+    private_class_method :enroll_step, :key_step
 
     RELEASE_REPO = "priceflex/ztlp"
     RELEASE_IMAGE = /\Aztlp-gateway-rust:(v\d+\.\d+\.\d+)\z/
@@ -207,6 +288,10 @@ module Ztlp
 
       def check_secret!(value, what)
         raise Unsafe, "#{what} must be 8-512 printable characters with no spaces" unless value.to_s.match?(SECRET)
+      end
+
+      def check_token!(value)
+        raise Unsafe, "the gateway token is not a ztlp://enroll/ token" unless value.to_s.match?(TOKEN)
       end
 
       # No newline or control character can reach a heredoc body.

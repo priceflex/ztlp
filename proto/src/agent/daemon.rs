@@ -7319,12 +7319,15 @@ mod reconnect_wiring_tests {
                 let gw = http_gateway(Http::Rejects401).await;
                 let name = "upload.early-401.example.ztlp";
                 let (site, _net, _ns) = fresh_site(&gw, name).await;
-                if shared {
-                    let u = upload(&site, false, post(name, b"x"), Client::KeepsOpen).await;
-                    assert!(u.response.starts_with("HTTP/1.1 401"), "{}", u.response);
-                }
                 let body = body_of(1_000_000);
                 for https in [false, true] {
+                    // Shared connections are kept per port: warm THIS port's
+                    // connection so the upload below rides a reused one
+                    // (on 443 that is the gated path through first_exchange).
+                    if shared {
+                        let u = upload(&site, https, post(name, b"x"), Client::KeepsOpen).await;
+                        assert!(u.response.starts_with("HTTP/1.1 401"), "{}", u.response);
+                    }
                     let u = upload(&site, https, post(name, &body), Client::KeepsOpen).await;
                     let what = format!("shared={shared}, https={https}");
                     assert!(

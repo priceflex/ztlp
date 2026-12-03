@@ -1,6 +1,19 @@
 # Changelog
 
-## Unreleased
+## v0.38.0 — 2026-12-03
+
+- **Large uploads through the agent no longer stall into a 504 (#148).** The
+  first request on a new or reused VIP proxy connection (plain-HTTP ports such
+  as 80) was forwarded only up to about 64 KB before the agent waited for the
+  backend's first byte. A backend that reads the whole body before answering
+  never answered, and the client got the agent's 504 page after the
+  first-byte deadline (15 s). The agent now forwards the request continuously
+  from its first byte; a backend that answers early (for example a 401 before
+  reading the body) still reaches a client that is still uploading. Clients
+  that send `Expect: 100-continue` were not affected, so tests that use it
+  (PowerShell `Invoke-WebRequest`, curl above 1 MB) do not show the bug.
+  Also fixed: on a reused connection, a client that sent its request and then
+  closed its sending side never received the answer.
 
 - **iPhone app (in development).** `ios/` now holds a native app that runs the
   same Rust agent as the desktops inside a packet tunnel extension: enroll by

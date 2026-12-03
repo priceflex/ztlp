@@ -89,7 +89,9 @@ module Ztlp
     # First gateway release with `ztlp listen --ns-key` (issue #128): it then signature-checks every NS
     # record it uses for admission and identity headers. Older releases reject the unknown flag and would
     # not start, so the flag is only written for a release image at or above this version.
-    NS_KEY_MIN_VERSION = "0.37.1"
+    # The flag landed on main 2026-11-24 (37747e7e), AFTER v0.37.2 was tagged: v0.37.0-v0.37.2 all reject
+    # it ("unexpected argument '--ns-key'"), so the first release carrying it is v0.38.0.
+    NS_KEY_MIN_VERSION = "0.38.0"
 
     # `--ns-key <hex>` when the zone has a well-formed NS key and the image is a release that knows the flag.
     def self.ns_key_args(gateway)

@@ -244,7 +244,7 @@ fq = fn n -> if String.ends_with?(n, "." <> zone), do: n, else: n <> "." <> zone
 label = fn n -> String.replace_suffix(n, "." <> zone, "") end
 key = fn n -> case ZtlpNs.Store.lookup(n, :key) do {:ok, r} -> r.data; _ -> nil end end
 emit = fn n, d, how -> IO.puts("DEVKEY #{label.(n)} #{d["public_key"]} #{d["signing_public_key"]} #{how}") end
-log = Enum.filter(ZtlpNs.Enrollment.enrollment_log(), fn e -> e.enrolled_at >= $1 and String.ends_with?(fq.(e.name), "." <> zone) end)
+log = Enum.filter(ZtlpNs.Enrollment.enrollment_log(), fn e -> e.enrolled_at >= $1 and Map.get(e, :kind) != :gateway and String.ends_with?(fq.(e.name), "." <> zone) end)
 for e <- log, n = fq.(e.name), d = key.(n), d != nil, d["public_key"] == e.pubkey, do: emit.(n, d, "token")
 if want != "" and not Enum.any?(log, fn e -> fq.(e.name) == fq.(want) end) do
   case key.(fq.(want)) do nil -> :ok; d -> emit.(fq.(want), d, "record") end

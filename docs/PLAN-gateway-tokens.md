@@ -1,7 +1,7 @@
 # Plan: set up a service from the panel alone (gateway tokens), bootstrap kept as backup
 
 Status: PLAN, nothing implemented. Code base: `feat/ztlp-bootstrap` (the NS, panel and CLI the
-TRS NS box 44.227.148.151 runs). Every NS claim below was checked against THAT branch.
+production name server runs). Every NS claim below was checked against THAT branch.
 
 ## Goal
 
@@ -192,7 +192,7 @@ A "Name reservation" panel on the service page, operator-only:
   output. On submit the panel checks the format and shows the exact command to copy, for
   example:
   ```
-  sudo ./ztlp-bootstrap --allow-gateway powerbooks-test.trs.ztlp=5f9412dd...c6f0
+  sudo ./ztlp-bootstrap --allow-gateway files.example.ztlp=<64-hex key>
   ```
   plus "Run this in /home/ubuntu on the name server box, then press Check now." The panel does
   not run it, so the bootstrap stays the one tool that writes permanent reservations by hand.
@@ -214,7 +214,7 @@ have created it.
 
 ## Rollout (prod NS box changes need Steven's OK)
 
-The NS change needs a new `ztlp-ns` image on 44.227.148.151 and the panel change a new
+The NS change needs a new `ztlp-ns` image on the production name server and the panel change a new
 `ztlp-admin` image, via the in-place upgrade procedure: `./ztlp-bootstrap --backup` first, build
 only ns + admin locally, load, edit image tags, `docker compose up -d ns`, then `web jobs`. An NS
 restart clears ETS (enrollment log, rate table, token use counts); records persist. The gateway
@@ -243,7 +243,7 @@ it already removes the "where do I find the key / what exactly do I type" part o
 5. Panel 4a: TokenMinter `bound_name:`, script rendering (block present/absent by image
    version, token through `check_secret!`, shred on both paths), Regenerate mints a new token,
    no token value in the audit log.
-6. Live: throwaway NS (closed mode, same image) first, then 44.227.148.151 with a canary
+6. Live: throwaway NS (closed mode, same image) first, then the production name server with a canary
    service (whoami page): Add service -> run script -> Check now -> online, no SSH to the NS
    box. Then re-run the same script (no-op), an expired token (message), an old-image install
    (backup command printed, paste into the panel, command shown, run it, Check now -> online),

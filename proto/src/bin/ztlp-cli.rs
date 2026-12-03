@@ -1818,6 +1818,51 @@ enum GatewayCommands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Reserve this gateway's name on the name server with a gateway
+    /// install token (run by the panel's install script).
+    ///
+    /// The token is minted by the admin panel and is bound to exactly one
+    /// name (token flag 0x20). The name server writes a permanent KEY
+    /// reservation for this identity's Ed25519 signing key, the same record
+    /// `ztlp-bootstrap --allow-gateway` writes. Safe to re-run: if the name
+    /// already belongs to this key, nothing is sent and the token is not
+    /// spent. The token file is never printed or deleted.
+    #[command(after_help = "EXAMPLES:\n  \
+            ztlp gateway enroll --token-file /data/gateway.token \\\n      \
+            --key /data/identity.json --name whoami.trs.ztlp\n  \
+            ztlp gateway enroll --token-file t.token --key id.json \\\n      \
+            --name whoami.trs.ztlp --ns-server ns.example.com:23096\n\n\
+            EXIT CODES:\n  \
+            0  name reserved for this gateway, or already registered to it\n  \
+            1  other error (bad token file, unreadable identity, unexpected reply)\n  \
+            2  the name belongs to a different gateway key\n  \
+            3  token expired, used, wrong zone secret, or zone mismatch:\n     \
+            press Regenerate in the panel and run the new script\n  \
+            4  the name server cannot take a gateway token (older NS, or no\n     \
+            reply): reserve the name with ztlp-bootstrap --allow-gateway\n     \
+            (the exact command is printed)")]
+    Enroll {
+        /// File holding the gateway token (`ztlp://enroll/...` or bare base64url).
+        #[arg(long)]
+        token_file: PathBuf,
+
+        /// Gateway identity file (from `ztlp keygen`).
+        #[arg(long)]
+        key: PathBuf,
+
+        /// Name to reserve; must equal the name the token is bound to.
+        #[arg(long)]
+        name: String,
+
+        /// Name server (host:port). Default: the NS address in the token.
+        #[arg(short = 'n', long)]
+        ns_server: Option<String>,
+
+        /// Seconds to wait for the name server's enrollment reply.
+        #[arg(long, default_value_t = 10)]
+        timeout_secs: u64,
+    },
 }
 
 #[derive(Clone, ValueEnum)]
@@ -9711,6 +9756,7 @@ async fn setup_join(
     // Parse token
     let token = EnrollmentToken::from_base64url(token_str)
         .map_err(|e| format!("invalid enrollment token: {}", e))?;
+    refuse_gateway_token_in_setup(&token)?;
 
     if token.is_expired() {
         return Err("enrollment token has expired".into());
@@ -10596,6 +10642,244 @@ async fn ns_name_is_taken_by_other_key(
         return false;
     };
     existing.to_ascii_lowercase() != hex::encode(our_pubkey)
+}
+
+// ── `ztlp gateway enroll` (gateway install tokens, flag 0x20) ───────────────
+
+/// What `ztlp gateway enroll` concluded. Each variant has a fixed exit code
+/// (see the subcommand's EXIT CODES help) and a message a person can act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GatewayEnrollOutcome {
+    /// Pre-check: the name already holds this gateway's key. No token spent.
+    AlreadyRegistered,
+    /// NS `0x08 0x00`: reservation written.
+    Reserved,
+    /// NS `0x08 0x01`/`0x02`: token expired or used up.
+    TokenSpent,
+    /// NS `0x08 0x03`: MAC did not verify (wrong zone secret).
+    BadSignature,
+    /// NS `0x08 0x04`: token not valid for this name / zone.
+    ZoneMismatch,
+    /// Pre-check or NS `0x08 0x05`: another key owns the name.
+    NameTaken { key_prefix: Option<String> },
+    /// NS `0x08 0x06` (older NS, no flag 0x20) or no reply: use the
+    /// `ztlp-bootstrap --allow-gateway` backup.
+    NeedsBootstrap,
+    /// Anything else: hex of the first reply bytes.
+    Unexpected(String),
+}
+
+const GATEWAY_REGENERATE_HINT: &str = "In the panel press Regenerate and run the new script.";
+
+impl GatewayEnrollOutcome {
+    fn exit_code(&self) -> i32 {
+        match self {
+            Self::AlreadyRegistered | Self::Reserved => 0,
+            Self::NameTaken { .. } => 2,
+            Self::TokenSpent | Self::BadSignature | Self::ZoneMismatch => 3,
+            Self::NeedsBootstrap => 4,
+            Self::Unexpected(_) => 1,
+        }
+    }
+
+    /// Message for the operator. `signing_key_hex` is this gateway's full
+    /// 64-hex Ed25519 key (public, safe to print).
+    fn message(&self, name: &str, signing_key_hex: &str) -> String {
+        let prefix = |k: &str| k.chars().take(12).collect::<String>();
+        match self {
+            Self::AlreadyRegistered => format!("already registered to this gateway ({name})"),
+            Self::Reserved => format!(
+                "{name} reserved for this gateway (key {}...)",
+                prefix(signing_key_hex)
+            ),
+            Self::TokenSpent => format!(
+                "this install script's token has expired or was used. {GATEWAY_REGENERATE_HINT}"
+            ),
+            Self::BadSignature => format!(
+                "the name server rejected the token (bad signature: wrong zone secret). {GATEWAY_REGENERATE_HINT}"
+            ),
+            Self::ZoneMismatch => format!(
+                "the token is not valid for {name} on this name server (zone mismatch)."
+            ),
+            Self::NameTaken { key_prefix } => {
+                let key = key_prefix
+                    .as_deref()
+                    .map(|k| format!(" ({}...)", prefix(k)))
+                    .unwrap_or_default();
+                format!(
+                    "{name} belongs to a different gateway key{key}. Remove the old gateway in the panel, \
+                     or install with that gateway's existing identity."
+                )
+            }
+            Self::NeedsBootstrap => format!(
+                "This name server cannot take a gateway token. Reserve the name instead.\n\
+                 On the name server box, run:\n  \
+                 sudo ./ztlp-bootstrap --allow-gateway {name}={signing_key_hex}\n\
+                 Or paste this key on the service page in the panel:\n  \
+                 {signing_key_hex}\n\
+                 Then run this install script again."
+            ),
+            Self::Unexpected(raw) => {
+                format!("unexpected reply from the name server (first bytes: {raw})")
+            }
+        }
+    }
+}
+
+/// Map the NS reply to a 0x07 ENROLL to an outcome. An empty slice means
+/// no reply (timeout). Pure; every branch is unit-tested.
+fn gateway_enroll_outcome(reply: &[u8]) -> GatewayEnrollOutcome {
+    match reply {
+        [] | [0x08, 0x06, ..] => GatewayEnrollOutcome::NeedsBootstrap,
+        [0x08, 0x00, ..] => GatewayEnrollOutcome::Reserved,
+        [0x08, 0x01 | 0x02, ..] => GatewayEnrollOutcome::TokenSpent,
+        [0x08, 0x03, ..] => GatewayEnrollOutcome::BadSignature,
+        [0x08, 0x04, ..] => GatewayEnrollOutcome::ZoneMismatch,
+        [0x08, 0x05, ..] => GatewayEnrollOutcome::NameTaken { key_prefix: None },
+        other => GatewayEnrollOutcome::Unexpected(hex::encode(&other[..other.len().min(16)])),
+    }
+}
+
+/// Decide from the name's current KEY `public_key` (if the lookup found
+/// one) whether ENROLL is needed. `None` = unknown, go ahead and enroll.
+fn gateway_precheck(existing_key: Option<&str>, our_key_hex: &str) -> Option<GatewayEnrollOutcome> {
+    let existing = existing_key?.trim().to_ascii_lowercase();
+    if existing == our_key_hex.to_ascii_lowercase() {
+        Some(GatewayEnrollOutcome::AlreadyRegistered)
+    } else {
+        Some(GatewayEnrollOutcome::NameTaken {
+            key_prefix: Some(existing),
+        })
+    }
+}
+
+/// Parse the token file contents (URI or bare base64url, whitespace
+/// trimmed) and check it is a gateway token bound to `name`. Errors never
+/// echo the token.
+fn load_gateway_token(
+    contents: &str,
+    name: &str,
+) -> Result<ztlp_proto::enrollment::EnrollmentToken, String> {
+    let token = ztlp_proto::enrollment::EnrollmentToken::from_base64url(contents.trim())
+        .map_err(|e| format!("the token file does not hold a valid ZTLP token: {e}"))?;
+    let bound = token
+        .bound_name
+        .as_deref()
+        .ok_or("this is a device enrollment token, not a gateway install token")?;
+    if !bound.eq_ignore_ascii_case(name) {
+        return Err(format!(
+            "this install token is for {bound}, not {name}. Use the install script shown for {name} in the panel."
+        ));
+    }
+    Ok(token)
+}
+
+/// `ztlp setup` enrolls devices only; a gateway token there would register
+/// the gateway's name as a device. Refuse before any I/O.
+fn refuse_gateway_token_in_setup(
+    token: &ztlp_proto::enrollment::EnrollmentToken,
+) -> Result<(), String> {
+    match token.bound_name {
+        Some(ref name) => Err(format!(
+            "this is a gateway install token (for {name}); run it with `ztlp gateway enroll`, not `ztlp setup`"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Network part of `ztlp gateway enroll`: KEY pre-check (never spends the
+/// token), then ONE 0x07 ENROLL carrying the Ed25519 signing key. There is
+/// deliberately no legacy retry without the signing key: a gateway
+/// reservation is useless without it.
+async fn gateway_enroll_exchange(
+    ns_server: &str,
+    token: &ztlp_proto::enrollment::EnrollmentToken,
+    identity: &ztlp_proto::identity::NodeIdentity,
+    name: &str,
+    timeout_secs: u64,
+) -> Result<GatewayEnrollOutcome, Box<dyn std::error::Error>> {
+    let signing_pubkey = identity.signing_key().verifying_key().to_bytes();
+    let our_key_hex = hex::encode(signing_pubkey);
+
+    // Step 1: pre-check. Lookup failures fall through to the enroll.
+    if let Ok(Some(result)) = ns_query_raw(name, ns_server, 1).await {
+        let existing = cbor_extract_string(&result.data_bytes, "public_key");
+        if let Some(decided) = gateway_precheck(existing.as_deref(), &our_key_hex) {
+            return Ok(decided);
+        }
+    }
+
+    // Step 2: ENROLL.
+    let ns_addr = match resolve_ns_address(ns_server).await {
+        Ok(a) => a,
+        Err(_) => return Ok(GatewayEnrollOutcome::NeedsBootstrap),
+    };
+    let body = build_enroll_packet(
+        &token.serialize(),
+        &identity.static_public_key,
+        identity.node_id.as_bytes(),
+        name,
+        "",
+        Some(&signing_pubkey),
+    );
+    let packet = [&[0x07u8][..], &body].concat();
+    let sock = UdpSocket::bind(if ns_addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    })
+    .await?;
+    sock.connect(ns_addr).await?;
+    sock.send(&packet).await?;
+    let mut buf = vec![0u8; 65535];
+    let reply = match timeout(Duration::from_secs(timeout_secs), sock.recv(&mut buf)).await {
+        Ok(Ok(n)) => &buf[..n],
+        _ => &[][..],
+    };
+    Ok(gateway_enroll_outcome(reply))
+}
+
+/// `ztlp gateway enroll`: returns the process exit code (see the EXIT CODES
+/// help). Never prints the token or relay secret; never deletes the file.
+async fn cmd_gateway_enroll(
+    token_file: &Path,
+    key: &Path,
+    name: &str,
+    ns_server: Option<&str>,
+    timeout_secs: u64,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    use ztlp_proto::identity::NodeIdentity;
+
+    let contents = std::fs::read_to_string(token_file)
+        .map_err(|e| format!("cannot read token file {}: {e}", token_file.display()))?;
+    let token = load_gateway_token(&contents, name)?;
+    // Send the name exactly as the token binds it, so the NS's equality
+    // check cannot trip over case (the local compare was case-insensitive).
+    let name = token
+        .bound_name
+        .clone()
+        .unwrap_or_else(|| name.to_ascii_lowercase());
+
+    let identity = NodeIdentity::load(key)
+        .map_err(|e| format!("cannot load gateway identity {}: {e}", key.display()))?;
+    if identity.signing_key_seed.is_none() {
+        return Err(format!(
+            "gateway identity {} has no Ed25519 signing key; re-run `ztlp keygen`",
+            key.display()
+        )
+        .into());
+    }
+    let key_hex = identity.signing_public_key_hex();
+    let ns_server = ns_server.unwrap_or(&token.ns_addr).to_string();
+
+    let outcome =
+        gateway_enroll_exchange(&ns_server, &token, &identity, &name, timeout_secs).await?;
+    let message = outcome.message(&name, &key_hex);
+    match outcome.exit_code() {
+        0 => println!("{message}"),
+        _ => eprintln!("{message}"),
+    }
+    Ok(outcome.exit_code())
 }
 
 /// On NS `0x08 0x05` (name taken by a DIFFERENT key — e.g. this very Mac
@@ -15401,6 +15685,21 @@ async fn main() {
                 ns_server,
                 json,
             } => cmd_gateway_candidates(name, ns_server, *json).await,
+            GatewayCommands::Enroll {
+                token_file,
+                key,
+                name,
+                ns_server,
+                timeout_secs,
+            } => {
+                match cmd_gateway_enroll(token_file, key, name, ns_server.as_deref(), *timeout_secs)
+                    .await
+                {
+                    Ok(0) => Ok(()),
+                    Ok(code) => std::process::exit(code),
+                    Err(e) => Err(e),
+                }
+            }
         },
 
         Commands::Inspect { hex_bytes, file } => cmd_inspect(hex_bytes, file),
@@ -15677,6 +15976,343 @@ async fn main() {
 mod tests {
     use super::*;
     use std::fs;
+
+    // ── `ztlp gateway enroll` (gateway tokens, flag 0x20) ────────────────
+    mod gateway_enroll {
+        use super::*;
+        use ztlp_proto::enrollment::EnrollmentToken;
+        use ztlp_proto::identity::NodeIdentity;
+
+        const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        fn gw_token(name: &str) -> EnrollmentToken {
+            let secret = [7u8; 32];
+            EnrollmentToken::create("trs.ztlp", "127.0.0.1:1", &[], None, 1, 0, &secret)
+                .with_bound_name(name, &secret)
+        }
+
+        fn device_token() -> EnrollmentToken {
+            EnrollmentToken::create("trs.ztlp", "127.0.0.1:1", &[], None, 1, 0, &[7u8; 32])
+        }
+
+        // ── reply mapping (pure) ──
+
+        #[test]
+        fn reply_ok_is_reserved_exit_0() {
+            let o = gateway_enroll_outcome(&[0x08, 0x00, 0, 0]);
+            assert_eq!(o, GatewayEnrollOutcome::Reserved);
+            assert_eq!(o.exit_code(), 0);
+            let m = o.message("whoami.trs.ztlp", KEY);
+            assert!(
+                m.contains("whoami.trs.ztlp reserved for this gateway (key 0123456789ab...)"),
+                "{m}"
+            );
+            assert_eq!(
+                gateway_enroll_outcome(&[0x08, 0x00]),
+                GatewayEnrollOutcome::Reserved
+            );
+        }
+
+        #[test]
+        fn reply_expired_or_used_is_exit_3_regenerate() {
+            for code in [0x01u8, 0x02] {
+                let o = gateway_enroll_outcome(&[0x08, code]);
+                assert_eq!(o, GatewayEnrollOutcome::TokenSpent);
+                assert_eq!(o.exit_code(), 3);
+                assert_eq!(
+                    o.message("a.trs.ztlp", KEY),
+                    "this install script's token has expired or was used. In the panel press Regenerate and run the new script."
+                );
+            }
+        }
+
+        #[test]
+        fn reply_bad_signature_is_exit_3() {
+            let o = gateway_enroll_outcome(&[0x08, 0x03]);
+            assert_eq!(o, GatewayEnrollOutcome::BadSignature);
+            assert_eq!(o.exit_code(), 3);
+            assert_eq!(
+                o.message("a.trs.ztlp", KEY),
+                "the name server rejected the token (bad signature: wrong zone secret). In the panel press Regenerate and run the new script."
+            );
+        }
+
+        #[test]
+        fn reply_zone_mismatch_is_exit_3() {
+            let o = gateway_enroll_outcome(&[0x08, 0x04]);
+            assert_eq!(o, GatewayEnrollOutcome::ZoneMismatch);
+            assert_eq!(o.exit_code(), 3);
+            assert_eq!(
+                o.message("a.trs.ztlp", KEY),
+                "the token is not valid for a.trs.ztlp on this name server (zone mismatch)."
+            );
+        }
+
+        #[test]
+        fn reply_name_taken_is_exit_2_without_key_prefix() {
+            let o = gateway_enroll_outcome(&[0x08, 0x05]);
+            assert_eq!(o, GatewayEnrollOutcome::NameTaken { key_prefix: None });
+            assert_eq!(o.exit_code(), 2);
+            assert_eq!(
+                o.message("a.trs.ztlp", KEY),
+                "a.trs.ztlp belongs to a different gateway key. Remove the old gateway in the panel, or install with that gateway's existing identity."
+            );
+        }
+
+        #[test]
+        fn reply_invalid_format_or_silence_prints_the_bootstrap_backup() {
+            for reply in [&[0x08u8, 0x06][..], &[][..]] {
+                let o = gateway_enroll_outcome(reply);
+                assert_eq!(o, GatewayEnrollOutcome::NeedsBootstrap);
+                assert_eq!(o.exit_code(), 4);
+                let m = o.message("svc.trs.ztlp", KEY);
+                assert!(m.starts_with(
+                    "This name server cannot take a gateway token. Reserve the name instead."
+                ));
+                assert!(m.contains(&format!(
+                    "  sudo ./ztlp-bootstrap --allow-gateway svc.trs.ztlp={KEY}"
+                )));
+                assert!(m.contains(&format!(
+                    "Or paste this key on the service page in the panel:\n  {KEY}"
+                )));
+                assert!(m
+                    .trim_end()
+                    .ends_with("Then run this install script again."));
+            }
+        }
+
+        #[test]
+        fn reply_anything_else_is_exit_1_with_raw_bytes() {
+            for reply in [&[0x08u8, 0x09][..], &[0x03u8][..], &[0x08u8][..]] {
+                let o = gateway_enroll_outcome(reply);
+                assert_eq!(o.exit_code(), 1, "{reply:?}");
+                assert!(o.message("a.trs.ztlp", KEY).contains(&hex::encode(reply)));
+            }
+        }
+
+        // ── pre-check (pure) ──
+
+        #[test]
+        fn precheck_same_key_is_already_registered() {
+            let o = gateway_precheck(Some(&KEY.to_uppercase()), KEY).expect("decided");
+            assert_eq!(o, GatewayEnrollOutcome::AlreadyRegistered);
+            assert_eq!(o.exit_code(), 0);
+            assert_eq!(
+                o.message("a.trs.ztlp", KEY),
+                "already registered to this gateway (a.trs.ztlp)"
+            );
+        }
+
+        #[test]
+        fn precheck_other_key_is_exit_2_with_its_prefix() {
+            let other = "fedcba9876543210".repeat(4);
+            let o = gateway_precheck(Some(&other), KEY).expect("decided");
+            assert_eq!(o.exit_code(), 2);
+            assert_eq!(
+                o.message("a.trs.ztlp", KEY),
+                "a.trs.ztlp belongs to a different gateway key (fedcba987654...). Remove the old gateway in the panel, or install with that gateway's existing identity."
+            );
+        }
+
+        #[test]
+        fn precheck_unknown_continues() {
+            assert_eq!(gateway_precheck(None, KEY), None);
+        }
+
+        // ── token file + name binding (pure) ──
+
+        #[test]
+        fn token_file_accepts_uri_or_bare_base64_with_whitespace() {
+            let t = gw_token("whoami.trs.ztlp");
+            for contents in [
+                format!("{}\n", t.to_uri()),
+                format!("  {}  \r\n", t.to_base64url()),
+            ] {
+                let p = load_gateway_token(&contents, "whoami.trs.ztlp").expect("loads");
+                assert_eq!(p.bound_name.as_deref(), Some("whoami.trs.ztlp"));
+            }
+        }
+
+        #[test]
+        fn token_file_name_compare_is_case_insensitive() {
+            let t = gw_token("WhoAmI.trs.ztlp");
+            assert!(load_gateway_token(&t.to_uri(), "whoami.TRS.ztlp").is_ok());
+        }
+
+        #[test]
+        fn device_token_is_refused_by_gateway_enroll() {
+            let err = load_gateway_token(&device_token().to_uri(), "whoami.trs.ztlp")
+                .expect_err("device token");
+            assert_eq!(
+                err,
+                "this is a device enrollment token, not a gateway install token"
+            );
+        }
+
+        #[test]
+        fn name_must_match_the_token() {
+            let err = load_gateway_token(&gw_token("whoami.trs.ztlp").to_uri(), "admin.trs.ztlp")
+                .expect_err("name mismatch");
+            assert!(err.contains("whoami.trs.ztlp"), "{err}");
+            assert!(err.contains("admin.trs.ztlp"), "{err}");
+        }
+
+        #[test]
+        fn garbage_token_file_is_an_error_without_echoing_it() {
+            let err = load_gateway_token("not a token!!", "a.trs.ztlp").expect_err("garbage");
+            assert!(!err.contains("not a token!!"), "{err}");
+        }
+
+        // ── `ztlp setup` refuses gateway tokens ──
+
+        #[test]
+        fn setup_refuses_a_gateway_token() {
+            let err = refuse_gateway_token_in_setup(&gw_token("whoami.trs.ztlp"))
+                .expect_err("gateway token");
+            assert_eq!(
+                err,
+                "this is a gateway install token (for whoami.trs.ztlp); run it with `ztlp gateway enroll`, not `ztlp setup`"
+            );
+            assert!(refuse_gateway_token_in_setup(&device_token()).is_ok());
+        }
+
+        #[tokio::test]
+        async fn setup_join_refuses_a_gateway_token_before_any_io() {
+            let opts = SetupOpts {
+                force: false,
+                relay_secret: None,
+                relay: None,
+            };
+            let err = setup_join(
+                &gw_token("whoami.trs.ztlp").to_uri(),
+                &Some("x".into()),
+                false,
+                true,
+                &opts,
+            )
+            .await
+            .expect_err("must refuse");
+            assert!(err.to_string().contains("ztlp gateway enroll"), "{err}");
+        }
+
+        // ── clap wiring ──
+
+        #[test]
+        fn clap_parses_gateway_enroll_with_defaults() {
+            let cli = Cli::try_parse_from([
+                "ztlp",
+                "gateway",
+                "enroll",
+                "--token-file",
+                "/data/gateway.token",
+                "--key",
+                "/data/identity.json",
+                "--name",
+                "whoami.trs.ztlp",
+            ])
+            .expect("parses");
+            match cli.command {
+                Commands::Gateway(GatewayCommands::Enroll {
+                    token_file,
+                    key,
+                    name,
+                    ns_server,
+                    timeout_secs,
+                }) => {
+                    assert_eq!(token_file, std::path::PathBuf::from("/data/gateway.token"));
+                    assert_eq!(key, std::path::PathBuf::from("/data/identity.json"));
+                    assert_eq!(name, "whoami.trs.ztlp");
+                    assert_eq!(ns_server, None);
+                    assert_eq!(timeout_secs, 10);
+                }
+                _ => panic!("wrong subcommand"),
+            }
+        }
+
+        // ── wire exchange against a fake NS ──
+
+        /// Fake NS: answers 0x01 lookups with "not found" (0x03) and the
+        /// 0x07 ENROLL with `enroll_reply` (None = stay silent). Returns the
+        /// address and a handle yielding every ENROLL packet received.
+        async fn fake_ns(
+            enroll_reply: Option<Vec<u8>>,
+        ) -> (String, tokio::task::JoinHandle<Vec<Vec<u8>>>) {
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = sock.local_addr().expect("addr").to_string();
+            let h = tokio::spawn(async move {
+                let mut enrolls = Vec::new();
+                let mut buf = vec![0u8; 65535];
+                loop {
+                    let r = tokio::time::timeout(
+                        std::time::Duration::from_millis(2500),
+                        sock.recv_from(&mut buf),
+                    )
+                    .await;
+                    let Ok(Ok((n, from))) = r else { break };
+                    match buf[0] {
+                        0x01 => {
+                            let _ = sock.send_to(&[0x03], from).await;
+                        }
+                        0x07 => {
+                            enrolls.push(buf[..n].to_vec());
+                            if let Some(ref rep) = enroll_reply {
+                                let _ = sock.send_to(rep, from).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                enrolls
+            });
+            (addr, h)
+        }
+
+        #[tokio::test]
+        async fn exchange_sends_one_enroll_with_the_signing_key() {
+            let (addr, h) = fake_ns(Some(vec![0x08, 0x00, 0, 0])).await;
+            let id = NodeIdentity::generate().expect("identity");
+            let token = gw_token("whoami.trs.ztlp");
+            let o = gateway_enroll_exchange(&addr, &token, &id, "whoami.trs.ztlp", 2)
+                .await
+                .expect("exchange");
+            assert_eq!(o, GatewayEnrollOutcome::Reserved);
+            let enrolls = h.await.expect("join");
+            assert_eq!(enrolls.len(), 1);
+            let expected = build_enroll_packet(
+                &token.serialize(),
+                &id.static_public_key,
+                id.node_id.as_bytes(),
+                "whoami.trs.ztlp",
+                "",
+                Some(&id.signing_key().verifying_key().to_bytes()),
+            );
+            assert_eq!(enrolls[0], [&[0x07u8][..], &expected].concat());
+        }
+
+        #[tokio::test]
+        async fn exchange_never_retries_without_the_signing_key() {
+            let (addr, h) = fake_ns(Some(vec![0x08, 0x06])).await;
+            let id = NodeIdentity::generate().expect("identity");
+            let o = gateway_enroll_exchange(&addr, &gw_token("a.trs.ztlp"), &id, "a.trs.ztlp", 2)
+                .await
+                .expect("exchange");
+            assert_eq!(o, GatewayEnrollOutcome::NeedsBootstrap);
+            assert_eq!(h.await.expect("join").len(), 1, "no legacy retry");
+        }
+
+        #[tokio::test]
+        async fn exchange_silence_is_needs_bootstrap() {
+            let (addr, h) = fake_ns(None).await;
+            let id = NodeIdentity::generate().expect("identity");
+            let o = gateway_enroll_exchange(&addr, &gw_token("a.trs.ztlp"), &id, "a.trs.ztlp", 1)
+                .await
+                .expect("exchange");
+            assert_eq!(o, GatewayEnrollOutcome::NeedsBootstrap);
+            h.abort();
+        }
+    }
 
     // ── Signed NS registration (2026-10-05) ──────────────────────────────
     //

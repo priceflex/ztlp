@@ -145,7 +145,8 @@ module Ztlp
         ZTLP_TOKEN
         chmod 600 data/gateway.token
         chown -R 1000:1000 data
-        if ! docker run --rm --user 1000:1000 -v "$DIR/data:/data" --entrypoint ztlp "$IMAGE" #{enroll}; then
+        # Host networking, like the gateway itself: enroll must reach the name server by the same route.
+        if ! docker run --rm --network host --user 1000:1000 -v "$DIR/data:/data" --entrypoint ztlp "$IMAGE" #{enroll}; then
           #{shred}
           echo "The gateway was not registered (see the message above). Nothing was started." >&2
           exit 1

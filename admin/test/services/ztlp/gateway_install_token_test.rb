@@ -49,7 +49,7 @@ class GatewayInstallTokenTest < ActiveSupport::TestCase
     assert_includes s, "cat > data/gateway.token <<'ZTLP_TOKEN'\n#{token}\nZTLP_TOKEN\n"
     assert_equal 1, s.scan(token).size
     assert_includes s, "chmod 600 data/gateway.token"
-    enroll = %(if ! docker run --rm --user 1000:1000 -v "$DIR/data:/data" --entrypoint ztlp "$IMAGE" gateway enroll ) +
+    enroll = %(if ! docker run --rm --network host --user 1000:1000 -v "$DIR/data:/data" --entrypoint ztlp "$IMAGE" gateway enroll ) +
              %(--token-file /data/gateway.token --key /data/identity.json --name www.#{@zone.name} --ns-server 203.0.113.10:23096; then)
     assert_includes s, enroll
     assert_equal 2, s.scan("shred -u data/gateway.token 2>/dev/null || rm -f data/gateway.token").size

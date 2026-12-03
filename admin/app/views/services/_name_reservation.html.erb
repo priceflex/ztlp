@@ -1,0 +1,39 @@
+<%# Name reservation, the backup path (docs/PLAN-gateway-tokens.md 4b). Operators only. Public values only:
+    the key the name is reserved for (Check now reads the KEY record) and the key the operator pasted. The
+    panel shows the ztlp-bootstrap command; it never runs it. %>
+<% gw = @service.gateway %>
+<% reserved = gw.reservation_key_hex.presence %>
+<% expected = gw.expected_key_hex.presence %>
+<div class="panel" data-name-reservation>
+  <div class="panel-h"><h2>Name reservation</h2>
+    <span class="badge <%= reserved ? "ok" : "warn" %>"><%= reserved ? "reserved" : (gw.reservation_checked_at ? "not reserved" : "not checked") %></span></div>
+  <div class="panel-b">
+    <p data-reservation-state>
+      <% if reserved %>Reserved for key <span class="mono"><%= reserved[0, 12] %>...</span>
+      <% elsif gw.reservation_checked_at %>Not reserved yet
+      <% else %>Not checked yet - press Check now<% end %>
+      <% if gw.reservation_checked_at %><span class="sub">(checked <%= gw.reservation_checked_at.utc.strftime("%Y-%m-%d %H:%M UTC") %>)</span><% end %>
+    </p>
+    <p class="hint">On a closed-registration name server the gateway can only publish <span class="mono"><%= gw.ns_name %></span>
+      once the name is reserved for its key. Install scripts for gateway images
+      v<%= Ztlp::GatewayInstall::GATEWAY_ENROLL_MIN_VERSION %> or newer do this themselves with a one-time token; this is the backup.</p>
+
+    <% if reserved && expected && reserved != expected %>
+      <p class="warn-text" data-reservation-mismatch>The name is reserved for a different key than the one you pasted. The gateway with key <span class="mono"><%= expected[0, 12] %>...</span> cannot publish. (Reserved for <span class="mono"><%= reserved[0, 12] %>...</span>.)</p>
+    <% end %>
+
+    <% unless reserved %>
+      <%= form_with url: expected_key_service_path(@service), method: :post, class: "actions" do %>
+        <label for="expected_key_hex">Gateway key (64 hex)</label>
+        <input type="text" name="expected_key_hex" id="expected_key_hex" class="mono" size="66" maxlength="80"
+               autocomplete="off" spellcheck="false" value="<%= expected %>"
+               placeholder="the Gateway key line the install script printed">
+        <button type="submit" class="btn sm">Show the command</button>
+      <% end %>
+      <% if expected %>
+        <pre class="code-box" data-bootstrap-command>sudo ./ztlp-bootstrap --allow-gateway <%= gw.ns_name %>=<%= expected %></pre>
+        <p class="hint">Run this in the directory holding ztlp-bootstrap on the name server box (usually /home/ubuntu), then press Check now.</p>
+      <% end %>
+    <% end %>
+  </div>
+</div>

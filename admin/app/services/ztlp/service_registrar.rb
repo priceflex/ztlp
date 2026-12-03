@@ -31,6 +31,16 @@ module Ztlp
       svc_records(zone, secret, ns_client).find { |r| r[:name] == fqdn.to_s.strip.downcase }
     end
 
+    # KEY record at the name, or nil (no KEY: the name is not reserved). :not_configured without an NS
+    # admin secret. Same NS admin API listing as #lookup (docs/PLAN-gateway-tokens.md 4b).
+    def self.key_lookup(fqdn, zone, ns_client: NsClient)
+      secret = zone.ns_admin_secret
+      return :not_configured if secret.blank?
+
+      ns_client.list(Reconciler.ns_admin_port(zone), secret, type: "key", zone: zone.name)
+               .find { |r| r[:name] == fqdn.to_s.strip.downcase }
+    end
+
     # Services on the NS (in configured zones) that have no gateway row yet.
     # Returns [ [rows], [errors] ].
     def self.discover(ns_client: NsClient)

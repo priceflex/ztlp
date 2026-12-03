@@ -14,7 +14,7 @@
 # editing a service publishes NOTHING to the NS: the rendered policy is a
 # gateway-side artifact deployed by the operator at gateway restart.
 class ServicesController < ApplicationController
-  before_action :require_operator, only: %i[new create edit update enable disable install_script check_gateway]
+  before_action :require_operator, only: %i[new create edit update enable disable install_script check_gateway expected_key]
 
   APP_FIELDS = %i[backend protocol min_assurance description].freeze
 
@@ -110,6 +110,7 @@ class ServicesController < ApplicationController
   end
 
   INSTALL_WINDOW = 30.minutes
+  GATEWAY_TOKEN_TTL = 24.hours # gateway tokens in the install script (docs/PLAN-gateway-tokens.md 4a)
 
   # The gateway install script (slice 5). It carries the zone relay secret and the header secret, so
   # it is rendered straight into this POST response (no-store), operators only, audited without
@@ -132,15 +133,34 @@ class ServicesController < ApplicationController
 
     gw.rotate_header_secret! if gw.inject_headers && (@regenerated || gw.header_secret_ct.blank?)
     gw.update!(install_shown_at: Time.current) if @regenerated || gw.install_shown_at.nil?
-    @script = Ztlp::GatewayInstall.script(gw, relay_secret: gw.zone.relay_secret_ct, header_secret: gw.header_secret_ct)
+    gateway_token = mint_gateway_token!(gw) if Ztlp::GatewayInstall.gateway_enroll?(gw)
+    @gateway_token_minted = gateway_token.present?
+    @script = Ztlp::GatewayInstall.script(gw, relay_secret: gw.zone.relay_secret_ct, header_secret: gw.header_secret_ct,
+                                              gateway_token: gateway_token)
     @app_env = gw.inject_headers ? Ztlp::GatewayInstall.app_env(gw, header_secret: gw.header_secret_ct) : nil
     @expires_at = gw.install_shown_at + INSTALL_WINDOW
     audit!(@regenerated ? "gateway.install_regenerated" : "gateway.install_shown", target: gw,
            details: { fqdn: gw.ns_name, header_secret_rotated: @regenerated && gw.inject_headers })
     response.headers["Cache-Control"] = "no-store"
     render :install_script
-  rescue Ztlp::GatewayInstall::Unsafe => e
+  rescue Ztlp::GatewayInstall::Unsafe, Ztlp::TokenMinter::InvalidField => e
     redirect_to service_path(@service), alert: "Cannot build the install script: #{e.message}."
+  end
+
+  # Backup path for the name reservation (docs/PLAN-gateway-tokens.md 4b): the operator pastes the
+  # gateway's Ed25519 public key (the install script prints it) and the service page shows the exact
+  # `ztlp-bootstrap --allow-gateway` command. The panel never runs it. The key is public.
+  def expected_key
+    @service = zone_service
+    gw = @service.gateway
+    key = params[:expected_key_hex].to_s.strip.downcase
+    unless key.match?(/\A\h{64}\z/)
+      return redirect_to service_path(@service), alert: "The gateway key must be 64 hex characters (ed25519_public_key in its identity.json)."
+    end
+
+    gw.update!(expected_key_hex: key)
+    audit!("gateway.expected_key", target: gw, details: { fqdn: gw.ns_name, key_prefix: key[0, 12] })
+    redirect_to service_path(@service), notice: "Gateway key saved. Run the command under Name reservation on the name server box."
   end
 
   def check_gateway
@@ -159,6 +179,18 @@ class ServicesController < ApplicationController
   end
 
   private
+
+  # A single-use gateway token bound to the gateway's name, minted on every render of the install script
+  # (first show and Regenerate). Only its fingerprint is stored and audited, never the token.
+  def mint_gateway_token!(gw)
+    nonce = SecureRandom.random_bytes(16)
+    bin = Ztlp::TokenMinter.mint(gw.zone, bound_name: gw.ns_name, max_uses: 1, expires_at: GATEWAY_TOKEN_TTL.from_now,
+                                          ns_key_hex: gw.zone.ns_pubkey_hex.presence, nonce: nonce)
+    ref = Enrollment.token_ref_for(nonce)
+    gw.update!(gateway_token_ref: ref, gateway_token_minted_at: Time.current)
+    audit!("gateway.token_minted", target: gw, details: { fqdn: gw.ns_name, token_ref: ref })
+    Ztlp::TokenMinter.to_uri(bin)
+  end
 
   def create_from_setup
     @setup = ServiceSetup.new(setup_params)

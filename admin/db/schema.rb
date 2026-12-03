@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[7.1].define(version: 2026_11_25_000001) do
+ActiveRecord::Schema[7.1].define(version: 2026_12_03_000001) do
   create_table "admins", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.string "username", null: false
     t.string "display_name", null: false
@@ -130,6 +130,11 @@ ActiveRecord::Schema[7.1].define(version: 2026_11_25_000001) do
     t.datetime "quic_cert_seen_at"
     t.string "quic_cert_previous_sha256", limit: 64
     t.datetime "quic_cert_changed_at"
+    t.string "gateway_token_ref", limit: 32
+    t.datetime "gateway_token_minted_at"
+    t.string "expected_key_hex", limit: 64
+    t.string "reservation_key_hex", limit: 64
+    t.datetime "reservation_checked_at"
     t.index ["zone_id", "name"], name: "idx_gateways_zone_name", unique: true
     t.index ["zone_id"], name: "idx_gateways_zone"
   end

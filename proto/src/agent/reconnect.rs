@@ -251,7 +251,7 @@ pub(crate) struct Dead {
 /// Why [`first_exchange`] ended without a usable tunnel.
 #[derive(Debug)]
 pub(crate) enum ExchangeEnd {
-    /// The client closed before anything came back (`eof_ends` only).
+    /// The client closed before sending anything (`eof_ends` only).
     ClientClosed,
     /// The connection was dead and the fresh dial failed too.
     RedialFailed(String),
@@ -260,9 +260,11 @@ pub(crate) enum ExchangeEnd {
 pub(crate) struct ExchangeConfig {
     pub window: Duration,
     pub cap: usize,
-    /// Treat the client closing its sending side as the end of the
-    /// connection (the plain path does); otherwise the stream is finished
-    /// and the answer is still awaited.
+    /// Treat the client closing its sending side BEFORE it sent anything
+    /// as the end of the connection (the plain path does); otherwise, and
+    /// always once request bytes were forwarded (a client that half-closes
+    /// after its request, e.g. `curl -T`), the stream is finished and the
+    /// answer is still awaited.
     pub eof_ends: bool,
 }
 
@@ -445,7 +447,11 @@ where
                 match n {
                     Ok(n) if n > 0 => pending = transform(Some(&buf[..n])),
                     _ => {
-                        if cfg.eof_ends {
+                        // Before anything was forwarded the client asked
+                        // for nothing: the plain path ends here. After its
+                        // request a half-close is not a hang-up; the
+                        // answer is still owed.
+                        if cfg.eof_ends && forwarded.is_none() {
                             return Err(ExchangeEnd::ClientClosed);
                         }
                         // What the transform still held goes out like
@@ -1266,6 +1272,35 @@ mod tests {
         assert!(h.client_eof);
         assert!(far.finished.load(Ordering::SeqCst));
         assert_eq!(drain(&mut far), REQ);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plain_path_client_half_closing_after_its_request_still_gets_the_answer() {
+        // `curl -T`-style clients shut their sending side once the request
+        // is out. That is not "the client went away": the answer is still
+        // wanted (the stream is finished, as on the TLS path).
+        let (l, mut far) = leg("a");
+        let (mut client, mut agent_side) = tokio::io::duplex(4096);
+        client.write_all(REQ).await.unwrap();
+        client.shutdown().await.unwrap();
+        let answer = far.answer.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            answer.send(Ok(b"ok".to_vec())).unwrap();
+        });
+        let mut t = passthrough();
+        let plain = ExchangeConfig {
+            eof_ends: true,
+            ..cfg()
+        };
+        let h = first_exchange(&mut agent_side, &mut t, b"", l, plain, no_redial)
+            .await
+            .expect("a half-close after the request must not end the exchange");
+        assert!(h.client_eof);
+        assert!(far.finished.load(Ordering::SeqCst));
+        assert_eq!(drain(&mut far), REQ);
+        let (_, first) = h.first.await;
+        assert_eq!(first.unwrap(), b"ok");
     }
 
     // ---- dial retry ----

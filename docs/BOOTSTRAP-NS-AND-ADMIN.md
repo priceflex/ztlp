@@ -181,8 +181,34 @@ Start the ZTLP agent (the ZTLP app, or `ztlp agent start`), then open
 | Add an administrator (another person) | Admins → New in the panel, then map their computer (see 3.1) |
 | Fresh backup | `sudo ./ztlp-bootstrap --backup` |
 | Stop a device signing in by itself | `sudo ./ztlp-bootstrap --unlink alice-laptop` |
-| Reserve a name for a new gateway | `sudo ./ztlp-bootstrap --allow-gateway files=<its ed25519_public_key>` |
+| Add a service (gateway) | Panel: Services → Add, then run the install script it shows on the gateway box. It reserves the name itself (see 3.2) |
+| Reserve a gateway name by hand (backup) | `sudo ./ztlp-bootstrap --allow-gateway files=<its ed25519_public_key>` |
 | Re-run the installer (keeps everything) | `sudo ./ztlp-bootstrap` |
+
+### 3.2 Adding a service: gateway names
+
+On this server only the zone authority, or something holding a one-time token, can create a
+name. A new gateway therefore needs its name reserved before it can publish itself.
+
+**Normal way (gateway image v0.38.0 or newer):** Services → Add in the panel, then *Show install
+script* and run it as root on the gateway box. The script carries a one-time install token
+bound to that one name (valid 24 hours, single use). It creates the gateway's key on the box,
+runs `ztlp gateway enroll`, and the name server reserves the name permanently for that key.
+Only then does the script start the gateway; if the reservation fails, nothing is started and
+the message says what to do. Running the script again on the same box is safe: it sees the name
+is already yours and spends nothing. If the token expired, press *Regenerate* and run the new
+script.
+
+**Backup way:** older gateway images, or a name server that does not know install tokens yet.
+The install script then prints the gateway's key and the exact command, for example:
+
+```
+sudo ./ztlp-bootstrap --allow-gateway files.example.ztlp=<64-hex key>
+```
+
+Run it in the directory holding `ztlp-bootstrap` on this server, then press *Check now* on
+the service page. You can also paste the key into *Name reservation* on the service page; the
+panel shows the same command filled in, and warns if the name is reserved for a different key.
 
 ### 3.1 Administrators and the computers they sign in from
 
@@ -292,7 +318,8 @@ Mint a new one: `sudo ./ztlp-bootstrap --mint-token --device-name alice-mac`.
   `ZTLP_NS_ZONE_AUTHORITY`). Only that authority (the admin panel) or a device using a
   one-time enrollment token can create a name in your zone, and nobody can claim the
   zone itself. Devices and gateways can still refresh their own names. A gateway you add
-  later needs its name reserved first, with `--allow-gateway`; its key is
+  later needs its name reserved first: the panel's install script does that with a
+  one-time install token (3.2), or by hand with `--allow-gateway`; its key is
   `ed25519_public_key` in the gateway's `identity.json`.
 - **Linking your computer.** The installer links only a device that enrolled with your
   token, as recorded by the name server. A name that merely exists proves nothing.

@@ -885,7 +885,7 @@ async fn do_connect(
 
     // ── Message 1: HELLO ──
     let msg1 = ctx
-        .write_message(&[])
+        .write_message(&crate::transport_keys::initiator_offer())
         .map_err(|e| format!("handshake msg1: {}", e))?;
 
     let mut hello_hdr = HandshakeHeader::new(MsgType::Hello);
@@ -947,8 +947,14 @@ async fn do_connect(
 
     // Process HELLO_ACK noise payload
     let noise_payload2 = &recv2[HANDSHAKE_HEADER_SIZE..];
-    ctx.read_message(noise_payload2)
+    let payload2 = ctx
+        .read_message(noise_payload2)
         .map_err(|e| format!("handshake msg2: {}", e))?;
+    let data_format = crate::transport_keys::initiator_confirm(
+        crate::transport_keys::FormatPolicy::process_default(),
+        &payload2,
+    )
+    .map_err(|e| format!("handshake: {}", e))?;
 
     // ── Message 3: final confirmation (with ClientProfile) ──
     #[cfg(target_os = "ios")]
@@ -985,7 +991,7 @@ async fn do_connect(
 
     let peer_node_id = NodeId::from_bytes(recv2_header.src_node_id);
     let (_transport_state, session) = ctx
-        .finalize(peer_node_id, session_id)
+        .finalize_with_format(peer_node_id, session_id, data_format)
         .map_err(|e| format!("handshake finalize: {}", e))?;
 
     // Register session in the pipeline
@@ -1309,13 +1315,13 @@ async fn recv_loop(
     // This is critical: encrypt_data() takes the pipeline lock, which blocks recv_data().
     // By extracting the key and using a shared atomic seq counter, we encrypt ACKs
     // without any lock contention with the recv path.
-    let (ack_send_key, ack_seq_counter) = {
+    let (ack_tx_keys, ack_seq_counter) = {
         let pipeline = transport.pipeline.lock().await;
         match pipeline.get_session(&session_id) {
-            Some(session) => (session.send_key, session.send_seq_counter()),
+            Some(session) => (Some(session.tx_keys()), session.send_seq_counter()),
             None => {
                 tracing::error!("ack setup: session not found");
-                ([0u8; 32], Arc::new(std::sync::atomic::AtomicU64::new(0)))
+                (None, Arc::new(std::sync::atomic::AtomicU64::new(0)))
             }
         }
     };
@@ -1338,13 +1344,13 @@ async fn recv_loop(
                 //      if it times out, the packet is lost but the seq is burned,
                 //      creating gaps in the gateway's recv_window that prevent
                 //      later ACK packets from being delivered in-order.
-                let seq = ack_seq_counter.fetch_add(1, Ordering::Relaxed);
-                match crate::ack_socket::build_encrypted_packet(
-                    ack_session_id,
-                    &ack_send_key,
-                    seq,
-                    frame_ref,
-                ) {
+                let seq = crate::transport_keys::reserve_seqs(&ack_seq_counter, 1);
+                match ack_tx_keys
+                    .as_ref()
+                    .ok_or_else(|| "session keys unavailable".to_string())
+                    .and_then(|k| {
+                        crate::ack_socket::build_encrypted_packet(ack_session_id, k, seq, frame_ref)
+                    }) {
                     Ok(wire_bytes) => {
                         cb(
                             ack_cb_ud.0,
@@ -4902,20 +4908,22 @@ pub extern "C" fn ztlp_router_stop_sync(router: *mut ZtlpPacketRouter) {
 
 // ── Sync Crypto Context & FFI (Phase 1: Strip Tokio) ───────────────────
 
-use crate::pipeline::compute_header_auth_tag;
 use crate::session::ReplayWindow;
-use chacha20poly1305::{
-    aead::{Aead, KeyInit},
-    ChaCha20Poly1305, Nonce,
-};
 
 /// Holds extracted session keys for sync encrypt/decrypt without tokio.
 /// Created after handshake completes (or post-connect). No tokio dependency.
 pub struct ZtlpCryptoContext {
-    /// Key for encrypting outbound packets.
+    /// Key for encrypting outbound packet payloads.
     pub send_key: [u8; 32],
-    /// Key for decrypting inbound packets.
+    /// Key for decrypting inbound packet payloads.
     pub recv_key: [u8; 32],
+    /// Negotiated data format. For v1 the header keys below are ignored and
+    /// the payload keys are used for header tags (legacy construction).
+    pub format: crate::transport_keys::DataFormat,
+    /// Outbound HeaderAuthTag key (v2 only).
+    pub send_header_key: [u8; 32],
+    /// Inbound HeaderAuthTag key (v2 only).
+    pub recv_header_key: [u8; 32],
     /// Monotonic outbound sequence counter (shared with ACK sender).
     pub send_seq: Arc<AtomicU64>,
     /// Anti-replay window for inbound packets.
@@ -4935,6 +4943,7 @@ pub struct ZtlpHandshakeState {
     session_id: SessionId,
     send_addr: SocketAddr,
     peer_node_id: Option<NodeId>,
+    data_format: Option<crate::transport_keys::DataFormat>,
 }
 
 fn write_bytes_to_out_buf(
@@ -4961,6 +4970,34 @@ fn write_bytes_to_out_buf(
     Ok(())
 }
 
+impl ZtlpCryptoContext {
+    fn tx(&self) -> crate::transport_keys::TxKeys {
+        match self.format {
+            crate::transport_keys::DataFormat::V1 => {
+                crate::transport_keys::TxKeys::v1(self.send_key)
+            }
+            crate::transport_keys::DataFormat::V2 => crate::transport_keys::TxKeys {
+                format: self.format,
+                payload: self.send_key,
+                header: self.send_header_key,
+            },
+        }
+    }
+
+    fn rx(&self) -> crate::transport_keys::RxKeys {
+        match self.format {
+            crate::transport_keys::DataFormat::V1 => {
+                crate::transport_keys::RxKeys::v1(self.recv_key)
+            }
+            crate::transport_keys::DataFormat::V2 => crate::transport_keys::RxKeys {
+                format: self.format,
+                payload: self.recv_key,
+                header: self.recv_header_key,
+            },
+        }
+    }
+}
+
 fn build_sync_crypto_context(
     session_state: crate::session::SessionState,
     session_id: SessionId,
@@ -4974,6 +5011,9 @@ fn build_sync_crypto_context(
     ZtlpCryptoContext {
         send_key: session_state.send_key,
         recv_key: session_state.recv_key,
+        format: session_state.data_format,
+        send_header_key: session_state.send_header_key,
+        recv_header_key: session_state.recv_header_key,
         send_seq,
         recv_window,
         session_id,
@@ -5050,7 +5090,7 @@ pub extern "C" fn ztlp_handshake_start(
     };
     let session_id = SessionId::generate();
 
-    let msg1 = match ctx.write_message(&[]) {
+    let msg1 = match ctx.write_message(&crate::transport_keys::initiator_offer()) {
         Ok(msg) => msg,
         Err(e) => {
             set_last_error(&format!("handshake msg1: {}", e));
@@ -5085,6 +5125,7 @@ pub extern "C" fn ztlp_handshake_start(
         session_id,
         send_addr,
         peer_node_id: None,
+        data_format: None,
     }))
 }
 
@@ -5127,9 +5168,22 @@ pub extern "C" fn ztlp_handshake_process_msg2(
     }
 
     let noise_payload2 = &msg2[crate::packet::HANDSHAKE_HEADER_SIZE..];
-    if let Err(e) = state.ctx.read_message(noise_payload2) {
-        set_last_error(&format!("handshake msg2: {}", e));
-        return ZtlpResult::ConnectionError as i32;
+    let payload2 = match state.ctx.read_message(noise_payload2) {
+        Ok(p) => p,
+        Err(e) => {
+            set_last_error(&format!("handshake msg2: {}", e));
+            return ZtlpResult::ConnectionError as i32;
+        }
+    };
+    match crate::transport_keys::initiator_confirm(
+        crate::transport_keys::FormatPolicy::process_default(),
+        &payload2,
+    ) {
+        Ok(f) => state.data_format = Some(f),
+        Err(e) => {
+            set_last_error(&format!("handshake: {}", e));
+            return ZtlpResult::ConnectionError as i32;
+        }
     }
 
     let profile_cbor = SYNC_CLIENT_PROFILE
@@ -5245,14 +5299,24 @@ pub extern "C" fn ztlp_handshake_finalize(
         }
     };
 
-    let (_transport_state, session_state) = match state.ctx.finalize(peer_node_id, state.session_id)
-    {
-        Ok(v) => v,
-        Err(e) => {
-            set_last_error(&format!("handshake finalize: {}", e));
+    let data_format = match state.data_format {
+        Some(f) => f,
+        None => {
+            set_last_error("handshake finalize called before msg2 processed");
             return std::ptr::null_mut();
         }
     };
+    let (_transport_state, session_state) =
+        match state
+            .ctx
+            .finalize_with_format(peer_node_id, state.session_id, data_format)
+        {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error(&format!("handshake finalize: {}", e));
+                return std::ptr::null_mut();
+            }
+        };
 
     let ctx = build_sync_crypto_context(session_state, state.session_id, state.send_addr);
     Box::into_raw(Box::new(ctx))
@@ -5304,11 +5368,11 @@ pub extern "C" fn ztlp_crypto_context_extract(client: *mut ZtlpClient) -> *mut Z
         let pipeline = transport.pipeline.lock().await;
         pipeline
             .get_session(&session_id)
-            .map(|s| (s.send_key, s.recv_key))
+            .map(|s| (s.tx_keys(), s.rx_keys(), s.send_seq_counter()))
     });
 
-    let (send_key, recv_key) = match session_keys {
-        Some((sk, rk)) => (sk, rk),
+    let (tx, rx, send_seq) = match session_keys {
+        Some(v) => v,
         None => {
             set_last_error("no session keys in pipeline");
             return std::ptr::null_mut();
@@ -5317,15 +5381,20 @@ pub extern "C" fn ztlp_crypto_context_extract(client: *mut ZtlpClient) -> *mut Z
 
     let session_id = active_session.session_id;
     let peer_addr = active_session.peer_addr;
-    let send_seq = Arc::clone(&active_session.data_seq);
+    // Packet sequence numbers (AEAD nonces) MUST come from the session's
+    // packet counter shared with every other sender of this session —
+    // never from the tunnel data-sequence counter.
     let replay_window = ReplayWindow::new(crate::session::DEFAULT_REPLAY_WINDOW);
 
     let session_id_str = CString::new(session_id.to_string()).unwrap_or_default();
     let peer_addr_str = CString::new(peer_addr.to_string()).unwrap_or_default();
 
     let ctx = ZtlpCryptoContext {
-        send_key,
-        recv_key,
+        send_key: tx.payload,
+        recv_key: rx.payload,
+        format: tx.format,
+        send_header_key: tx.header,
+        recv_header_key: rx.header,
         send_seq,
         recv_window: replay_window,
         session_id,
@@ -5394,33 +5463,15 @@ pub extern "C" fn ztlp_encrypt_packet(
     let out_buf = unsafe { std::slice::from_raw_parts_mut(out_buf, out_buf_len) };
 
     // Allocate seq from atomic counter (same counter shared with ACK sender)
-    let seq = ctx.send_seq.fetch_add(1, Ordering::Relaxed);
+    let seq = crate::transport_keys::reserve_seqs(&ctx.send_seq, 1);
 
-    // Encrypt
-    let cipher = ChaCha20Poly1305::new((&ctx.send_key).into());
-    let mut nonce_bytes = [0u8; 12];
-    nonce_bytes[4..12].copy_from_slice(&seq.to_le_bytes());
-    let nonce = Nonce::from_slice(&nonce_bytes);
-
-    let encrypted = match cipher.encrypt(nonce, plaintext) {
-        Ok(ct) => ct,
+    let serialized = match ctx.tx().seal(ctx.session_id, seq, plaintext) {
+        Ok(p) => p,
         Err(e) => {
             set_last_error(&format!("encryption failed: {}", e));
             return ZtlpResult::EncryptionError as i32;
         }
     };
-
-    // Build data header with auth tag
-    let mut header = crate::packet::DataHeader::new(ctx.session_id, seq);
-    let aad = header.aad_bytes();
-    header.header_auth_tag = compute_header_auth_tag(&ctx.send_key, &aad, seq);
-
-    // Serialize
-    let packet = crate::packet::ZtlpPacket::Data {
-        header,
-        payload: encrypted,
-    };
-    let serialized = packet.serialize();
 
     if serialized.len() > out_buf_len {
         set_last_error(&format!(
@@ -5475,23 +5526,10 @@ pub extern "C" fn ztlp_decrypt_packet(
         }
     };
 
-    // Extract encrypted payload (after the data header)
-    let payload_start = crate::packet::DATA_HEADER_SIZE;
-    if packet.len() < payload_start {
-        set_last_error("packet too short for header");
-        return ZtlpResult::InternalError as i32;
-    }
-    let encrypted = &packet[payload_start..];
-
     // Decrypt FIRST — authenticate the packet before any state mutation.
     // This ensures attacker-supplied sequence numbers cannot mutate the
     // replay window without valid authentication (fixes rdc-hlva).
-    let cipher = ChaCha20Poly1305::new((&ctx.recv_key).into());
-    let mut nonce_bytes = [0u8; 12];
-    nonce_bytes[4..12].copy_from_slice(&header.packet_seq.to_le_bytes());
-    let nonce = Nonce::from_slice(&nonce_bytes);
-
-    let plaintext = match cipher.decrypt(nonce, encrypted) {
+    let plaintext = match ctx.rx().open_payload(packet, &header) {
         Ok(pt) => pt,
         Err(e) => {
             set_last_error(&format!("decryption failed: {}", e));
@@ -5814,7 +5852,7 @@ fn do_connect_sync(
 
     // ── Message 1: HELLO ──
     let msg1 = ctx
-        .write_message(&[])
+        .write_message(&crate::transport_keys::initiator_offer())
         .map_err(|e| format!("handshake msg1: {}", e))?;
 
     let mut hello_hdr = crate::packet::HandshakeHeader::new(crate::packet::MsgType::Hello);
@@ -5889,8 +5927,14 @@ fn do_connect_sync(
 
     // Process HELLO_ACK noise payload
     let noise_payload2 = &recv2[crate::packet::HANDSHAKE_HEADER_SIZE..];
-    ctx.read_message(noise_payload2)
+    let payload2 = ctx
+        .read_message(noise_payload2)
         .map_err(|e| format!("handshake msg2: {}", e))?;
+    let data_format = crate::transport_keys::initiator_confirm(
+        crate::transport_keys::FormatPolicy::process_default(),
+        &payload2,
+    )
+    .map_err(|e| format!("handshake: {}", e))?;
 
     // ── Message 3: final confirmation (with ClientProfile) ──
     let profile_cbor = SYNC_CLIENT_PROFILE
@@ -5922,7 +5966,7 @@ fn do_connect_sync(
 
     let peer_node_id = crate::identity::NodeId::from_bytes(recv2_header.src_node_id);
     let (_transport_state, session_state) = ctx
-        .finalize(peer_node_id, session_id)
+        .finalize_with_format(peer_node_id, session_id, data_format)
         .map_err(|e| format!("handshake finalize: {}", e))?;
 
     // Check for REJECT frame (server sends after handshake if policy denies)
@@ -8042,6 +8086,9 @@ mod tests {
         ZtlpCryptoContext {
             send_key,
             recv_key,
+            format: crate::transport_keys::DataFormat::V1,
+            send_header_key: [0u8; 32],
+            recv_header_key: [0u8; 32],
             send_seq,
             recv_window,
             session_id,

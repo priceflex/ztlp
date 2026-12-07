@@ -22,6 +22,7 @@ use crate::identity::{NodeId, NodeIdentity};
 use crate::packet::{HandshakeHeader, MsgType, SessionId};
 use crate::pipeline::compute_header_auth_tag;
 use crate::session::SessionState;
+use crate::transport_keys::{derive_v2_keys, DataFormat, RxKeys, TxKeys};
 
 use tracing;
 
@@ -439,6 +440,47 @@ impl HandshakeContext {
 
         Ok((transport, session))
     }
+
+    /// Finalize the handshake for the UDP data path with the data format
+    /// negotiated via [`crate::transport_keys`].
+    ///
+    /// * [`DataFormat::V2`]: derives independent payload and header keys per
+    ///   direction from the Noise split output, salted with the final
+    ///   handshake hash (so the keys commit to the whole transcript,
+    ///   including the format fields carried in messages 1 and 2).
+    /// * [`DataFormat::V1`]: legacy keys, identical to [`Self::finalize`].
+    ///
+    /// [`Self::finalize`] remains for callers that never use the session
+    /// keys for UDP data packets (the QUIC handshake discards them).
+    pub fn finalize_with_format(
+        mut self,
+        peer_node_id: NodeId,
+        session_id: SessionId,
+        format: DataFormat,
+    ) -> Result<(TransportState, SessionState), HandshakeError> {
+        match format {
+            DataFormat::V1 => self.finalize(peer_node_id, session_id),
+            DataFormat::V2 => {
+                if !self.noise.is_handshake_finished() {
+                    return Err(HandshakeError::UnexpectedState(
+                        "handshake not yet finished".into(),
+                    ));
+                }
+                let role = self.role;
+                let (i2r, r2i) = self.noise.dangerously_get_raw_split();
+                let hash = self.noise.get_handshake_hash().to_vec();
+                let keys = derive_v2_keys(&i2r, &r2i, &hash);
+                let (transport, legacy) = self.finalize(peer_node_id, session_id)?;
+                let (tx, rx) = match role {
+                    Role::Initiator => (TxKeys::v2(keys.c2s), RxKeys::v2(keys.s2c)),
+                    Role::Responder => (TxKeys::v2(keys.s2c), RxKeys::v2(keys.c2s)),
+                };
+                let session =
+                    SessionState::with_keys(legacy.session_id, legacy.peer_node_id, tx, rx, false);
+                Ok((transport, session))
+            }
+        }
+    }
 }
 
 /// Build a ZTLP handshake packet wrapping a Noise message.
@@ -493,13 +535,28 @@ pub fn perform_handshake(
     let mut initiator = HandshakeContext::new_initiator(initiator_identity)?;
     let mut responder = HandshakeContext::new_responder(responder_identity)?;
 
-    // Message 1: Initiator → Responder (ephemeral key)
-    let msg1 = initiator.write_message(&[])?;
-    let _payload1 = responder.read_message(&msg1)?;
+    // Message 1: Initiator → Responder (ephemeral key + data-format offer)
+    let msg1 = initiator.write_message(&crate::transport_keys::initiator_offer())?;
+    let payload1 = responder.read_message(&msg1)?;
+    let (format, msg2_payload) = crate::transport_keys::responder_select(
+        crate::transport_keys::FormatPolicy::RequireV2,
+        &payload1,
+    )
+    .map_err(|e| HandshakeError::UnexpectedState(e.to_string()))?;
 
-    // Message 2: Responder → Initiator (ephemeral + static + identity)
-    let msg2 = responder.write_message(&[])?;
-    let _payload2 = initiator.read_message(&msg2)?;
+    // Message 2: Responder → Initiator (ephemeral + static + identity + format)
+    let msg2 = responder.write_message(&msg2_payload)?;
+    let payload2 = initiator.read_message(&msg2)?;
+    let confirmed = crate::transport_keys::initiator_confirm(
+        crate::transport_keys::FormatPolicy::RequireV2,
+        &payload2,
+    )
+    .map_err(|e| HandshakeError::UnexpectedState(e.to_string()))?;
+    if confirmed != format {
+        return Err(HandshakeError::UnexpectedState(
+            "data format negotiation mismatch".into(),
+        ));
+    }
 
     // Message 3: Initiator → Responder (static + identity)
     let msg3 = initiator.write_message(&[])?;
@@ -518,9 +575,9 @@ pub fn perform_handshake(
 
     // Finalize both sides with the shared SessionID
     let (_init_transport, init_session) =
-        initiator.finalize(responder_identity.node_id, session_id)?;
+        initiator.finalize_with_format(responder_identity.node_id, session_id, format)?;
     let (_resp_transport, resp_session) =
-        responder.finalize(initiator_identity.node_id, session_id)?;
+        responder.finalize_with_format(initiator_identity.node_id, session_id, format)?;
 
     Ok(HandshakeResult {
         session: init_session.clone(),

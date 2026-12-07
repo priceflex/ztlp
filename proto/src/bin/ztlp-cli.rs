@@ -234,6 +234,14 @@ enum Commands {
         #[arg(long, default_value = "quic")]
         transport: String,
 
+        /// Deprecated, migration only: accept a peer that only speaks the
+        /// legacy v1 data-packet format on the raw-UDP path (`--relay`,
+        /// `--punch`, `--nat-assist`, `--relay-pool`, `--transport udp`).
+        /// By default such peers are refused. Equivalent to setting
+        /// ZTLP_ALLOW_LEGACY_DATA_FORMAT=1. Has no effect on the QUIC path.
+        #[arg(long)]
+        allow_legacy_data_format: bool,
+
         /// Shared HMAC secret for signing the relay CLIENT_ROUTE frame.
         /// Must match the relay's ZTLP_RELAY_REGISTRATION_SECRET (or
         /// ZTLP_HMAC_SECRET_<ZONE>). Accepts 64 hex chars, `base64:...`, or a
@@ -3743,7 +3751,7 @@ Only enable for legacy NAT-traversal compatibility."
 
         // Message 1: HELLO (with retransmit on timeout)
         eprintln!("\n{}", c_dim("→ Sending HELLO (message 1/3)..."));
-        let msg1 = ctx.write_message(&[])?;
+        let msg1 = ctx.write_message(&ztlp_proto::transport_keys::initiator_offer())?;
         let mut hello_hdr = HandshakeHeader::new(MsgType::Hello);
         hello_hdr.session_id = session_id;
         hello_hdr.src_node_id = *identity.node_id.as_bytes();
@@ -3823,7 +3831,12 @@ Only enable for legacy NAT-traversal compatibility."
         }
 
         let noise_payload2 = &recv2[HANDSHAKE_HEADER_SIZE..];
-        ctx.read_message(noise_payload2)?;
+        let payload2 = ctx.read_message(noise_payload2)?;
+        let data_format = ztlp_proto::transport_keys::initiator_confirm(
+            ztlp_proto::transport_keys::FormatPolicy::process_default(),
+            &payload2,
+        )
+        .map_err(|e| format!("handshake refused: {}", e))?;
 
         // Message 3: final confirmation with ClientProfile (for CC selection)
         eprintln!("{}", c_dim("→ Sending final confirmation (message 3/3)..."));
@@ -3862,7 +3875,8 @@ Only enable for legacy NAT-traversal compatibility."
                 .report_handshake_success(attempt_addr, handshake_time);
         }
         let peer_node_id = NodeId::from_bytes(recv2_header.src_node_id);
-        let (_transport, session) = ctx.finalize(peer_node_id, session_id)?;
+        let (_transport, session) =
+            ctx.finalize_with_format(peer_node_id, session_id, data_format)?;
 
         // Register session
         let session_id = session.session_id;
@@ -4659,9 +4673,10 @@ async fn run_parallel_session(
 
     let mut ctx = HandshakeContext::new_initiator(&identity)
         .map_err(|e| format!("new_initiator error: {}", e))?;
+    let format_offer = ztlp_proto::transport_keys::initiator_offer();
 
     let msg1 = ctx
-        .write_message(&[])
+        .write_message(&format_offer)
         .map_err(|e| format!("write_message error: {}", e))?;
     let mut hello_hdr = HandshakeHeader::new(MsgType::Hello);
     hello_hdr.session_id = session_id;
@@ -4733,8 +4748,14 @@ async fn run_parallel_session(
         ));
     }
     let noise_payload2 = &recv2[HANDSHAKE_HEADER_SIZE..];
-    ctx.read_message(noise_payload2)
+    let payload2 = ctx
+        .read_message(noise_payload2)
         .map_err(|e| e.to_string())?;
+    let data_format = ztlp_proto::transport_keys::initiator_confirm(
+        ztlp_proto::transport_keys::FormatPolicy::process_default(),
+        &payload2,
+    )
+    .map_err(|e| format!("handshake refused: {}", e))?;
 
     // Msg3
     let profile = ztlp_proto::client_profile::ClientProfile::desktop(format!(
@@ -4762,7 +4783,7 @@ async fn run_parallel_session(
 
     let peer_node_id = NodeId::from_bytes(recv2_header.src_node_id);
     let (_transport, session) = ctx
-        .finalize(peer_node_id, session_id)
+        .finalize_with_format(peer_node_id, session_id, data_format)
         .map_err(|e| e.to_string())?;
 
     {
@@ -6361,10 +6382,15 @@ async fn complete_handshake_for_reject(
     let noise_payload1 = &hello_data[HANDSHAKE_HEADER_SIZE..];
 
     let mut ctx = HandshakeContext::new_responder(identity)?;
-    ctx.read_message(noise_payload1)?;
+    let payload1 = ctx.read_message(noise_payload1)?;
+    let (data_format, msg2_payload) = ztlp_proto::transport_keys::responder_select(
+        ztlp_proto::transport_keys::FormatPolicy::process_default(),
+        &payload1,
+    )
+    .map_err(|e| format!("handshake refused: {}", e))?;
 
     // Send HELLO_ACK
-    let msg2 = ctx.write_message(&[])?;
+    let msg2 = ctx.write_message(&msg2_payload)?;
     let mut ack_hdr = HandshakeHeader::new(MsgType::HelloAck);
     ack_hdr.session_id = session_id;
     ack_hdr.src_node_id = *identity.node_id.as_bytes();
@@ -6389,7 +6415,7 @@ async fn complete_handshake_for_reject(
     }
 
     let peer_node_id = NodeId::from_bytes(recv1_header.src_node_id);
-    let (_transport, session) = ctx.finalize(peer_node_id, session_id)?;
+    let (_transport, session) = ctx.finalize_with_format(peer_node_id, session_id, data_format)?;
 
     let session_id = session.session_id;
     {
@@ -6421,10 +6447,15 @@ async fn handle_new_session(
 
     // Start Noise_XX handshake (responder)
     let mut ctx = HandshakeContext::new_responder(identity)?;
-    ctx.read_message(noise_payload1)?;
+    let payload1 = ctx.read_message(noise_payload1)?;
+    let (data_format, msg2_payload) = ztlp_proto::transport_keys::responder_select(
+        ztlp_proto::transport_keys::FormatPolicy::process_default(),
+        &payload1,
+    )
+    .map_err(|e| format!("handshake refused: {}", e))?;
 
     // Send HELLO_ACK and cache for retransmit
-    let msg2 = ctx.write_message(&[])?;
+    let msg2 = ctx.write_message(&msg2_payload)?;
     let mut ack_hdr = HandshakeHeader::new(MsgType::HelloAck);
     ack_hdr.session_id = session_id;
     ack_hdr.src_node_id = *identity.node_id.as_bytes();
@@ -6525,7 +6556,7 @@ async fn handle_new_session(
 
     let peer_node_id = NodeId::from_bytes(recv1_header.src_node_id);
     let peer_pubkey_hex = ctx.remote_static_hex();
-    let (_transport, session) = ctx.finalize(peer_node_id, session_id)?;
+    let (_transport, session) = ctx.finalize_with_format(peer_node_id, session_id, data_format)?;
 
     let session_id = session.session_id;
     {
@@ -14432,7 +14463,18 @@ async fn main() {
             transport,
             relay_secret,
             relay_secret_file,
+            allow_legacy_data_format,
         } => {
+            if *allow_legacy_data_format {
+                eprintln!(
+                    "{}",
+                    c_yellow(
+                        "WARNING: --allow-legacy-data-format accepts the deprecated v1 raw-UDP data \
+format. Use only while upgrading peers."
+                    )
+                );
+                ztlp_proto::transport_keys::allow_legacy_for_process();
+            }
             // H10 (v0.30.12): when --ns-server is set, both --punch and
             // --relay-pool auto-flip to ON unless the user explicitly opted
             // out with --no-punch / --no-relay-pool (clap's `conflicts_with`

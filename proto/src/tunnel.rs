@@ -75,13 +75,10 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::packet::{DataHeader, SessionId, DATA_HEADER_SIZE};
-use crate::pipeline::{compute_header_auth_tag, AdmissionResult, Pipeline};
+use crate::pipeline::{AdmissionResult, Pipeline};
 use crate::stats::{RxBatchStats, TunnelStats, TxBatchStats};
+use crate::transport_keys::TxKeys;
 
-use chacha20poly1305::{
-    aead::{Aead, KeyInit},
-    ChaCha20Poly1305, Nonce,
-};
 use sha2::{Digest, Sha256};
 
 // ─── Constants ──────────────────────────────────────────────────────────────
@@ -715,36 +712,17 @@ pub async fn send_reject(
     peer_addr: SocketAddr,
     reject_frame: &[u8],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Extract send key from session
-    let send_key = {
-        let pl = pipeline.lock().await;
-        let session = pl.get_session(&session_id).ok_or("session not found")?;
-        session.send_key
+    // Allocate the packet_seq from the session counter like every other
+    // packet (it is the AEAD nonce and must be unique per session key).
+    let (packet_seq, tx) = {
+        let mut pl = pipeline.lock().await;
+        let session = pl.get_session_mut(&session_id).ok_or("session not found")?;
+        (session.next_send_seq(), session.tx_keys())
     };
-    let cipher = ChaCha20Poly1305::new((&send_key).into());
 
-    // Use packet_seq = 0 for the reject packet
-    let packet_seq: u64 = 0;
-
-    // Generate nonce from packet_seq (little-endian, matching run_bridge_inner receiver)
-    let mut nonce_bytes = [0u8; 12];
-    nonce_bytes[4..12].copy_from_slice(&packet_seq.to_le_bytes());
-    let nonce = Nonce::from_slice(&nonce_bytes);
-
-    // Encrypt the reject payload (no AAD — matches normal sender/receiver flow)
-    let ciphertext = cipher
-        .encrypt(nonce, reject_frame)
+    let packet = tx
+        .seal(session_id, packet_seq, reject_frame)
         .map_err(|e| format!("AEAD encrypt failed: {}", e))?;
-
-    // Build the data header
-    let mut header = DataHeader::new(session_id, packet_seq);
-    let aad = header.aad_bytes();
-    header.header_auth_tag = compute_header_auth_tag(&send_key, &aad, packet_seq);
-    header.payload_len = ciphertext.len() as u16;
-
-    // Build final packet
-    let mut packet = header.serialize();
-    packet.extend_from_slice(&ciphertext);
 
     udp_socket.send_to(&packet, peer_addr).await?;
 
@@ -1083,35 +1061,21 @@ where
             "sending RESET frame for new TCP stream on session {}",
             session_id
         );
-        // Allocate a packet_seq and get the send key from the session.
-        let (packet_seq, send_key) = {
+        // Allocate a packet_seq and get the send keys from the session.
+        let (packet_seq, tx) = {
             let mut pl = pipeline.lock().await;
             let session = pl
                 .get_session_mut(&session_id)
                 .ok_or("session not found for RESET")?;
-            let seq = session
-                .send_seq
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            (seq, session.send_key)
+            let seq = session.next_send_seq();
+            (seq, session.tx_keys())
         };
 
         // Encrypt the RESET frame (single byte: 0x04)
-        let cipher = ChaCha20Poly1305::new((&send_key).into());
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[4..12].copy_from_slice(&packet_seq.to_le_bytes());
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        let reset_frame = vec![FRAME_RESET];
-        let encrypted = cipher
-            .encrypt(nonce, reset_frame.as_slice())
-            .map_err(|e| format!("RESET encryption error: {:?}", e))?;
-
-        // Build the data header
-        let mut header = DataHeader::new(session_id, packet_seq);
-        let aad = header.aad_bytes();
-        header.header_auth_tag = compute_header_auth_tag(&send_key, &aad, packet_seq);
-
-        let mut packet = header.serialize();
-        packet.extend_from_slice(&encrypted);
+        let reset_frame = [FRAME_RESET];
+        let packet = tx
+            .seal(session_id, packet_seq, &reset_frame)
+            .map_err(|e| format!("RESET encryption error: {}", e))?;
         udp_socket.send_to(&packet, peer_addr).await?;
     }
 
@@ -1132,10 +1096,10 @@ where
     // async blocks inside tokio::select!, which would cause one direction
     // to starve (a pending mutex .await inside select! may never be
     // re-polled if the other branch continuously makes progress).
-    let (send_key, recv_key, send_key_for_acks) = {
+    let (send_tx, recv_rx, ack_tx) = {
         let pl = pipeline_send.lock().await;
         let session = pl.get_session(&sid_send).ok_or("session not found")?;
-        (session.send_key, session.recv_key, session.send_key)
+        (session.tx_keys(), session.rx_keys(), session.tx_keys())
     };
     debug!(
         "run_bridge: pre-extracted crypto keys for session {}",
@@ -1208,10 +1172,8 @@ where
         info!("tcp_to_ztlp: starting, peer_addr={}", peer_addr);
         let mut buf = vec![0u8; TCP_READ_BUF];
 
-        // Send key is pre-extracted before select! to avoid lock contention.
-        let send_key = send_key;
-
-        let cipher = ChaCha20Poly1305::new((&send_key).into());
+        // Send keys are pre-extracted before select! to avoid lock contention.
+        let send_tx = send_tx;
         let mut last_ack_check = Instant::now();
 
         // Create BatchSender once — reused for every TCP read flush.
@@ -1275,15 +1237,7 @@ where
                         .ok_or("session not found for RTT ping")?;
                     session.next_send_seq()
                 };
-                let mut nonce_bytes = [0u8; 12];
-                nonce_bytes[4..12].copy_from_slice(&seq.to_le_bytes());
-                let nonce = Nonce::from_slice(&nonce_bytes);
-                if let Ok(encrypted) = cipher.encrypt(nonce, ping_frame.as_slice()) {
-                    let mut header = DataHeader::new(sid_send, seq);
-                    let aad = header.aad_bytes();
-                    header.header_auth_tag = compute_header_auth_tag(&send_key, &aad, seq);
-                    let mut packet = header.serialize();
-                    packet.extend_from_slice(&encrypted);
+                if let Ok(packet) = send_tx.seal(sid_send, seq, ping_frame.as_slice()) {
                     let _ = udp_send.send_to(&packet, peer_addr).await;
                     // Record outstanding ping for RTT calculation
                     let mut outstanding = rtt_ping_outstanding.lock().await;
@@ -1336,27 +1290,17 @@ where
                         // Re-encrypt with the ORIGINAL packet_seq as nonce.
                         // ChaCha20-Poly1305 is deterministic: same key+nonce+plaintext
                         // produces identical ciphertext.
-                        let mut nonce_bytes = [0u8; 12];
-                        nonce_bytes[4..12].copy_from_slice(&orig_packet_seq.to_le_bytes());
-                        let nonce = Nonce::from_slice(&nonce_bytes);
-                        let encrypted = match cipher.encrypt(nonce, plaintext.as_slice()) {
-                            Ok(enc) => enc,
-                            Err(e) => {
-                                warn!(
-                                    "retransmit encryption error for data_seq {}: {}",
-                                    nack_data_seq, e
-                                );
-                                continue;
-                            }
-                        };
-
-                        let mut header = DataHeader::new(sid_send, orig_packet_seq);
-                        let aad = header.aad_bytes();
-                        header.header_auth_tag =
-                            compute_header_auth_tag(&send_key, &aad, orig_packet_seq);
-
-                        let mut packet = header.serialize();
-                        packet.extend_from_slice(&encrypted);
+                        let packet =
+                            match send_tx.seal(sid_send, orig_packet_seq, plaintext.as_slice()) {
+                                Ok(enc) => enc,
+                                Err(e) => {
+                                    warn!(
+                                        "retransmit encryption error for data_seq {}: {}",
+                                        nack_data_seq, e
+                                    );
+                                    continue;
+                                }
+                            };
                         if let Err(e) = udp_send.send_to(&packet, peer_addr).await {
                             warn!(
                                 "retransmit send error for data_seq {}: {}",
@@ -1424,20 +1368,7 @@ where
                                 rb.get_with_packet_seq(*nack_data_seq)
                             };
                             if let Some((plaintext, orig_packet_seq)) = entry_info {
-                                let mut nonce_bytes = [0u8; 12];
-                                nonce_bytes[4..12]
-                                    .copy_from_slice(&orig_packet_seq.to_le_bytes());
-                                let nonce = Nonce::from_slice(&nonce_bytes);
-                                if let Ok(encrypted) =
-                                    cipher.encrypt(nonce, plaintext.as_slice())
-                                {
-                                    let mut header =
-                                        DataHeader::new(sid_send, orig_packet_seq);
-                                    let aad = header.aad_bytes();
-                                    header.header_auth_tag =
-                                        compute_header_auth_tag(&send_key, &aad, orig_packet_seq);
-                                    let mut packet = header.serialize();
-                                    packet.extend_from_slice(&encrypted);
+                                if let Ok(packet) = send_tx.seal(sid_send, orig_packet_seq, plaintext.as_slice()) {
                                     let _ =
                                         udp_send.send_to(&packet, peer_addr).await;
                                     debug!(
@@ -1466,17 +1397,9 @@ where
                     let session = pl.get_session_mut(&sid_send).ok_or("session not found")?;
                     session.next_send_seq()
                 };
-                let mut nonce_bytes = [0u8; 12];
-                nonce_bytes[4..12].copy_from_slice(&packet_seq.to_le_bytes());
-                let nonce = Nonce::from_slice(&nonce_bytes);
-                let encrypted = cipher
-                    .encrypt(nonce, fin_frame.as_slice())
+                let packet = send_tx
+                    .seal(sid_send, packet_seq, fin_frame.as_slice())
                     .map_err(|e| format!("FIN encryption error: {}", e))?;
-                let mut header = DataHeader::new(sid_send, packet_seq);
-                let aad = header.aad_bytes();
-                header.header_auth_tag = compute_header_auth_tag(&send_key, &aad, packet_seq);
-                let mut packet = header.serialize();
-                packet.extend_from_slice(&encrypted);
                 udp_send.send_to(&packet, peer_addr).await?;
                 debug!(
                     "sent FIN frame (data_seq {}, packet_seq {})",
@@ -1680,16 +1603,9 @@ where
                                 entries
                             };
                             for (ds, ps, plaintext) in &entries {
-                                let mut nonce_bytes = [0u8; 12];
-                                nonce_bytes[4..12].copy_from_slice(&ps.to_le_bytes());
-                                let nonce = Nonce::from_slice(&nonce_bytes);
-                                if let Ok(encrypted) = cipher.encrypt(nonce, plaintext.as_slice()) {
-                                    let mut header = DataHeader::new(sid_send, *ps);
-                                    let aad = header.aad_bytes();
-                                    header.header_auth_tag =
-                                        compute_header_auth_tag(&send_key, &aad, *ps);
-                                    let mut packet = header.serialize();
-                                    packet.extend_from_slice(&encrypted);
+                                if let Ok(packet) =
+                                    send_tx.seal(sid_send, *ps, plaintext.as_slice())
+                                {
                                     let _ = udp_send.send_to(&packet, peer_addr).await;
                                     debug!("PTO probe: data_seq {} (packet_seq {})", ds, ps);
                                 }
@@ -1741,16 +1657,9 @@ where
                                 rb.get_with_packet_seq(*nack_data_seq)
                             };
                             if let Some((plaintext, orig_pkt_seq)) = entry_info {
-                                let mut nonce_bytes = [0u8; 12];
-                                nonce_bytes[4..12].copy_from_slice(&orig_pkt_seq.to_le_bytes());
-                                let nonce = Nonce::from_slice(&nonce_bytes);
-                                if let Ok(encrypted) = cipher.encrypt(nonce, plaintext.as_slice()) {
-                                    let mut header = DataHeader::new(sid_send, orig_pkt_seq);
-                                    let aad = header.aad_bytes();
-                                    header.header_auth_tag =
-                                        compute_header_auth_tag(&send_key, &aad, orig_pkt_seq);
-                                    let mut packet = header.serialize();
-                                    packet.extend_from_slice(&encrypted);
+                                if let Ok(packet) =
+                                    send_tx.seal(sid_send, orig_pkt_seq, plaintext.as_slice())
+                                {
                                     let _ = udp_send.send_to(&packet, peer_addr).await;
                                     debug!(
                                         "retransmitted data_seq {} (while waiting for window)",
@@ -1774,9 +1683,7 @@ where
                 let first_packet_seq = {
                     let mut pl = pipeline_send.lock().await;
                     let session = pl.get_session_mut(&sid_send).ok_or("session not found")?;
-                    session
-                        .send_seq
-                        .fetch_add(send_count as u64, std::sync::atomic::Ordering::Relaxed)
+                    crate::transport_keys::reserve_seqs(&session.send_seq, send_count as u64)
                 };
 
                 // Encrypt and build packets
@@ -1788,7 +1695,7 @@ where
                         let chunk = &chunks[chunk_idx + i];
                         let current_data_seq = data_seq;
                         data_seq += 1;
-                        let packet_seq = first_packet_seq + i as u64;
+                        let packet_seq = first_packet_seq.saturating_add(i as u64);
 
                         let mut framed = Vec::with_capacity(1 + 8 + chunk.len());
                         framed.push(FRAME_DATA);
@@ -1797,20 +1704,9 @@ where
 
                         rb.insert(current_data_seq, packet_seq, framed.clone(), now);
 
-                        let mut nonce_bytes = [0u8; 12];
-                        nonce_bytes[4..12].copy_from_slice(&packet_seq.to_le_bytes());
-                        let nonce = Nonce::from_slice(&nonce_bytes);
-                        let encrypted = cipher
-                            .encrypt(nonce, framed.as_slice())
+                        let packet = send_tx
+                            .seal(sid_send, packet_seq, framed.as_slice())
                             .map_err(|e| format!("encryption error: {}", e))?;
-
-                        let mut header = DataHeader::new(sid_send, packet_seq);
-                        let aad = header.aad_bytes();
-                        header.header_auth_tag =
-                            compute_header_auth_tag(&send_key, &aad, packet_seq);
-
-                        let mut packet = header.serialize();
-                        packet.extend_from_slice(&encrypted);
                         outgoing.push((packet, current_data_seq, packet_seq));
                     }
                 }
@@ -1904,8 +1800,8 @@ where
             prefetched.len()
         );
         // Recv key and ACK key are pre-extracted before select! to avoid lock contention.
-        let recv_cipher = ChaCha20Poly1305::new((&recv_key).into());
-        let ack_cipher = ChaCha20Poly1305::new((&send_key_for_acks).into());
+        let recv_rx = recv_rx;
+        let ack_tx = ack_tx;
 
         // Use BufWriter for TCP to batch small writes and reduce syscalls
         let mut tcp_writer = tokio::io::BufWriter::with_capacity(65536, tcp_writer);
@@ -1944,12 +1840,8 @@ where
                     continue;
                 }
 
-                // Decrypt
-                let encrypted_payload = &pkt_data[DATA_HEADER_SIZE..];
-                let mut nonce_bytes = [0u8; 12];
-                nonce_bytes[4..12].copy_from_slice(&header.packet_seq.to_le_bytes());
-                let nonce = Nonce::from_slice(&nonce_bytes);
-                let plaintext = match recv_cipher.decrypt(nonce, encrypted_payload) {
+                // Verify + decrypt (format-specific, see transport_keys)
+                let plaintext = match recv_rx.open_payload(pkt_data, &header) {
                     Ok(pt) => pt,
                     Err(_) => continue,
                 };
@@ -2114,12 +2006,7 @@ where
 
                         // Decrypt the payload
                         let decrypt_start = Instant::now();
-                        let encrypted_payload = &data[DATA_HEADER_SIZE..];
-                        let mut nonce_bytes = [0u8; 12];
-                        nonce_bytes[4..12].copy_from_slice(&header.packet_seq.to_le_bytes());
-                        let nonce = Nonce::from_slice(&nonce_bytes);
-
-                        let plaintext = match recv_cipher.decrypt(nonce, encrypted_payload) {
+                        let plaintext = match recv_rx.open_payload(data, &header) {
                             Ok(pt) => {
                                 batch_decrypt_time += decrypt_start.elapsed();
                                 pt
@@ -2534,21 +2421,9 @@ where
                                             .ok_or("session not found for RTT pong")?;
                                         session.next_send_seq()
                                     };
-                                    let mut nonce_bytes = [0u8; 12];
-                                    nonce_bytes[4..12].copy_from_slice(&pong_seq.to_le_bytes());
-                                    let nonce = Nonce::from_slice(&nonce_bytes);
-                                    if let Ok(encrypted) =
-                                        ack_cipher.encrypt(nonce, pong_frame.as_slice())
+                                    if let Ok(packet) =
+                                        ack_tx.seal(sid_recv, pong_seq, pong_frame.as_slice())
                                     {
-                                        let mut header = DataHeader::new(sid_recv, pong_seq);
-                                        let aad = header.aad_bytes();
-                                        header.header_auth_tag = compute_header_auth_tag(
-                                            &send_key_for_acks,
-                                            &aad,
-                                            pong_seq,
-                                        );
-                                        let mut packet = header.serialize();
-                                        packet.extend_from_slice(&encrypted);
                                         let _ = udp_recv.send_to(&packet, peer_addr).await;
                                         debug!(
                                             "sent RTT_PONG id={} delay={}us",
@@ -2661,8 +2536,7 @@ where
                                         // No gaps — plain ACK is sufficient
                                         send_ack(
                                             &pipeline_recv,
-                                            &ack_cipher,
-                                            &send_key_for_acks,
+                                            &ack_tx,
                                             sid_recv,
                                             &udp_ack_sender,
                                             peer_addr,
@@ -2679,8 +2553,7 @@ where
                                         );
                                         send_sack(
                                             &pipeline_recv,
-                                            &ack_cipher,
-                                            &send_key_for_acks,
+                                            &ack_tx,
                                             sid_recv,
                                             &udp_ack_sender,
                                             peer_addr,
@@ -2721,8 +2594,7 @@ where
                             if buffered.is_empty() {
                                 send_ack(
                                     &pipeline_recv,
-                                    &ack_cipher,
-                                    &send_key_for_acks,
+                                    &ack_tx,
                                     sid_recv,
                                     &udp_ack_sender,
                                     peer_addr,
@@ -2734,8 +2606,7 @@ where
                                 sack_state.update_from_reassembly(reasm.expected_seq(), &buffered);
                                 send_sack(
                                     &pipeline_recv,
-                                    &ack_cipher,
-                                    &send_key_for_acks,
+                                    &ack_tx,
                                     sid_recv,
                                     &udp_ack_sender,
                                     peer_addr,
@@ -2781,20 +2652,9 @@ where
                                 .ok_or("session not found for NACK send")?;
                             session.next_send_seq()
                         };
-                        let mut nonce_bytes = [0u8; 12];
-                        nonce_bytes[4..12].copy_from_slice(&seq.to_le_bytes());
-                        let nonce = Nonce::from_slice(&nonce_bytes);
-                        let encrypted = ack_cipher
-                            .encrypt(nonce, nack_frame.as_slice())
+                        let packet = ack_tx
+                            .seal(sid_recv, seq, nack_frame.as_slice())
                             .map_err(|e| format!("NACK encryption error: {}", e))?;
-
-                        let mut header = DataHeader::new(sid_recv, seq);
-                        let aad = header.aad_bytes();
-                        header.header_auth_tag =
-                            compute_header_auth_tag(&send_key_for_acks, &aad, seq);
-
-                        let mut packet = header.serialize();
-                        packet.extend_from_slice(&encrypted);
                         udp_ack_sender.send_to(&packet, peer_addr).await?;
                         reasm.mark_nack_sent();
                     }
@@ -2913,8 +2773,7 @@ where
 /// control window.
 async fn send_ack(
     pipeline: &Arc<Mutex<Pipeline>>,
-    cipher: &ChaCha20Poly1305,
-    send_key: &[u8; 32],
+    tx: &TxKeys,
     session_id: SessionId,
     udp: &UdpSocket,
     peer_addr: SocketAddr,
@@ -2934,22 +2793,12 @@ async fn send_ack(
         session.next_send_seq()
     };
 
-    // Encrypt
-    let mut nonce_bytes = [0u8; 12];
-    nonce_bytes[4..12].copy_from_slice(&seq.to_le_bytes());
-    let nonce = Nonce::from_slice(&nonce_bytes);
-    let encrypted = cipher
-        .encrypt(nonce, ack_frame.as_slice())
+    // Encrypt + authenticate
+    let packet = tx
+        .seal(session_id, seq, &ack_frame)
         .map_err(|e| format!("ACK encryption error: {}", e))?;
 
-    // Build header
-    let mut header = DataHeader::new(session_id, seq);
-    let aad = header.aad_bytes();
-    header.header_auth_tag = compute_header_auth_tag(send_key, &aad, seq);
-
     // Send
-    let mut packet = header.serialize();
-    packet.extend_from_slice(&encrypted);
     udp.send_to(&packet, peer_addr).await?;
     debug!(
         "sent ACK for delivered_seq {} (packet seq {})",
@@ -2968,8 +2817,7 @@ async fn send_ack(
 #[allow(clippy::too_many_arguments)]
 async fn send_sack(
     pipeline: &Arc<Mutex<Pipeline>>,
-    cipher: &ChaCha20Poly1305,
-    send_key: &[u8; 32],
+    tx: &TxKeys,
     session_id: SessionId,
     udp: &UdpSocket,
     peer_addr: SocketAddr,
@@ -2988,22 +2836,12 @@ async fn send_sack(
         session.next_send_seq()
     };
 
-    // Encrypt
-    let mut nonce_bytes = [0u8; 12];
-    nonce_bytes[4..12].copy_from_slice(&seq.to_le_bytes());
-    let nonce = Nonce::from_slice(&nonce_bytes);
-    let encrypted = cipher
-        .encrypt(nonce, sack_frame.as_slice())
+    // Encrypt + authenticate
+    let packet = tx
+        .seal(session_id, seq, &sack_frame)
         .map_err(|e| format!("SACK encryption error: {}", e))?;
 
-    // Build header
-    let mut header = DataHeader::new(session_id, seq);
-    let aad = header.aad_bytes();
-    header.header_auth_tag = compute_header_auth_tag(send_key, &aad, seq);
-
     // Send
-    let mut packet = header.serialize();
-    packet.extend_from_slice(&encrypted);
     udp.send_to(&packet, peer_addr).await?;
     debug!(
         "sent SACK (cumulative_ack={}, {} ranges, packet_seq={})",

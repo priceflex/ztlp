@@ -47,15 +47,10 @@ use crate::identity::{NodeId, NodeIdentity};
 use crate::packet::{
     DataHeader, HandshakeHeader, MsgType, SessionId, DATA_HEADER_SIZE, HANDSHAKE_HEADER_SIZE,
 };
-use crate::pipeline::{compute_header_auth_tag, Pipeline};
+use crate::pipeline::Pipeline;
 use crate::reject::RejectFrame;
 use crate::transport::TransportNode;
 use crate::tunnel;
-
-use chacha20poly1305::{
-    aead::{Aead, KeyInit},
-    ChaCha20Poly1305, Nonce,
-};
 
 use super::config::{AgentConfig, StaticProxyTargetConfig};
 use super::domain_map::DomainMapper;
@@ -874,8 +869,8 @@ pub async fn run_proxy(
     );
     let dst_svc_hash = crate::tunnel::encode_service_name(&resolution.ztlp_name)?;
 
-    // Message 1: HELLO
-    let msg1 = ctx.write_message(&[])?;
+    // Message 1: HELLO (+ data-format offer)
+    let msg1 = ctx.write_message(&crate::transport_keys::initiator_offer())?;
     let mut hello_hdr = HandshakeHeader::new(MsgType::Hello);
     hello_hdr.session_id = session_id;
     hello_hdr.src_node_id = *identity.node_id.as_bytes();
@@ -924,7 +919,12 @@ pub async fn run_proxy(
     }
 
     let noise_payload2 = &recv2[HANDSHAKE_HEADER_SIZE..];
-    ctx.read_message(noise_payload2)?;
+    let payload2 = ctx.read_message(noise_payload2)?;
+    let data_format = crate::transport_keys::initiator_confirm(
+        crate::transport_keys::FormatPolicy::process_default(),
+        &payload2,
+    )
+    .map_err(|e| format!("handshake refused: {}", e))?;
 
     // Message 3: final confirmation
     let msg3 = ctx.write_message(&[])?;
@@ -942,11 +942,11 @@ pub async fn run_proxy(
     }
 
     let peer_node_id = NodeId::from_bytes(recv2_header.src_node_id);
-    let (_transport, session) = ctx.finalize(peer_node_id, session_id)?;
+    let (_transport, session) = ctx.finalize_with_format(peer_node_id, session_id, data_format)?;
 
     // Extract crypto keys before moving session into pipeline
-    let send_key_bytes = session.send_key;
-    let recv_key_bytes = session.recv_key;
+    let tx_keys = session.tx_keys();
+    let rx_keys = session.rx_keys();
 
     // Register session in pipeline
     {
@@ -971,8 +971,8 @@ pub async fn run_proxy(
         node.pipeline.clone(),
         session_id,
         send_addr,
-        &send_key_bytes,
-        &recv_key_bytes,
+        tx_keys,
+        rx_keys,
     )
     .await
 }
@@ -989,17 +989,13 @@ async fn run_stdio_bridge(
     pipeline: Arc<Mutex<Pipeline>>,
     session_id: SessionId,
     peer_addr: SocketAddr,
-    send_key: &[u8],
-    recv_key: &[u8],
+    tx_keys: crate::transport_keys::TxKeys,
+    rx_keys: crate::transport_keys::RxKeys,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let udp_send = udp_socket.clone();
     let udp_recv = udp_socket;
     let pipeline_send = pipeline.clone();
     let pipeline_recv = pipeline;
-
-    // Each task gets its own cipher instance from the raw key bytes
-    let send_key_owned = send_key.to_vec();
-    let recv_key_owned = recv_key.to_vec();
 
     // Shared state for sequence tracking
     let send_seq = Arc::new(AtomicU64::new(0));
@@ -1011,8 +1007,7 @@ async fn run_stdio_bridge(
         let pl = pipeline_send;
         let seq = send_seq.clone();
 
-        let send_cipher = ChaCha20Poly1305::new_from_slice(&send_key_owned)
-            .map_err(|e| format!("invalid send key: {}", e))?;
+        let send_keys = tx_keys;
 
         tokio::spawn(async move {
             let mut stdin = io::stdin();
@@ -1027,7 +1022,7 @@ async fn run_stdio_bridge(
                         if let Err(e) = send_frame(
                             &udp,
                             &pl,
-                            &send_cipher,
+                            &send_keys,
                             session_id,
                             peer_addr,
                             FRAME_FIN,
@@ -1056,14 +1051,7 @@ async fn run_stdio_bridge(
                     let data_seq = seq.fetch_add(1, Ordering::Relaxed);
 
                     send_frame(
-                        &udp,
-                        &pl,
-                        &send_cipher,
-                        session_id,
-                        peer_addr,
-                        FRAME_DATA,
-                        data_seq,
-                        chunk,
+                        &udp, &pl, &send_keys, session_id, peer_addr, FRAME_DATA, data_seq, chunk,
                     )
                     .await?;
 
@@ -1079,8 +1067,7 @@ async fn run_stdio_bridge(
         let _pl = pipeline_recv;
         let delivered = recv_delivered_seq.clone();
 
-        let recv_cipher = ChaCha20Poly1305::new_from_slice(&recv_key_owned)
-            .map_err(|e| format!("invalid recv key: {}", e))?;
+        let recv_keys = rx_keys;
 
         tokio::spawn(async move {
             let mut stdout = io::stdout();
@@ -1113,19 +1100,9 @@ async fn run_stdio_bridge(
                             continue;
                         }
 
-                        // Decrypt payload
-                        let ciphertext = &pkt[DATA_HEADER_SIZE..];
-                        let mut nonce_bytes = [0u8; 12];
-                        // NOTE: nonce uses little-endian to match the rest of the codebase
-                        // (tunnel.rs, ztlp-cli.rs multi-session listener, ffi.rs, transport.rs).
-                        // An earlier version used to_be_bytes() here which made every packet
-                        // past packet_seq=0 fail decryption (BE and LE only collide on 0).
-                        // Symptom: SSH banner exchange works (seq=0) but KEXINIT response is
-                        // silently dropped (seq=2), and SSH times out with "banner timed out".
-                        nonce_bytes[4..].copy_from_slice(&header.packet_seq.to_le_bytes());
-                        let nonce = Nonce::from_slice(&nonce_bytes);
-
-                        let plaintext = match recv_cipher.decrypt(nonce, ciphertext) {
+                        // Verify + decrypt (format-specific; for v2 the
+                        // header is authenticated as AEAD associated data).
+                        let plaintext = match recv_keys.open_payload(pkt, &header) {
                             Ok(pt) => pt,
                             Err(_) => {
                                 debug!("decryption failed for seq {}", header.packet_seq);
@@ -1266,23 +1243,12 @@ async fn run_stdio_bridge(
     Ok(())
 }
 
-/// Build the AAD bytes used when authenticating an outbound ZTLP data header.
-///
-/// The verifier (Pipeline::layer3_auth_check) authenticates the non-contiguous
-/// tag-free header bytes via DataHeader::aad_bytes(). Producers MUST use the
-/// same construction or every packet will be rejected as auth_tag_invalid.
-fn data_frame_aad(header: &DataHeader) -> Vec<u8> {
-    // AAD must be the non-contiguous tag-free header bytes — use the canonical
-    // DataHeader::aad_bytes() helper so producer and verifier agree.
-    header.aad_bytes()
-}
-
 /// Encrypt and send a framed data packet through the ZTLP tunnel.
 #[allow(clippy::too_many_arguments)]
 async fn send_frame(
     udp: &UdpSocket,
     pipeline: &Mutex<Pipeline>,
-    cipher: &ChaCha20Poly1305,
+    tx_keys: &crate::transport_keys::TxKeys,
     session_id: SessionId,
     peer_addr: SocketAddr,
     frame_type: u8,
@@ -1295,37 +1261,18 @@ async fn send_frame(
     plaintext.extend_from_slice(&data_seq.to_be_bytes());
     plaintext.extend_from_slice(payload);
 
-    // Get packet_seq from session state
-    let (packet_seq, send_key) = {
+    // Get packet_seq from session state (the session's single packet counter)
+    let packet_seq = {
         let mut pl = pipeline.lock().await;
         let session = pl
             .get_session_mut(&session_id)
             .ok_or("session not found in pipeline")?;
-        let seq = session.next_send_seq();
-        (seq, session.send_key)
+        session.next_send_seq()
     };
 
-    // Encrypt
-    let mut nonce_bytes = [0u8; 12];
-    // NOTE: nonce uses little-endian to match the rest of the codebase (gateway side).
-    // Using to_be_bytes() here caused every proxy→gateway data packet past packet_seq=0
-    // to fail decryption on the gateway side (see decryption-side note above).
-    nonce_bytes[4..].copy_from_slice(&packet_seq.to_le_bytes());
-    let nonce = Nonce::from_slice(&nonce_bytes);
-    let ciphertext = cipher
-        .encrypt(nonce, plaintext.as_ref())
+    let pkt = tx_keys
+        .seal(session_id, packet_seq, &plaintext)
         .map_err(|e| format!("encryption failed: {}", e))?;
-
-    // Build ZTLP data header
-    let mut header = DataHeader::new(session_id, packet_seq);
-    header.payload_len = ciphertext.len() as u16;
-
-    // Compute auth tag using the session's send key.
-    let aad = data_frame_aad(&header);
-    header.header_auth_tag = compute_header_auth_tag(&send_key, &aad, packet_seq);
-
-    let mut pkt = header.serialize();
-    pkt.extend_from_slice(&ciphertext);
 
     udp.send_to(&pkt, peer_addr).await?;
     Ok(())
@@ -2416,42 +2363,34 @@ mod tests {
         assert_eq!(decode_reject_payload(&[crate::reject::FRAME_REJECT]), None);
     }
 
-    /// Regression test for the AAD-construction bug in `send_frame`.
-    ///
-    /// The data-header HeaderAuthTag is computed by the producer with one AAD
-    /// definition and verified by `Pipeline::layer3_auth_check` with another.
-    /// The verifier uses `DataHeader::aad_bytes()` (non-contiguous, 30 bytes,
-    /// tag region excluded). The producer in `send_frame` MUST use the same
-    /// construction or every data frame is rejected as `auth_tag_invalid`.
-    ///
-    /// This test pins the producer-side AAD (via `data_frame_aad`) to match
-    /// the canonical `DataHeader::aad_bytes()`. It will FAIL while the helper
-    /// returns the broken full-serialized-header AAD and PASS after the fix.
+    /// Packets produced the way `send_frame` produces them (TxKeys::seal)
+    /// must pass the receiver's admission pipeline (layer 3 header tag) and
+    /// decrypt with the receiver's keys, for both data formats.
     #[test]
-    fn test_send_frame_aad_matches_verifier_aad() {
-        // Build a DataHeader exactly the way send_frame does.
-        let session_id = SessionId([0x11; 12]);
-        let packet_seq: u64 = 42;
-        let mut header = DataHeader::new(session_id, packet_seq);
-        header.payload_len = 128;
-
-        let producer_aad = data_frame_aad(&header);
-        let verifier_aad = header.aad_bytes();
-
-        assert_eq!(
-            producer_aad, verifier_aad,
-            "send_frame's AAD must match DataHeader::aad_bytes() used by \
-             Pipeline::layer3_auth_check; otherwise every data packet is \
-             rejected as auth_tag_invalid"
-        );
-
-        // And the resulting tags must match under the same key.
-        let send_key = [0u8; 32];
-        let producer_tag = compute_header_auth_tag(&send_key, &producer_aad, packet_seq);
-        let verifier_tag = compute_header_auth_tag(&send_key, &verifier_aad, packet_seq);
-        assert_eq!(
-            producer_tag, verifier_tag,
-            "producer and verifier must compute identical auth tags"
-        );
+    fn test_send_frame_packets_pass_receiver_pipeline() {
+        use crate::session::SessionState;
+        use crate::transport_keys::{derive_v2_keys, RxKeys, TxKeys};
+        let sid = SessionId([0x11; 12]);
+        let ks = derive_v2_keys(&[1u8; 32], &[2u8; 32], &[3u8; 32]);
+        for (tx, rx) in [
+            (TxKeys::v2(ks.c2s), RxKeys::v2(ks.c2s)),
+            (TxKeys::v1([7u8; 32]), RxKeys::v1([7u8; 32])),
+        ] {
+            let mut pl = Pipeline::new();
+            pl.register_session(SessionState::with_keys(
+                sid,
+                NodeId::from_bytes([0u8; 16]),
+                TxKeys {
+                    format: rx.format,
+                    payload: [0u8; 32],
+                    header: [0u8; 32],
+                },
+                rx,
+                false,
+            ));
+            let pkt = tx.seal(sid, 42, b"frame").unwrap();
+            assert_eq!(pl.process(&pkt), crate::pipeline::AdmissionResult::Pass);
+            assert_eq!(rx.open(&pkt).unwrap().1, b"frame");
+        }
     }
 }

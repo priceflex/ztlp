@@ -23,7 +23,7 @@ defmodule ZtlpGateway.Listener do
 
   require Logger
 
-  alias ZtlpGateway.{Packet, Pipeline, Session, SessionRegistry, Config}
+  alias ZtlpGateway.{Packet, Pipeline, Session, SessionRegistry, Config, Stats}
 
   # ---------------------------------------------------------------------------
   # Client API
@@ -81,12 +81,26 @@ defmodule ZtlpGateway.Listener do
         {:ok, actual_port} = :inet.port(socket)
         Logger.info("[Listener] ZTLP Gateway listening on UDP port #{actual_port}")
 
+        case Config.get(:legacy_udp_handshakes) do
+          :allow ->
+            Logger.warning(
+              "[Listener] legacy raw-UDP handshakes ALLOWED (ZTLP_GATEWAY_LEGACY_UDP_HANDSHAKES=allow); " <>
+                "this transport is deprecated; use QUIC"
+            )
+
+          :refuse ->
+            Logger.info(
+              "[Listener] legacy raw-UDP handshakes are refused (set ZTLP_GATEWAY_LEGACY_UDP_HANDSHAKES=allow to accept)"
+            )
+        end
+
         {:ok,
          %{
            socket: socket,
            port: actual_port,
            static_pub: static_pub,
-           static_priv: static_priv
+           static_priv: static_priv,
+           legacy_refused: 0
          }}
 
       {:error, reason} ->
@@ -106,23 +120,29 @@ defmodule ZtlpGateway.Listener do
   # Incoming UDP packet
   @impl true
   def handle_info({:udp, _socket, ip, port, data}, state) do
-    case Pipeline.admit(data) do
-      {:ok, :new_session} ->
-        start_new_session(data, {ip, port}, state)
+    state =
+      case Pipeline.admit(data) do
+        {:ok, :new_session} ->
+          maybe_start_new_session(data, {ip, port}, state)
 
-      {:ok, :known_session, pid} ->
-        Session.handle_packet(pid, data, {ip, port})
+        {:ok, :known_session, pid} ->
+          Session.handle_packet(pid, data, {ip, port})
+          state
 
-      {:reject, reason} ->
-        # Log rejections to diagnose concurrent session failures
-        session_hex =
-          case Packet.extract_session_id(data) do
-            {:ok, sid} -> Base.encode16(sid)
-            _ -> "??"
-          end
-        Logger.debug("[Listener] Rejected packet: reason=#{reason} session=#{session_hex} len=#{byte_size(data)} from=#{:inet.ntoa(ip)}:#{port}")
-        :ok
-    end
+        {:reject, reason} ->
+          # Log rejections to diagnose concurrent session failures
+          session_hex =
+            case Packet.extract_session_id(data) do
+              {:ok, sid} -> Base.encode16(sid)
+              _ -> "??"
+            end
+
+          Logger.debug(
+            "[Listener] Rejected packet: reason=#{reason} session=#{session_hex} len=#{byte_size(data)} from=#{:inet.ntoa(ip)}:#{port}"
+          )
+
+          state
+      end
 
     {:noreply, state}
   end
@@ -134,6 +154,30 @@ defmodule ZtlpGateway.Listener do
   # ---------------------------------------------------------------------------
   # Internal
   # ---------------------------------------------------------------------------
+
+  # Legacy raw-UDP HELLOs are only turned into sessions when explicitly
+  # allowed (see Config.get(:legacy_udp_handshakes)).
+  defp maybe_start_new_session(data, {ip, port} = client_addr, state) do
+    case Config.get(:legacy_udp_handshakes) do
+      :allow ->
+        start_new_session(data, client_addr, state)
+        state
+
+      :refuse ->
+        refused = Map.get(state, :legacy_refused, 0) + 1
+
+        if refused <= 20 or rem(refused, 1000) == 0 do
+          Logger.warning(
+            "[Listener] REFUSED legacy raw-UDP HELLO from #{:inet.ntoa(ip)}:#{port} " <>
+              "(legacy UDP handshakes disabled; total_refused=#{refused}). " <>
+              "Clients must use QUIC; ZTLP_GATEWAY_LEGACY_UDP_HANDSHAKES=allow re-enables (deprecated)"
+          )
+        end
+
+        Stats.handshake_fail()
+        Map.put(state, :legacy_refused, refused)
+    end
+  end
 
   defp start_new_session(packet_data, client_addr, state) do
     # Check session limit

@@ -66,7 +66,9 @@ defmodule ZtlpNs.RegistrationAuth do
   """
   @spec check_rate_limit(String.t(), atom(), binary()) :: :ok | {:error, :rate_limited}
   def check_rate_limit(name, type, pubkey) when is_atom(type) do
-    # Zone authorities bypass rate limiting
+    # Zone authorities bypass rate limiting. Keyed on the canonical name so a
+    # case change ("A.zone" vs "a.zone") is the same record, as in the Store.
+    name = canonical(name)
     pubkey_hex = Base.encode16(pubkey, case: :lower)
     case check_zone_authority(pubkey_hex, name) do
       :ok -> :ok
@@ -172,6 +174,13 @@ defmodule ZtlpNs.RegistrationAuth do
   @spec authorize(binary(), String.t(), atom(), map()) :: :ok | {:error, atom()}
   def authorize(pubkey, name, type, data) do
     pubkey_hex = Base.encode16(pubkey, case: :lower)
+    # Names are case-insensitive: the Store keys records by the canonical
+    # (lowercase) name, so authority pins, anchors and the zone hierarchy must
+    # be compared in that form too. Otherwise "x.EXAMPLE.ZTLP" would miss a
+    # pin on "example.ztlp", count as ungoverned under closed registration and
+    # then be stored as "x.example.ztlp". The signature was already verified
+    # over the original bytes by the caller.
+    name = canonical(name)
 
     # Path 1: Check if pubkey is a zone authority (delegation key) for this zone
     case check_zone_authority(pubkey_hex, name) do
@@ -231,6 +240,7 @@ defmodule ZtlpNs.RegistrationAuth do
   # A name is governed when it, or a zone above it, has a pinned authority or
   # an anchor record.
   defp governed?(name) do
+    name = canonical(name)
     pinned = ZtlpNs.Config.zone_authorities()
 
     Enum.any?([name | zone_hierarchy(name)], fn zone ->
@@ -386,6 +396,7 @@ defmodule ZtlpNs.RegistrationAuth do
   # Check if pubkey_hex is a zone authority for the name's zone.
   # Walk up the zone hierarchy checking for delegation records.
   defp check_zone_authority(pubkey_hex, name) do
+    name = canonical(name)
     # Pinned authorities (ZTLP_NS_ZONE_AUTHORITY) own their zone and every name
     # under it, with or without an anchor record.
     pinned =
@@ -537,6 +548,8 @@ defmodule ZtlpNs.RegistrationAuth do
     # Other record types require zone authority
     {:error, :zone_authority_required}
   end
+
+  defp canonical(name), do: ZtlpNs.NameValidator.canonicalize(name)
 
   # Build the zone hierarchy for a name.
   # "node1.acme.example.ztlp" → ["acme.example.ztlp", "example.ztlp", "ztlp"]

@@ -347,6 +347,23 @@ defmodule ZtlpNs.RegistrationAuth do
     end
   end
 
+  @doc """
+  Did a write of `{name, type}` commit inside the rate-limit window? Used to
+  acknowledge a duplicate check-in without rewriting: the limiter records
+  attempts, not commits, so it alone cannot tell a duplicate of a committed
+  renewal from a retry after a failed write.
+  """
+  @spec recently_committed?(String.t(), atom()) :: boolean()
+  def recently_committed?(name, type) do
+    case Store.lookup(name, type) do
+      {:ok, %{created_at: created_at}} ->
+        System.system_time(:second) - created_at < @rate_limit_window
+
+      _ ->
+        false
+    end
+  end
+
   defp enrolled_refresh_match?(existing, pubkey_hex, data) do
     enrolled_signer = field(existing.data, "signing_public_key")
 

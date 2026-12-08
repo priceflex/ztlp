@@ -695,15 +695,19 @@ defmodule ZtlpNs.Server do
 
   # An enrolled device's own check-in (signed by its enrolled key, tunnel key, node id and signing
   # key unchanged) that arrives inside the per-name rate-limit window is reported as accepted
-  # without rewriting the record: it was refreshed seconds ago. On Windows the background service
-  # and the desktop app both check in, and refusing the second one made the app show "Can't reach
-  # the name server". Every other too-soon registration is still refused.
+  # without rewriting the record when a renewal COMMITTED inside the window. On Windows the
+  # background service and the desktop app both check in, and refusing the second one made the
+  # app show "Can't reach the name server". The limiter records attempts, not commits: if the
+  # earlier write failed (e.g. store full) the retry is written instead of acknowledged, so a
+  # failure stays visible to the agent. Every other too-soon registration is still refused.
   defp rate_limit_unless_unchanged_checkin(name, type, pubkey, data) do
     case RegistrationAuth.check_rate_limit(name, type, pubkey) do
       {:error, :rate_limited} = limited ->
-        if RegistrationAuth.enrolled_refresh?(pubkey, name, type, data),
-          do: :unchanged_checkin,
-          else: limited
+        cond do
+          not RegistrationAuth.enrolled_refresh?(pubkey, name, type, data) -> limited
+          RegistrationAuth.recently_committed?(name, type) -> :unchanged_checkin
+          true -> :ok
+        end
 
       other ->
         other

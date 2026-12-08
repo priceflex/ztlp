@@ -307,4 +307,26 @@ defmodule ZtlpNs.EnrolledDeviceRefreshTest do
     changed = refresh_data(dev, %{"node_id" => Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)})
     refute send_registration(dev.name, changed, dev.spub, dev.spriv) == <<0x06>>
   end
+
+  # A duplicate is acknowledged without a write only when the previous check-in
+  # actually COMMITTED. If the store refused the write, the limiter has still
+  # recorded the attempt; the retry must not be told "renewed".
+  test "a retry after a failed check-in write is not acknowledged", %{secret: s, pfx: p} do
+    dev = enroll(s, dev_name(p, "full"))
+    old = backdate(dev.name, 200 * 86_400)
+    on_exit(fn -> System.delete_env("ZTLP_NS_MAX_RECORDS") end)
+
+    System.put_env("ZTLP_NS_MAX_RECORDS", "0")
+    assert <<0xFF, _>> = send_registration(dev.name, refresh_data(dev), dev.spub, dev.spriv)
+    assert <<0xFF, _>> = send_registration(dev.name, refresh_data(dev), dev.spub, dev.spriv)
+    {:ok, rec} = Store.lookup(dev.name, :key)
+    assert rec.created_at == old.created_at, "nothing was renewed"
+
+    # Store accepts writes again: the next retry renews (it is not rate-limited
+    # into a no-op, because no renewal committed inside the window).
+    System.delete_env("ZTLP_NS_MAX_RECORDS")
+    assert send_registration(dev.name, refresh_data(dev), dev.spub, dev.spriv) == <<0x06>>
+    {:ok, rec} = Store.lookup(dev.name, :key)
+    assert rec.created_at >= System.system_time(:second) - 5
+  end
 end

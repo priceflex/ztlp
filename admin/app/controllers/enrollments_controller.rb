@@ -93,7 +93,9 @@ class EnrollmentsController < ApplicationController
     ns_error: [ :alert, "The name server did not answer. Try again in a minute." ],
     no_ns_key: [ :alert, "Set this zone's name server key first (Name server page): the panel only trusts answers it can verify." ],
     untrusted: [ :alert, "The name server's answer did not verify against this zone's name server key, so nothing was listed." ],
-    revoked_user: [ :alert, "This token's user is revoked, so the device is not listed." ]
+    revoked_user: [ :alert, "This token's user is revoked, so the device is not listed." ],
+    ambiguous_ref: [ :alert, "More than one key on the name server carries this token's fingerprint, so neither was listed. " \
+                             "Check the enrolled names, then use Add an existing device on the user's page." ]
   }.freeze
 
   def check

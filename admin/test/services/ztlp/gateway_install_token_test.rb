@@ -55,7 +55,9 @@ class GatewayInstallTokenTest < ActiveSupport::TestCase
     enroll = %(if ! docker run --rm --network host --user 1000:1000 -v "$DIR/data:/data" --entrypoint ztlp "$IMAGE" gateway enroll ) +
              %(--token-file /data/gateway.token --key /data/identity.json --name www.#{@zone.name} --ns-server 203.0.113.10:23096; then)
     assert_includes s, enroll
-    assert_equal 2, s.scan("shred -u data/gateway.token 2>/dev/null || rm -f data/gateway.token").size
+    assert_equal 1, s.scan("shred -u data/gateway.token 2>/dev/null || rm -f data/gateway.token").size
+    assert_equal 2, s.scan(/^\s*ztlp_drop_token$/).size, "shredded on both docker outcomes"
+    assert s.index("trap 'ztlp_drop_token") < s.index("cat > data/gateway.token"), "cleanup is armed before the write"
     assert_includes s, "Nothing was started"
     assert_match(/Nothing was started.*" >&2\n\s*exit 1\nfi\n/, s)
 
@@ -75,6 +77,66 @@ class GatewayInstallTokenTest < ActiveSupport::TestCase
   test "the script with a token is valid bash" do
     out, status = Open3.capture2e("bash", "-n", stdin_data: script(gateway_token: token))
     assert status.success?, out
+  end
+
+  # Runs the generated enroll block (CodeRabbit #149) in a tmp dir with stub docker/chown on PATH.
+  # An earlier EXIT handler (the release build's) is installed first and must still run.
+  def run_enroll_block(docker_rc: 0, chown_rc: 0)
+    block = Ztlp::GatewayInstall.send(:enroll_step, @gw, token)
+    Dir.mktmpdir do |dir|
+      bin = File.join(dir, "bin")
+      FileUtils.mkdir_p([ bin, File.join(dir, "data") ])
+      # The script cds into $DIR (not exported), so the stub writes relative to the working directory.
+      File.write(File.join(bin, "docker"), "#!/bin/sh\nprintf '%s\\n' \"$@\" > docker-args\n" \
+                                           "cp data/gateway.token seen-token\nexit #{docker_rc}\n")
+      File.write(File.join(bin, "chown"), "#!/bin/sh\nexit #{chown_rc}\n")
+      FileUtils.chmod(0o755, [ File.join(bin, "docker"), File.join(bin, "chown") ])
+      prelude = "set -euo pipefail\nDIR=#{dir}\nIMAGE=img\ncd \"$DIR\"\numask 077\ntrap 'touch \"$DIR/prev-exit-ran\"' EXIT\n"
+      out, status = Open3.capture2e({ "PATH" => "#{bin}:#{ENV.fetch('PATH')}" }, "bash", "-c", prelude + block)
+      yield dir, out, status
+    end
+  end
+
+  test "the token never outlives the enroll step, whatever fails" do
+    run_enroll_block do |dir, out, status|
+      assert status.success?, out
+      assert_equal "#{token}\n", File.read(File.join(dir, "seen-token")), "docker saw the token"
+      refute File.exist?(File.join(dir, "data", "gateway.token")), "shredded after enroll"
+      assert File.exist?(File.join(dir, "prev-exit-ran")), "the earlier EXIT handler still runs"
+    end
+    run_enroll_block(docker_rc: 3) do |dir, out, status|
+      refute status.success?
+      assert_includes out, "Nothing was started"
+      refute File.exist?(File.join(dir, "data", "gateway.token"))
+      assert File.exist?(File.join(dir, "prev-exit-ran"))
+    end
+    run_enroll_block(chown_rc: 1) do |dir, _out, status|
+      refute status.success?, "set -e stops at the failed chown"
+      refute File.exist?(File.join(dir, "seen-token")), "enroll never ran"
+      refute File.exist?(File.join(dir, "data", "gateway.token")), "the token is removed on the early exit too"
+      assert File.exist?(File.join(dir, "prev-exit-ran"))
+    end
+  end
+
+  test "a hostile name server address reaches ztlp as one argument and runs nothing" do
+    @zone.update_column(:ns_addr, "203.0.113.10:23096;touch pwned $(touch pwned2) `touch pwned3`")
+    @gw.reload
+    run_enroll_block do |dir, out, status|
+      assert status.success?, out
+      args = File.read(File.join(dir, "docker-args")).split("\n")
+      assert_equal @zone.ns_addr, args[args.index("--ns-server") + 1]
+      assert_equal "--ns-server", args[-2]
+      %w[pwned pwned2 pwned3].each { |f| refute File.exist?(File.join(dir, f)), f }
+    end
+  end
+
+  test "a bracketed IPv6 name server address stays one argument" do
+    @gw.update!(ns_server: "[2001:db8::10]:23096")
+    run_enroll_block do |dir, out, status|
+      assert status.success?, out
+      args = File.read(File.join(dir, "docker-args")).split("\n")
+      assert_equal "[2001:db8::10]:23096", args[args.index("--ns-server") + 1]
+    end
   end
 
   test "a token that is not a ztlp://enroll URI is refused" do

@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "shellwords"
+
 module Ztlp
   # The gateway install script (PLAN-services-wizard-and-helpdesk.md slice 5): one copy-paste block a
   # person runs as root on the gateway's box. It writes the shape every production gateway runs
@@ -136,11 +138,23 @@ module Ztlp
     # Write the token (quoted heredoc, mode 600, readable by uid 1000 in the container), reserve the name
     # with it, and shred it on both paths. A failed reservation stops the script before anything starts:
     # an unreserved gateway on a closed-registration name server only restart-loops.
+    # The EXIT trap goes in BEFORE the token is written, so a failed chmod/chown (set -e) cannot leave it
+    # behind; it chains any earlier EXIT handler (the release build's temp dir cleanup).
+    TOKEN_TRAP = <<~'SH'
+      ztlp_drop_token() { shred -u data/gateway.token 2>/dev/null || rm -f data/gateway.token; }
+      eval "set -- $(trap -p EXIT)"
+      ZTLP_PREV_EXIT=${3:-}
+      trap 'ztlp_drop_token; eval "$ZTLP_PREV_EXIT"' EXIT
+    SH
+
     def self.enroll_step(gateway, token)
+      # Every argument shell-quoted: zone.ns_addr is only checked for presence. Bracketed IPv6 stays one word.
       enroll = [ "gateway", "enroll", "--token-file", "/data/gateway.token", "--key", "/data/identity.json",
-                 "--name", safe!(gateway.ns_name), "--ns-server", safe!(gateway.effective_ns_server) ].join(" ")
-      shred = "shred -u data/gateway.token 2>/dev/null || rm -f data/gateway.token"
+                 "--name", safe!(gateway.ns_name), "--ns-server", safe!(gateway.effective_ns_server) ]
+               .map { |arg| Shellwords.escape(arg) }.join(" ")
+      shred = "ztlp_drop_token"
       <<~SH
+        #{TOKEN_TRAP.chomp}
         cat > data/gateway.token <<'ZTLP_TOKEN'
         #{token}
         ZTLP_TOKEN

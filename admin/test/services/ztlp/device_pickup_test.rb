@@ -358,6 +358,67 @@ class DevicePickupTest < ActiveSupport::TestCase
     assert @zone.devices.exists?(name: "heidy-mba-2")
   end
 
+  # CodeRabbit #149: two pending tokens for the same typed name. The first token's device is on the NS
+  # under that name; the name fallback for the SECOND token must not take it.
+  test "the name fallback for a fingerprinted token needs the signed KEY to carry that fingerprint" do
+    ref = Enrollment.token_ref_for("\x0a" * 16)
+    @enr.update!(token_ref: ref)
+    other_ref = Enrollment.token_ref_for("\x0b" * 16)
+    # No NS admin secret: listing unavailable, so only the name lookup runs.
+    ns = FakeNs.new([ @name, "key" ] => ref_rec(@name, other_ref, created_at: @enr.created_at.to_i + 30))
+    assert_equal :pending, Ztlp::DevicePickup.check(@enr, ns_client: ns)
+    assert_nil @zone.devices.find_by(name: "heidy-mba")
+    assert_equal "pending", @enr.reload.status
+
+    ns = FakeNs.new([ @name, "key" ] => key_rec(@name, node: "3f" * 16, pub: "0e" * 32,
+                                                       created_at: @enr.created_at.to_i + 30))
+    assert_equal :pending, Ztlp::DevicePickup.check(@enr, ns_client: ns), "no fingerprint at all is no match either"
+
+    ns = FakeNs.new([ @name, "key" ] => ref_rec(@name, ref, created_at: @enr.created_at.to_i + 30))
+    assert_equal :redeemed, Ztlp::DevicePickup.check(@enr, ns_client: ns), "the right fingerprint still works by name"
+  end
+
+  test "a token without a fingerprint still matches by name alone" do
+    assert_nil @enr.token_ref
+    ns = FakeNs.new([ @name, "key" ] => ref_rec(@name, Enrollment.token_ref_for("\x0c" * 16),
+                                                created_at: @enr.created_at.to_i + 30))
+    assert_equal :redeemed, Ztlp::DevicePickup.check(@enr, ns_client: ns)
+  end
+
+  # CodeRabbit #149: in an open-registration zone another registrant can copy a device's public
+  # enrollment_ref into its own KEY. Two KEYs with one fingerprint prove nothing: adopt neither, and
+  # do not fall back to the typed name (the copy may sit there).
+  test "a fingerprint carried by more than one KEY is not picked up" do
+    @zone.update!(ns_admin_api_secret_ct: "01" * 32)
+    ref = Enrollment.token_ref_for("\x0d" * 16)
+    @enr.update!(token_ref: ref)
+    real = "heidy-mba-heidy-smith.#{@zone.name}"
+    ns = FakeNs.new([ real, "key" ] => ref_rec(real, ref, created_at: @enr.created_at.to_i + 30),
+                    [ @name, "key" ] => ref_rec(@name, ref, created_at: @enr.created_at.to_i + 60))
+
+    assert_equal :ambiguous_ref, Ztlp::DevicePickup.check(@enr, ns_client: ns)
+    assert_equal "pending", @enr.reload.status
+    assert_equal 0, @zone.devices.where(name: [ "heidy-mba", "heidy-mba-heidy-smith" ]).count
+  end
+
+  # CodeRabbit #149: an older publication's ACK must not mark a newer enrollment as published.
+  test "an ACK for an older enrollment does not mark the current one published" do
+    authority!
+    d = @zone.devices.create!(name: "heidy-pc", user: @heidy, status: "enrolled", node_id_hex: "44" * 16,
+                              noise_pubkey_hex: "55" * 32, enrolled_at: 10.minutes.ago, ns_published_at: nil)
+    ns = FakeNs.new
+    # While this publication waits for its ACK, another pickup re-enrolls the device.
+    ns.define_singleton_method(:register) do |*_a, **_kw|
+      Device.where(id: d.id).update_all(enrolled_at: Time.current, noise_pubkey_hex: "56" * 32)
+      :ok
+    end
+    Ztlp::DevicePickup.publish_pending!(ns_client: ns)
+    assert_nil d.reload.ns_published_at, "the newer enrollment is still unpublished"
+    assert_includes Ztlp::DevicePickup.publish_pending!(ns_client: FakeNs.new).keys, d.ns_name,
+                    "the minute retry picks it up"
+    assert_not_nil d.reload.ns_published_at
+  end
+
   test "token_ref_for matches the name server's enrollment_ref (first 16 bytes of SHA-256, hex)" do
     assert_equal Digest::SHA256.hexdigest("\x01" * 16)[0, 32], Enrollment.token_ref_for("\x01" * 16)
     assert_equal 32, Enrollment.token_ref_for(SecureRandom.random_bytes(16)).length

@@ -9,6 +9,7 @@ module Ztlp
       record = ServiceRegistrar.lookup(gateway.ns_name, gateway.zone, ns_client: ns_client)
       return :not_configured if record == :not_configured
 
+      record_reservation!(gateway, ns_client)
       if record
         data = record[:data] || {}
         gateway.update!(status: "online", last_svc_seen_at: Time.current,
@@ -24,6 +25,19 @@ module Ztlp
 
     PIN = /\A\h{64}\z/
     NS_ERRORS = [ NsClient::NsError, SystemCallError, IOError, Timeout::Error, SocketError ].freeze
+
+    # Is the gateway's name reserved on the NS, and for which key? (docs/PLAN-gateway-tokens.md 4b) The
+    # KEY record's public_key, lowercased, or nil when there is no KEY. A transport error leaves what is
+    # stored alone.
+    def self.record_reservation!(gateway, ns_client)
+      rec = ServiceRegistrar.key_lookup(gateway.ns_name, gateway.zone, ns_client: ns_client)
+      return if rec == :not_configured
+
+      key = rec.is_a?(Hash) ? (rec[:data] || {})["public_key"].to_s.strip.downcase : ""
+      gateway.update!(reservation_key_hex: key.match?(PIN) ? key : nil, reservation_checked_at: Time.current)
+    rescue *NS_ERRORS => e
+      Rails.logger.warn("gateway_status #{gateway.ns_name}: KEY lookup failed (#{e.class})")
+    end
 
     # The QUIC cert pin clients will trust. With the zone's NS key, read it from the SVC record the name
     # server SIGNED (what v0.5 clients verify); without one, from the admin-API record, marked unverified.
@@ -61,6 +75,6 @@ module Ztlp
       end
       gateway.update!(attrs)
     end
-    private_class_method :record_pin!, :store_pin!
+    private_class_method :record_reservation!, :record_pin!, :store_pin!
   end
 end

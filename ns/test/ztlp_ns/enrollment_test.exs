@@ -115,9 +115,9 @@ defmodule ZtlpNs.EnrollmentTest do
              )
   end
 
-  test "an unknown flag (0x20) is still refused", %{secret: s, pfx: p} do
+  test "an unknown flag (0x40) is still refused", %{secret: s, pfx: p} do
     <<v, _flags, rest::binary>> = create_token(s)
-    token = <<v, 0x20, rest::binary>>
+    token = <<v, 0x40, rest::binary>>
 
     refute match?(
              <<0x08, 0x00, _::binary>>,

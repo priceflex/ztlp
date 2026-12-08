@@ -9,7 +9,9 @@ defmodule ZtlpNs.Enrollment do
   1. Validates the token MAC (HMAC-BLAKE2s) against the zone secret
   2. Checks expiration
   3. Checks and decrements usage count
-  4. Creates KEY and optional SVC records for the device
+  4. Creates KEY and optional SVC records for the device (a gateway install
+     token, flag 0x20, instead writes a permanent gateway reservation, see
+     "Gateway install tokens" below)
   5. Returns network configuration (relay/gateway addresses)
 
   ## Token Store
@@ -48,6 +50,25 @@ defmodule ZtlpNs.Enrollment do
   - 0x04 = zone mismatch
   - 0x05 = name already taken
   - 0x06 = invalid request format
+
+  ## Gateway install tokens (flag 0x20)
+
+  A token carrying a bound name (`FLAG_BOUND_NAME = 0x20`) is a gateway
+  install token. It is valid only for that exact name and registers a
+  gateway reservation, never a device: the request must carry the 32-byte
+  signing key (else 0x06), the requested name must equal the bound name and
+  lie inside the token's zone (else 0x04), and a revoked name or a name held
+  by another key gets 0x05. The NS then writes, signed with its own key, the
+  same permanent (TTL 0) KEY record `ztlp-bootstrap --allow-gateway` writes:
+
+      %{"algorithm" => "Ed25519", "public_key" => signing key hex,
+        "node_id" => node id hex, "registered_by" => "gateway-token",
+        "enrollment_ref" => enrollment_ref(nonce)}
+
+  No SVC record is written (the gateway publishes its own). A name already
+  holding this signing key answers success without writing or spending a
+  use. The use count is decremented only after every check passed, so a
+  refused attempt never burns the token.
 
   Config data (on success):
       <<relay_count::8, relay_addrs..., gateway_count::8, gateway_addrs...,
@@ -114,16 +135,24 @@ defmodule ZtlpNs.Enrollment do
         <<0x08, 0x06>>
 
       secret ->
-        case validate_token(token_bin, secret) do
+        case authenticate_token(token_bin, secret) do
+          # Gateway install token (0x20): the use count is checked only after
+          # the gateway-specific checks, inside register_gateway.
+          {:ok, %{bound_name: bound} = token} when is_binary(bound) ->
+            register_gateway(token, node_id, name, signing_pubkey)
+
           {:ok, token} ->
-            addr_str = if byte_size(addr) > 0, do: addr, else: nil
-            register_device(token, pubkey, node_id, name, addr_str, signing_pubkey)
+            case check_usage(token) do
+              :ok ->
+                addr_str = if byte_size(addr) > 0, do: addr, else: nil
+                register_device(token, pubkey, node_id, name, addr_str, signing_pubkey)
+
+              {:error, :exhausted} ->
+                <<0x08, 0x02>>
+            end
 
           {:error, :expired} ->
             <<0x08, 0x01>>
-
-          {:error, :exhausted} ->
-            <<0x08, 0x02>>
 
           {:error, :invalid_mac} ->
             <<0x08, 0x03>>
@@ -165,8 +194,9 @@ defmodule ZtlpNs.Enrollment do
 
   # ── Token Validation ───────────────────────────────────────────────
 
-  @doc false
-  defp validate_token(token_bin, secret) do
+  # Parse the token and verify its MAC and expiry. Does NOT touch the use
+  # count: callers run check_usage/1 right before they register.
+  defp authenticate_token(token_bin, secret) do
     case parse_token(token_bin) do
       {:ok, token} ->
         # 1. Verify MAC (skip when registration auth is disabled — allows
@@ -191,11 +221,7 @@ defmodule ZtlpNs.Enrollment do
           if token.expires_at > 0 and now > token.expires_at do
             {:error, :expired}
           else
-            # 3. Check and decrement usage count
-            case check_usage(token) do
-              :ok -> {:ok, token}
-              {:error, reason} -> {:error, reason}
-            end
+            {:ok, token}
           end
         end
 
@@ -252,10 +278,11 @@ defmodule ZtlpNs.Enrollment do
         throw({:error, :bad_version})
       end
 
-      # Known flags: 0x01 gateway, 0x02 callback, 0x08 relay secret, 0x10 NS key. A token
-      # with any other bit set is from a newer format; reading it anyway would
-      # misparse the unknown field as max_uses/expires_at, so refuse it.
-      if Bitwise.band(flags, Bitwise.bnot(0x1B)) != 0 do
+      # Known flags: 0x01 gateway, 0x02 callback, 0x08 relay secret, 0x10 NS key,
+      # 0x20 bound name (gateway install token). A token with any other bit set
+      # is from a newer format; reading it anyway would misparse the unknown
+      # field as max_uses/expires_at, so refuse it.
+      if Bitwise.band(flags, Bitwise.bnot(0x3B)) != 0 do
         throw({:error, :bad_version})
       end
 
@@ -322,8 +349,24 @@ defmodule ZtlpNs.Enrollment do
           rest8
         end
 
+      # Bound name (if flag set — FLAG_BOUND_NAME = 0x20, gateway install
+      # token): the only name this token may register, as a gateway
+      # reservation. Covered by the MAC.
+      {bound_name, rest10} =
+        if Bitwise.band(flags, 0x20) != 0 do
+          <<bn_len::16, bn::binary-size(bn_len), r::binary>> = rest9
+
+          if bn_len == 0 or bn_len > 253 or not String.valid?(bn) do
+            throw({:error, :bad_bound_name})
+          end
+
+          {bn, r}
+        else
+          {nil, rest9}
+        end
+
       # max_uses, expires_at, nonce, mac
-      <<max_uses::16, expires_at::64, nonce::binary-size(16), _mac::binary-size(32)>> = rest9
+      <<max_uses::16, expires_at::64, nonce::binary-size(16), _mac::binary-size(32)>> = rest10
 
       {:ok,
        %{
@@ -332,6 +375,7 @@ defmodule ZtlpNs.Enrollment do
          ns_addr: ns_addr,
          relay_addrs: relay_addrs,
          gateway_addr: gateway_addr,
+         bound_name: bound_name,
          max_uses: max_uses,
          expires_at: expires_at,
          nonce: nonce
@@ -410,6 +454,19 @@ defmodule ZtlpNs.Enrollment do
         do: Map.put(key_data, "signing_public_key", Base.encode16(signing_pubkey, case: :lower)),
         else: key_data
 
+    # Which token this enrollment used, as a fingerprint of the token's nonce. The admin panel
+    # stores the same fingerprint when it mints the token, so it can find the device whatever
+    # name the client chose (clients often append the computer's user name). Not a secret: the
+    # nonce alone cannot mint or replay a token (the HMAC needs the zone enrollment secret).
+    key_data =
+      case token do
+        %{nonce: nonce} when is_binary(nonce) and byte_size(nonce) == 16 and nonce != <<0::128>> ->
+          Map.put(key_data, "enrollment_ref", enrollment_ref(nonce))
+
+        _ ->
+          key_data
+      end
+
     # Create KEY record. Enrolled devices live for a sliding year
     # (RecordDefaults.enrolled_device_ttl/0); every check-in restarts it.
     key_record = %Record{
@@ -467,11 +524,104 @@ defmodule ZtlpNs.Enrollment do
     end
 
     # Log the enrollment for status tracking
-    log_enrollment(name, node_id_hex, pubkey_hex, token)
+    log_enrollment(name, node_id_hex, pubkey_hex, token, :device)
 
     # Build success response with network config
     config = build_config_response(token)
     <<0x08, 0x00, config::binary>>
+  end
+
+  # ── Gateway Reservation (token flag 0x20) ──────────────────────────
+
+  # MAC and expiry were already checked by authenticate_token/2. Every refusal
+  # below happens before check_usage/1, so a refused attempt never spends a use.
+  defp register_gateway(_token, _node_id, _name, nil), do: <<0x08, 0x06>>
+
+  defp register_gateway(token, node_id, name, signing_pubkey) do
+    name = ZtlpNs.NameValidator.canonicalize(name)
+    bound = ZtlpNs.NameValidator.canonicalize(token.bound_name)
+    zone = ZtlpNs.NameValidator.canonicalize(token.zone)
+    signing_hex = Base.encode16(signing_pubkey, case: :lower)
+
+    cond do
+      name != bound or not String.ends_with?(name, "." <> zone) ->
+        <<0x08, 0x04>>
+
+      Store.revoked?(name) ->
+        <<0x08, 0x05>>
+
+      true ->
+        case Store.lookup(name, :key) do
+          {:ok, %Record{data: data}} ->
+            # Already reserved. Same key: idempotent success (nothing written,
+            # no use spent). Another key: taken, never overwrite.
+            if existing_public_key(data) == signing_hex do
+              <<0x08, 0x00, build_config_response(token)::binary>>
+            else
+              <<0x08, 0x05>>
+            end
+
+          {:error, :revoked} ->
+            <<0x08, 0x05>>
+
+          :not_found ->
+            case check_usage(token) do
+              :ok -> do_register_gateway(token, node_id, name, signing_hex)
+              {:error, :exhausted} -> <<0x08, 0x02>>
+            end
+        end
+    end
+  end
+
+  defp existing_public_key(data) do
+    case Map.get(data, "public_key") || Map.get(data, :public_key) do
+      pk when is_binary(pk) -> String.downcase(pk)
+      _ -> nil
+    end
+  end
+
+  defp do_register_gateway(token, node_id, name, signing_hex) do
+    node_id_hex = Base.encode16(node_id, case: :lower)
+    priv = get_registration_key()
+    now = System.system_time(:second)
+
+    # The same record `ztlp-bootstrap --allow-gateway` writes: permanent
+    # (TTL 0), signed by the NS. Deliberately no "signing_public_key": that
+    # field marks enrolled DEVICES and would route the gateway's own refreshes
+    # through the device sliding-TTL path.
+    key_record = %Record{
+      name: name,
+      type: :key,
+      data: %{
+        "algorithm" => "Ed25519",
+        "public_key" => signing_hex,
+        "node_id" => node_id_hex,
+        "registered_by" => "gateway-token",
+        "enrollment_ref" => enrollment_ref(token.nonce)
+      },
+      created_at: now,
+      ttl: 0,
+      serial: now,
+      signature: nil,
+      signer_public_key: nil
+    }
+
+    signed_key = Record.sign(key_record, priv)
+
+    case Store.insert(signed_key) do
+      :ok ->
+        :ok
+
+      {:error, _} ->
+        # Bump serial and retry (stale serial)
+        bumped = %{signed_key | serial: signed_key.serial + 1}
+        Store.insert(Record.sign(bumped, priv))
+    end
+
+    ZtlpNs.StructuredLog.info(:registration_accepted, name: name, type: :key, via: :gateway_token)
+    log_enrollment(name, node_id_hex, signing_hex, token, :gateway)
+
+    <<0x08, 0x00, build_config_response(token)::binary>>
   end
 
   defp build_config_response(token) do
@@ -515,7 +665,10 @@ defmodule ZtlpNs.Enrollment do
     end
   end
 
-  defp log_enrollment(name, node_id_hex, pubkey_hex, token) do
+  # kind: :device (0x07 device enrollment) or :gateway (0x20 gateway
+  # reservation), so consumers such as the panel's device pickup can tell them
+  # apart.
+  defp log_enrollment(name, node_id_hex, pubkey_hex, token, kind) do
     init()
     ts = System.system_time(:second)
     zone = token.zone
@@ -525,11 +678,21 @@ defmodule ZtlpNs.Enrollment do
       node_id: node_id_hex,
       pubkey: pubkey_hex,
       zone: zone,
-      enrolled_at: ts
+      enrolled_at: ts,
+      kind: kind
     }
 
     # Key by {timestamp, name} for ordered retrieval
     :ets.insert(@enrollments_table, {{ts, name}, entry})
+  end
+
+  @doc """
+  Fingerprint of an enrollment token's 16-byte nonce: the first 16 bytes of its SHA-256, as 32
+  lowercase hex characters. Written to the enrolled device's KEY record as `enrollment_ref`.
+  """
+  @spec enrollment_ref(binary()) :: String.t()
+  def enrollment_ref(nonce) when is_binary(nonce) do
+    :crypto.hash(:sha256, nonce) |> binary_part(0, 16) |> Base.encode16(case: :lower)
   end
 
   @doc """

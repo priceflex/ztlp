@@ -38,8 +38,8 @@
 #
 set -euo pipefail
 
-IMAGE_TAG="${ZTLP_IMAGE_TAG:-2026.11.25}"
-GATEWAY_IMAGE="${ZTLP_GATEWAY_IMAGE:-ztlp-gateway:v0.37.2}"
+IMAGE_TAG="${ZTLP_IMAGE_TAG:-2026.12.08}"
+GATEWAY_IMAGE="${ZTLP_GATEWAY_IMAGE:-ztlp-gateway:v0.39.0}"
 DB_IMAGE="mariadb:11.4.7"
 ZONE_DEFAULT="example.ztlp"
 

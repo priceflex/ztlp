@@ -95,11 +95,18 @@ module Ztlp
 
       name = entity.ns_name
       seed = zone.authority_seed_ct
+      # The enrollment this record was built from: an ACK marks only that one published, so a
+      # re-enrollment while the write was in flight stays due for the next retry.
+      generation = entity.has_attribute?(:enrolled_at) ? { enrolled_at: entity.enrolled_at } : {}
 
       result = begin
         call_register(ns_client, zone.ns_publish_addr, name: name, type: type, data: data,
                       seed: seed, **kw)
-        entity.update_column(:ns_published_at, Time.current)
+        now = Time.current
+        if entity.class.where(id: entity.id, **generation).update_all(ns_published_at: now) == 1
+          entity.ns_published_at = now
+          entity.clear_attribute_changes([ :ns_published_at ])
+        end
         :ok
       rescue NsClient::NsError => e
         audit(zone, "ns.publish", entity, "failed",

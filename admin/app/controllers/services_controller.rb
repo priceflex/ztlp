@@ -133,10 +133,12 @@ class ServicesController < ApplicationController
 
     gw.rotate_header_secret! if gw.inject_headers && (@regenerated || gw.header_secret_ct.blank?)
     gw.update!(install_shown_at: Time.current) if @regenerated || gw.install_shown_at.nil?
-    gateway_token = mint_gateway_token!(gw) if Ztlp::GatewayInstall.gateway_enroll?(gw)
+    gateway_token, token_ref = mint_gateway_token(gw) if Ztlp::GatewayInstall.gateway_enroll?(gw)
     @gateway_token_minted = gateway_token.present?
     @script = Ztlp::GatewayInstall.script(gw, relay_secret: gw.zone.relay_secret_ct, header_secret: gw.header_secret_ct,
                                               gateway_token: gateway_token)
+    # Only a token that made it into a rendered script becomes the gateway's latest reference.
+    record_gateway_token!(gw, token_ref) if token_ref
     @app_env = gw.inject_headers ? Ztlp::GatewayInstall.app_env(gw, header_secret: gw.header_secret_ct) : nil
     @expires_at = gw.install_shown_at + INSTALL_WINDOW
     audit!(@regenerated ? "gateway.install_regenerated" : "gateway.install_shown", target: gw,
@@ -189,14 +191,17 @@ class ServicesController < ApplicationController
 
   # A single-use gateway token bound to the gateway's name, minted on every render of the install script
   # (first show and Regenerate). Only its fingerprint is stored and audited, never the token.
-  def mint_gateway_token!(gw)
+  # Returns [uri, ref]; nothing is recorded until record_gateway_token! (after the script rendered).
+  def mint_gateway_token(gw)
     nonce = SecureRandom.random_bytes(16)
     bin = Ztlp::TokenMinter.mint(gw.zone, bound_name: gw.ns_name, max_uses: 1, expires_at: GATEWAY_TOKEN_TTL.from_now,
                                           ns_key_hex: gw.zone.ns_pubkey_hex.presence, nonce: nonce)
-    ref = Enrollment.token_ref_for(nonce)
+    [ Ztlp::TokenMinter.to_uri(bin), Enrollment.token_ref_for(nonce) ]
+  end
+
+  def record_gateway_token!(gw, ref)
     gw.update!(gateway_token_ref: ref, gateway_token_minted_at: Time.current)
     audit!("gateway.token_minted", target: gw, details: { fqdn: gw.ns_name, token_ref: ref })
-    Ztlp::TokenMinter.to_uri(bin)
   end
 
   def create_from_setup

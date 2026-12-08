@@ -85,4 +85,16 @@ class GatewayTokenFlowTest < ActionDispatch::IntegrationTest
     assert_no_match TOKEN_RE, response.body
     assert_nil @gw.reload.gateway_token_ref
   end
+
+  test "a script that cannot be built records no token" do
+    @gw.update!(gateway_token_ref: "aa" * 16)
+    # Enough relays that the token URI is longer than the install script accepts.
+    @zone.update_column(:relay_addrs, (1..90).map { |i| "relay-#{i}.example.net:23095" })
+    post install_script_service_path(@svc)
+    assert_redirected_to service_path(@svc)
+    follow_redirect!
+    assert_match(/Cannot build the install script/, response.body)
+    assert_equal "aa" * 16, @gw.reload.gateway_token_ref, "the reference must not name a token nobody saw"
+    refute AuditLog.exists?(action: "gateway.token_minted")
+  end
 end

@@ -334,13 +334,23 @@ defmodule ZtlpNs.RegistrationAuth do
   def enrolled_refresh?(_pubkey, _name, _type, _data), do: false
 
   @doc """
-  Carry the `enrollment_ref` of the existing KEY record for `name` into `data` (an enrolled
-  device's check-in). The device never sends it, so without this a check-in would erase it.
+  `data` as it may be stored by a signed (or unsigned) registration of `{name, type}`.
+
+  `enrollment_ref` is written only by the NS enrollment path
+  (`ZtlpNs.Enrollment`), so any value the registrant sent is dropped. A KEY
+  re-registered for the SAME key (`public_key` unchanged: an enrolled
+  device's check-in, a gateway refreshing its reservation) keeps the existing
+  record's `enrollment_ref`; the registrant never sends it, so without this a
+  refresh would erase it. A record rewritten for a different key gets none.
   """
-  @spec keep_enrollment_ref(String.t(), map()) :: map()
-  def keep_enrollment_ref(name, data) do
-    with {:ok, existing} <- Store.lookup(name, :key),
-         ref when is_binary(ref) <- Map.get(existing.data, "enrollment_ref") do
+  @spec scrub_enrollment_ref(String.t(), atom(), map()) :: map()
+  def scrub_enrollment_ref(name, type, data) do
+    data = data |> Map.delete("enrollment_ref") |> Map.delete(:enrollment_ref)
+
+    with :key <- type,
+         {:ok, existing} <- Store.lookup(name, :key),
+         ref when is_binary(ref) <- Map.get(existing.data, "enrollment_ref"),
+         true <- same_field?(existing.data, data, "public_key") do
       Map.put(data, "enrollment_ref", ref)
     else
       _ -> data

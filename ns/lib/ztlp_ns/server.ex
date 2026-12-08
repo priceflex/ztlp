@@ -610,9 +610,10 @@ defmodule ZtlpNs.Server do
           do: ZtlpNs.RecordDefaults.enrolled_device_ttl(),
           else: RegistrationAuth.refresh_ttl(name, type, default_ttl(type))
 
-      # A check-in re-sends the device's own fields; keep the enrollment fingerprint the NS
-      # wrote at enrollment (Enrollment.enrollment_ref/1) so the admin panel can still find it.
-      data = if enrolled_refresh?, do: RegistrationAuth.keep_enrollment_ref(name, data), else: data
+      # enrollment_ref is written only by the NS enrollment path: drop a client-sent value and
+      # keep the one the NS wrote (Enrollment.enrollment_ref/1) when the same key re-registers,
+      # so the admin panel can still find it after a check-in.
+      data = RegistrationAuth.scrub_enrollment_ref(name, type, data)
 
       record = %Record{
         name: name,
@@ -727,7 +728,7 @@ defmodule ZtlpNs.Server do
       record = %Record{
         name: name,
         type: type,
-        data: Map.put(data, "registered_unsigned", true),
+        data: Map.put(RegistrationAuth.scrub_enrollment_ref(name, type, data), "registered_unsigned", true),
         created_at: System.system_time(:second),
         ttl: default_ttl(type),
         serial: System.system_time(:second),

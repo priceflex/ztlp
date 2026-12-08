@@ -307,4 +307,96 @@ defmodule ZtlpNs.EnrolledDeviceRefreshTest do
     changed = refresh_data(dev, %{"node_id" => Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)})
     refute send_registration(dev.name, changed, dev.spub, dev.spriv) == <<0x06>>
   end
+
+  # A duplicate is acknowledged without a write only when the previous check-in
+  # actually COMMITTED. If the store refused the write, the limiter has still
+  # recorded the attempt; the retry must not be told "renewed".
+  test "a retry after a failed check-in write is not acknowledged", %{secret: s, pfx: p} do
+    dev = enroll(s, dev_name(p, "full"))
+    old = backdate(dev.name, 200 * 86_400)
+    on_exit(fn -> System.delete_env("ZTLP_NS_MAX_RECORDS") end)
+
+    System.put_env("ZTLP_NS_MAX_RECORDS", "0")
+    assert <<0xFF, _>> = send_registration(dev.name, refresh_data(dev), dev.spub, dev.spriv)
+    assert <<0xFF, _>> = send_registration(dev.name, refresh_data(dev), dev.spub, dev.spriv)
+    {:ok, rec} = Store.lookup(dev.name, :key)
+    assert rec.created_at == old.created_at, "nothing was renewed"
+
+    # Store accepts writes again: the next retry renews (it is not rate-limited
+    # into a no-op, because no renewal committed inside the window).
+    System.delete_env("ZTLP_NS_MAX_RECORDS")
+    assert send_registration(dev.name, refresh_data(dev), dev.spub, dev.spriv) == <<0x06>>
+    {:ok, rec} = Store.lookup(dev.name, :key)
+    assert rec.created_at >= System.system_time(:second) - 5
+  end
+
+  # ── enrollment_ref is written only by the NS enrollment path ───────
+
+  defp put_key(name, data) do
+    {_pub, priv} = Crypto.generate_keypair()
+    now = System.system_time(:second)
+
+    %Record{name: name, type: :key, data: data, created_at: now, ttl: 0, serial: now,
+            signature: nil, signer_public_key: nil}
+    |> Record.sign(priv)
+    |> Store.insert()
+  end
+
+  defp key_data(pub, extra \\ %{}) do
+    Map.merge(%{"algorithm" => "Ed25519", "node_id" => "aabbccdd",
+                "public_key" => Base.encode16(pub, case: :lower)}, extra)
+  end
+
+  test "an ordinary KEY registration cannot introduce an enrollment_ref", %{pfx: p} do
+    {pub, priv} = Crypto.generate_keypair()
+    name = dev_name(p, "plain")
+    data = key_data(pub, %{"enrollment_ref" => String.duplicate("cd", 16)})
+
+    assert send_registration(name, data, pub, priv) == <<0x06>>
+    {:ok, rec} = Store.lookup(name, :key)
+    refute Map.has_key?(rec.data, "enrollment_ref")
+  end
+
+  test "the owner refreshing its KEY keeps the NS-written enrollment_ref", %{pfx: p} do
+    {pub, priv} = Crypto.generate_keypair()
+    name = dev_name(p, "gwkeep")
+    ref = String.duplicate("12", 16)
+    :ok = put_key(name, key_data(pub, %{"registered_by" => "gateway-token", "enrollment_ref" => ref}))
+
+    assert send_registration(name, key_data(pub), pub, priv) == <<0x06>>
+    {:ok, rec} = Store.lookup(name, :key)
+    assert rec.data["enrollment_ref"] == ref
+  end
+
+  test "the owner cannot change its enrollment_ref", %{pfx: p} do
+    {pub, priv} = Crypto.generate_keypair()
+    name = dev_name(p, "gwforge")
+    ref = String.duplicate("34", 16)
+    :ok = put_key(name, key_data(pub, %{"enrollment_ref" => ref}))
+
+    forged = key_data(pub, %{"enrollment_ref" => String.duplicate("ab", 16)})
+    assert send_registration(name, forged, pub, priv) == <<0x06>>
+    {:ok, rec} = Store.lookup(name, :key)
+    assert rec.data["enrollment_ref"] == ref
+  end
+
+  test "a record rewritten for a different key does not inherit or receive an enrollment_ref",
+       %{secret: s, pfx: p} do
+    {auth_pub, auth_priv} = Crypto.generate_keypair()
+    System.put_env("ZTLP_NS_ZONE_AUTHORITY", "#{@zone}=#{Base.encode16(auth_pub, case: :lower)}")
+    on_exit(fn -> System.delete_env("ZTLP_NS_ZONE_AUTHORITY") end)
+
+    dev = enroll(s, dev_name(p, "replaced"))
+    {:ok, before} = Store.lookup(dev.name, :key)
+    assert is_binary(before.data["enrollment_ref"])
+
+    # The zone authority points the name at a new key and tries to set a ref.
+    {new_pub, _} = Crypto.generate_keypair()
+    data = key_data(new_pub, %{"enrollment_ref" => String.duplicate("ef", 16)})
+    assert send_registration(dev.name, data, auth_pub, auth_priv) == <<0x06>>
+
+    {:ok, rec} = Store.lookup(dev.name, :key)
+    assert rec.data["public_key"] == Base.encode16(new_pub, case: :lower)
+    refute Map.has_key?(rec.data, "enrollment_ref")
+  end
 end

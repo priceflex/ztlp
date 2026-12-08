@@ -66,7 +66,9 @@ defmodule ZtlpNs.RegistrationAuth do
   """
   @spec check_rate_limit(String.t(), atom(), binary()) :: :ok | {:error, :rate_limited}
   def check_rate_limit(name, type, pubkey) when is_atom(type) do
-    # Zone authorities bypass rate limiting
+    # Zone authorities bypass rate limiting. Keyed on the canonical name so a
+    # case change ("A.zone" vs "a.zone") is the same record, as in the Store.
+    name = canonical(name)
     pubkey_hex = Base.encode16(pubkey, case: :lower)
     case check_zone_authority(pubkey_hex, name) do
       :ok -> :ok
@@ -172,6 +174,13 @@ defmodule ZtlpNs.RegistrationAuth do
   @spec authorize(binary(), String.t(), atom(), map()) :: :ok | {:error, atom()}
   def authorize(pubkey, name, type, data) do
     pubkey_hex = Base.encode16(pubkey, case: :lower)
+    # Names are case-insensitive: the Store keys records by the canonical
+    # (lowercase) name, so authority pins, anchors and the zone hierarchy must
+    # be compared in that form too. Otherwise "x.EXAMPLE.ZTLP" would miss a
+    # pin on "example.ztlp", count as ungoverned under closed registration and
+    # then be stored as "x.example.ztlp". The signature was already verified
+    # over the original bytes by the caller.
+    name = canonical(name)
 
     # Path 1: Check if pubkey is a zone authority (delegation key) for this zone
     case check_zone_authority(pubkey_hex, name) do
@@ -231,6 +240,7 @@ defmodule ZtlpNs.RegistrationAuth do
   # A name is governed when it, or a zone above it, has a pinned authority or
   # an anchor record.
   defp governed?(name) do
+    name = canonical(name)
     pinned = ZtlpNs.Config.zone_authorities()
 
     Enum.any?([name | zone_hierarchy(name)], fn zone ->
@@ -324,16 +334,43 @@ defmodule ZtlpNs.RegistrationAuth do
   def enrolled_refresh?(_pubkey, _name, _type, _data), do: false
 
   @doc """
-  Carry the `enrollment_ref` of the existing KEY record for `name` into `data` (an enrolled
-  device's check-in). The device never sends it, so without this a check-in would erase it.
+  `data` as it may be stored by a signed (or unsigned) registration of `{name, type}`.
+
+  `enrollment_ref` is written only by the NS enrollment path
+  (`ZtlpNs.Enrollment`), so any value the registrant sent is dropped. A KEY
+  re-registered for the SAME key (`public_key` unchanged: an enrolled
+  device's check-in, a gateway refreshing its reservation) keeps the existing
+  record's `enrollment_ref`; the registrant never sends it, so without this a
+  refresh would erase it. A record rewritten for a different key gets none.
   """
-  @spec keep_enrollment_ref(String.t(), map()) :: map()
-  def keep_enrollment_ref(name, data) do
-    with {:ok, existing} <- Store.lookup(name, :key),
-         ref when is_binary(ref) <- Map.get(existing.data, "enrollment_ref") do
+  @spec scrub_enrollment_ref(String.t(), atom(), map()) :: map()
+  def scrub_enrollment_ref(name, type, data) do
+    data = data |> Map.delete("enrollment_ref") |> Map.delete(:enrollment_ref)
+
+    with :key <- type,
+         {:ok, existing} <- Store.lookup(name, :key),
+         ref when is_binary(ref) <- Map.get(existing.data, "enrollment_ref"),
+         true <- same_field?(existing.data, data, "public_key") do
       Map.put(data, "enrollment_ref", ref)
     else
       _ -> data
+    end
+  end
+
+  @doc """
+  Did a write of `{name, type}` commit inside the rate-limit window? Used to
+  acknowledge a duplicate check-in without rewriting: the limiter records
+  attempts, not commits, so it alone cannot tell a duplicate of a committed
+  renewal from a retry after a failed write.
+  """
+  @spec recently_committed?(String.t(), atom()) :: boolean()
+  def recently_committed?(name, type) do
+    case Store.lookup(name, type) do
+      {:ok, %{created_at: created_at}} ->
+        System.system_time(:second) - created_at < @rate_limit_window
+
+      _ ->
+        false
     end
   end
 
@@ -386,6 +423,7 @@ defmodule ZtlpNs.RegistrationAuth do
   # Check if pubkey_hex is a zone authority for the name's zone.
   # Walk up the zone hierarchy checking for delegation records.
   defp check_zone_authority(pubkey_hex, name) do
+    name = canonical(name)
     # Pinned authorities (ZTLP_NS_ZONE_AUTHORITY) own their zone and every name
     # under it, with or without an anchor record.
     pinned =
@@ -537,6 +575,8 @@ defmodule ZtlpNs.RegistrationAuth do
     # Other record types require zone authority
     {:error, :zone_authority_required}
   end
+
+  defp canonical(name), do: ZtlpNs.NameValidator.canonicalize(name)
 
   # Build the zone hierarchy for a name.
   # "node1.acme.example.ztlp" → ["acme.example.ztlp", "example.ztlp", "ztlp"]

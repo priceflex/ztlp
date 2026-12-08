@@ -111,6 +111,67 @@ defmodule ZtlpNs.ClosedRegistrationTest do
     end
   end
 
+  # Names are case-insensitive (the Store keys them lowercase), so every
+  # authority / governance comparison must use the canonical form. Otherwise
+  # x.EXAMPLE.ZTLP misses the lowercase pin, counts as ungoverned, is
+  # self-registered and then stored as x.example.ztlp.
+  describe "mixed-case names" do
+    test "a stranger cannot create x.EXAMPLE.ZTLP under the pinned example.ztlp" do
+      {pub, _} = stranger()
+      data = %{"public_key" => hex(pub)}
+
+      for name <- ["x.EXAMPLE.ZTLP", "X.Example.Ztlp", "x.example.ZTLP"],
+          type <- [:key, :device, :user] do
+        assert {:error, :unauthorized} = RegistrationAuth.authorize(pub, name, type, data),
+               "#{name} #{type} should be refused"
+      end
+    end
+
+    test "names under a stored anchor are governed in any case" do
+      {zpub, zpriv} = stranger()
+      insert("other.ztlp", :key, %{"public_key" => hex(zpub), "delegation" => true}, zpriv)
+      {pub, _} = stranger()
+
+      assert {:error, :unauthorized} =
+               RegistrationAuth.authorize(pub, "x.OTHER.ztlp", :key, %{"public_key" => hex(pub)})
+    end
+
+    test "the pinned authority keeps authority over mixed-case names", ctx do
+      {gw, _} = stranger()
+
+      assert :ok =
+               RegistrationAuth.authorize(ctx.auth_pub, "Admin.EXAMPLE.ztlp", :key, %{
+                 "public_key" => hex(gw)
+               })
+    end
+
+    test "the rate limit cannot be dodged by changing case" do
+      {pub, _} = stranger()
+      name = "rl#{System.unique_integer([:positive])}.free.ztlp"
+      assert :ok = RegistrationAuth.check_rate_limit(name, :key, pub)
+      assert {:error, :rate_limited} = RegistrationAuth.check_rate_limit(String.upcase(name), :key, pub)
+    end
+
+    test "a signed KEY registration of x.EXAMPLE.ZTLP is refused and nothing is stored" do
+      {pub, priv} = stranger()
+      name = "x#{System.unique_integer([:positive])}.EXAMPLE.ZTLP"
+      data_bin = ZtlpNs.Cbor.encode(%{"algorithm" => "Ed25519", "public_key" => hex(pub)})
+      sig = Crypto.sign(RegistrationAuth.build_canonical(name, :key, data_bin), priv)
+
+      packet =
+        <<0x09, byte_size(name)::16, name::binary, 1::8, byte_size(data_bin)::16,
+          data_bin::binary, byte_size(sig)::16, sig::binary, byte_size(pub)::16, pub::binary>>
+
+      {:ok, sock} = :gen_udp.open(0, [:binary, {:active, false}])
+      :ok = :gen_udp.send(sock, {127, 0, 0, 1}, ZtlpNs.Server.port(), packet)
+      {:ok, {_ip, _port, reply}} = :gen_udp.recv(sock, 0, 5000)
+      :gen_udp.close(sock)
+
+      refute reply == <<0x06>>
+      assert :not_found = Store.lookup(String.downcase(name), :key)
+    end
+  end
+
   describe "compatibility" do
     test "ungoverned zones keep open self-registration" do
       {pub, _} = stranger()

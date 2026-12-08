@@ -610,9 +610,10 @@ defmodule ZtlpNs.Server do
           do: ZtlpNs.RecordDefaults.enrolled_device_ttl(),
           else: RegistrationAuth.refresh_ttl(name, type, default_ttl(type))
 
-      # A check-in re-sends the device's own fields; keep the enrollment fingerprint the NS
-      # wrote at enrollment (Enrollment.enrollment_ref/1) so the admin panel can still find it.
-      data = if enrolled_refresh?, do: RegistrationAuth.keep_enrollment_ref(name, data), else: data
+      # enrollment_ref is written only by the NS enrollment path: drop a client-sent value and
+      # keep the one the NS wrote (Enrollment.enrollment_ref/1) when the same key re-registers,
+      # so the admin panel can still find it after a check-in.
+      data = RegistrationAuth.scrub_enrollment_ref(name, type, data)
 
       record = %Record{
         name: name,
@@ -695,15 +696,19 @@ defmodule ZtlpNs.Server do
 
   # An enrolled device's own check-in (signed by its enrolled key, tunnel key, node id and signing
   # key unchanged) that arrives inside the per-name rate-limit window is reported as accepted
-  # without rewriting the record: it was refreshed seconds ago. On Windows the background service
-  # and the desktop app both check in, and refusing the second one made the app show "Can't reach
-  # the name server". Every other too-soon registration is still refused.
+  # without rewriting the record when a renewal COMMITTED inside the window. On Windows the
+  # background service and the desktop app both check in, and refusing the second one made the
+  # app show "Can't reach the name server". The limiter records attempts, not commits: if the
+  # earlier write failed (e.g. store full) the retry is written instead of acknowledged, so a
+  # failure stays visible to the agent. Every other too-soon registration is still refused.
   defp rate_limit_unless_unchanged_checkin(name, type, pubkey, data) do
     case RegistrationAuth.check_rate_limit(name, type, pubkey) do
       {:error, :rate_limited} = limited ->
-        if RegistrationAuth.enrolled_refresh?(pubkey, name, type, data),
-          do: :unchanged_checkin,
-          else: limited
+        cond do
+          not RegistrationAuth.enrolled_refresh?(pubkey, name, type, data) -> limited
+          RegistrationAuth.recently_committed?(name, type) -> :unchanged_checkin
+          true -> :ok
+        end
 
       other ->
         other
@@ -723,7 +728,7 @@ defmodule ZtlpNs.Server do
       record = %Record{
         name: name,
         type: type,
-        data: Map.put(data, "registered_unsigned", true),
+        data: Map.put(RegistrationAuth.scrub_enrollment_ref(name, type, data), "registered_unsigned", true),
         created_at: System.system_time(:second),
         ttl: default_ttl(type),
         serial: System.system_time(:second),

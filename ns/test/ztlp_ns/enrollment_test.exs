@@ -31,6 +31,8 @@ defmodule ZtlpNs.EnrollmentTest do
     ns_key = Keyword.get(opts, :ns_key, nil)
     max_uses = Keyword.get(opts, :max_uses, 0)
     expires_at = Keyword.get(opts, :expires_at, System.system_time(:second) + 3600)
+    # Raw flag bits OR'ed in before the MAC is computed (unknown-flag tests).
+    extra_flags = Keyword.get(opts, :extra_flags, 0x00)
 
     nonce = :crypto.strong_rand_bytes(16)
 
@@ -48,6 +50,7 @@ defmodule ZtlpNs.EnrollmentTest do
           if(ns_key, do: 0x10, else: 0x00)
         )
       )
+      |> Bitwise.bor(extra_flags)
 
     data =
       <<0x01, flags::8>> <>
@@ -116,16 +119,19 @@ defmodule ZtlpNs.EnrollmentTest do
   end
 
   test "an unknown flag (0x40) is still refused", %{secret: s, pfx: p} do
-    <<v, _flags, rest::binary>> = create_token(s)
-    token = <<v, 0x40, rest::binary>>
+    # The reserved bit is set BEFORE the MAC is computed, so the MAC is valid
+    # and only the parser's unknown-flag check can refuse it: without that
+    # check this token would enroll (0x08 0x00), not fail the MAC (0x03).
+    token = create_token(s, extra_flags: 0x40)
+    assert <<0x01, 0x40, _::binary>> = token
+    name = dev_name(p, "unknown")
 
-    refute match?(
-             <<0x08, 0x00, _::binary>>,
+    assert <<0x08, 0x06>> =
              Enrollment.process_enroll(
-               enroll_req(token, :crypto.strong_rand_bytes(32), :crypto.strong_rand_bytes(16),
-                 dev_name(p, "unknown"))
+               enroll_req(token, :crypto.strong_rand_bytes(32), :crypto.strong_rand_bytes(16), name)
              )
-           )
+
+    assert :not_found = Store.lookup(name, :key)
   end
 
   test "the Rust-minted all-flags token vector enrolls (cross-language parser check)",

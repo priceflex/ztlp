@@ -27,24 +27,38 @@ module Ztlp
 
     def self.check(enrollment, ns_client: NsClient)
       return :not_pending unless enrollment.pending? && !enrollment.expired?
-      return :no_device_name if enrollment.device_name.blank?
+      return :no_device_name if enrollment.device_name.blank? && enrollment.token_ref.blank?
       return :revoked_user if enrollment.user&.revoked?
 
       zone = enrollment.zone
       return :no_ns_key if zone.ns_pubkey_hex.blank?
 
-      rec = lookup_key(zone, enrollment.device_name, ns_client)
+      # The client may enroll under a different name than the one typed into the token (the
+      # Windows and Mac apps append the computer's user name), so look for the KEY record carrying
+      # this token's fingerprint first. Tokens minted before token_ref existed fall back to the name.
+      name, rec = find_by_token_ref(zone, enrollment.token_ref, ns_client)
+      via = "ns_enrollment_ref"
+      if rec.nil? && enrollment.device_name.present?
+        name = enrollment.device_name
+        rec = lookup_key(zone, name, ns_client)
+        via = "ns_key_lookup"
+      end
       return :pending unless rec
       return :stale_key if rec[:created_at].to_i < enrollment.created_at.to_i - CLOCK_SKEW
 
-      Enrollment.transaction do
-        device = upsert_device!(zone, enrollment.user, enrollment.device_name, rec, enrollment: enrollment)
-        enrollment.update!(status: "redeemed", uses: enrollment.uses.to_i + 1, redeemed_device: device,
+      device = Enrollment.transaction do
+        d = upsert_device!(zone, enrollment.user, name, rec, enrollment: enrollment)
+        enrollment.update!(status: "redeemed", uses: enrollment.uses.to_i + 1, redeemed_device: d,
                            redeemed_at: Time.current)
         AuditLog.record!("enrollment.redeem", admin: nil, target: enrollment, status: "ok",
-                                              details: { code: enrollment.code, device: device.ns_name,
-                                                         node_id: device.node_id_hex, via: "ns_key_lookup" })
+                                              details: { code: enrollment.code, device: d.ns_name,
+                                                         node_id: d.node_id_hex, via: via })
+        d
       end
+      # The DEVICE record carries the owner the gateways sign into X-ZTLP-* (whoami, app sign-in).
+      # Write it now instead of waiting for the 6-hourly republish. Outside the transaction: the
+      # device IS enrolled either way; a failed write is retried by publish_pending! next run.
+      publish_owner(device, ns_client)
       :redeemed
     rescue Ztlp::NsClient::UntrustedAnswer => e
       Rails.logger.warn("device_pickup #{enrollment.code}: #{e.message}")
@@ -75,6 +89,56 @@ module Ztlp
                                                     node_id: device.node_id_hex })
         device
       end
+    end
+
+    # Owned, enrolled devices whose DEVICE record never reached the NS since their last enrollment
+    # (a failed publish during pickup, or a re-key): publish them now. Recent enrollments only, and
+    # only in zones that can publish at all, so a zone without an authority is not retried forever.
+    RETRY_WINDOW = 1.day
+
+    def self.publish_pending!(ns_client: NsClient)
+      Device.joins(:zone).includes(:zone, :user)
+            .where(status: "enrolled").where.not(user_id: nil)
+            .where.not(zones: { authority_seed_ct: [ nil, "" ] })
+            .where("devices.enrolled_at > ?", RETRY_WINDOW.ago)
+            .where("devices.ns_published_at IS NULL OR devices.ns_published_at < devices.enrolled_at")
+            .find_each.map { |d| [ d.ns_name, publish_owner(d, ns_client) ] }.to_h
+    end
+
+    def self.publish_owner(device, ns_client)
+      return :no_owner if device.user.nil?
+      return :no_authority unless device.zone.authority_configured?
+
+      Publisher.publish_device!(device, ns_client: ns_client)
+      :published
+    rescue *NS_ERRORS, Ztlp::Records::Error => e
+      Rails.logger.warn("device_pickup publish #{device.ns_name}: #{e.class}: #{e.message}")
+      :publish_failed
+    end
+
+    # [label, record] for the zone's KEY record whose `enrollment_ref` is this token's fingerprint,
+    # or nil. Found through the NS admin API listing, then re-read with a SIGNED query (the listing is
+    # only a hint) and the fingerprint checked again on the signed answer.
+    def self.find_by_token_ref(zone, ref, ns_client)
+      return nil if ref.blank? || zone.ns_admin_secret.blank? || !ns_client.respond_to?(:list)
+
+      records = ns_client.list(Reconciler.ns_admin_port(zone), zone.ns_admin_secret, type: "key", zone: zone.name)
+      hit = Array(records).find { |r| ref_of(r) == ref }
+      return nil unless hit
+
+      label = (hit[:name] || hit["name"]).to_s.delete_suffix(".#{zone.name}")
+      return nil if label.empty? || label.include?(".")
+
+      rec = lookup_key(zone, label, ns_client)
+      rec && ref_of(rec) == ref ? [ label, rec ] : nil
+    rescue *NS_ERRORS => e
+      Rails.logger.warn("device_pickup: NS listing failed (#{e.class}); falling back to the device name")
+      nil
+    end
+
+    def self.ref_of(rec)
+      data = rec[:data] || rec["data"]
+      data.is_a?(Hash) ? data.transform_keys(&:to_s)["enrollment_ref"].to_s.downcase : nil
     end
 
     def self.lookup_key(zone, name, ns_client)

@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.39.0 — 2026-12-08
+
+- **Gateways reserve their own name (gateway install tokens).** The admin
+  panel's install script now carries a one-time token bound to the service's
+  name (enrollment token flag `0x20`). `ztlp gateway enroll --token-file ...`
+  sends the gateway's own Ed25519 key to the name server, which writes a
+  permanent reservation for that exact name. On a name server with closed
+  registration a new service no longer needs `ztlp-bootstrap --allow-gateway`
+  run on the name server box; that path stays as the backup, and the script
+  prints the filled-in command when the name server cannot take the token.
+  `ztlp setup` refuses gateway tokens. The panel only emits the token for
+  gateway images v0.39.0 and newer.
+- **Name server: closed registration and pinned zone authorities (opt-in).**
+  `ZTLP_NS_CLOSED_REGISTRATION=true` stops strangers creating names;
+  enrolled devices carry `enrollment_ref` so the panel finds them by token,
+  not by the typed device name.
+- **Admin panel:** devices are picked up by token fingerprint and their owner
+  is published at once (whoami shows the person right away).
+- **`scripts/ztlp-bootstrap`:** one-script name server + relay + admin panel
+  install, `--allow-gateway`, `--unlink`; defaults to image tag `2026.12.08`
+  and gateway `v0.39.0`.
+
 ## v0.38.0 — 2026-12-03
 
 - **Large uploads through the agent no longer stall into a 504 (#148).** The

@@ -46,7 +46,7 @@ ZONE_DEFAULT="example.ztlp"
 ZONE=""; PUBLIC_IP=""; LOAD_FROM=""; ADMIN=""; ADMIN_USER=""; ADMIN_NAME=""; DEVICE_NAME=""; WAIT_MIN=60
 DIR="/opt/ztlp"; INTERACTIVE=1; INSTALL_DOCKER=1; MODE="install"; ADMIN_DEVICE=""; UNLINK=""; ALLOW_GW=""
 NS_PORT=23096; RELAY_PORT=23095; GW_PORT=23097; PANEL_PORT=8081
-BACKUP_FILE=""; TOKEN=""
+BACKUP_FILE=""; TOKEN=""; TOKEN_REF=""
 
 log()  { printf '\033[1;34m[ztlp]\033[0m %s\n' "$*"; }
 ok()   { printf '\033[1;32m[ ok ]\033[0m %s\n' "$*"; }
@@ -144,6 +144,17 @@ panel_task() { # a panel rake task, through the image entrypoint so the encrypti
   docker exec -i -e ZONE="$ZONE" ztlp-admin-web /rails/bin/docker-entrypoint ./bin/rails "$@"
 }
 
+token_ref() { # token_ref <token>: the enrollment_ref the NS writes for it (hex sha256(nonce)[0,16]); empty if unreadable
+  # The binary token always ends with nonce(16) || mac(32), whatever optional fields come before.
+  local b="${1#ztlp://enroll/}" n
+  b="${b%%=*}"; [[ "$b" =~ ^[A-Za-z0-9_-]+$ ]] || return 0
+  b="$(printf '%s' "$b" | tr '_-' '/+')"; while (( ${#b} % 4 )); do b+="="; done
+  n="$(printf '%s' "$b" | base64 -d 2>/dev/null | wc -c)"; (( n >= 65 )) || return 0
+  n="$(printf '%s' "$b" | base64 -d 2>/dev/null | tail -c 48 | head -c 16 | od -An -tx1 | tr -d ' \n')"
+  [[ "$n" =~ ^[0-9a-f]{32}$ && "$n" != "00000000000000000000000000000000" ]] || return 0
+  printf '%s' "$b" | base64 -d 2>/dev/null | tail -c 48 | head -c 16 | sha256sum | cut -c1-32
+}
+
 mint_token() { # mint_token <device-name>  -> prints a one-use enrollment token
   local name="$1" t nspub
   nspub="$(ns_pubkey)"; [[ "$nspub" =~ ^[0-9a-f]{64}$ ]] || die "could not read the NS public key (docker logs ztlp-ns)"
@@ -159,6 +170,7 @@ mint_token() { # mint_token <device-name>  -> prints a one-use enrollment token
   [[ -n "$TOKEN" ]] || TOKEN="$(grep -oE '[A-Za-z0-9_-]{60,}' "$t/out" | head -1 || true)"
   shred -u "$t"/*; rmdir "$t"
   [[ -n "$TOKEN" ]] || die "the token mint printed no token"
+  TOKEN_REF="$(token_ref "$TOKEN")"
   printf '\n\033[1mEnrollment token for "%s"\033[0m (one use, expires in 24 h, treat it like a password):\n\n%s\n\n' "$name" "$TOKEN"
 }
 
@@ -207,7 +219,16 @@ now = System.system_time(:second)
 case Store.lookup(name, :key) do
   {:ok, r} ->
     have = Map.get(r.data, "public_key") || Map.get(r.data, :public_key)
-    if have == pub, do: IO.puts("PREREG_OK"), else: IO.puts("PREREG_CONFLICT #{have}")
+    cond do
+      have != pub -> IO.puts("PREREG_CONFLICT #{have}")
+      r.ttl == 0 -> IO.puts("PREREG_OK")
+      true ->
+        # Same key, finite TTL (e.g. an older registration path): make it permanent, or
+        # closed registration refuses to recreate the name once it expires.
+        rec = Record.sign(%Record{r | created_at: now, ttl: 0, serial: max(now, r.serial + 1), signature: nil, signer_public_key: nil}, priv)
+        :ok = Store.insert(rec)
+        IO.puts("PREREG_OK")
+    end
   _ ->
     data = %{"algorithm" => "Ed25519", "public_key" => pub, "registered_by" => "zone-authority"}
     rec = Record.sign(%Record{name: name, type: :key, data: data, created_at: now, ttl: 0, serial: now, signature: nil, signer_public_key: nil}, priv)
@@ -232,7 +253,9 @@ map_device() { # map_device <noise-hex> <username>: the gateway signs this devic
   ( cd "$GDIR" && docker compose up -d --force-recreate ) >/dev/null 2>&1
 }
 
-device_keys() { # device_keys <since> [name]: "<label> <noise-hex> <ed25519-hex> token|record"
+device_keys() { # device_keys <since> [name] [ref]: "<label> <noise-hex> <ed25519-hex> token|record|minted"
+  # minted = the live KEY record carries enrollment_ref [ref], i.e. it enrolled with the token
+  #          this run minted (any name, any enrollment or refresh time)
   # token  = enrolled with a token since <since> (NS enrollment log): trusted
   # record = only a KEY record for [name] exists: anyone can create one for an unused name,
   #          so the operator has to confirm it (the log is in memory; an NS restart clears it)
@@ -249,9 +272,13 @@ for e <- log, n = fq.(e.name), d = key.(n), d != nil, d["public_key"] == e.pubke
 if want != "" and not Enum.any?(log, fn e -> fq.(e.name) == fq.(want) end) do
   case key.(fq.(want)) do nil -> :ok; d -> emit.(fq.(want), d, "record") end
 end
+ref = "$3"
+if ref != "" do
+  for {n, _, r} <- ZtlpNs.Store.list_by_type(:key), String.ends_with?(n, "." <> zone), is_map(r.data), r.data["enrollment_ref"] == ref, do: emit.(n, r.data, "minted")
+end
 EOF
   chmod 644 "$T"
-  ns_rpc_file "$T" | grep -E '^DEVKEY [a-z0-9-]+ [0-9a-f]{64} [0-9a-f]{64} (token|record)$' | cut -d' ' -f2- | sort -u || true
+  ns_rpc_file "$T" | grep -E '^DEVKEY [a-z0-9-]+ [0-9a-f]{64} [0-9a-f]{64} (token|record|minted)$' | cut -d' ' -f2- | sort -u || true
   rm -f "$T"
 }
 
@@ -261,16 +288,23 @@ link_admin() { # link_admin <device-name> [since-epoch]: wait for it to enroll, 
   log "waiting for ${dev}.${ZONE} to enroll (up to ${WAIT_MIN} min; Ctrl-C to stop, finish later with:"
   log "  sudo $0 --link-admin --device-name ${dev})"
   while :; do
+    if (( since > 0 )); then
+      # Right after minting: only the device whose live KEY carries THIS token's enrollment_ref.
+      # The macOS app enrolls under the computer's own name, not the one typed here, so the
+      # name may differ; another device's token enrollment never qualifies.
+      [[ -n "$TOKEN_REF" ]] || die "could not read the minted token's reference; link later with: sudo $0 --link-admin --device-name ${dev}"
+      new="$(device_keys "$since" "" "$TOKEN_REF")"
+      tok="$(awk '$4 == "minted"' <<<"$new")"
+      if [[ -n "$tok" ]]; then
+        (( $(wc -l <<<"$tok") == 1 )) || die "more than one device holds this token's enrollment; link by hand: sudo $0 --admin-device <key>=${ADMIN_USER}"
+        [[ "${tok%% *}" == "$dev" ]] || warn "a device enrolled as '${tok%% *}', not '${dev}'; linking '${tok%% *}'"
+        dev="${tok%% *}"; keys="$(cut -d' ' -f2,3 <<<"$tok")"; break
+      fi
+      (( $(date +%s) < deadline )) || { warn "${dev}.${ZONE} did not enroll in time. Later: sudo $0 --link-admin --device-name ${dev}"; return 1; }
+      sleep 5; continue
+    fi
     new="$(device_keys "$since" "$dev")"
     keys="$(awk -v d="$dev" '$1 == d && $4 == "token" {print $2, $3}' <<<"$new")"; [[ -n "$keys" ]] && break
-    # The macOS app enrolls under the computer's own name, not the one typed here. Only
-    # token enrollments count: the token is single-use, so exactly one token enrollment since
-    # it was minted is that computer. Records anyone can self-create never qualify.
-    tok="$(awk '$4 == "token"' <<<"$new")"
-    if (( since > 0 )) && [[ -n "$tok" ]] && (( $(wc -l <<<"$tok") == 1 )); then
-      warn "a device enrolled as '${tok%% *}', not '${dev}'; linking '${tok%% *}'"
-      dev="${tok%% *}"; keys="$(cut -d' ' -f2,3 <<<"$tok")"; break
-    fi
     # --link-admin later, with no enrollment on record for the name: confirm the key by eye.
     rec="$(awk -v d="$dev" '$1 == d && $4 == "record" {print $2, $3}' <<<"$new")"
     if [[ -n "$rec" ]] && (( since == 0 )); then
@@ -373,7 +407,9 @@ case "$MODE" in
       [[ -n "$key" ]] || die "no device '${UNLINK}' on the name server; pass its 64-character key instead"
     fi
     touch "$GDIR/admin-devices.txt"
-    grep "^${key}=" "$GDIR/admin-devices.txt" >/dev/null || die "${UNLINK} (${key:0:12}...) is not linked to an administrator"
+    # Already gone from disk = an earlier run removed it (maybe interrupted before the gateway
+    # update): still rewrite and apply the gateway config so the running one matches.
+    grep "^${key}=" "$GDIR/admin-devices.txt" >/dev/null || warn "${UNLINK} (${key:0:12}...) is not in admin-devices.txt; re-applying the gateway config"
     grep -v "^${key}=" "$GDIR/admin-devices.txt" > "$GDIR/admin-devices.txt.new" || true
     mv "$GDIR/admin-devices.txt.new" "$GDIR/admin-devices.txt"; chmod 600 "$GDIR/admin-devices.txt"
     gateway_compose; ( cd "$GDIR" && docker compose up -d --force-recreate ) >/dev/null 2>&1

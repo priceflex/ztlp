@@ -50,6 +50,8 @@ defmodule ZtlpNs.Enrollment do
   - 0x04 = zone mismatch
   - 0x05 = name already taken
   - 0x06 = invalid request format
+  - 0x07 = the record could not be stored (e.g. store full); nothing was
+    written and no token use was spent, so the same request can be retried
 
   ## Gateway install tokens (flag 0x20)
 
@@ -68,7 +70,10 @@ defmodule ZtlpNs.Enrollment do
   No SVC record is written (the gateway publishes its own). A name already
   holding this signing key answers success without writing or spending a
   use. The use count is decremented only after every check passed, so a
-  refused attempt never burns the token.
+  refused attempt never burns the token. The name check, the use count and
+  the write run under a per-name lock, so concurrent ENROLLs for one name
+  with different keys produce exactly one reservation. If the write fails
+  the use is given back and the reply is 0x07, never success.
 
   Config data (on success):
       <<relay_count::8, relay_addrs..., gateway_count::8, gateway_addrs...,
@@ -259,6 +264,15 @@ defmodule ZtlpNs.Enrollment do
       :undefined ->
         :ok
     end
+  end
+
+  # Undo a check_usage/1 that spent a use when nothing was committed.
+  defp release_usage(%{max_uses: 0}), do: :ok
+  defp release_usage(%{nonce: <<0::128>>}), do: :ok
+
+  defp release_usage(%{nonce: nonce}) do
+    if :ets.member(@table, nonce), do: :ets.update_counter(@table, nonce, 1)
+    :ok
   end
 
   # ── Token Parsing ──────────────────────────────────────────────────
@@ -551,24 +565,36 @@ defmodule ZtlpNs.Enrollment do
         <<0x08, 0x05>>
 
       true ->
-        case Store.lookup(name, :key) do
-          {:ok, %Record{data: data}} ->
-            # Already reserved. Same key: idempotent success (nothing written,
-            # no use spent). Another key: taken, never overwrite.
-            if existing_public_key(data) == signing_hex do
-              <<0x08, 0x00, build_config_response(token)::binary>>
-            else
-              <<0x08, 0x05>>
-            end
+        # Check-then-write under a per-name lock: two install scripts for the
+        # same name (different nonces, different keys) both see :not_found
+        # otherwise, and the loser's stale-serial retry overwrites the
+        # winner's key while both report success.
+        with_reservation_lock(name, fn -> reserve_gateway(token, node_id, name, signing_hex) end)
+    end
+  end
 
-          {:error, :revoked} ->
-            <<0x08, 0x05>>
+  defp with_reservation_lock(name, fun) do
+    :global.trans({{__MODULE__, :gateway_reservation, name}, self()}, fun, [node()])
+  end
 
-          :not_found ->
-            case check_usage(token) do
-              :ok -> do_register_gateway(token, node_id, name, signing_hex)
-              {:error, :exhausted} -> <<0x08, 0x02>>
-            end
+  defp reserve_gateway(token, node_id, name, signing_hex) do
+    case Store.lookup(name, :key) do
+      {:ok, %Record{data: data}} ->
+        # Already reserved. Same key: idempotent success (nothing written,
+        # no use spent). Another key: taken, never overwrite.
+        if existing_public_key(data) == signing_hex do
+          <<0x08, 0x00, build_config_response(token)::binary>>
+        else
+          <<0x08, 0x05>>
+        end
+
+      {:error, :revoked} ->
+        <<0x08, 0x05>>
+
+      :not_found ->
+        case check_usage(token) do
+          :ok -> do_register_gateway(token, node_id, name, signing_hex)
+          {:error, :exhausted} -> <<0x08, 0x02>>
         end
     end
   end
@@ -608,20 +634,40 @@ defmodule ZtlpNs.Enrollment do
 
     signed_key = Record.sign(key_record, priv)
 
-    case Store.insert(signed_key) do
+    case insert_reservation(signed_key, priv) do
       :ok ->
-        :ok
+        ZtlpNs.StructuredLog.info(:registration_accepted, name: name, type: :key, via: :gateway_token)
+        log_enrollment(name, node_id_hex, signing_hex, token, :gateway)
+        <<0x08, 0x00, build_config_response(token)::binary>>
 
-      {:error, _} ->
-        # Bump serial and retry (stale serial)
+      {:error, reason} ->
+        # Nothing committed (e.g. :store_full): give the use back so the same
+        # install script can reserve the name once the store accepts writes,
+        # and do not report success (the CLI would start without a reservation).
+        release_usage(token)
+
+        ZtlpNs.StructuredLog.warn(:registration_rejected,
+          name: name,
+          type: :key,
+          via: :gateway_token,
+          reason: reason
+        )
+
+        <<0x08, 0x07>>
+    end
+  end
+
+  # A leftover record (e.g. expired, not yet purged) can hold a serial >= now:
+  # bump once. Any other failure, or a failed retry, is returned.
+  defp insert_reservation(signed_key, priv) do
+    case Store.insert(signed_key) do
+      {:error, :stale_serial} ->
         bumped = %{signed_key | serial: signed_key.serial + 1}
         Store.insert(Record.sign(bumped, priv))
+
+      other ->
+        other
     end
-
-    ZtlpNs.StructuredLog.info(:registration_accepted, name: name, type: :key, via: :gateway_token)
-    log_enrollment(name, node_id_hex, signing_hex, token, :gateway)
-
-    <<0x08, 0x00, build_config_response(token)::binary>>
   end
 
   defp build_config_response(token) do

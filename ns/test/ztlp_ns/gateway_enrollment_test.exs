@@ -399,6 +399,77 @@ defmodule ZtlpNs.GatewayEnrollmentTest do
     end
   end
 
+  # ── Store failure and concurrency ──────────────────────────────────
+
+  describe "reservation commit" do
+    setup do
+      on_exit(fn -> System.delete_env("ZTLP_NS_MAX_RECORDS") end)
+      :ok
+    end
+
+    test "a failed write is not reported as success and does not spend the use",
+         %{secret: s, pfx: p} do
+      name = gw_name(p)
+      token = create_token(s, bound_name: name, max_uses: 1)
+      {spub, _} = Crypto.generate_keypair()
+
+      # Store at capacity: Store.insert returns {:error, :store_full}.
+      System.put_env("ZTLP_NS_MAX_RECORDS", "0")
+      assert <<0x08, 0x07>> = gw_enroll(token, name, spub)
+      assert :not_found = Store.lookup(name, :key)
+      assert [{_, 1}] = uses_left(token)
+
+      # Capacity restored: the same install script now reserves the name.
+      System.delete_env("ZTLP_NS_MAX_RECORDS")
+      assert <<0x08, 0x00, _::binary>> = gw_enroll(token, name, spub)
+      assert {:ok, rec} = Store.lookup(name, :key)
+      assert rec.data["public_key"] == hex(spub)
+      assert [{_, 0}] = uses_left(token)
+    end
+
+    test "concurrent ENROLLs with different keys for one name: exactly one wins",
+         %{secret: s, pfx: p} do
+      name = gw_name(p)
+
+      attempts =
+        for _ <- 1..32 do
+          {spub, _} = Crypto.generate_keypair()
+          {create_token(s, bound_name: name, max_uses: 1), spub}
+        end
+
+      replies =
+        attempts
+        |> Enum.map(fn {token, spub} -> Task.async(fn -> {spub, gw_enroll(token, name, spub)} end) end)
+        |> Task.await_many(10_000)
+
+      winners = for {spub, <<0x08, 0x00, _::binary>>} <- replies, do: spub
+      assert [winner] = winners
+      assert Enum.count(replies, &match?({_, <<0x08, 0x05>>}, &1)) == 31
+
+      assert {:ok, rec} = Store.lookup(name, :key)
+      assert rec.data["public_key"] == hex(winner)
+
+      # Only the winner's token was spent.
+      spent = for {token, _} <- attempts, uses_left(token) == [{nonce_of(token), 0}], do: token
+      assert length(spent) == 1
+    end
+
+    test "concurrent ENROLLs with the same key all succeed, one reservation",
+         %{secret: s, pfx: p} do
+      name = gw_name(p)
+      {spub, _} = Crypto.generate_keypair()
+
+      replies =
+        for(_ <- 1..8, do: create_token(s, bound_name: name, max_uses: 1))
+        |> Enum.map(fn token -> Task.async(fn -> gw_enroll(token, name, spub) end) end)
+        |> Task.await_many(10_000)
+
+      assert Enum.all?(replies, &match?(<<0x08, 0x00, _::binary>>, &1))
+      assert {:ok, rec} = Store.lookup(name, :key)
+      assert rec.data["public_key"] == hex(spub)
+    end
+  end
+
   # ── Follow-on: the gateway's own publishes under closed registration ─
 
   describe "after the reservation, under closed registration" do

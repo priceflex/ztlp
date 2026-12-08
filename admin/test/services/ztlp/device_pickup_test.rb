@@ -358,6 +358,49 @@ class DevicePickupTest < ActiveSupport::TestCase
     assert @zone.devices.exists?(name: "heidy-mba-2")
   end
 
+  # CodeRabbit #149: two pending tokens for the same typed name. The first token's device is on the NS
+  # under that name; the name fallback for the SECOND token must not take it.
+  test "the name fallback for a fingerprinted token needs the signed KEY to carry that fingerprint" do
+    ref = Enrollment.token_ref_for("\x0a" * 16)
+    @enr.update!(token_ref: ref)
+    other_ref = Enrollment.token_ref_for("\x0b" * 16)
+    # No NS admin secret: listing unavailable, so only the name lookup runs.
+    ns = FakeNs.new([ @name, "key" ] => ref_rec(@name, other_ref, created_at: @enr.created_at.to_i + 30))
+    assert_equal :pending, Ztlp::DevicePickup.check(@enr, ns_client: ns)
+    assert_nil @zone.devices.find_by(name: "heidy-mba")
+    assert_equal "pending", @enr.reload.status
+
+    ns = FakeNs.new([ @name, "key" ] => key_rec(@name, node: "3f" * 16, pub: "0e" * 32,
+                                                       created_at: @enr.created_at.to_i + 30))
+    assert_equal :pending, Ztlp::DevicePickup.check(@enr, ns_client: ns), "no fingerprint at all is no match either"
+
+    ns = FakeNs.new([ @name, "key" ] => ref_rec(@name, ref, created_at: @enr.created_at.to_i + 30))
+    assert_equal :redeemed, Ztlp::DevicePickup.check(@enr, ns_client: ns), "the right fingerprint still works by name"
+  end
+
+  test "a token without a fingerprint still matches by name alone" do
+    assert_nil @enr.token_ref
+    ns = FakeNs.new([ @name, "key" ] => ref_rec(@name, Enrollment.token_ref_for("\x0c" * 16),
+                                                created_at: @enr.created_at.to_i + 30))
+    assert_equal :redeemed, Ztlp::DevicePickup.check(@enr, ns_client: ns)
+  end
+
+  # CodeRabbit #149: in an open-registration zone another registrant can copy a device's public
+  # enrollment_ref into its own KEY. Two KEYs with one fingerprint prove nothing: adopt neither, and
+  # do not fall back to the typed name (the copy may sit there).
+  test "a fingerprint carried by more than one KEY is not picked up" do
+    @zone.update!(ns_admin_api_secret_ct: "01" * 32)
+    ref = Enrollment.token_ref_for("\x0d" * 16)
+    @enr.update!(token_ref: ref)
+    real = "heidy-mba-heidy-smith.#{@zone.name}"
+    ns = FakeNs.new([ real, "key" ] => ref_rec(real, ref, created_at: @enr.created_at.to_i + 30),
+                    [ @name, "key" ] => ref_rec(@name, ref, created_at: @enr.created_at.to_i + 60))
+
+    assert_equal :ambiguous_ref, Ztlp::DevicePickup.check(@enr, ns_client: ns)
+    assert_equal "pending", @enr.reload.status
+    assert_equal 0, @zone.devices.where(name: [ "heidy-mba", "heidy-mba-heidy-smith" ]).count
+  end
+
   test "token_ref_for matches the name server's enrollment_ref (first 16 bytes of SHA-256, hex)" do
     assert_equal Digest::SHA256.hexdigest("\x01" * 16)[0, 32], Enrollment.token_ref_for("\x01" * 16)
     assert_equal 32, Enrollment.token_ref_for(SecureRandom.random_bytes(16)).length

@@ -37,11 +37,16 @@ module Ztlp
       # Windows and Mac apps append the computer's user name), so look for the KEY record carrying
       # this token's fingerprint first. Tokens minted before token_ref existed fall back to the name.
       name, rec = find_by_token_ref(zone, enrollment.token_ref, ns_client)
+      return :ambiguous_ref if name == :ambiguous
+
       via = "ns_enrollment_ref"
       if rec.nil? && enrollment.device_name.present?
         name = enrollment.device_name
         rec = lookup_key(zone, name, ns_client)
         via = "ns_key_lookup"
+        # A fingerprinted token only takes a KEY carrying its fingerprint: the typed name may hold
+        # another token's device (two pending tokens for one name).
+        rec = nil if rec && enrollment.token_ref.present? && ref_of(rec) != enrollment.token_ref.downcase
       end
       return :pending unless rec
       return :stale_key if rec[:created_at].to_i < enrollment.created_at.to_i - CLOCK_SKEW
@@ -119,11 +124,18 @@ module Ztlp
     # [label, record] for the zone's KEY record whose `enrollment_ref` is this token's fingerprint,
     # or nil. Found through the NS admin API listing, then re-read with a SIGNED query (the listing is
     # only a hint) and the fingerprint checked again on the signed answer.
+    # [:ambiguous, nil] when several KEYs carry the fingerprint: on an open-registration NS anyone can
+    # copy a device's public enrollment_ref into its own KEY, so a duplicate proves neither record.
+    # (The real fix is on the NS: ordinary registrations cannot set or change enrollment_ref.)
     def self.find_by_token_ref(zone, ref, ns_client)
       return nil if ref.blank? || zone.ns_admin_secret.blank? || !ns_client.respond_to?(:list)
 
+      ref = ref.downcase
       records = ns_client.list(Reconciler.ns_admin_port(zone), zone.ns_admin_secret, type: "key", zone: zone.name)
-      hit = Array(records).find { |r| ref_of(r) == ref }
+      hits = Array(records).select { |r| ref_of(r) == ref }
+      return [ :ambiguous, nil ] if hits.map { |r| (r[:name] || r["name"]).to_s.downcase }.uniq.size > 1
+
+      hit = hits.first
       return nil unless hit
 
       label = (hit[:name] || hit["name"]).to_s.delete_suffix(".#{zone.name}")

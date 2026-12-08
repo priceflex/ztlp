@@ -163,4 +163,21 @@ class GatewayReservationTest < ActionDispatch::IntegrationTest
     assert_response :not_found
     assert_nil ogw.reload.expected_key_hex
   end
+
+  test "pasting a key for an unreserved name points at the command" do
+    @gw.update!(reservation_checked_at: Time.current)
+    as("admin")
+    post expected_key_service_path(@svc), params: { expected_key_hex: KEY }
+    assert_equal "Gateway key saved. Run the command under Name reservation on the name server box.", flash[:notice]
+  end
+
+  test "pasting a key for a name reserved meanwhile asks to compare, not to run a hidden command" do
+    @gw.update!(reservation_key_hex: OTHER, reservation_checked_at: Time.current)
+    as("admin")
+    post expected_key_service_path(@svc), params: { expected_key_hex: KEY }
+    assert_equal KEY, @gw.reload.expected_key_hex
+    assert_no_match(/Run the command/, flash[:notice])
+    assert_match(/already reserved/, flash[:notice])
+    assert_match(/compare/i, flash[:notice])
+  end
 end

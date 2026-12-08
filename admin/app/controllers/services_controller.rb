@@ -160,7 +160,14 @@ class ServicesController < ApplicationController
 
     gw.update!(expected_key_hex: key)
     audit!("gateway.expected_key", target: gw, details: { fqdn: gw.ns_name, key_prefix: key[0, 12] })
-    redirect_to service_path(@service), notice: "Gateway key saved. Run the command under Name reservation on the name server box."
+    # The page hides the command once the name is reserved (status may have changed since the form opened).
+    notice = if gw.reservation_key_hex.present?
+      "Gateway key saved. The name is already reserved for key #{gw.reservation_key_hex[0, 12]}...: " \
+        "compare it with the key you pasted."
+    else
+      "Gateway key saved. Run the command under Name reservation on the name server box."
+    end
+    redirect_to service_path(@service), notice: notice
   end
 
   def check_gateway

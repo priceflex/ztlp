@@ -27,10 +27,13 @@ class GatewayInstallTokenTest < ActiveSupport::TestCase
   def script(**kw) = Ztlp::GatewayInstall.script(@gw, relay_secret: RELAY, header_secret: HEADER, **kw)
 
   test "the enroll gate needs a release image at or above the first one with `ztlp gateway enroll`" do
-    assert_equal "0.38.0", Ztlp::GatewayInstall::GATEWAY_ENROLL_MIN_VERSION
+    assert_equal "0.39.0", Ztlp::GatewayInstall::GATEWAY_ENROLL_MIN_VERSION
     assert Ztlp::GatewayInstall.gateway_enroll?(@gw)
     @gw.update!(image_tag: "ztlp-gateway-rust:v0.39.1")
     assert Ztlp::GatewayInstall.gateway_enroll?(@gw)
+    # v0.38.0 was tagged before `ztlp gateway enroll` merged: its script would call a missing subcommand.
+    @gw.update!(image_tag: "ztlp-gateway-rust:v0.38.0")
+    refute Ztlp::GatewayInstall.gateway_enroll?(@gw), "v0.38.0 has no `ztlp gateway enroll`"
     @gw.update!(image_tag: "ztlp-gateway-rust:v0.37.2")
     refute Ztlp::GatewayInstall.gateway_enroll?(@gw)
     @gw.update!(image_tag: "registry.example/gw:latest")

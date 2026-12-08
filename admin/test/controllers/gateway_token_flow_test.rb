@@ -15,7 +15,7 @@ class GatewayTokenFlowTest < ActionDispatch::IntegrationTest
     @zone.update!(ns_addr: "203.0.113.10:23096", relay_addrs: [ "203.0.113.10:23095" ], relay_secret_ct: RELAY,
                   enrollment_secret_ct: "07" * 32, ns_pubkey_hex: NS_KEY)
     @gw = @zone.gateways.create!(name: "www", kind: "rust_listen", status: "planned", inject_headers: false,
-                                 policy_file: true, image_tag: "ztlp-gateway-rust:v0.38.0")
+                                 policy_file: true, image_tag: "ztlp-gateway-rust:v0.39.0")
     @svc = @gw.services.create!(name: "www", backend: "172.20.0.2:80", protocol: "http")
     admin, seed = make_admin(role: "admin", username: "admin-1")
     sign_in_as(admin, seed)

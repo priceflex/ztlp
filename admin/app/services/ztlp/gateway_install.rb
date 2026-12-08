@@ -105,8 +105,9 @@ module Ztlp
     end
 
     # First ZTLP release that ships `ztlp gateway enroll` (docs/PLAN-gateway-tokens.md section 3). Older
-    # images do not know the subcommand, so their scripts keep the backup path.
-    GATEWAY_ENROLL_MIN_VERSION = "0.38.0"
+    # images do not know the subcommand, so their scripts keep the backup path. v0.38.0 was tagged before
+    # the gateway-token work merged to main, so it does NOT have the subcommand: the first release is v0.39.0.
+    GATEWAY_ENROLL_MIN_VERSION = "0.39.0"
     # First release whose `ztlp listen` signs with the key `ztlp keygen` writes (ed25519_seed is read as the
     # signing seed since v0.37.1). Older releases create a new signing key on first start, so the key in
     # identity.json right after keygen is NOT the one the name server must reserve.

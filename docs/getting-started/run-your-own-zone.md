@@ -190,7 +190,7 @@ Start the ZTLP agent (the ZTLP app, or `ztlp agent start`), then open
 On this server only the zone authority, or something holding a one-time token, can create a
 name. A new gateway therefore needs its name reserved before it can publish itself.
 
-**Normal way (gateway image v0.38.0 or newer):** Services → Add in the panel, then *Show install
+**Normal way (gateway image v0.39.0 or newer):** Services → Add in the panel, then *Show install
 script* and run it as root on the gateway box. The script carries a one-time install token
 bound to that one name (valid 24 hours, single use). It creates the gateway's key on the box,
 runs `ztlp gateway enroll`, and the name server reserves the name permanently for that key.

@@ -9838,6 +9838,53 @@ fn gateway_precheck(existing_key: Option<&str>, our_key_hex: &str) -> Option<Gat
     }
 }
 
+/// The KEY record's `public_key` from a raw NS query reply, accepted only
+/// when the reply is a KEY record for exactly `name` (ASCII
+/// case-insensitive, as the NS compares names), signed by the token's pinned
+/// `ns_key`, not stored from an unauthenticated registration, and not
+/// expired. `None` = unverifiable: the caller must enroll, not skip. Pure.
+fn gateway_precheck_verified_key(
+    reply: &[u8],
+    name: &str,
+    ns_key: &[u8; 32],
+    now: u64,
+) -> Option<String> {
+    use ztlp_proto::ns_verify;
+    let parsed = ns_verify::parse_query_reply(reply).ok()?;
+    if parsed.type_byte != ztlp_proto::gateway_ns_verify::RECORD_KEY
+        || !parsed.name.eq_ignore_ascii_case(name)
+    {
+        return None;
+    }
+    // Gateway reservations are TTL 0, which the NS treats as permanent
+    // (`Record.expired?/1`); `ns_verify::verify` would call them expired, so
+    // skip only the expiry check for them. Signature and signer still apply.
+    let at = if parsed.ttl == 0 { 0 } else { now };
+    let record = ns_verify::verify(&parsed, &[*ns_key], at).ok()?;
+    if record.registered_unsigned() {
+        return None;
+    }
+    record.data_str("public_key")
+}
+
+/// One raw NS query over a connected UDP socket (only the NS can answer).
+/// `None` on any error or after 3 s.
+async fn gateway_ns_raw_reply(ns_addr: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
+    let bind = if ns_addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let sock = UdpSocket::bind(bind).await.ok()?;
+    sock.connect(ns_addr).await.ok()?;
+    sock.send(query).await.ok()?;
+    let mut buf = vec![0u8; 65535];
+    match timeout(Duration::from_secs(3), sock.recv(&mut buf)).await {
+        Ok(Ok(n)) => Some(buf[..n].to_vec()),
+        _ => None,
+    }
+}
+
 /// Parse the token file contents (URI or bare base64url, whitespace
 /// trimmed) and check it is a gateway token bound to `name`. Errors never
 /// echo the token.
@@ -9887,10 +9934,32 @@ async fn gateway_enroll_exchange(
     let our_key_hex = hex::encode(signing_pubkey);
 
     // Step 1: pre-check. Lookup failures fall through to the enroll.
-    if let Ok(Some(result)) = ns_query_raw(name, ns_server, 1).await {
-        let existing = cbor_extract_string(&result.data_bytes, "public_key");
-        if let Some(decided) = gateway_precheck(existing.as_deref(), &our_key_hex) {
-            return Ok(decided);
+    match token.ns_key {
+        // Pinned NS key (flag 0x10): only a KEY reply for exactly this name,
+        // signed by that key, may decide. A forged or unverifiable reply must
+        // not skip the ENROLL (the NS decides there).
+        Some(ns_key) => {
+            if let Ok(ns_addr) = resolve_ns_address(ns_server).await {
+                let query = ztlp_proto::gateway_ns_verify::build_record_query(
+                    name,
+                    ztlp_proto::gateway_ns_verify::RECORD_KEY,
+                );
+                if let Some(reply) = gateway_ns_raw_reply(ns_addr, &query).await {
+                    let existing = gateway_precheck_verified_key(&reply, name, &ns_key, unix_now());
+                    if let Some(decided) = gateway_precheck(existing.as_deref(), &our_key_hex) {
+                        return Ok(decided);
+                    }
+                }
+            }
+        }
+        // Unpinned token: legacy unchecked lookup.
+        None => {
+            if let Ok(Some(result)) = ns_query_raw(name, ns_server, 1).await {
+                let existing = cbor_extract_string(&result.data_bytes, "public_key");
+                if let Some(decided) = gateway_precheck(existing.as_deref(), &our_key_hex) {
+                    return Ok(decided);
+                }
+            }
         }
     }
 
@@ -14964,6 +15033,119 @@ mod tests {
         #[test]
         fn precheck_unknown_continues() {
             assert_eq!(gateway_precheck(None, KEY), None);
+        }
+
+        // ── pinned pre-check: KEY reply verified under the token's NS key ──
+
+        const NS_SEED: [u8; 32] = [0x42; 32];
+        const NOW: u64 = 1_800_000_100;
+
+        fn ns_key_of(seed: [u8; 32]) -> [u8; 32] {
+            ed25519_dalek::SigningKey::from_bytes(&seed)
+                .verifying_key()
+                .to_bytes()
+        }
+
+        fn key_cbor(public_key: &str, unsigned: bool) -> Vec<u8> {
+            use ciborium::value::Value;
+            let mut map = vec![
+                (
+                    Value::Text("algorithm".into()),
+                    Value::Text("Ed25519".into()),
+                ),
+                (
+                    Value::Text("public_key".into()),
+                    Value::Text(public_key.into()),
+                ),
+            ];
+            if unsigned {
+                map.push((Value::Text("registered_unsigned".into()), Value::Bool(true)));
+            }
+            let mut out = Vec::new();
+            ciborium::ser::into_writer(&Value::Map(map), &mut out).unwrap();
+            out
+        }
+
+        fn reply(seed: [u8; 32], name: &str, rtype: u8, data: &[u8], ttl: u32) -> Vec<u8> {
+            ztlp_proto::gateway_ns_verify::encode_signed_reply_for_tests(
+                seed,
+                name,
+                rtype,
+                data,
+                1_800_000_000,
+                ttl,
+            )
+        }
+
+        #[test]
+        fn pinned_precheck_accepts_signed_permanent_reservation() {
+            let r = reply(NS_SEED, "svc.trs.ztlp", 0x01, &key_cbor(KEY, false), 0);
+            let got = gateway_precheck_verified_key(&r, "SVC.trs.ztlp", &ns_key_of(NS_SEED), NOW);
+            assert_eq!(got.as_deref(), Some(KEY));
+            assert_eq!(
+                gateway_precheck(got.as_deref(), KEY),
+                Some(GatewayEnrollOutcome::AlreadyRegistered)
+            );
+        }
+
+        #[test]
+        fn pinned_precheck_accepts_signed_unexpired_finite_ttl() {
+            let r = reply(NS_SEED, "svc.trs.ztlp", 0x01, &key_cbor(KEY, false), 86_400);
+            let got = gateway_precheck_verified_key(&r, "svc.trs.ztlp", &ns_key_of(NS_SEED), NOW);
+            assert_eq!(got.as_deref(), Some(KEY));
+        }
+
+        #[test]
+        fn pinned_precheck_rejects_forged_or_mismatched_replies() {
+            let pinned = ns_key_of(NS_SEED);
+            let data = key_cbor(KEY, false);
+            let cases: Vec<(&str, Vec<u8>)> = vec![
+                // Signed by some other key (forged / on-path attacker).
+                (
+                    "other signer",
+                    reply([0x27; 32], "svc.trs.ztlp", 0x01, &data, 0),
+                ),
+                // Genuine NS signature, but for another name (replay).
+                ("other name", reply(NS_SEED, "x.trs.ztlp", 0x01, &data, 0)),
+                // Genuine NS signature, but not a KEY record.
+                ("other type", reply(NS_SEED, "svc.trs.ztlp", 0x10, &data, 0)),
+                // Expired finite-TTL record.
+                ("expired", reply(NS_SEED, "svc.trs.ztlp", 0x01, &data, 50)),
+                // NS signed an unauthenticated (dev) registration.
+                (
+                    "registered_unsigned",
+                    reply(NS_SEED, "svc.trs.ztlp", 0x01, &key_cbor(KEY, true), 0),
+                ),
+                ("garbage", vec![0x02, 0x01, 0x00]),
+                ("empty", vec![]),
+            ];
+            for (what, r) in cases {
+                let got = gateway_precheck_verified_key(&r, "svc.trs.ztlp", &pinned, NOW);
+                assert_eq!(got, None, "{what}");
+                // Unverifiable never decides: the caller goes on to ENROLL.
+                assert_eq!(gateway_precheck(got.as_deref(), KEY), None, "{what}");
+            }
+        }
+
+        #[test]
+        fn pinned_precheck_tampered_signature_is_rejected() {
+            let mut r = reply(NS_SEED, "svc.trs.ztlp", 0x01, &key_cbor(KEY, false), 0);
+            // Flip a byte inside the signed data (the public_key text).
+            let pos = r.len() - 32 - 2 - 64 - 2 - 30;
+            r[pos] ^= 0x01;
+            let got = gateway_precheck_verified_key(&r, "svc.trs.ztlp", &ns_key_of(NS_SEED), NOW);
+            assert_eq!(got, None);
+        }
+
+        #[test]
+        fn pinned_precheck_verified_other_key_is_name_taken() {
+            let other = "fedcba9876543210".repeat(4);
+            let r = reply(NS_SEED, "svc.trs.ztlp", 0x01, &key_cbor(&other, false), 0);
+            let got = gateway_precheck_verified_key(&r, "svc.trs.ztlp", &ns_key_of(NS_SEED), NOW);
+            assert_eq!(
+                gateway_precheck(got.as_deref(), KEY).map(|o| o.exit_code()),
+                Some(2)
+            );
         }
 
         // ── token file + name binding (pure) ──

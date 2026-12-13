@@ -269,8 +269,13 @@ key = fn n -> case ZtlpNs.Store.lookup(n, :key) do {:ok, r} -> r.data; _ -> nil 
 emit = fn n, d, how -> IO.puts("DEVKEY #{label.(n)} #{d["public_key"]} #{d["signing_public_key"]} #{how}") end
 log = Enum.filter(ZtlpNs.Enrollment.enrollment_log(), fn e -> e.enrolled_at >= ${1:-0} and Map.get(e, :kind) != :gateway and String.ends_with?(fq.(e.name), "." <> zone) end)
 for e <- log, n = fq.(e.name), d = key.(n), d != nil, d["public_key"] == e.pubkey, do: emit.(n, d, "token")
-if want != "" and not Enum.any?(log, fn e -> fq.(e.name) == fq.(want) end) do
-  case key.(fq.(want)) do nil -> :ok; d -> emit.(fq.(want), d, "record") end
+# Suppress the record fallback only when an enrollment of [name] matches the LIVE key: a
+# stale entry (the authority re-registered the name with another key) must still be confirmable.
+if want != "" do
+  case key.(fq.(want)) do
+    nil -> :ok
+    d -> if not Enum.any?(log, fn e -> fq.(e.name) == fq.(want) and e.pubkey == d["public_key"] end), do: emit.(fq.(want), d, "record")
+  end
 end
 ref = "${3:-}"
 if ref != "" do

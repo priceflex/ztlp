@@ -594,4 +594,71 @@ defmodule ZtlpNs.GatewayEnrollmentTest do
                RegistrationAuth.authorize(other, name, :key, %{"public_key" => hex(other)})
     end
   end
+
+  # ── KEY refresh vs. the TTL 0 promotion ────────────────────────────
+
+  describe "gateway KEY refresh racing the promotion" do
+    setup do
+      ZtlpNs.RateLimiter.reset()
+      :ok
+    end
+
+    # Steps from the review: a heartbeat reads the finite TTL, ENROLL promotes
+    # the record to TTL 0, the heartbeat then writes (serial retry) its stale
+    # finite TTL. The refresh must take the same per-name lock as ENROLL, so
+    # while a promotion holds it the refresh waits and then sees TTL 0.
+    test "a heartbeat during an in-flight promotion waits and keeps TTL 0",
+         %{secret: s, pfx: p} do
+      name = gw_name(p)
+      {spub, spriv} = Crypto.generate_keypair()
+      data = %{"algorithm" => "Ed25519", "public_key" => hex(spub)}
+
+      # The gateway self-registered earlier: same key, finite TTL. Written
+      # directly so the heartbeat below is not inside the rate-limit window.
+      now = System.system_time(:second)
+
+      assert :ok =
+               %Record{name: name, type: :key, data: data, created_at: now, ttl: 86_400,
+                       serial: now - 10, signature: nil, signer_public_key: nil}
+               |> Record.sign(spriv)
+               |> Store.insert()
+
+      heartbeat =
+        Enrollment.with_reservation_lock(name, fn ->
+          heartbeat = Task.async(fn -> send_key_registration(name, data, spub, spriv) end)
+
+          # Not finished while the promotion holds the lock.
+          assert Task.yield(heartbeat, 500) == nil,
+                 "KEY refresh must not run while ENROLL holds the per-name lock"
+
+          # The promotion (nested in the same requester's lock).
+          assert <<0x08, 0x00, _::binary>> =
+                   gw_enroll(create_token(s, bound_name: name), name, spub)
+
+          assert {:ok, %{ttl: 0}} = Store.lookup(name, :key)
+          heartbeat
+        end)
+
+      assert Task.await(heartbeat, 10_000) == <<0x06>>
+      assert {:ok, rec} = Store.lookup(name, :key)
+      assert rec.ttl == 0, "the refresh downgraded the reservation to a finite TTL"
+      assert rec.data["public_key"] == hex(spub)
+    end
+  end
+
+  defp send_key_registration(name, data, signer_pub, signer_priv) do
+    data_bin = ZtlpNs.Cbor.encode(data)
+    sig = Crypto.sign(RegistrationAuth.build_canonical(name, :key, data_bin), signer_priv)
+
+    packet =
+      <<0x09, byte_size(name)::16, name::binary, 1::8, byte_size(data_bin)::16,
+        data_bin::binary, byte_size(sig)::16, sig::binary, byte_size(signer_pub)::16,
+        signer_pub::binary>>
+
+    {:ok, sock} = :gen_udp.open(0, [:binary, {:active, false}])
+    :ok = :gen_udp.send(sock, {127, 0, 0, 1}, ZtlpNs.Server.port(), packet)
+    {:ok, {_ip, _port, reply}} = :gen_udp.recv(sock, 0, 10_000)
+    :gen_udp.close(sock)
+    reply
+  end
 end

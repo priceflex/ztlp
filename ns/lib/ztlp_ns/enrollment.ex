@@ -603,7 +603,15 @@ defmodule ZtlpNs.Enrollment do
     end
   end
 
-  defp with_reservation_lock(name, fun) do
+  @doc """
+  Run `fun` under the per-name lock that serializes the gateway reservation
+  (ENROLL) with the gateway's own KEY refreshes (`ZtlpNs.Server`), so a refresh
+  never writes a TTL it read before a concurrent TTL 0 promotion. Local node
+  only; reentrant for the same process.
+  """
+  @spec with_reservation_lock(String.t(), (-> result)) :: result when result: term()
+  def with_reservation_lock(name, fun) do
+    name = ZtlpNs.NameValidator.canonicalize(name)
     :global.trans({{__MODULE__, :gateway_reservation, name}, self()}, fun, [node()])
   end
 

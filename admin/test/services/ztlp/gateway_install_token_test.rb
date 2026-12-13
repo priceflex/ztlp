@@ -57,7 +57,9 @@ class GatewayInstallTokenTest < ActiveSupport::TestCase
     assert_includes s, enroll
     assert_equal 1, s.scan("shred -u data/gateway.token 2>/dev/null || rm -f data/gateway.token").size
     assert_equal 2, s.scan(/^\s*ztlp_drop_token$/).size, "shredded on both docker outcomes"
-    assert s.index("trap 'ztlp_drop_token") < s.index("cat > data/gateway.token"), "cleanup is armed before the write"
+    assert s.index(%(trap '[ -n "$ZTLP_TOKEN_DONE" ] || ztlp_drop_token)) < s.index("cat > data/gateway.token"),
+           "cleanup is armed before the write"
+    assert_match(/^\s*ztlp_drop_token\n\s*ZTLP_TOKEN_DONE=1\n/, s, "cleanup disarmed once this run removed its token")
     assert_includes s, "Nothing was started"
     assert_match(/Nothing was started.*" >&2\n\s*exit 1\nfi\n/, s)
 
@@ -81,7 +83,7 @@ class GatewayInstallTokenTest < ActiveSupport::TestCase
 
   # Runs the generated enroll block (CodeRabbit #149) in a tmp dir with stub docker/chown on PATH.
   # An earlier EXIT handler (the release build's) is installed first and must still run.
-  def run_enroll_block(docker_rc: 0, chown_rc: 0)
+  def run_enroll_block(docker_rc: 0, chown_rc: 0, after: "")
     block = Ztlp::GatewayInstall.send(:enroll_step, @gw, token)
     Dir.mktmpdir do |dir|
       bin = File.join(dir, "bin")
@@ -92,7 +94,7 @@ class GatewayInstallTokenTest < ActiveSupport::TestCase
       File.write(File.join(bin, "chown"), "#!/bin/sh\nexit #{chown_rc}\n")
       FileUtils.chmod(0o755, [ File.join(bin, "docker"), File.join(bin, "chown") ])
       prelude = "set -euo pipefail\nDIR=#{dir}\nIMAGE=img\ncd \"$DIR\"\numask 077\ntrap 'touch \"$DIR/prev-exit-ran\"' EXIT\n"
-      out, status = Open3.capture2e({ "PATH" => "#{bin}:#{ENV.fetch('PATH')}" }, "bash", "-c", prelude + block)
+      out, status = Open3.capture2e({ "PATH" => "#{bin}:#{ENV.fetch('PATH')}" }, "bash", "-c", prelude + block + after)
       yield dir, out, status
     end
   end
@@ -115,6 +117,17 @@ class GatewayInstallTokenTest < ActiveSupport::TestCase
       refute File.exist?(File.join(dir, "seen-token")), "enroll never ran"
       refute File.exist?(File.join(dir, "data", "gateway.token")), "the token is removed on the early exit too"
       assert File.exist?(File.join(dir, "prev-exit-ran"))
+    end
+  end
+
+  # CodeRabbit #149: install A waits (sleep 8) after its enroll while install B, in the same directory,
+  # writes its own token. A's EXIT handler must not delete B's token.
+  test "after a successful enroll the EXIT handler leaves a later install's token alone" do
+    run_enroll_block(after: "printf 'later\\n' > data/gateway.token\n") do |dir, out, status|
+      assert status.success?, out
+      assert_equal "#{token}\n", File.read(File.join(dir, "seen-token")), "docker saw this install's token"
+      assert_equal "later\n", File.read(File.join(dir, "data", "gateway.token")), "the later token survives"
+      assert File.exist?(File.join(dir, "prev-exit-ran")), "the earlier EXIT handler still runs"
     end
   end
 

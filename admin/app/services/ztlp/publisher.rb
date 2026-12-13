@@ -106,6 +106,13 @@ module Ztlp
         if entity.class.where(id: entity.id, **generation).update_all(ns_published_at: now) == 1
           entity.ns_published_at = now
           entity.clear_attribute_changes([ :ns_published_at ])
+        elsif generation.any?
+          # Stale write: the entity was re-enrolled while it was in flight, and the newer record may
+          # already be published and marked. This older write may have overwritten it on the NS, so
+          # clear the marker: the minute retry (DevicePickup.publish_pending!) republishes the current one.
+          entity.class.where(id: entity.id).update_all(ns_published_at: nil)
+          entity.ns_published_at = nil
+          entity.clear_attribute_changes([ :ns_published_at ])
         end
         :ok
       rescue NsClient::NsError => e

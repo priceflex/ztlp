@@ -419,6 +419,26 @@ class DevicePickupTest < ActiveSupport::TestCase
     assert_not_nil d.reload.ns_published_at
   end
 
+  # CodeRabbit #149: the older write lands AFTER the newer enrollment was published and marked. The NS
+  # may now hold the older record, so the marker must be cleared for the minute retry to republish.
+  test "a stale write that lands after the newer publication clears the marker" do
+    authority!
+    d = @zone.devices.create!(name: "heidy-pc", user: @heidy, status: "enrolled", node_id_hex: "44" * 16,
+                              noise_pubkey_hex: "55" * 32, enrolled_at: 10.minutes.ago, ns_published_at: nil)
+    ns = FakeNs.new
+    ns.define_singleton_method(:register) do |*_a, **_kw|
+      # Meanwhile another pickup re-enrolls the device; its publication is ACKed and marked first.
+      Device.where(id: d.id).update_all(enrolled_at: 1.minute.ago, noise_pubkey_hex: "56" * 32,
+                                        ns_published_at: Time.current)
+      :ok
+    end
+    Ztlp::Publisher.publish_device!(d, ns_client: ns)
+    assert_nil d.reload.ns_published_at, "the NS may hold the older record: not published"
+    assert_includes Ztlp::DevicePickup.publish_pending!(ns_client: FakeNs.new).keys, d.ns_name,
+                    "the minute retry republishes the current enrollment"
+    assert_not_nil d.reload.ns_published_at
+  end
+
   test "token_ref_for matches the name server's enrollment_ref (first 16 bytes of SHA-256, hex)" do
     assert_equal Digest::SHA256.hexdigest("\x01" * 16)[0, 32], Enrollment.token_ref_for("\x01" * 16)
     assert_equal 32, Enrollment.token_ref_for(SecureRandom.random_bytes(16)).length

@@ -140,11 +140,14 @@ module Ztlp
     # an unreserved gateway on a closed-registration name server only restart-loops.
     # The EXIT trap goes in BEFORE the token is written, so a failed chmod/chown (set -e) cannot leave it
     # behind; it chains any earlier EXIT handler (the release build's temp dir cleanup).
+    # Once this run has removed its own token it sets ZTLP_TOKEN_DONE, so the handler no longer touches
+    # data/gateway.token: a later install in the same directory may have written ITS token by then.
     TOKEN_TRAP = <<~'SH'
       ztlp_drop_token() { shred -u data/gateway.token 2>/dev/null || rm -f data/gateway.token; }
+      ZTLP_TOKEN_DONE=
       eval "set -- $(trap -p EXIT)"
       ZTLP_PREV_EXIT=${3:-}
-      trap 'ztlp_drop_token; eval "$ZTLP_PREV_EXIT"' EXIT
+      trap '[ -n "$ZTLP_TOKEN_DONE" ] || ztlp_drop_token; eval "$ZTLP_PREV_EXIT"' EXIT
     SH
 
     def self.enroll_step(gateway, token)
@@ -167,6 +170,7 @@ module Ztlp
           exit 1
         fi
         #{shred}
+        ZTLP_TOKEN_DONE=1
       SH
     end
 

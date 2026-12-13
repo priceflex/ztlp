@@ -38,6 +38,12 @@ defmodule ZtlpNs.Enrollment do
   the record's one-year lifetime (`ZtlpNs.RecordDefaults.enrolled_device_ttl/0`).
   Enrollments without it still get the one-year TTL but cannot be refreshed.
 
+  The request proves nothing about who owns an existing record (the tunnel
+  `pubkey` is public). An ENROLL for a name already holding a KEY record with
+  the same `pubkey` therefore refreshes the record but keeps its
+  `signing_public_key` and `enrollment_ref` exactly as they were (including
+  their absence); only an ENROLL for an unclaimed name sets them.
+
   ### ENROLL response (0x08): NS → client
 
       <<0x08, status::8, config_data::binary>>
@@ -68,8 +74,10 @@ defmodule ZtlpNs.Enrollment do
         "enrollment_ref" => enrollment_ref(nonce)}
 
   No SVC record is written (the gateway publishes its own). A name already
-  holding this signing key answers success without writing or spending a
-  use. The use count is decremented only after every check passed, so a
+  holding this signing key with TTL 0 answers success without writing or
+  spending a use; one holding it with a finite TTL (not a reservation, it
+  would expire) is rewritten as the permanent record above, which spends a
+  use like a fresh reservation. The use count is decremented only after every check passed, so a
   refused attempt never burns the token. The name check, the use count and
   the write run under a per-name lock, so concurrent ENROLLs for one name
   with different keys produce exactly one reservation. If the write fails
@@ -431,24 +439,32 @@ defmodule ZtlpNs.Enrollment do
           pubkey_hex = Base.encode16(pubkey, case: :lower)
 
           if existing_pubkey == pubkey_hex do
-            # Same device re-enrolling — update
-            do_register(token, pubkey, node_id, name, addr_str, signing_pubkey)
+            # Same tunnel key re-enrolling — refresh the record. The tunnel
+            # key is public and ENROLL carries no proof of the existing
+            # owner's keys, so the owner fields (enrollment_ref, signing key)
+            # stay as they are: a token holder who copied the key must not
+            # move the device to their token or take over its check-ins.
+            do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, existing_record)
           else
             # Different device — name taken
             <<0x08, 0x05>>
           end
 
         :not_found ->
-          do_register(token, pubkey, node_id, name, addr_str, signing_pubkey)
+          do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, nil)
 
         {:error, :revoked} ->
           # Name was revoked — allow re-registration
-          do_register(token, pubkey, node_id, name, addr_str, signing_pubkey)
+          do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, nil)
       end
     end
   end
 
-  defp do_register(token, pubkey, node_id, name, addr_str, signing_pubkey) do
+  # Fields only a fresh claim of the name sets; a re-enroll of an already
+  # claimed name carries over the existing record's values (or their absence).
+  @owner_fields ["enrollment_ref", "signing_public_key"]
+
+  defp do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, existing) do
     pubkey_hex = Base.encode16(pubkey, case: :lower)
     node_id_hex = Base.encode16(node_id, case: :lower)
 
@@ -478,6 +494,20 @@ defmodule ZtlpNs.Enrollment do
           Map.put(key_data, "enrollment_ref", enrollment_ref(nonce))
 
         _ ->
+          key_data
+      end
+
+    key_data =
+      case existing do
+        %Record{data: old} ->
+          Enum.reduce(@owner_fields, Map.drop(key_data, @owner_fields), fn field, acc ->
+            case Map.get(old, field) do
+              nil -> acc
+              value -> Map.put(acc, field, value)
+            end
+          end)
+
+        nil ->
           key_data
       end
 
@@ -579,13 +609,24 @@ defmodule ZtlpNs.Enrollment do
 
   defp reserve_gateway(token, node_id, name, signing_hex) do
     case Store.lookup(name, :key) do
-      {:ok, %Record{data: data}} ->
-        # Already reserved. Same key: idempotent success (nothing written,
-        # no use spent). Another key: taken, never overwrite.
-        if existing_public_key(data) == signing_hex do
-          <<0x08, 0x00, build_config_response(token)::binary>>
-        else
-          <<0x08, 0x05>>
+      {:ok, %Record{data: data} = existing} ->
+        # Already registered. Same key with TTL 0 (the reservation):
+        # idempotent success (nothing written, no use spent). Same key with a
+        # finite TTL (e.g. a self-registration) would expire, so it is
+        # rewritten as the permanent reservation. Another key: taken, never
+        # overwrite.
+        cond do
+          existing_public_key(data) != signing_hex ->
+            <<0x08, 0x05>>
+
+          existing.ttl == 0 ->
+            <<0x08, 0x00, build_config_response(token)::binary>>
+
+          true ->
+            case check_usage(token) do
+              :ok -> do_register_gateway(token, node_id, name, signing_hex, existing.serial)
+              {:error, :exhausted} -> <<0x08, 0x02>>
+            end
         end
 
       {:error, :revoked} ->
@@ -593,7 +634,7 @@ defmodule ZtlpNs.Enrollment do
 
       :not_found ->
         case check_usage(token) do
-          :ok -> do_register_gateway(token, node_id, name, signing_hex)
+          :ok -> do_register_gateway(token, node_id, name, signing_hex, nil)
           {:error, :exhausted} -> <<0x08, 0x02>>
         end
     end
@@ -606,10 +647,12 @@ defmodule ZtlpNs.Enrollment do
     end
   end
 
-  defp do_register_gateway(token, node_id, name, signing_hex) do
+  defp do_register_gateway(token, node_id, name, signing_hex, existing_serial) do
     node_id_hex = Base.encode16(node_id, case: :lower)
     priv = get_registration_key()
     now = System.system_time(:second)
+    # Replacing a finite same-key record: its serial may be ahead of the clock.
+    serial = if existing_serial, do: max(now, existing_serial + 1), else: now
 
     # The same record `ztlp-bootstrap --allow-gateway` writes: permanent
     # (TTL 0), signed by the NS. Deliberately no "signing_public_key": that
@@ -627,7 +670,7 @@ defmodule ZtlpNs.Enrollment do
       },
       created_at: now,
       ttl: 0,
-      serial: now,
+      serial: serial,
       signature: nil,
       signer_public_key: nil
     }

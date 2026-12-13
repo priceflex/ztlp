@@ -38,6 +38,12 @@ defmodule ZtlpNs.Enrollment do
   the record's one-year lifetime (`ZtlpNs.RecordDefaults.enrolled_device_ttl/0`).
   Enrollments without it still get the one-year TTL but cannot be refreshed.
 
+  The request proves nothing about who owns an existing record (the tunnel
+  `pubkey` is public). An ENROLL for a name already holding a KEY record with
+  the same `pubkey` therefore refreshes the record but keeps its
+  `signing_public_key` and `enrollment_ref` exactly as they were (including
+  their absence); only an ENROLL for an unclaimed name sets them.
+
   ### ENROLL response (0x08): NS → client
 
       <<0x08, status::8, config_data::binary>>
@@ -431,24 +437,32 @@ defmodule ZtlpNs.Enrollment do
           pubkey_hex = Base.encode16(pubkey, case: :lower)
 
           if existing_pubkey == pubkey_hex do
-            # Same device re-enrolling — update
-            do_register(token, pubkey, node_id, name, addr_str, signing_pubkey)
+            # Same tunnel key re-enrolling — refresh the record. The tunnel
+            # key is public and ENROLL carries no proof of the existing
+            # owner's keys, so the owner fields (enrollment_ref, signing key)
+            # stay as they are: a token holder who copied the key must not
+            # move the device to their token or take over its check-ins.
+            do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, existing_record)
           else
             # Different device — name taken
             <<0x08, 0x05>>
           end
 
         :not_found ->
-          do_register(token, pubkey, node_id, name, addr_str, signing_pubkey)
+          do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, nil)
 
         {:error, :revoked} ->
           # Name was revoked — allow re-registration
-          do_register(token, pubkey, node_id, name, addr_str, signing_pubkey)
+          do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, nil)
       end
     end
   end
 
-  defp do_register(token, pubkey, node_id, name, addr_str, signing_pubkey) do
+  # Fields only a fresh claim of the name sets; a re-enroll of an already
+  # claimed name carries over the existing record's values (or their absence).
+  @owner_fields ["enrollment_ref", "signing_public_key"]
+
+  defp do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, existing) do
     pubkey_hex = Base.encode16(pubkey, case: :lower)
     node_id_hex = Base.encode16(node_id, case: :lower)
 
@@ -478,6 +492,20 @@ defmodule ZtlpNs.Enrollment do
           Map.put(key_data, "enrollment_ref", enrollment_ref(nonce))
 
         _ ->
+          key_data
+      end
+
+    key_data =
+      case existing do
+        %Record{data: old} ->
+          Enum.reduce(@owner_fields, Map.drop(key_data, @owner_fields), fn field, acc ->
+            case Map.get(old, field) do
+              nil -> acc
+              value -> Map.put(acc, field, value)
+            end
+          end)
+
+        nil ->
           key_data
       end
 

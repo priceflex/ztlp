@@ -100,19 +100,21 @@ module Ztlp
       generation = entity.has_attribute?(:enrolled_at) ? { enrolled_at: entity.enrolled_at } : {}
 
       result = begin
-        call_register(ns_client, zone.ns_publish_addr, name: name, type: type, data: data,
-                      seed: seed, **kw)
-        now = Time.current
-        if entity.class.where(id: entity.id, **generation).update_all(ns_published_at: now) == 1
-          entity.ns_published_at = now
-          entity.clear_attribute_changes([ :ns_published_at ])
-        elsif generation.any?
-          # Stale write: the entity was re-enrolled while it was in flight, and the newer record may
-          # already be published and marked. This older write may have overwritten it on the NS, so
-          # clear the marker: the minute retry (DevicePickup.publish_pending!) republishes the current one.
-          entity.class.where(id: entity.id).update_all(ns_published_at: nil)
-          entity.ns_published_at = nil
-          entity.clear_attribute_changes([ :ns_published_at ])
+        serialized(entity, generation) do
+          call_register(ns_client, zone.ns_publish_addr, name: name, type: type, data: data,
+                        seed: seed, **kw)
+          now = Time.current
+          if entity.class.where(id: entity.id, **generation).update_all(ns_published_at: now) == 1
+            entity.ns_published_at = now
+            entity.clear_attribute_changes([ :ns_published_at ])
+          elsif generation.any?
+            # Stale write: the entity was re-enrolled while it was in flight, and the newer record may
+            # already be published and marked. This older write may have overwritten it on the NS, so
+            # clear the marker: the minute retry (DevicePickup.publish_pending!) republishes the current one.
+            entity.class.where(id: entity.id).update_all(ns_published_at: nil)
+            entity.ns_published_at = nil
+            entity.clear_attribute_changes([ :ns_published_at ])
+          end
         end
         :ok
       rescue NsClient::NsError => e
@@ -125,6 +127,25 @@ module Ztlp
       audit(zone, "ns.publish", entity, "ok",
             { "name" => name, "type" => type, "result" => "ok" }, admin)
       result
+    end
+
+    # One publication at a time per generation-bearing row (devices): a row lock (SELECT ... FOR
+    # UPDATE) held across the NS write and the marker update, so the NS commit order and the ACK
+    # order are the same. Otherwise an older write could land on the NS after a newer one while its
+    # ACK (which clears the marker) arrived first, and the newer ACK would then mark a device
+    # published although the NS holds the older record. The payload is still built by the caller
+    # from the in-memory entity (assign_owner publishes an unsaved owner); the generation check
+    # under the lock decides whether that ACK may mark it. The NS write is a UDP exchange bounded by
+    # NS_TIMEOUT with one retry (~2 x NS_TIMEOUT worst case), well below the database lock wait
+    # timeout, and only publications of the same row wait on it. Inside an outer transaction
+    # (API redeem) the lock lasts until that transaction commits.
+    def self.serialized(entity, generation)
+      return yield if generation.empty? || entity.id.nil?
+
+      entity.class.transaction do
+        entity.class.lock.where(id: entity.id).pick(:id)
+        yield
+      end
     end
 
     def self.call_register(ns_client, ns_addr, name:, type:, data:, seed:, **kw)

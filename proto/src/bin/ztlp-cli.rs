@@ -1830,7 +1830,9 @@ enum GatewayCommands {
             --name whoami.trs.ztlp --ns-server ns.example.com:23096\n\n\
             EXIT CODES:\n  \
             0  name reserved for this gateway, or already registered to it\n  \
-            1  other error (bad token file, unreadable identity, unexpected reply)\n  \
+            1  other error (bad token file, unreadable identity, unexpected reply),\n     \
+            or the name server could not save the reservation: the token is\n     \
+            not used up, fix the name server and run the script again\n  \
             2  the name belongs to a different gateway key\n  \
             3  token expired, used, wrong zone secret, or zone mismatch:\n     \
             press Regenerate in the panel and run the new script\n  \
@@ -9750,6 +9752,10 @@ enum GatewayEnrollOutcome {
     /// NS `0x08 0x06` (older NS, no flag 0x20) or no reply: use the
     /// `ztlp-bootstrap --allow-gateway` backup.
     NeedsBootstrap,
+    /// NS `0x08 0x07`: the name server could not save the reservation
+    /// (e.g. store full). It gave the token use back, so the same script
+    /// can be re-run once the name server is fixed.
+    StoreFailed,
     /// Anything else: hex of the first reply bytes.
     Unexpected(String),
 }
@@ -9763,7 +9769,7 @@ impl GatewayEnrollOutcome {
             Self::NameTaken { .. } => 2,
             Self::TokenSpent | Self::BadSignature | Self::ZoneMismatch => 3,
             Self::NeedsBootstrap => 4,
-            Self::Unexpected(_) => 1,
+            Self::StoreFailed | Self::Unexpected(_) => 1,
         }
     }
 
@@ -9804,6 +9810,10 @@ impl GatewayEnrollOutcome {
                  {signing_key_hex}\n\
                  Then run this install script again."
             ),
+            Self::StoreFailed => format!(
+                "the name server could not save the reservation for {name} (it may be out of space). \
+                 The token was not used up: fix the name server, then run this install script again."
+            ),
             Self::Unexpected(raw) => {
                 format!("unexpected reply from the name server (first bytes: {raw})")
             }
@@ -9821,6 +9831,7 @@ fn gateway_enroll_outcome(reply: &[u8]) -> GatewayEnrollOutcome {
         [0x08, 0x03, ..] => GatewayEnrollOutcome::BadSignature,
         [0x08, 0x04, ..] => GatewayEnrollOutcome::ZoneMismatch,
         [0x08, 0x05, ..] => GatewayEnrollOutcome::NameTaken { key_prefix: None },
+        [0x08, 0x07, ..] => GatewayEnrollOutcome::StoreFailed,
         other => GatewayEnrollOutcome::Unexpected(hex::encode(&other[..other.len().min(16)])),
     }
 }
@@ -14962,6 +14973,17 @@ mod tests {
                 o.message("a.trs.ztlp", KEY),
                 "the token is not valid for a.trs.ztlp on this name server (zone mismatch)."
             );
+        }
+
+        #[test]
+        fn reply_store_failed_is_exit_1_and_says_the_token_is_unspent() {
+            let o = gateway_enroll_outcome(&[0x08, 0x07]);
+            assert_eq!(o, GatewayEnrollOutcome::StoreFailed);
+            assert_eq!(o.exit_code(), 1);
+            let m = o.message("www.example.ztlp", &"ab".repeat(32));
+            assert!(m.contains("www.example.ztlp"), "{m}");
+            assert!(m.contains("not used up"), "{m}");
+            assert!(m.contains("run this install script again"), "{m}");
         }
 
         #[test]

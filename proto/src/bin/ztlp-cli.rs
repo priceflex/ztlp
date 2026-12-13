@@ -9838,15 +9838,30 @@ fn gateway_enroll_outcome(reply: &[u8]) -> GatewayEnrollOutcome {
 
 /// Decide from the name's current KEY `public_key` (if the lookup found
 /// one) whether ENROLL is needed. `None` = unknown, go ahead and enroll.
-fn gateway_precheck(existing_key: Option<&str>, our_key_hex: &str) -> Option<GatewayEnrollOutcome> {
+/// `permanent` = that record has TTL 0, i.e. it is the gateway reservation.
+/// Our own key on a finite-TTL record is not a reservation (it would
+/// expire): go on to ENROLL, which makes the NS rewrite it as TTL 0.
+fn gateway_precheck(
+    existing_key: Option<&str>,
+    permanent: bool,
+    our_key_hex: &str,
+) -> Option<GatewayEnrollOutcome> {
     let existing = existing_key?.trim().to_ascii_lowercase();
     if existing == our_key_hex.to_ascii_lowercase() {
-        Some(GatewayEnrollOutcome::AlreadyRegistered)
+        permanent.then_some(GatewayEnrollOutcome::AlreadyRegistered)
     } else {
         Some(GatewayEnrollOutcome::NameTaken {
             key_prefix: Some(existing),
         })
     }
+}
+
+/// A KEY record's `public_key` accepted by `gateway_precheck_verified_key`,
+/// and whether the record is permanent (TTL 0).
+#[derive(Debug, PartialEq, Eq)]
+struct VerifiedGatewayKey {
+    public_key: String,
+    permanent: bool,
 }
 
 /// The KEY record's `public_key` from a raw NS query reply, accepted only
@@ -9859,7 +9874,7 @@ fn gateway_precheck_verified_key(
     name: &str,
     ns_key: &[u8; 32],
     now: u64,
-) -> Option<String> {
+) -> Option<VerifiedGatewayKey> {
     use ztlp_proto::ns_verify;
     let parsed = ns_verify::parse_query_reply(reply).ok()?;
     if parsed.type_byte != ztlp_proto::gateway_ns_verify::RECORD_KEY
@@ -9875,7 +9890,10 @@ fn gateway_precheck_verified_key(
     if record.registered_unsigned() {
         return None;
     }
-    record.data_str("public_key")
+    Some(VerifiedGatewayKey {
+        public_key: record.data_str("public_key")?,
+        permanent: parsed.ttl == 0,
+    })
 }
 
 /// One raw NS query over a connected UDP socket (only the NS can answer).
@@ -9957,17 +9975,22 @@ async fn gateway_enroll_exchange(
                 );
                 if let Some(reply) = gateway_ns_raw_reply(ns_addr, &query).await {
                     let existing = gateway_precheck_verified_key(&reply, name, &ns_key, unix_now());
-                    if let Some(decided) = gateway_precheck(existing.as_deref(), &our_key_hex) {
+                    if let Some(decided) = gateway_precheck(
+                        existing.as_ref().map(|k| k.public_key.as_str()),
+                        existing.as_ref().is_some_and(|k| k.permanent),
+                        &our_key_hex,
+                    ) {
                         return Ok(decided);
                     }
                 }
             }
         }
-        // Unpinned token: legacy unchecked lookup.
+        // Unpinned token: legacy unchecked lookup (no TTL available; a
+        // same-key record is taken as the reservation, as before).
         None => {
             if let Ok(Some(result)) = ns_query_raw(name, ns_server, 1).await {
                 let existing = cbor_extract_string(&result.data_bytes, "public_key");
-                if let Some(decided) = gateway_precheck(existing.as_deref(), &our_key_hex) {
+                if let Some(decided) = gateway_precheck(existing.as_deref(), true, &our_key_hex) {
                     return Ok(decided);
                 }
             }
@@ -15032,7 +15055,7 @@ mod tests {
 
         #[test]
         fn precheck_same_key_is_already_registered() {
-            let o = gateway_precheck(Some(&KEY.to_uppercase()), KEY).expect("decided");
+            let o = gateway_precheck(Some(&KEY.to_uppercase()), true, KEY).expect("decided");
             assert_eq!(o, GatewayEnrollOutcome::AlreadyRegistered);
             assert_eq!(o.exit_code(), 0);
             assert_eq!(
@@ -15044,7 +15067,7 @@ mod tests {
         #[test]
         fn precheck_other_key_is_exit_2_with_its_prefix() {
             let other = "fedcba9876543210".repeat(4);
-            let o = gateway_precheck(Some(&other), KEY).expect("decided");
+            let o = gateway_precheck(Some(&other), true, KEY).expect("decided");
             assert_eq!(o.exit_code(), 2);
             assert_eq!(
                 o.message("a.trs.ztlp", KEY),
@@ -15053,8 +15076,14 @@ mod tests {
         }
 
         #[test]
+        fn precheck_same_key_finite_ttl_continues_to_enroll() {
+            assert_eq!(gateway_precheck(Some(KEY), false, KEY), None);
+        }
+
+        #[test]
         fn precheck_unknown_continues() {
-            assert_eq!(gateway_precheck(None, KEY), None);
+            assert_eq!(gateway_precheck(None, true, KEY), None);
+            assert_eq!(gateway_precheck(None, false, KEY), None);
         }
 
         // ── pinned pre-check: KEY reply verified under the token's NS key ──
@@ -15102,10 +15131,12 @@ mod tests {
         #[test]
         fn pinned_precheck_accepts_signed_permanent_reservation() {
             let r = reply(NS_SEED, "svc.trs.ztlp", 0x01, &key_cbor(KEY, false), 0);
-            let got = gateway_precheck_verified_key(&r, "SVC.trs.ztlp", &ns_key_of(NS_SEED), NOW);
-            assert_eq!(got.as_deref(), Some(KEY));
+            let got = gateway_precheck_verified_key(&r, "SVC.trs.ztlp", &ns_key_of(NS_SEED), NOW)
+                .expect("verified");
+            assert_eq!(got.public_key, KEY);
+            assert!(got.permanent);
             assert_eq!(
-                gateway_precheck(got.as_deref(), KEY),
+                gateway_precheck(Some(&got.public_key), got.permanent, KEY),
                 Some(GatewayEnrollOutcome::AlreadyRegistered)
             );
         }
@@ -15113,8 +15144,41 @@ mod tests {
         #[test]
         fn pinned_precheck_accepts_signed_unexpired_finite_ttl() {
             let r = reply(NS_SEED, "svc.trs.ztlp", 0x01, &key_cbor(KEY, false), 86_400);
-            let got = gateway_precheck_verified_key(&r, "svc.trs.ztlp", &ns_key_of(NS_SEED), NOW);
-            assert_eq!(got.as_deref(), Some(KEY));
+            let got = gateway_precheck_verified_key(&r, "svc.trs.ztlp", &ns_key_of(NS_SEED), NOW)
+                .expect("verified");
+            assert_eq!(got.public_key, KEY);
+            assert!(!got.permanent);
+        }
+
+        #[test]
+        fn pinned_precheck_same_key_finite_ttl_goes_on_to_enroll() {
+            let r = reply(NS_SEED, "svc.trs.ztlp", 0x01, &key_cbor(KEY, false), 86_400);
+            let got = gateway_precheck_verified_key(&r, "svc.trs.ztlp", &ns_key_of(NS_SEED), NOW)
+                .expect("verified");
+            // Our key, but finite TTL: not the reservation, so ENROLL (the NS
+            // rewrites it as TTL 0) instead of reporting "already registered".
+            assert_eq!(
+                gateway_precheck(Some(&got.public_key), got.permanent, KEY),
+                None
+            );
+        }
+
+        #[test]
+        fn pinned_precheck_other_key_finite_ttl_is_still_name_taken() {
+            let other = "fedcba9876543210".repeat(4);
+            let r = reply(
+                NS_SEED,
+                "svc.trs.ztlp",
+                0x01,
+                &key_cbor(&other, false),
+                86_400,
+            );
+            let got = gateway_precheck_verified_key(&r, "svc.trs.ztlp", &ns_key_of(NS_SEED), NOW)
+                .expect("verified");
+            assert_eq!(
+                gateway_precheck(Some(&got.public_key), got.permanent, KEY).map(|o| o.exit_code()),
+                Some(2)
+            );
         }
 
         #[test]
@@ -15145,7 +15209,7 @@ mod tests {
                 let got = gateway_precheck_verified_key(&r, "svc.trs.ztlp", &pinned, NOW);
                 assert_eq!(got, None, "{what}");
                 // Unverifiable never decides: the caller goes on to ENROLL.
-                assert_eq!(gateway_precheck(got.as_deref(), KEY), None, "{what}");
+                assert_eq!(gateway_precheck(None, true, KEY), None, "{what}");
             }
         }
 
@@ -15163,9 +15227,10 @@ mod tests {
         fn pinned_precheck_verified_other_key_is_name_taken() {
             let other = "fedcba9876543210".repeat(4);
             let r = reply(NS_SEED, "svc.trs.ztlp", 0x01, &key_cbor(&other, false), 0);
-            let got = gateway_precheck_verified_key(&r, "svc.trs.ztlp", &ns_key_of(NS_SEED), NOW);
+            let got = gateway_precheck_verified_key(&r, "svc.trs.ztlp", &ns_key_of(NS_SEED), NOW)
+                .expect("verified");
             assert_eq!(
-                gateway_precheck(got.as_deref(), KEY).map(|o| o.exit_code()),
+                gateway_precheck(Some(&got.public_key), got.permanent, KEY).map(|o| o.exit_code()),
                 Some(2)
             );
         }

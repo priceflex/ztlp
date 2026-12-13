@@ -218,6 +218,88 @@ defmodule ZtlpNs.GatewayEnrollmentTest do
       assert [] = uses_left(token)
     end
 
+    # A same-key record with a finite TTL (e.g. the gateway self-registered
+    # under open registration before installing) is not a reservation: it
+    # would expire. The ENROLL rewrites it as the permanent NS-signed one.
+    test "a same-key record with a finite TTL is promoted to the permanent reservation",
+         %{secret: s, pfx: p} do
+      name = gw_name(p)
+      {spub, spriv} = Crypto.generate_keypair()
+      now = System.system_time(:second)
+
+      finite =
+        Record.sign(
+          %Record{
+            name: name,
+            type: :key,
+            data: %{"algorithm" => "Ed25519", "public_key" => hex(spub), "node_id" => hex(<<1::128>>)},
+            created_at: now,
+            ttl: 86_400,
+            # A serial ahead of the clock must not block the rewrite.
+            serial: now + 1_000,
+            signature: nil,
+            signer_public_key: nil
+          },
+          spriv
+        )
+
+      :ok = Store.insert(finite)
+
+      token = create_token(s, bound_name: name, max_uses: 1)
+      nid = :crypto.strong_rand_bytes(16)
+      assert <<0x08, 0x00, _::binary>> = gw_enroll(token, name, spub, node_id: nid)
+
+      {:ok, rec} = Store.lookup(name, :key)
+      assert rec.ttl == 0
+      assert rec.serial > finite.serial
+
+      assert rec.data == %{
+               "algorithm" => "Ed25519",
+               "public_key" => hex(spub),
+               "node_id" => hex(nid),
+               "registered_by" => "gateway-token",
+               "enrollment_ref" => Enrollment.enrollment_ref(nonce_of(token))
+             }
+
+      assert Record.verify(rec)
+      ns_priv = Application.get_env(:ztlp_ns, :registration_private_key)
+      assert rec.signer_public_key == Crypto.public_key_from_private(ns_priv)
+      assert [{_, 0}] = uses_left(token)
+
+      # Now permanent: a retry is a no-op again.
+      assert <<0x08, 0x00, _::binary>> = gw_enroll(token, name, spub)
+      assert {:ok, ^rec} = Store.lookup(name, :key)
+    end
+
+    test "promoting a finite same-key record with a spent token -> 0x02, record unchanged",
+         %{secret: s, pfx: p} do
+      name = gw_name(p)
+      {spub, spriv} = Crypto.generate_keypair()
+      now = System.system_time(:second)
+
+      finite =
+        Record.sign(
+          %Record{
+            name: name,
+            type: :key,
+            data: %{"algorithm" => "Ed25519", "public_key" => hex(spub), "node_id" => hex(<<1::128>>)},
+            created_at: now,
+            ttl: 86_400,
+            serial: now,
+            signature: nil,
+            signer_public_key: nil
+          },
+          spriv
+        )
+
+      :ok = Store.insert(finite)
+      token = create_token(s, bound_name: name, max_uses: 1)
+      :ets.insert(@tokens_table, {nonce_of(token), 0})
+
+      assert <<0x08, 0x02>> = gw_enroll(token, name, spub)
+      assert {:ok, ^finite} = Store.lookup(name, :key)
+    end
+
     test "a different key gets 0x05, nothing written, token not consumed",
          %{secret: s, pfx: p} do
       name = gw_name(p)

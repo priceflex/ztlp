@@ -74,8 +74,10 @@ defmodule ZtlpNs.Enrollment do
         "enrollment_ref" => enrollment_ref(nonce)}
 
   No SVC record is written (the gateway publishes its own). A name already
-  holding this signing key answers success without writing or spending a
-  use. The use count is decremented only after every check passed, so a
+  holding this signing key with TTL 0 answers success without writing or
+  spending a use; one holding it with a finite TTL (not a reservation, it
+  would expire) is rewritten as the permanent record above, which spends a
+  use like a fresh reservation. The use count is decremented only after every check passed, so a
   refused attempt never burns the token. The name check, the use count and
   the write run under a per-name lock, so concurrent ENROLLs for one name
   with different keys produce exactly one reservation. If the write fails
@@ -607,13 +609,24 @@ defmodule ZtlpNs.Enrollment do
 
   defp reserve_gateway(token, node_id, name, signing_hex) do
     case Store.lookup(name, :key) do
-      {:ok, %Record{data: data}} ->
-        # Already reserved. Same key: idempotent success (nothing written,
-        # no use spent). Another key: taken, never overwrite.
-        if existing_public_key(data) == signing_hex do
-          <<0x08, 0x00, build_config_response(token)::binary>>
-        else
-          <<0x08, 0x05>>
+      {:ok, %Record{data: data} = existing} ->
+        # Already registered. Same key with TTL 0 (the reservation):
+        # idempotent success (nothing written, no use spent). Same key with a
+        # finite TTL (e.g. a self-registration) would expire, so it is
+        # rewritten as the permanent reservation. Another key: taken, never
+        # overwrite.
+        cond do
+          existing_public_key(data) != signing_hex ->
+            <<0x08, 0x05>>
+
+          existing.ttl == 0 ->
+            <<0x08, 0x00, build_config_response(token)::binary>>
+
+          true ->
+            case check_usage(token) do
+              :ok -> do_register_gateway(token, node_id, name, signing_hex, existing.serial)
+              {:error, :exhausted} -> <<0x08, 0x02>>
+            end
         end
 
       {:error, :revoked} ->
@@ -621,7 +634,7 @@ defmodule ZtlpNs.Enrollment do
 
       :not_found ->
         case check_usage(token) do
-          :ok -> do_register_gateway(token, node_id, name, signing_hex)
+          :ok -> do_register_gateway(token, node_id, name, signing_hex, nil)
           {:error, :exhausted} -> <<0x08, 0x02>>
         end
     end
@@ -634,10 +647,12 @@ defmodule ZtlpNs.Enrollment do
     end
   end
 
-  defp do_register_gateway(token, node_id, name, signing_hex) do
+  defp do_register_gateway(token, node_id, name, signing_hex, existing_serial) do
     node_id_hex = Base.encode16(node_id, case: :lower)
     priv = get_registration_key()
     now = System.system_time(:second)
+    # Replacing a finite same-key record: its serial may be ahead of the clock.
+    serial = if existing_serial, do: max(now, existing_serial + 1), else: now
 
     # The same record `ztlp-bootstrap --allow-gateway` writes: permanent
     # (TTL 0), signed by the NS. Deliberately no "signing_public_key": that
@@ -655,7 +670,7 @@ defmodule ZtlpNs.Enrollment do
       },
       created_at: now,
       ttl: 0,
-      serial: now,
+      serial: serial,
       signature: nil,
       signer_public_key: nil
     }

@@ -686,6 +686,28 @@ defmodule ZtlpNs.GatewayEnrollmentTest do
       assert rec.data["public_key"] == hex(spub)
       assert rec.data["registered_by"] == "gateway-token"
     end
+
+    # A promotion in second t can leave the stored serial ahead of the clock
+    # (t+2). The same-key heartbeat in that second must pick a serial above the
+    # stored one instead of failing with a storage error.
+    test "a heartbeat succeeds when the stored serial is ahead of the clock", %{pfx: p} do
+      name = gw_name(p)
+      {spub, spriv} = Crypto.generate_keypair()
+      data = %{"algorithm" => "Ed25519", "public_key" => hex(spub)}
+      now = System.system_time(:second)
+
+      assert :ok =
+               %Record{name: name, type: :key, data: data, created_at: now, ttl: 0,
+                       serial: now + 5, signature: nil, signer_public_key: nil}
+               |> Record.sign(spriv)
+               |> Store.insert()
+
+      assert send_key_registration(name, data, spub, spriv) == <<0x06>>
+      assert {:ok, rec} = Store.lookup(name, :key)
+      assert rec.ttl == 0
+      assert rec.serial > now + 5
+      assert rec.data["public_key"] == hex(spub)
+    end
   end
 
   defp send_key_registration(name, data, signer_pub, signer_priv) do

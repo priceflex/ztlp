@@ -627,7 +627,7 @@ defmodule ZtlpNs.Server do
           data: Map.put(stored_data, "registered_by", Base.encode16(pubkey, case: :lower)),
           created_at: now,
           ttl: ttl,
-          serial: now,
+          serial: locked_serial(name, type, now),
           signature: nil,
           signer_public_key: nil
         }
@@ -717,6 +717,18 @@ defmodule ZtlpNs.Server do
     do: RegistrationAuth.authorize(pubkey, name, :key, data)
 
   defp recheck_key_ownership(_pubkey, _name, _type, _data), do: :ok
+
+  # KEY: a serial above the stored one (a promotion can leave it ahead of the
+  # clock), read under the reservation lock. Fresh names and other types keep
+  # the clock-based serial.
+  defp locked_serial(name, :key, now) do
+    case Store.lookup(name, :key) do
+      {:ok, %Record{serial: stored}} when is_integer(stored) -> max(now, stored + 1)
+      _ -> now
+    end
+  end
+
+  defp locked_serial(_name, _type, now), do: now
 
   # An enrolled device's own check-in (signed by its enrolled key, tunnel key, node id and signing
   # key unchanged) that arrives inside the per-name rate-limit window is reported as accepted

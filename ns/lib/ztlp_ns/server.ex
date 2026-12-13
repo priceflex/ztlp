@@ -617,22 +617,30 @@ defmodule ZtlpNs.Server do
         # enrollment_ref is written only by the NS enrollment path: drop a client-sent value and
         # keep the one the NS wrote (Enrollment.enrollment_ref/1) when the same key re-registers,
         # so the admin panel can still find it after a check-in.
-        data = RegistrationAuth.scrub_enrollment_ref(name, type, data)
+        stored_data = RegistrationAuth.scrub_enrollment_ref(name, type, data)
+
+        now = System.system_time(:second)
 
         record = %Record{
           name: name,
           type: type,
-          data: Map.put(data, "registered_by", Base.encode16(pubkey, case: :lower)),
-          created_at: System.system_time(:second),
+          data: Map.put(stored_data, "registered_by", Base.encode16(pubkey, case: :lower)),
+          created_at: now,
           ttl: ttl,
-          serial: System.system_time(:second),
+          serial: now,
           signature: nil,
           signer_public_key: nil
         }
 
-        signed_record = Record.sign(record, server_priv)
+        # Ownership is re-checked here, under the lock, before EVERY insert: the
+        # check above ran unlocked, so ENROLL may have reserved the name since.
+        insert = fn rec ->
+          with :ok <- recheck_key_ownership(pubkey, name, type, data) do
+            Store.insert(Record.sign(rec, server_priv))
+          end
+        end
 
-        case Store.insert(signed_record) do
+        case insert.(record) do
           :ok ->
             StructuredLog.info(:registration_accepted,
               name: name,
@@ -646,17 +654,14 @@ defmodule ZtlpNs.Server do
 
             # If this is a revocation, log revocation events and clean up indexes
             if type == :revoke do
-              handle_revocation_side_effects(data, name)
+              handle_revocation_side_effects(stored_data, name)
             end
 
             <<0x06>>
 
           {:error, :stale_serial} ->
             # Bump serial and retry
-            bumped = %{record | serial: record.serial + 1}
-            bumped_signed = Record.sign(bumped, server_priv)
-
-            case Store.insert(bumped_signed) do
+            case insert.(%{record | serial: record.serial + 1}) do
               :ok ->
                 StructuredLog.info(:registration_accepted,
                   name: name, type: type,
@@ -670,7 +675,7 @@ defmodule ZtlpNs.Server do
 
                 # If this is a revocation, log revocation events and clean up indexes
                 if type == :revoke do
-                  handle_revocation_side_effects(data, name)
+                  handle_revocation_side_effects(stored_data, name)
                 end
 
                 <<0x06>>
@@ -703,6 +708,15 @@ defmodule ZtlpNs.Server do
     do: ZtlpNs.Enrollment.with_reservation_lock(name, fun)
 
   defp with_key_refresh_lock(_name, _type, fun), do: fun.()
+
+  # KEY writes run under the reservation lock (with_key_refresh_lock/3), so the
+  # owner read here is the one the insert replaces. Re-run the same decision as
+  # the unlocked path against it: a gateway reservation committed in between
+  # makes another signer :unauthorized instead of being overwritten.
+  defp recheck_key_ownership(pubkey, name, :key, data),
+    do: RegistrationAuth.authorize(pubkey, name, :key, data)
+
+  defp recheck_key_ownership(_pubkey, _name, _type, _data), do: :ok
 
   # An enrolled device's own check-in (signed by its enrolled key, tunnel key, node id and signing
   # key unchanged) that arrives inside the per-name rate-limit window is reported as accepted

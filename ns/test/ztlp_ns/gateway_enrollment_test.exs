@@ -644,6 +644,48 @@ defmodule ZtlpNs.GatewayEnrollmentTest do
       assert rec.ttl == 0, "the refresh downgraded the reservation to a finite TTL"
       assert rec.data["public_key"] == hex(spub)
     end
+
+    # TOCTOU: another key's registration for the vacant name passes the
+    # (unlocked) ownership check, then ENROLL reserves the name before the
+    # registration takes the lock. The write must re-check ownership under the
+    # lock and refuse, never replacing the gateway's TTL 0 reservation.
+    test "a registration authorized before ENROLL reserved the name is refused under the lock",
+         %{secret: s, pfx: p} do
+      name = gw_name(p)
+      {spub, _} = Crypto.generate_keypair()
+      {other_pub, other_priv} = Crypto.generate_keypair()
+      other_data = %{"algorithm" => "Ed25519", "public_key" => hex(other_pub)}
+
+      assert Store.lookup(name, :key) == :not_found
+      assert :ok = RegistrationAuth.authorize(other_pub, name, :key, other_data)
+
+      registration =
+        Enrollment.with_reservation_lock(name, fn ->
+          registration =
+            Task.async(fn -> send_key_registration(name, other_data, other_pub, other_priv) end)
+
+          # Passed the outer checks (vacant name, self-signed) and now waits on the lock.
+          assert Task.yield(registration, 500) == nil
+
+          assert <<0x08, 0x00, _::binary>> =
+                   gw_enroll(create_token(s, bound_name: name), name, spub)
+
+          registration
+        end)
+
+      reply = Task.await(registration, 10_000)
+      assert reply != <<0x06>>, "the registration replaced the gateway reservation"
+
+      assert reply ==
+               ZtlpNs.RegistrationError.encode(
+                 ZtlpNs.RegistrationError.from_internal(:unauthorized)
+               )
+
+      assert {:ok, rec} = Store.lookup(name, :key)
+      assert rec.ttl == 0
+      assert rec.data["public_key"] == hex(spub)
+      assert rec.data["registered_by"] == "gateway-token"
+    end
   end
 
   defp send_key_registration(name, data, signer_pub, signer_priv) do

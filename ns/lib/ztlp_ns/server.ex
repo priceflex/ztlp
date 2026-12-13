@@ -599,89 +599,94 @@ defmodule ZtlpNs.Server do
       # We store the registrant's pubkey as metadata in the data map.
       server_priv = get_registration_key()
 
-      # An enrolled device checking in (signed by its enrolled signing key,
-      # tunnel key unchanged) gets the sliding one-year TTL; everything else
-      # (gateway self-registration, new names) keeps the per-type default.
-      # Decided BEFORE the insert, while the existing record is still there.
-      enrolled_refresh? = RegistrationAuth.enrolled_refresh?(pubkey, name, type, data)
+      # KEY: TTL read -> write -> stale-serial retry runs under the same
+      # per-name lock as the gateway reservation (ENROLL), so a refresh can
+      # never write a finite TTL it read before a concurrent TTL 0 promotion.
+      with_key_refresh_lock(name, type, fn ->
+        # An enrolled device checking in (signed by its enrolled signing key,
+        # tunnel key unchanged) gets the sliding one-year TTL; everything else
+        # (gateway self-registration, new names) keeps the per-type default.
+        # Decided BEFORE the insert, while the existing record is still there.
+        enrolled_refresh? = RegistrationAuth.enrolled_refresh?(pubkey, name, type, data)
 
-      ttl =
-        if enrolled_refresh?,
-          do: ZtlpNs.RecordDefaults.enrolled_device_ttl(),
-          else: RegistrationAuth.refresh_ttl(name, type, default_ttl(type))
+        ttl =
+          if enrolled_refresh?,
+            do: ZtlpNs.RecordDefaults.enrolled_device_ttl(),
+            else: RegistrationAuth.refresh_ttl(name, type, default_ttl(type))
 
-      # enrollment_ref is written only by the NS enrollment path: drop a client-sent value and
-      # keep the one the NS wrote (Enrollment.enrollment_ref/1) when the same key re-registers,
-      # so the admin panel can still find it after a check-in.
-      data = RegistrationAuth.scrub_enrollment_ref(name, type, data)
+        # enrollment_ref is written only by the NS enrollment path: drop a client-sent value and
+        # keep the one the NS wrote (Enrollment.enrollment_ref/1) when the same key re-registers,
+        # so the admin panel can still find it after a check-in.
+        data = RegistrationAuth.scrub_enrollment_ref(name, type, data)
 
-      record = %Record{
-        name: name,
-        type: type,
-        data: Map.put(data, "registered_by", Base.encode16(pubkey, case: :lower)),
-        created_at: System.system_time(:second),
-        ttl: ttl,
-        serial: System.system_time(:second),
-        signature: nil,
-        signer_public_key: nil
-      }
+        record = %Record{
+          name: name,
+          type: type,
+          data: Map.put(data, "registered_by", Base.encode16(pubkey, case: :lower)),
+          created_at: System.system_time(:second),
+          ttl: ttl,
+          serial: System.system_time(:second),
+          signature: nil,
+          signer_public_key: nil
+        }
 
-      signed_record = Record.sign(record, server_priv)
+        signed_record = Record.sign(record, server_priv)
 
-      case Store.insert(signed_record) do
-        :ok ->
-          StructuredLog.info(:registration_accepted,
-            name: name,
-            type: type,
-            signer: Base.encode16(pubkey, case: :lower)
-          )
+        case Store.insert(signed_record) do
+          :ok ->
+            StructuredLog.info(:registration_accepted,
+              name: name,
+              type: type,
+              signer: Base.encode16(pubkey, case: :lower)
+            )
 
-          Audit.log(:registered, name, type, %{
-            signer: Base.encode16(pubkey, case: :lower)
-          })
+            Audit.log(:registered, name, type, %{
+              signer: Base.encode16(pubkey, case: :lower)
+            })
 
-          # If this is a revocation, log revocation events and clean up indexes
-          if type == :revoke do
-            handle_revocation_side_effects(data, name)
-          end
+            # If this is a revocation, log revocation events and clean up indexes
+            if type == :revoke do
+              handle_revocation_side_effects(data, name)
+            end
 
-          <<0x06>>
+            <<0x06>>
 
-        {:error, :stale_serial} ->
-          # Bump serial and retry
-          bumped = %{record | serial: record.serial + 1}
-          bumped_signed = Record.sign(bumped, server_priv)
+          {:error, :stale_serial} ->
+            # Bump serial and retry
+            bumped = %{record | serial: record.serial + 1}
+            bumped_signed = Record.sign(bumped, server_priv)
 
-          case Store.insert(bumped_signed) do
-            :ok ->
-              StructuredLog.info(:registration_accepted,
-                name: name, type: type,
-                signer: Base.encode16(pubkey, case: :lower)
-              )
+            case Store.insert(bumped_signed) do
+              :ok ->
+                StructuredLog.info(:registration_accepted,
+                  name: name, type: type,
+                  signer: Base.encode16(pubkey, case: :lower)
+                )
 
-              Audit.log(:updated, name, type, %{
-                signer: Base.encode16(pubkey, case: :lower),
-                note: "serial bumped"
-              })
+                Audit.log(:updated, name, type, %{
+                  signer: Base.encode16(pubkey, case: :lower),
+                  note: "serial bumped"
+                })
 
-              # If this is a revocation, log revocation events and clean up indexes
-              if type == :revoke do
-                handle_revocation_side_effects(data, name)
-              end
+                # If this is a revocation, log revocation events and clean up indexes
+                if type == :revoke do
+                  handle_revocation_side_effects(data, name)
+                end
 
-              <<0x06>>
+                <<0x06>>
 
-            {:error, reason} ->
-              StructuredLog.warn(:registration_rejected,
-                name: name, reason: reason)
-              RegistrationError.encode(RegistrationError.from_internal(reason))
-          end
+              {:error, reason} ->
+                StructuredLog.warn(:registration_rejected,
+                  name: name, reason: reason)
+                RegistrationError.encode(RegistrationError.from_internal(reason))
+            end
 
-        {:error, reason} ->
-          StructuredLog.warn(:registration_rejected,
-            name: name, reason: reason)
-          RegistrationError.encode(RegistrationError.from_internal(reason))
-      end
+          {:error, reason} ->
+            StructuredLog.warn(:registration_rejected,
+              name: name, reason: reason)
+            RegistrationError.encode(RegistrationError.from_internal(reason))
+        end
+      end)
     else
       # Already refreshed inside the rate-limit window; nothing to write (see below).
       :unchanged_checkin ->
@@ -693,6 +698,11 @@ defmodule ZtlpNs.Server do
         RegistrationError.encode(RegistrationError.from_internal(reason))
     end
   end
+
+  defp with_key_refresh_lock(name, :key, fun),
+    do: ZtlpNs.Enrollment.with_reservation_lock(name, fun)
+
+  defp with_key_refresh_lock(_name, _type, fun), do: fun.()
 
   # An enrolled device's own check-in (signed by its enrolled key, tunnel key, node id and signing
   # key unchanged) that arrives inside the per-name rate-limit window is reported as accepted

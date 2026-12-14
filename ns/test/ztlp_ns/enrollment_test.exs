@@ -31,6 +31,8 @@ defmodule ZtlpNs.EnrollmentTest do
     ns_key = Keyword.get(opts, :ns_key, nil)
     max_uses = Keyword.get(opts, :max_uses, 0)
     expires_at = Keyword.get(opts, :expires_at, System.system_time(:second) + 3600)
+    # Raw flag bits OR'ed in before the MAC is computed (unknown-flag tests).
+    extra_flags = Keyword.get(opts, :extra_flags, 0x00)
 
     nonce = :crypto.strong_rand_bytes(16)
 
@@ -48,6 +50,7 @@ defmodule ZtlpNs.EnrollmentTest do
           if(ns_key, do: 0x10, else: 0x00)
         )
       )
+      |> Bitwise.bor(extra_flags)
 
     data =
       <<0x01, flags::8>> <>
@@ -115,17 +118,20 @@ defmodule ZtlpNs.EnrollmentTest do
              )
   end
 
-  test "an unknown flag (0x20) is still refused", %{secret: s, pfx: p} do
-    <<v, _flags, rest::binary>> = create_token(s)
-    token = <<v, 0x20, rest::binary>>
+  test "an unknown flag (0x40) is still refused", %{secret: s, pfx: p} do
+    # The reserved bit is set BEFORE the MAC is computed, so the MAC is valid
+    # and only the parser's unknown-flag check can refuse it: without that
+    # check this token would enroll (0x08 0x00), not fail the MAC (0x03).
+    token = create_token(s, extra_flags: 0x40)
+    assert <<0x01, 0x40, _::binary>> = token
+    name = dev_name(p, "unknown")
 
-    refute match?(
-             <<0x08, 0x00, _::binary>>,
+    assert <<0x08, 0x06>> =
              Enrollment.process_enroll(
-               enroll_req(token, :crypto.strong_rand_bytes(32), :crypto.strong_rand_bytes(16),
-                 dev_name(p, "unknown"))
+               enroll_req(token, :crypto.strong_rand_bytes(32), :crypto.strong_rand_bytes(16), name)
              )
-           )
+
+    assert :not_found = Store.lookup(name, :key)
   end
 
   test "the Rust-minted all-flags token vector enrolls (cross-language parser check)",
@@ -505,6 +511,89 @@ defmodule ZtlpNs.EnrollmentTest do
 
     token2 = create_token(s)
     assert <<0x08, 0x00, _::binary>> = Enrollment.process_enroll(enroll_req(token2, pk, nid, name))
+  end
+
+  # The ENROLL request carries no proof of the existing owner's keys (the
+  # tunnel public key is public), so a second ENROLL for a claimed name must
+  # not move the owner fields to the new token or a new signing key.
+  # Token layout ends ... nonce(16) <> mac(32).
+  defp token_nonce(token), do: binary_part(token, byte_size(token) - 48, 16)
+
+  describe "ENROLL for an already-enrolled name (owner fields)" do
+    test "first enrollment of an unclaimed name sets enrollment_ref and the signing key",
+         %{secret: s, pfx: p} do
+      name = dev_name(p, "first")
+      token = create_token(s)
+      {spub, _} = ZtlpNs.Crypto.generate_keypair()
+
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(
+                 enroll_req_signed(token, :crypto.strong_rand_bytes(32),
+                   :crypto.strong_rand_bytes(16), name, spub)
+               )
+
+      {:ok, rec} = Store.lookup(name, :key)
+      assert rec.data["enrollment_ref"] == Enrollment.enrollment_ref(token_nonce(token))
+      assert rec.data["signing_public_key"] == Base.encode16(spub, case: :lower)
+    end
+
+    test "a copied tunnel key with another token and signing key cannot take over the owner fields",
+         %{secret: s, pfx: p} do
+      name = dev_name(p, "victim")
+      pk = :crypto.strong_rand_bytes(32)
+      nid = :crypto.strong_rand_bytes(16)
+      victim_token = create_token(s)
+      {victim_spub, _} = ZtlpNs.Crypto.generate_keypair()
+
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(enroll_req_signed(victim_token, pk, nid, name, victim_spub))
+
+      victim_ref = Enrollment.enrollment_ref(token_nonce(victim_token))
+      victim_sk = Base.encode16(victim_spub, case: :lower)
+
+      attacker_token = create_token(s)
+      {attacker_spub, _} = ZtlpNs.Crypto.generate_keypair()
+
+      Enrollment.process_enroll(enroll_req_signed(attacker_token, pk, nid, name, attacker_spub))
+
+      {:ok, rec} = Store.lookup(name, :key)
+      assert rec.data["enrollment_ref"] == victim_ref
+      assert rec.data["signing_public_key"] == victim_sk
+    end
+
+    test "a re-enroll of a name enrolled without a signing key does not add one or a ref",
+         %{secret: s, pfx: p} do
+      name = dev_name(p, "legacy")
+      pk = :crypto.strong_rand_bytes(32)
+      nid = :crypto.strong_rand_bytes(16)
+      # Legacy record: no signing key, no enrollment_ref (zero-nonce token path).
+      priv = ZtlpNs.Crypto.generate_keypair() |> elem(1)
+
+      legacy =
+        ZtlpNs.Record.sign(
+          %ZtlpNs.Record{
+            name: name,
+            type: :key,
+            data: %{"algorithm" => "Ed25519", "node_id" => Base.encode16(nid, case: :lower),
+              "public_key" => Base.encode16(pk, case: :lower)},
+            created_at: System.system_time(:second),
+            ttl: 86_400,
+            serial: System.system_time(:second) - 10,
+            signature: nil,
+            signer_public_key: nil
+          },
+          priv
+        )
+
+      :ok = Store.insert(legacy)
+      {attacker_spub, _} = ZtlpNs.Crypto.generate_keypair()
+
+      Enrollment.process_enroll(enroll_req_signed(create_token(s), pk, nid, name, attacker_spub))
+
+      {:ok, rec} = Store.lookup(name, :key)
+      refute Map.has_key?(rec.data, "enrollment_ref")
+      refute Map.has_key?(rec.data, "signing_public_key")
+    end
   end
 
   test "different device with taken name is rejected", %{secret: s, pfx: p} do

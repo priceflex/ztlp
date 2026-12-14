@@ -15,6 +15,9 @@
 #   sudo ./ztlp-bootstrap --link-admin --device-name NAME        make an enrolled device a panel
 #                                                                administrator's sign-in device
 #   sudo ./ztlp-bootstrap --admin-device <HEX>=<username>        same, by Noise key (manual)
+#   sudo ./ztlp-bootstrap --unlink <device-name|HEX>             stop a device signing in by itself
+#   sudo ./ztlp-bootstrap --allow-gateway <name>=<HEX>           reserve a name for a new gateway's
+#                                                                key (its identity.json ed25519_public_key)
 #   sudo ./ztlp-bootstrap --backup                               refresh the backup tarball
 #
 # Options
@@ -35,15 +38,15 @@
 #
 set -euo pipefail
 
-IMAGE_TAG="${ZTLP_IMAGE_TAG:-2026.11.24}"
-GATEWAY_IMAGE="${ZTLP_GATEWAY_IMAGE:-ztlp-gateway:v0.37.2}"
+IMAGE_TAG="${ZTLP_IMAGE_TAG:-2026.12.08}"
+GATEWAY_IMAGE="${ZTLP_GATEWAY_IMAGE:-ztlp-gateway:v0.39.0}"
 DB_IMAGE="mariadb:11.4.7"
 ZONE_DEFAULT="example.ztlp"
 
 ZONE=""; PUBLIC_IP=""; LOAD_FROM=""; ADMIN=""; ADMIN_USER=""; ADMIN_NAME=""; DEVICE_NAME=""; WAIT_MIN=60
-DIR="/opt/ztlp"; INTERACTIVE=1; INSTALL_DOCKER=1; MODE="install"; ADMIN_DEVICE=""
+DIR="/opt/ztlp"; INTERACTIVE=1; INSTALL_DOCKER=1; MODE="install"; ADMIN_DEVICE=""; UNLINK=""; ALLOW_GW=""
 NS_PORT=23096; RELAY_PORT=23095; GW_PORT=23097; PANEL_PORT=8081
-BACKUP_FILE=""; TOKEN=""
+BACKUP_FILE=""; TOKEN=""; TOKEN_REF=""
 
 log()  { printf '\033[1;34m[ztlp]\033[0m %s\n' "$*"; }
 ok()   { printf '\033[1;32m[ ok ]\033[0m %s\n' "$*"; }
@@ -63,6 +66,8 @@ while [[ $# -gt 0 ]]; do
     --admin-name) ADMIN_NAME="$2"; shift 2;;
     --wait-minutes) WAIT_MIN="$2"; shift 2;;
     --link-admin) MODE=link-admin; shift;;
+    --unlink) MODE=unlink; UNLINK="$2"; shift 2;;
+    --allow-gateway) MODE=allow-gateway; ALLOW_GW="$2"; shift 2;;
     --device-name) DEVICE_NAME="$2"; shift 2;;
     --dir) DIR="$2"; shift 2;;
     --image-tag) IMAGE_TAG="$2"; shift 2;;
@@ -139,6 +144,17 @@ panel_task() { # a panel rake task, through the image entrypoint so the encrypti
   docker exec -i -e ZONE="$ZONE" ztlp-admin-web /rails/bin/docker-entrypoint ./bin/rails "$@"
 }
 
+token_ref() { # token_ref <token>: the enrollment_ref the NS writes for it (hex sha256(nonce)[0,16]); empty if unreadable
+  # The binary token always ends with nonce(16) || mac(32), whatever optional fields come before.
+  local b="${1#ztlp://enroll/}" n
+  b="${b%%=*}"; [[ "$b" =~ ^[A-Za-z0-9_-]+$ ]] || return 0
+  b="$(printf '%s' "$b" | tr '_-' '/+')"; while (( ${#b} % 4 )); do b+="="; done
+  n="$(printf '%s' "$b" | base64 -d 2>/dev/null | wc -c)"; (( n >= 65 )) || return 0
+  n="$(printf '%s' "$b" | base64 -d 2>/dev/null | tail -c 48 | head -c 16 | od -An -tx1 | tr -d ' \n')"
+  [[ "$n" =~ ^[0-9a-f]{32}$ && "$n" != "00000000000000000000000000000000" ]] || return 0
+  printf '%s' "$b" | base64 -d 2>/dev/null | tail -c 48 | head -c 16 | sha256sum | cut -c1-32
+}
+
 mint_token() { # mint_token <device-name>  -> prints a one-use enrollment token
   local name="$1" t nspub
   nspub="$(ns_pubkey)"; [[ "$nspub" =~ ^[0-9a-f]{64}$ ]] || die "could not read the NS public key (docker logs ztlp-ns)"
@@ -154,6 +170,7 @@ mint_token() { # mint_token <device-name>  -> prints a one-use enrollment token
   [[ -n "$TOKEN" ]] || TOKEN="$(grep -oE '[A-Za-z0-9_-]{60,}' "$t/out" | head -1 || true)"
   shred -u "$t"/*; rmdir "$t"
   [[ -n "$TOKEN" ]] || die "the token mint printed no token"
+  TOKEN_REF="$(token_ref "$TOKEN")"
   printf '\n\033[1mEnrollment token for "%s"\033[0m (one use, expires in 24 h, treat it like a password):\n\n%s\n\n' "$name" "$TOKEN"
 }
 
@@ -189,6 +206,44 @@ gateway_compose() { # (re)write the admin gateway compose, including admin-devic
   } > "$GDIR/docker-compose.yml"
 }
 
+preregister_gateway() { # preregister_gateway <fq-name> <gateway-ed25519-hex>
+  # With closed registration a gateway cannot create its own name; the authority puts it there.
+  # TTL 0 = permanent, so a gateway that was offline for days still owns its name.
+  local T R; T="$(mktemp --suffix=.exs)"
+  cat > "$T" <<EOF
+alias ZtlpNs.{Record, Store}
+priv = Application.get_env(:ztlp_ns, :registration_private_key)
+name = "$1"
+pub = "$2"
+now = System.system_time(:second)
+case Store.lookup(name, :key) do
+  {:ok, r} ->
+    have = Map.get(r.data, "public_key") || Map.get(r.data, :public_key)
+    cond do
+      have != pub -> IO.puts("PREREG_CONFLICT #{have}")
+      r.ttl == 0 -> IO.puts("PREREG_OK")
+      true ->
+        # Same key, finite TTL (e.g. an older registration path): make it permanent, or
+        # closed registration refuses to recreate the name once it expires.
+        rec = Record.sign(%Record{r | created_at: now, ttl: 0, serial: max(now, r.serial + 1), signature: nil, signer_public_key: nil}, priv)
+        :ok = Store.insert(rec)
+        IO.puts("PREREG_OK")
+    end
+  _ ->
+    data = %{"algorithm" => "Ed25519", "public_key" => pub, "registered_by" => "zone-authority"}
+    rec = Record.sign(%Record{name: name, type: :key, data: data, created_at: now, ttl: 0, serial: now, signature: nil, signer_public_key: nil}, priv)
+    :ok = Store.insert(rec)
+    IO.puts("PREREG_OK")
+end
+EOF
+  chmod 644 "$T"; R="$(ns_rpc_file "$T")"; rm -f "$T"
+  case "$R" in
+    *PREREG_OK*) ok "$1 reserved for gateway key ${2:0:12}...";;
+    *PREREG_CONFLICT*) die "$1 already belongs to a different key (${R#*PREREG_CONFLICT }); not touching it";;
+    *) echo "$R"; die "could not reserve $1 on the name server";;
+  esac
+}
+
 map_device() { # map_device <noise-hex> <username>: the gateway signs this device in as <username>
   local key="$1" user="$2"
   touch "$GDIR/admin-devices.txt"; chmod 600 "$GDIR/admin-devices.txt"
@@ -198,31 +253,71 @@ map_device() { # map_device <noise-hex> <username>: the gateway signs this devic
   ( cd "$GDIR" && docker compose up -d --force-recreate ) >/dev/null 2>&1
 }
 
-device_keys() { # device_keys <since-epoch>: "<label> <noise-hex> <ed25519-hex>" per enrolled device
+device_keys() { # device_keys <since> [name] [ref]: "<label> <noise-hex> <ed25519-hex> token|record|minted"
+  # minted = the live KEY record carries enrollment_ref [ref], i.e. it enrolled with the token
+  #          this run minted (any name, any enrollment or refresh time)
+  # token  = enrolled with a token since <since> (NS enrollment log): trusted
+  # record = only a KEY record for [name] exists: anyone can create one for an unused name,
+  #          so the operator has to confirm it (the log is in memory; an NS restart clears it)
   local T; T="$(mktemp --suffix=.exs)"
   cat > "$T" <<EOF
 zone = "${ZONE}"
-ZtlpNs.Store.list_by_type(:key)
-|> Enum.filter(fn {n, _, r} -> String.ends_with?(n, "." <> zone) and n != "admin." <> zone and r.created_at >= $1 end)
-|> Enum.each(fn {n, _, r} -> IO.puts("DEVKEY #{String.replace_suffix(n, "." <> zone, "")} #{r.data["public_key"]} #{r.data["signing_public_key"]}") end)
+want = "${2:-}"
+fq = fn n -> if String.ends_with?(n, "." <> zone), do: n, else: n <> "." <> zone end
+label = fn n -> String.replace_suffix(n, "." <> zone, "") end
+key = fn n -> case ZtlpNs.Store.lookup(n, :key) do {:ok, r} -> r.data; _ -> nil end end
+emit = fn n, d, how -> IO.puts("DEVKEY #{label.(n)} #{d["public_key"]} #{d["signing_public_key"]} #{how}") end
+log = Enum.filter(ZtlpNs.Enrollment.enrollment_log(), fn e -> e.enrolled_at >= ${1:-0} and Map.get(e, :kind) != :gateway and String.ends_with?(fq.(e.name), "." <> zone) end)
+for e <- log, n = fq.(e.name), d = key.(n), d != nil, d["public_key"] == e.pubkey, do: emit.(n, d, "token")
+# Suppress the record fallback only when an enrollment of [name] matches the LIVE key: a
+# stale entry (the authority re-registered the name with another key) must still be confirmable.
+if want != "" do
+  case key.(fq.(want)) do
+    nil -> :ok
+    d -> if not Enum.any?(log, fn e -> fq.(e.name) == fq.(want) and e.pubkey == d["public_key"] end), do: emit.(fq.(want), d, "record")
+  end
+end
+ref = "${3:-}"
+if ref != "" do
+  for {n, _, r} <- ZtlpNs.Store.list_by_type(:key), String.ends_with?(n, "." <> zone), is_map(r.data), r.data["enrollment_ref"] == ref, do: emit.(n, r.data, "minted")
+end
 EOF
-  chmod 644 "$T"; ns_rpc_file "$T" | grep -E '^DEVKEY [a-z0-9-]+ [0-9a-f]{64} [0-9a-f]{64}$' | cut -d' ' -f2- || true
+  chmod 644 "$T"
+  ns_rpc_file "$T" | grep -E '^DEVKEY [a-z0-9-]+ [0-9a-f]{64} [0-9a-f]{64} (token|record|minted)$' | cut -d' ' -f2- | sort -u || true
   rm -f "$T"
 }
 
 link_admin() { # link_admin <device-name> [since-epoch]: wait for it to enroll, make it the admin's device
-  local dev="$1" since="${2:-0}" keys="" new noise sign deadline R
+  local dev="$1" since="${2:-0}" keys="" new tok rec noise sign deadline R
   deadline=$(( $(date +%s) + WAIT_MIN * 60 ))
   log "waiting for ${dev}.${ZONE} to enroll (up to ${WAIT_MIN} min; Ctrl-C to stop, finish later with:"
   log "  sudo $0 --link-admin --device-name ${dev})"
   while :; do
-    new="$(device_keys "$since")"
-    keys="$(awk -v d="$dev" '$1 == d {print $2, $3}' <<<"$new")"; [[ -n "$keys" ]] && break
-    # Some clients (the macOS app) enroll under the computer's own name, not the one typed
-    # here. The token is single-use, so one new device since it was minted is that computer.
-    if (( since > 0 )) && [[ -n "$new" ]] && (( $(wc -l <<<"$new") == 1 )); then
-      warn "a device enrolled as '${new%% *}', not '${dev}'; linking '${new%% *}'"
-      dev="${new%% *}"; keys="${new#* }"; break
+    if (( since > 0 )); then
+      # Right after minting: only the device whose live KEY carries THIS token's enrollment_ref.
+      # The macOS app enrolls under the computer's own name, not the one typed here, so the
+      # name may differ; another device's token enrollment never qualifies.
+      [[ -n "$TOKEN_REF" ]] || die "could not read the minted token's reference; link later with: sudo $0 --link-admin --device-name ${dev}"
+      new="$(device_keys "$since" "" "$TOKEN_REF")"
+      tok="$(awk '$4 == "minted"' <<<"$new")"
+      if [[ -n "$tok" ]]; then
+        (( $(wc -l <<<"$tok") == 1 )) || die "more than one device holds this token's enrollment; link by hand: sudo $0 --admin-device <key>=${ADMIN_USER}"
+        [[ "${tok%% *}" == "$dev" ]] || warn "a device enrolled as '${tok%% *}', not '${dev}'; linking '${tok%% *}'"
+        dev="${tok%% *}"; keys="$(cut -d' ' -f2,3 <<<"$tok")"; break
+      fi
+      (( $(date +%s) < deadline )) || { warn "${dev}.${ZONE} did not enroll in time. Later: sudo $0 --link-admin --device-name ${dev}"; return 1; }
+      sleep 5; continue
+    fi
+    new="$(device_keys "$since" "$dev")"
+    keys="$(awk -v d="$dev" '$1 == d && $4 == "token" {print $2, $3}' <<<"$new")"; [[ -n "$keys" ]] && break
+    # --link-admin later, with no enrollment on record for the name: confirm the key by eye.
+    rec="$(awk -v d="$dev" '$1 == d && $4 == "record" {print $2, $3}' <<<"$new")"
+    if [[ -n "$rec" ]] && (( since == 0 )); then
+      warn "${dev}.${ZONE} has no token enrollment on record (the name server restarted since it"
+      warn "enrolled, or someone else created that name). Its device key starts ${rec:0:12}."
+      warn "On ${dev}, the public key 'ztlp setup' printed must start with the same 12 characters."
+      if tty_ok && yes_no "Is ${rec:0:12} your computer's key?" n; then keys="$rec"; break; fi
+      die "not linked. Run interactively to confirm, or: sudo $0 --admin-device <full key>=${ADMIN_USER}"
     fi
     (( $(date +%s) < deadline )) || { warn "${dev}.${ZONE} did not enroll in time. Later: sudo $0 --link-admin --device-name ${dev}"; return 1; }
     sleep 5
@@ -302,6 +397,30 @@ case "$MODE" in
     exit 0;;
   backup)
     load_state; backup_now; exit 0;;
+  allow-gateway)
+    load_state
+    gname="${ALLOW_GW%%=*}"; gkey="${ALLOW_GW#*=}"
+    [[ "$gkey" =~ ^[0-9a-f]{64}$ && -n "$gname" && "$gname" != "$ALLOW_GW" ]] || die "use --allow-gateway <name>=<64-hex ed25519_public_key>"
+    [[ "$gname" == *".${ZONE}" ]] || gname="${gname}.${ZONE}"
+    preregister_gateway "$gname" "$gkey"; exit 0;;
+  unlink)
+    load_state; [[ "$ADMIN" == y ]] || die "the admin panel is not installed here"
+    key="$UNLINK"
+    if [[ ! "$key" =~ ^[0-9a-f]{64}$ ]]; then
+      d="${UNLINK%".${ZONE}"}"
+      key="$(device_keys 0 "$d" | awk -v d="$d" '$1 == d {print $2; exit}')"
+      [[ -n "$key" ]] || die "no device '${UNLINK}' on the name server; pass its 64-character key instead"
+    fi
+    touch "$GDIR/admin-devices.txt"
+    # Already gone from disk = an earlier run removed it (maybe interrupted before the gateway
+    # update): still rewrite and apply the gateway config so the running one matches.
+    grep "^${key}=" "$GDIR/admin-devices.txt" >/dev/null || warn "${UNLINK} (${key:0:12}...) is not in admin-devices.txt; re-applying the gateway config"
+    grep -v "^${key}=" "$GDIR/admin-devices.txt" > "$GDIR/admin-devices.txt.new" || true
+    mv "$GDIR/admin-devices.txt.new" "$GDIR/admin-devices.txt"; chmod 600 "$GDIR/admin-devices.txt"
+    gateway_compose; ( cd "$GDIR" && docker compose up -d --force-recreate ) >/dev/null 2>&1
+    ok "${UNLINK} (${key:0:12}...) no longer signs in to the panel by itself"
+    log "while it stays enrolled it can still reach the sign-in page; revoke it in the panel to remove it"
+    exit 0;;
   link-admin)
     load_state; [[ "$ADMIN" == y ]] || die "the admin panel is not installed here"
     ask DEVICE_NAME "Enrolled device name (as given to ztlp setup --name)" "${ADMIN_USER}-laptop"
@@ -365,6 +484,19 @@ envset "$ENVF" "ZTLP_HMAC_SECRET_${SLUG}" "$(alnum48)"  # this zone's gateways; 
 [[ "$(envget "$ENVF" ZTLP_ENROLLMENT_SECRET)" =~ ^[0-9a-f]{64}$ ]] \
   || die "$ENVF: ZTLP_ENROLLMENT_SECRET is not 64 hex (left from an older install?). Move $DIR away and re-run."
 chown -R 999:999 "$DIR/ns-data"   # the NS runs as uid 999; a root-owned dir crash-loops with :eacces
+# With the panel, the zone authority key is made now and pinned in the name server
+# (ZTLP_NS_ZONE_AUTHORITY), so from its first second nobody else can anchor the zone.
+NS_AUTHORITY_ENV=""
+if [[ "$ADMIN" == y ]]; then
+  mkdir -p "$ADIR/authority"; chmod 700 "$ADIR" "$ADIR/authority"
+  if [[ ! -s "$ADIR/authority/identity.json" ]]; then
+    docker run --rm --user 0:0 -v "$ADIR/authority:/out" "$GATEWAY_IMAGE" keygen --output /out/identity.json >/dev/null 2>&1
+    chmod 600 "$ADIR/authority/identity.json"
+  fi
+  AUTH_PUB="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("ed25519_public_key",""))' "$ADIR/authority/identity.json")"
+  [[ "$AUTH_PUB" =~ ^[0-9a-f]{64}$ ]] || die "could not read the zone authority public key"
+  NS_AUTHORITY_ENV="      ZTLP_NS_ZONE_AUTHORITY: \"${ZONE}=${AUTH_PUB}\""
+fi
 cat > "$DIR/docker-compose.yml" <<EOF
 # ZTLP name server + relay for ${ZONE} (written by ztlp-bootstrap). Secrets live in .env.
 # The NS hostname is pinned: its database is bound to the node name.
@@ -380,6 +512,9 @@ services:
     environment:
       ZTLP_NS_PORT: "${NS_PORT}"
       ZTLP_NS_REQUIRE_REGISTRATION_AUTH: "true"
+      # Only the zone authority (or a token enrollment) creates names; owners still refresh theirs.
+      ZTLP_NS_CLOSED_REGISTRATION: "true"
+${NS_AUTHORITY_ENV}
       ZTLP_NS_STORAGE_MODE: "disk"
       ZTLP_LOG_FORMAT: "json"
       ZTLP_ENROLLMENT_SECRET: "\${ZTLP_ENROLLMENT_SECRET}"
@@ -415,11 +550,6 @@ fi
 step "4/7 Zone authority"
 # The key that signs the zone's users, devices and groups. Made here; its private half never
 # leaves this box except inside your backup (the panel stores it encrypted).
-mkdir -p "$ADIR/authority"; chmod 700 "$ADIR" "$ADIR/authority"
-if [[ ! -s "$ADIR/authority/identity.json" ]]; then
-  docker run --rm --user 0:0 -v "$ADIR/authority:/out" "$GATEWAY_IMAGE" keygen --output /out/identity.json >/dev/null 2>&1
-  chmod 600 "$ADIR/authority/identity.json"
-fi
 AUTH_PUB="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("ed25519_public_key",""))' "$ADIR/authority/identity.json")"
 [[ "$AUTH_PUB" =~ ^[0-9a-f]{64}$ ]] || die "could not read the zone authority public key"
 T="$(mktemp --suffix=.exs)"
@@ -560,6 +690,9 @@ allow = ["*"]
 EOF
 [[ -s "$GDIR/data/identity.json" ]] || docker run --rm --user 0:0 -v "$GDIR/data:/data" "$GATEWAY_IMAGE" keygen --output /data/identity.json >/dev/null 2>&1
 chown -R 1000:1000 "$GDIR/data"; chmod 600 "$GDIR/data/identity.json"
+GW_PUB="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("ed25519_public_key",""))' "$GDIR/data/identity.json")"
+[[ "$GW_PUB" =~ ^[0-9a-f]{64}$ ]] || die "could not read the admin gateway's public key"
+preregister_gateway "admin.${ZONE}" "$GW_PUB"
 touch "$GDIR/admin-devices.txt"; chmod 600 "$GDIR/admin-devices.txt"
 gateway_compose
 ( cd "$GDIR" && docker compose up -d ) 2>&1 | grep -vE "obsolete|discarded" || true

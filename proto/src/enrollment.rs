@@ -80,8 +80,21 @@ const FLAG_HAS_RELAY_SECRET: u8 = 0x08;
 /// the 0x02 skew did.
 const FLAG_HAS_NS_KEY: u8 = 0x10;
 
-const KNOWN_FLAGS: u8 =
-    FLAG_HAS_GATEWAY | FLAG_HAS_CALLBACK | FLAG_HAS_RELAY_SECRET | FLAG_HAS_NS_KEY;
+/// Flag bit 5: a gateway install token, valid for exactly this name
+/// (`[bn_len::16 bound_name]`, right after the 0x10 NS key, covered by the
+/// MAC). It registers a gateway reservation (`ztlp gateway enroll`), never a
+/// device: the client cannot pick another name, so a leaked token cannot
+/// claim `admin.<zone>`. Old parsers reject the unknown bit cleanly.
+pub const FLAG_BOUND_NAME: u8 = 0x20;
+
+/// Longest DNS-style name a bound-name token may carry.
+pub const MAX_BOUND_NAME_LEN: usize = 253;
+
+const KNOWN_FLAGS: u8 = FLAG_HAS_GATEWAY
+    | FLAG_HAS_CALLBACK
+    | FLAG_HAS_RELAY_SECRET
+    | FLAG_HAS_NS_KEY
+    | FLAG_BOUND_NAME;
 
 /// Upper bound on the embedded relay secret (hex or raw text). Real secrets
 /// are 48-64 bytes; the cap stops a hostile token from bloating the parser.
@@ -110,6 +123,9 @@ pub struct EnrollmentToken {
     pub relay_secret: Option<String>,
     /// Home name server's Ed25519 public key (flag 0x10), if minted with one.
     pub ns_key: Option<[u8; 32]>,
+    /// Gateway install token (flag 0x20): the one name this token may
+    /// reserve. `Some` means a gateway token, never a device token.
+    pub bound_name: Option<String>,
 }
 
 impl std::fmt::Debug for EnrollmentToken {
@@ -132,6 +148,7 @@ impl std::fmt::Debug for EnrollmentToken {
                 &self.relay_secret.as_ref().map(|_| "<redacted>"),
             )
             .field("ns_key", &self.ns_key.map(hex::encode))
+            .field("bound_name", &self.bound_name)
             .finish()
     }
 }
@@ -215,6 +232,7 @@ impl EnrollmentToken {
             callback_url: None,
             relay_secret: relay_secret.map(|s| s.trim().to_string()),
             ns_key: None,
+            bound_name: None,
         };
 
         // Serialize everything except the MAC field, then compute MAC
@@ -226,6 +244,14 @@ impl EnrollmentToken {
     /// Embed the home name server's public key (flag 0x10) and re-MAC.
     pub fn with_ns_key(mut self, ns_key: [u8; 32], secret: &[u8; 32]) -> Self {
         self.ns_key = Some(ns_key);
+        self.mac = hmac_blake2s(secret, &self.serialize_without_mac());
+        self
+    }
+
+    /// Bind the token to one gateway name (flag 0x20) and re-MAC. The token
+    /// then reserves exactly `name` for a gateway and can never enroll a device.
+    pub fn with_bound_name(mut self, name: &str, secret: &[u8; 32]) -> Self {
+        self.bound_name = Some(name.to_string());
         self.mac = hmac_blake2s(secret, &self.serialize_without_mac());
         self
     }
@@ -338,6 +364,22 @@ impl EnrollmentToken {
             None
         };
 
+        // Bound gateway name (optional) — flag 0x20, covered by the MAC
+        let bound_name = if flags & FLAG_BOUND_NAME != 0 {
+            let name = read_len_prefixed_string(data, &mut pos)
+                .map_err(|e| format!("bound name: {}", e))?;
+            if name.is_empty() || name.len() > MAX_BOUND_NAME_LEN {
+                return Err(format!(
+                    "bound name length {} is outside 1..={}",
+                    name.len(),
+                    MAX_BOUND_NAME_LEN
+                ));
+            }
+            Some(name)
+        } else {
+            None
+        };
+
         // Max uses
         if pos + 2 > data.len() {
             return Err("truncated at max_uses".to_string());
@@ -390,6 +432,7 @@ impl EnrollmentToken {
             callback_url,   // Parsed from wire format if flag bit 1 set
             relay_secret,   // Parsed from wire format if flag bit 3 set (ZT-01)
             ns_key,         // Parsed from wire format if flag bit 4 set
+            bound_name,     // Parsed from wire format if flag bit 5 set
         })
     }
 
@@ -515,6 +558,7 @@ impl EnrollmentToken {
             // binary form is the only carrier (ZT-01).
             relay_secret: None,
             ns_key: None,
+            bound_name: None,
         })
     }
 
@@ -529,6 +573,18 @@ impl EnrollmentToken {
         let expected_mac = hmac_blake2s(secret, &data);
         if !constant_time_eq(&self.mac, &expected_mac) {
             return TokenValidation::InvalidMac;
+        }
+
+        // A gateway token may only name something inside its own zone.
+        if let Some(ref name) = self.bound_name {
+            let suffix = format!(".{}", self.zone.to_ascii_lowercase());
+            let lower = name.to_ascii_lowercase();
+            if !lower.ends_with(&suffix) || lower.len() == suffix.len() {
+                return TokenValidation::Malformed(format!(
+                    "bound name {} is not inside zone {}",
+                    name, self.zone
+                ));
+            }
         }
 
         // Check expiration
@@ -602,6 +658,9 @@ impl EnrollmentToken {
         if self.ns_key.is_some() {
             flags |= FLAG_HAS_NS_KEY;
         }
+        if self.bound_name.is_some() {
+            flags |= FLAG_BOUND_NAME;
+        }
         buf.push(flags);
 
         // Zone
@@ -634,6 +693,11 @@ impl EnrollmentToken {
         // Home NS public key (if present) — covered by the MAC
         if let Some(ref k) = self.ns_key {
             buf.extend_from_slice(k);
+        }
+
+        // Bound gateway name (if present) — flag 0x20, covered by the MAC
+        if let Some(ref name) = self.bound_name {
+            write_len_prefixed_string(&mut buf, name);
         }
 
         // Max uses
@@ -1026,6 +1090,157 @@ mod tests {
         let committed = std::fs::read_to_string(&path).expect("test value");
         assert_eq!(committed.trim(), hex_now);
         assert_eq!(t.serialize()[1], 0x01 | 0x02 | 0x08 | 0x10);
+    }
+
+    // ── 0x20 FLAG_BOUND_NAME (gateway install token) ──────────────────
+
+    fn gateway_vector_token() -> (EnrollmentToken, [u8; 32]) {
+        let secret = [7u8; 32];
+        let mut t = EnrollmentToken::create_with_relay_secret(
+            "trs.ztlp",
+            "127.0.0.1:23096",
+            &["127.0.0.1:23095".to_string()],
+            Some("127.0.0.1:23097"),
+            1,
+            0,
+            &secret,
+            Some("cd".repeat(32).as_str()),
+        );
+        t.callback_url = Some("https://example.invalid/cb".to_string());
+        t.nonce = [0x5a; 16];
+        let t = t
+            .with_ns_key([0x42; 32], &secret)
+            .with_bound_name("whoami.trs.ztlp", &secret);
+        (t, secret)
+    }
+
+    /// Cross-language vector shared with the NS (`parse_token`) and the
+    /// panel minter. Generated independently; never regenerate it from here.
+    #[test]
+    fn gateway_token_matches_the_shared_vector() {
+        let (t, secret) = gateway_vector_token();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/enrollment_token_gateway_bound_name.hex");
+        let committed = std::fs::read_to_string(&path).expect("fixture present");
+        let bytes = t.serialize();
+        assert_eq!(hex::encode(&bytes), committed.trim());
+        assert_eq!(bytes[1], 0x3B);
+
+        let raw = hex::decode(committed.trim()).expect("fixture is hex");
+        let parsed = EnrollmentToken::deserialize(&raw).expect("fixture parses");
+        assert_eq!(parsed.bound_name.as_deref(), Some("whoami.trs.ztlp"));
+        assert_eq!(parsed.ns_key, Some([0x42; 32]));
+        assert_eq!(parsed.max_uses, 1);
+        assert_eq!(parsed.validate(&secret), TokenValidation::Valid);
+        assert_eq!(parsed.serialize(), raw);
+    }
+
+    #[test]
+    fn bound_name_is_covered_by_the_mac() {
+        let (t, secret) = gateway_vector_token();
+        let mut bytes = t.serialize();
+        let at = bytes
+            .windows(b"whoami".len())
+            .position(|w| w == b"whoami")
+            .expect("name in wire bytes");
+        bytes[at] = b'x';
+        let tampered = EnrollmentToken::deserialize(&bytes).expect("still parses");
+        assert_eq!(tampered.validate(&secret), TokenValidation::InvalidMac);
+    }
+
+    #[test]
+    fn bound_name_round_trips_without_other_optional_fields() {
+        let secret = [9u8; 32];
+        let t = EnrollmentToken::create("trs.ztlp", "1.2.3.4:23096", &[], None, 1, 0, &secret)
+            .with_bound_name("svc.trs.ztlp", &secret);
+        assert_eq!(t.serialize()[1], FLAG_BOUND_NAME);
+        let p = EnrollmentToken::from_base64url(&t.to_uri()).expect("parses");
+        assert_eq!(p.bound_name.as_deref(), Some("svc.trs.ztlp"));
+        assert_eq!(p.validate(&secret), TokenValidation::Valid);
+    }
+
+    #[test]
+    fn token_without_bound_name_has_no_flag_and_no_extra_bytes() {
+        let secret = [7u8; 32];
+        let t = EnrollmentToken::create("trs.ztlp", "1.2.3.4:23096", &[], None, 1, 0, &secret);
+        assert_eq!(t.bound_name, None);
+        let bytes = t.serialize();
+        assert_eq!(bytes[1] & FLAG_BOUND_NAME, 0);
+        let expected_len = 1 + 1 + (2 + 8) + (2 + 13) + 1 + 2 + 8 + 16 + 32;
+        assert_eq!(bytes.len(), expected_len);
+        assert_eq!(
+            EnrollmentToken::deserialize(&bytes)
+                .expect("parses")
+                .bound_name,
+            None
+        );
+    }
+
+    fn token_with_raw_bound_name(name: &[u8]) -> Vec<u8> {
+        // Build the wire bytes by hand so invalid names can be encoded.
+        let secret = [7u8; 32];
+        let t = EnrollmentToken::create("trs.ztlp", "1.2.3.4:23096", &[], None, 1, 0, &secret);
+        let legacy = t.serialize_without_mac();
+        // legacy layout: ver, flags, zone, ns, relay_count(0) | max_uses ...
+        let head_len = 1 + 1 + (2 + 8) + (2 + 13) + 1;
+        let mut out = legacy[..head_len].to_vec();
+        out[1] |= FLAG_BOUND_NAME;
+        out.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(&legacy[head_len..]);
+        let mac = hmac_blake2s(&secret, &out);
+        out.extend_from_slice(&mac);
+        out
+    }
+
+    #[test]
+    fn empty_bound_name_is_rejected_on_parse() {
+        let err = EnrollmentToken::deserialize(&token_with_raw_bound_name(b""))
+            .expect_err("empty name must not parse");
+        assert!(err.contains("bound name"), "{err}");
+    }
+
+    #[test]
+    fn oversized_bound_name_is_rejected_on_parse() {
+        let long = format!("{}.trs.ztlp", "a".repeat(250));
+        let err = EnrollmentToken::deserialize(&token_with_raw_bound_name(long.as_bytes()))
+            .expect_err("oversized name must not parse");
+        assert!(err.contains("bound name"), "{err}");
+    }
+
+    #[test]
+    fn non_utf8_bound_name_is_rejected_on_parse() {
+        assert!(
+            EnrollmentToken::deserialize(&token_with_raw_bound_name(b"\xff\xfe.trs.ztlp")).is_err()
+        );
+    }
+
+    #[test]
+    fn bound_name_outside_the_zone_fails_validation() {
+        let secret = [7u8; 32];
+        for bad in ["admin.other.ztlp", "trs.ztlp", "eviltrs.ztlp"] {
+            let t = EnrollmentToken::create("trs.ztlp", "1.2.3.4:23096", &[], None, 1, 0, &secret)
+                .with_bound_name(bad, &secret);
+            let p = EnrollmentToken::deserialize(&t.serialize()).expect("parses");
+            assert!(
+                matches!(p.validate(&secret), TokenValidation::Malformed(_)),
+                "{bad} must not validate"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_output_shows_the_bound_name() {
+        let (t, _) = gateway_vector_token();
+        assert!(format!("{t:?}").contains("whoami.trs.ztlp"));
+    }
+
+    #[test]
+    fn flag_0x40_is_still_unknown() {
+        let mut bytes = token_with_relay_secret(None).serialize();
+        bytes[1] |= 0x40;
+        let err = EnrollmentToken::deserialize(&bytes).expect_err("0x40 is unknown");
+        assert!(err.contains("unsupported"), "{err}");
     }
 
     fn token_with_relay_secret(secret: Option<&str>) -> EnrollmentToken {

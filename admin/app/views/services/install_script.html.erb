@@ -12,6 +12,11 @@
     <p class="warn-text">This page contains secrets (the <%= gw.zone.name %> relay secret<%= gw.inject_headers ? " and the sign-in header secret" : "" %>).
       Do not paste it into chat or tickets. It can be shown again until <%= @expires_at.utc.strftime("%H:%M UTC") %>; after that only
       Regenerate shows it<%= gw.inject_headers ? ", which rotates the header secret" : "" %>.</p>
+    <% if @gateway_token_minted %>
+      <p>It also carries a one-time gateway token (one use, valid 24 hours) that reserves <span class="mono"><%= gw.ns_name %></span>
+        on the name server before the gateway starts. Every show or Regenerate makes a new one; if the script says the token
+        expired or was used, Regenerate and run the new script.</p>
+    <% end %>
     <% if @regenerated && gw.inject_headers %>
       <p class="warn-text">The header secret was rotated: rerun this script on the gateway box and update the app with the new value below,
         or ZTLP sign-in stops working until both match.</p>

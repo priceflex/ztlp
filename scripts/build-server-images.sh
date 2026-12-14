@@ -13,14 +13,14 @@
 # most cloud servers).
 #
 # Options (env):
-#   ZTLP_CLI_VERSION   released ztlp CLI for the gateway image (default: v0.37.2)
+#   ZTLP_CLI_VERSION   released ztlp CLI for the gateway image (default: v0.39.0)
 #   ZTLP_IMAGE_TAG     tag for ns/relay/admin (default: the one ztlp-bootstrap expects)
 #   OUT                output file (default: ./ztlp-server-images-<tag>.tar)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BOOT="$ROOT/scripts/ztlp-bootstrap"
-CLI_VERSION="${ZTLP_CLI_VERSION:-v0.37.2}"
+CLI_VERSION="${ZTLP_CLI_VERSION:-v0.39.0}"
 TAG="${ZTLP_IMAGE_TAG:-$(sed -n 's/^IMAGE_TAG="\${ZTLP_IMAGE_TAG:-\(.*\)}"$/\1/p' "$BOOT")}"
 DB_IMAGE="$(sed -n 's/^DB_IMAGE="\(.*\)"$/\1/p' "$BOOT")"; DB_IMAGE="${DB_IMAGE:-mariadb:11.4.7}"
 GATEWAY_IMAGE="ztlp-gateway:${CLI_VERSION}"

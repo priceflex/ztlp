@@ -591,7 +591,7 @@ defmodule ZtlpNs.Server do
          # 7. Check name revocation (revoked entities cannot re-register)
          :ok <- RegistrationAuth.check_name_revocation(name),
          # 8. Check rate limiting (max 1 registration per {name, type} per window)
-         :ok <- RegistrationAuth.check_rate_limit(name, type, pubkey) do
+         :ok <- rate_limit_unless_unchanged_checkin(name, type, pubkey, data) do
       # Build the record and sign with the NS registration key.
       # The registrant's identity was verified above (Ed25519 sig + zone auth).
       # The stored record needs a signature that matches Record.serialize()
@@ -599,87 +599,155 @@ defmodule ZtlpNs.Server do
       # We store the registrant's pubkey as metadata in the data map.
       server_priv = get_registration_key()
 
-      # An enrolled device checking in (signed by its enrolled signing key,
-      # tunnel key unchanged) gets the sliding one-year TTL; everything else
-      # (gateway self-registration, new names) keeps the per-type default.
-      # Decided BEFORE the insert, while the existing record is still there.
-      ttl =
-        if RegistrationAuth.enrolled_refresh?(pubkey, name, type, data),
-          do: ZtlpNs.RecordDefaults.enrolled_device_ttl(),
-          else: default_ttl(type)
+      # KEY: TTL read -> write -> stale-serial retry runs under the same
+      # per-name lock as the gateway reservation (ENROLL), so a refresh can
+      # never write a finite TTL it read before a concurrent TTL 0 promotion.
+      with_key_refresh_lock(name, type, fn ->
+        # An enrolled device checking in (signed by its enrolled signing key,
+        # tunnel key unchanged) gets the sliding one-year TTL; everything else
+        # (gateway self-registration, new names) keeps the per-type default.
+        # Decided BEFORE the insert, while the existing record is still there.
+        enrolled_refresh? = RegistrationAuth.enrolled_refresh?(pubkey, name, type, data)
 
-      record = %Record{
-        name: name,
-        type: type,
-        data: Map.put(data, "registered_by", Base.encode16(pubkey, case: :lower)),
-        created_at: System.system_time(:second),
-        ttl: ttl,
-        serial: System.system_time(:second),
-        signature: nil,
-        signer_public_key: nil
-      }
+        ttl =
+          if enrolled_refresh?,
+            do: ZtlpNs.RecordDefaults.enrolled_device_ttl(),
+            else: RegistrationAuth.refresh_ttl(name, type, default_ttl(type))
 
-      signed_record = Record.sign(record, server_priv)
+        # enrollment_ref is written only by the NS enrollment path: drop a client-sent value and
+        # keep the one the NS wrote (Enrollment.enrollment_ref/1) when the same key re-registers,
+        # so the admin panel can still find it after a check-in.
+        stored_data = RegistrationAuth.scrub_enrollment_ref(name, type, data)
 
-      case Store.insert(signed_record) do
-        :ok ->
-          StructuredLog.info(:registration_accepted,
-            name: name,
-            type: type,
-            signer: Base.encode16(pubkey, case: :lower)
-          )
+        now = System.system_time(:second)
 
-          Audit.log(:registered, name, type, %{
-            signer: Base.encode16(pubkey, case: :lower)
-          })
+        record = %Record{
+          name: name,
+          type: type,
+          data: Map.put(stored_data, "registered_by", Base.encode16(pubkey, case: :lower)),
+          created_at: now,
+          ttl: ttl,
+          serial: locked_serial(name, type, now),
+          signature: nil,
+          signer_public_key: nil
+        }
 
-          # If this is a revocation, log revocation events and clean up indexes
-          if type == :revoke do
-            handle_revocation_side_effects(data, name)
+        # Ownership is re-checked here, under the lock, before EVERY insert: the
+        # check above ran unlocked, so ENROLL may have reserved the name since.
+        insert = fn rec ->
+          with :ok <- recheck_key_ownership(pubkey, name, type, data) do
+            Store.insert(Record.sign(rec, server_priv))
           end
+        end
 
-          <<0x06>>
+        case insert.(record) do
+          :ok ->
+            StructuredLog.info(:registration_accepted,
+              name: name,
+              type: type,
+              signer: Base.encode16(pubkey, case: :lower)
+            )
 
-        {:error, :stale_serial} ->
-          # Bump serial and retry
-          bumped = %{record | serial: record.serial + 1}
-          bumped_signed = Record.sign(bumped, server_priv)
+            Audit.log(:registered, name, type, %{
+              signer: Base.encode16(pubkey, case: :lower)
+            })
 
-          case Store.insert(bumped_signed) do
-            :ok ->
-              StructuredLog.info(:registration_accepted,
-                name: name, type: type,
-                signer: Base.encode16(pubkey, case: :lower)
-              )
+            # If this is a revocation, log revocation events and clean up indexes
+            if type == :revoke do
+              handle_revocation_side_effects(stored_data, name)
+            end
 
-              Audit.log(:updated, name, type, %{
-                signer: Base.encode16(pubkey, case: :lower),
-                note: "serial bumped"
-              })
+            <<0x06>>
 
-              # If this is a revocation, log revocation events and clean up indexes
-              if type == :revoke do
-                handle_revocation_side_effects(data, name)
-              end
+          {:error, :stale_serial} ->
+            # Bump serial and retry
+            case insert.(%{record | serial: record.serial + 1}) do
+              :ok ->
+                StructuredLog.info(:registration_accepted,
+                  name: name, type: type,
+                  signer: Base.encode16(pubkey, case: :lower)
+                )
 
-              <<0x06>>
+                Audit.log(:updated, name, type, %{
+                  signer: Base.encode16(pubkey, case: :lower),
+                  note: "serial bumped"
+                })
 
-            {:error, reason} ->
-              StructuredLog.warn(:registration_rejected,
-                name: name, reason: reason)
-              RegistrationError.encode(RegistrationError.from_internal(reason))
-          end
+                # If this is a revocation, log revocation events and clean up indexes
+                if type == :revoke do
+                  handle_revocation_side_effects(stored_data, name)
+                end
 
-        {:error, reason} ->
-          StructuredLog.warn(:registration_rejected,
-            name: name, reason: reason)
-          RegistrationError.encode(RegistrationError.from_internal(reason))
-      end
+                <<0x06>>
+
+              {:error, reason} ->
+                StructuredLog.warn(:registration_rejected,
+                  name: name, reason: reason)
+                RegistrationError.encode(RegistrationError.from_internal(reason))
+            end
+
+          {:error, reason} ->
+            StructuredLog.warn(:registration_rejected,
+              name: name, reason: reason)
+            RegistrationError.encode(RegistrationError.from_internal(reason))
+        end
+      end)
     else
+      # Already refreshed inside the rate-limit window; nothing to write (see below).
+      :unchanged_checkin ->
+        <<0x06>>
+
       {:error, reason} ->
         StructuredLog.warn(:registration_rejected,
           name: name, reason: reason)
         RegistrationError.encode(RegistrationError.from_internal(reason))
+    end
+  end
+
+  defp with_key_refresh_lock(name, :key, fun),
+    do: ZtlpNs.Enrollment.with_reservation_lock(name, fun)
+
+  defp with_key_refresh_lock(_name, _type, fun), do: fun.()
+
+  # KEY writes run under the reservation lock (with_key_refresh_lock/3), so the
+  # owner read here is the one the insert replaces. Re-run the same decision as
+  # the unlocked path against it: a gateway reservation committed in between
+  # makes another signer :unauthorized instead of being overwritten.
+  defp recheck_key_ownership(pubkey, name, :key, data),
+    do: RegistrationAuth.authorize(pubkey, name, :key, data)
+
+  defp recheck_key_ownership(_pubkey, _name, _type, _data), do: :ok
+
+  # KEY: a serial above the stored one (a promotion can leave it ahead of the
+  # clock), read under the reservation lock. Fresh names and other types keep
+  # the clock-based serial.
+  defp locked_serial(name, :key, now) do
+    case Store.lookup(name, :key) do
+      {:ok, %Record{serial: stored}} when is_integer(stored) -> max(now, stored + 1)
+      _ -> now
+    end
+  end
+
+  defp locked_serial(_name, _type, now), do: now
+
+  # An enrolled device's own check-in (signed by its enrolled key, tunnel key, node id and signing
+  # key unchanged) that arrives inside the per-name rate-limit window is reported as accepted
+  # without rewriting the record when a renewal COMMITTED inside the window. On Windows the
+  # background service and the desktop app both check in, and refusing the second one made the
+  # app show "Can't reach the name server". The limiter records attempts, not commits: if the
+  # earlier write failed (e.g. store full) the retry is written instead of acknowledged, so a
+  # failure stays visible to the agent. Every other too-soon registration is still refused.
+  defp rate_limit_unless_unchanged_checkin(name, type, pubkey, data) do
+    case RegistrationAuth.check_rate_limit(name, type, pubkey) do
+      {:error, :rate_limited} = limited ->
+        cond do
+          not RegistrationAuth.enrolled_refresh?(pubkey, name, type, data) -> limited
+          RegistrationAuth.recently_committed?(name, type) -> :unchanged_checkin
+          true -> :ok
+        end
+
+      other ->
+        other
     end
   end
 
@@ -696,7 +764,7 @@ defmodule ZtlpNs.Server do
       record = %Record{
         name: name,
         type: type,
-        data: Map.put(data, "registered_unsigned", true),
+        data: Map.put(RegistrationAuth.scrub_enrollment_ref(name, type, data), "registered_unsigned", true),
         created_at: System.system_time(:second),
         ttl: default_ttl(type),
         serial: System.system_time(:second),

@@ -22,7 +22,7 @@
 <% if @rule_errors.present? %><div class="notice"><span class="err"><%= @rule_errors.to_sentence %></span></div><% end %>
 
 <div class="stack">
-  <% if write && !drawer %><%= render "services/install_panel" %><% end %>
+  <% if write && !drawer %><%= render "services/install_panel" %><%= render "services/name_reservation" %><% end %>
   <div class="panel">
     <div class="panel-h"><h2>About</h2><span class="badge <%= @service.enabled ? "ok" : "bad" %>"><%= @service.enabled ? "enabled" : "disabled" %></span></div>
     <dl class="kv">

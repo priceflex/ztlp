@@ -175,6 +175,14 @@ class GatewayInstallTest < ActiveSupport::TestCase
     refute_includes compose_args, "--ns-key"
   end
 
+  test "no --ns-key for v0.37.x: those releases were tagged before the flag existed" do
+    @zone.update!(ns_pubkey_hex: NS_KEY)
+    %w[v0.37.0 v0.37.1 v0.37.2].each do |v|
+      @gw.update!(image_tag: "ztlp-gateway-rust:#{v}")
+      refute_includes compose_args, "--ns-key", "#{v} rejects --ns-key and would not start"
+    end
+  end
+
   test "no --ns-key for a custom image whose version is unknown" do
     @zone.update!(ns_pubkey_hex: NS_KEY)
     @gw.update!(image_tag: "registry.example/gw:latest")

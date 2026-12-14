@@ -199,7 +199,8 @@ class ServiceRulesControllerTest < ActionDispatch::IntegrationTest
     assert_select "form[action=?]", service_rules_path(@app) do
       assert_select "select[name=subject_type][data-rule-type] option[selected][value=group]"
       assert_select "select[name=subject_id][data-rule-pick] option[value=?]", @group.id.to_s, text: @group.name
-      assert_select "select[name=subject_id] option[value=?]", @user.id.to_s, false
+      # By text, not id: users and groups are separate tables, so their ids can be equal.
+      assert_select "select[name=subject_id] option", text: /#{@user.username}|#{@user.display_name}/, count: 0
       assert_select "[data-rule-role-slot][hidden]"
     end
   end

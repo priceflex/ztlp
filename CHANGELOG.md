@@ -21,9 +21,13 @@
 - **`scripts/ztlp-bootstrap`:** one-script name server + relay + admin panel
   install, `--allow-gateway`, `--unlink`; defaults to image tag `2026.12.08`
   and gateway `v0.39.0`.
-- **macOS app 1.4.0 (build 39000):** ships the 0.39.0 `ztlp` helper and the
-  per-user agent model from #132 (an upgrade from 1.3.0 removes the old root
-  agent daemon). No Swift changes in this release.
+- **macOS app 1.4.0 (build 39000):** the per-user agent model from #132 (an
+  upgrade from 1.3.0 removes the old root agent daemon). No Swift changes in
+  this release. The `ztlp` helper in `macos/ZTLP/Libraries/` is a committed
+  placeholder: release builds compile `ztlp` 0.39.0 from `proto/` and copy it
+  (and `libztlp_proto.a`) into `macos/ZTLP/Libraries/` before `xcodebuild`, so
+  the shipped app carries 0.39.0. A plain Xcode build without that step bundles
+  the old placeholder.
 
 ## v0.38.0 — 2026-12-03
 

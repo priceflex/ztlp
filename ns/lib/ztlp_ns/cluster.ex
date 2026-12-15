@@ -205,29 +205,16 @@ defmodule ZtlpNs.Cluster do
   defp extract_saved_rows({:error, _} = err), do: err
 
   defp run_join(node_name, storage_mode, rows) do
-    # Connect, persist the snapshot durably, and pause enrollment admission on
-    # the seed + its serving replicas BEFORE touching the local schema so
-    # neither side can commit registrations against an incomplete balance while
-    # incoming usage has not yet been reconciled (CWE-863).
+    # Connect, persist the snapshot durably, and push local spends into the
+    # seed's Mnesia table BEFORE touching the local schema. Because the
+    # per-node G-Counter reconciliation is idempotent and transactional across
+    # the seed's Mnesia cluster, the seed and all its replicas immediately see
+    # this node's spends before attachment — without needing remote pause RPCs
+    # that could strand peers paused on crash or timeout (CWE-863).
     with :ok <- connect_to_node(node_name),
          :ok <- persist_pending_usage_if_nonempty(rows),
-         {:ok, paused_peers} <- pause_remote_cluster_enrollments(node_name, rows) do
-      case do_destructive_join(node_name, storage_mode, rows) do
-        {:ok, _} = ok ->
-          resume_remote_cluster_enrollments(paused_peers)
-          ok
-
-        {:error, {:usage_reconcile_failed, _}} = err ->
-          # Joined the cluster, but usage reconciliation did not finish; keep
-          # remote peers gated until replay succeeds so no overspend occurs.
-          err
-
-        {:error, _} = err ->
-          # Join failed before completing (recovered standalone); seed cluster
-          # was not merged with this node's spends, so resume its peers.
-          resume_remote_cluster_enrollments(paused_peers)
-          err
-      end
+         :ok <- reconcile_usage_on_seed(node_name, rows) do
+      do_destructive_join(node_name, storage_mode, rows)
     else
       {:error, reason} = err ->
         Logger.error("[ztlp-ns] Failed to join cluster via #{node_name}: #{inspect(reason)}")
@@ -235,39 +222,15 @@ defmodule ZtlpNs.Cluster do
     end
   end
 
-  defp pause_remote_cluster_enrollments(_node_name, []), do: {:ok, []}
+  defp reconcile_usage_on_seed(_node_name, []), do: :ok
 
-  defp pause_remote_cluster_enrollments(node_name, _rows) do
-    peers =
-      case :rpc.call(node_name, :mnesia, :system_info, [:running_db_nodes], 5_000) do
-        nodes when is_list(nodes) and nodes != [] ->
-          nodes |> Enum.reject(&(&1 == node())) |> Enum.uniq()
-
-        _ ->
-          [node_name]
-      end
-
-    paused =
-      Enum.reduce_while(peers, {:ok, []}, fn peer, {:ok, acc} ->
-        case :rpc.call(peer, ZtlpNs.Enrollment, :pause_enrollments, [], 5_000) do
-          :ok ->
-            {:cont, {:ok, [peer | acc]}}
-
-          other ->
-            resume_remote_cluster_enrollments(acc)
-            {:halt, {:error, {:remote_pause_failed, peer, other}}}
-        end
-      end)
-
-    paused
-  end
-
-  defp resume_remote_cluster_enrollments(peers) when is_list(peers) do
-    Enum.each(peers, fn peer ->
-      _ = :rpc.call(peer, ZtlpNs.Enrollment, :resume_enrollments, [], 5_000)
-    end)
-
-    :ok
+  defp reconcile_usage_on_seed(node_name, rows) do
+    case :rpc.call(node_name, ZtlpNs.Enrollment, :reconcile_persisted_usage, [rows], 10_000) do
+      :ok -> :ok
+      {:error, reason} -> {:error, {:seed_usage_reconcile_failed, reason}}
+      {:badrpc, reason} -> {:error, {:seed_usage_reconcile_badrpc, reason}}
+      other -> {:error, {:seed_usage_reconcile_unexpected, other}}
+    end
   end
 
   defp do_destructive_join(node_name, storage_mode, rows) do

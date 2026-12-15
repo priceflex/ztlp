@@ -1079,15 +1079,14 @@ defmodule ZtlpGateway.Session do
 
   def handle_info({:tcp_closed, socket}, state) do
     case find_stream_by_tls_socket(state.streams, socket) do
-      {stream_id, _} ->
+      {stream_id, stream} ->
         Logger.info("[Session] TLS client socket closed for stream #{stream_id}")
-        send(self(), {:tls_closed, stream_id})
+        if timer = Map.get(stream, :tls_drain_timer), do: Process.cancel_timer(timer)
+        {:noreply, close_tls_mux_stream_fail_closed(stream_id, stream, state)}
 
       _ ->
-        :ok
+        {:noreply, state}
     end
-
-    {:noreply, state}
   end
 
   # ── Multiplexed stream backend messages ──

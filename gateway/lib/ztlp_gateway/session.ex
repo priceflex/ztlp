@@ -1424,92 +1424,33 @@ defmodule ZtlpGateway.Session do
 
   # ── Async backend connect results (mux streams) ──
 
-  # Backend connection succeeded — transition stream to :connected, flush buffer
-  def handle_info({:backend_connect_result, stream_id, {:ok, pid}}, state) do
+  # Backend connection succeeded — transition stream to :connected, flush buffer.
+  # Scoped by connect_ref so a stale checkout from a retired stream_id can never
+  # attach to a replacement stream opened for a different service.
+  def handle_info({:backend_connect_result, stream_id, connect_ref, {:ok, pid}}, state)
+      when is_reference(connect_ref) do
     case Map.get(state.streams, stream_id) do
-      %{state: :connecting, connect_timeout_ref: tref} = stream ->
-        # Cancel the connect timeout
-        if tref, do: Process.cancel_timer(tref)
-
-        # Link the backend to this session (it was unlinked from the spawner)
-        Process.link(pid)
-
-        buffered_chunks = length(stream.buffer)
-        buffered_bytes = stream[:connect_buffer_bytes] || connecting_buffer_bytes(stream)
-
-        Logger.info(
-          "[Session] Stream #{stream_id} connected, buffered_chunks=#{buffered_chunks} buffered_bytes=#{buffered_bytes}"
-        )
-
-        if state.backends_paused do
-          Backend.pause_read(pid)
-        end
-
-        # Flush buffered data to the backend (buffer is prepend-order, reverse for FIFO)
-        case flush_stream_buffer(stream, pid, state) do
-          {:ok, injector} ->
-            updated = %{
-              stream
-              | state: :connected,
-                backend_pid: pid,
-                buffer: [],
-                connect_buffer_bytes: 0,
-                connect_timeout_ref: nil,
-                first_chunk: false,
-                http_injector: injector
-            }
-
-            streams = Map.put(state.streams, stream_id, updated)
-
-            if updated.tls_creds do
-              Logger.info(
-                "[Session] Stream #{stream_id} opened with TLS termination (service=#{updated.service}), total_streams=#{map_size(streams)}"
-              )
-            else
-              Logger.info(
-                "[Session] Stream #{stream_id} opened (service=#{updated.service}), total_streams=#{map_size(streams)}"
-              )
-            end
-
-            # Audit: stream opened
-            AuditCollector.log_event(%{
-              event: "stream.opened",
-              component: "gateway",
-              level: "info",
-              service: updated.service,
-              details: %{
-                session_id: Base.encode16(state.session_id),
-                stream_id: stream_id,
-                total_streams: map_size(streams)
-              }
-            })
-
-            {:noreply, %{state | streams: streams}}
-
-          {:reject, resp} ->
-            Logger.warning(
-              "[Session] Stream #{stream_id} HTTP auth rejected during buffer flush; closing backend"
-            )
-
-            if Map.get(stream, :tls_state) == :active and Map.get(stream, :tls_bridge_pid) != nil do
-              stream_with_pid = Map.put(stream, :backend_pid, pid)
-              {:noreply, drain_and_close_tls_stream(stream_id, stream_with_pid, resp, state)}
-            else
-              state = enqueue_rejection_response(state, stream_id, resp)
-              {:noreply, close_mux_stream_with_notify(state, stream_id, pid)}
-            end
-
-          {:error, reason} ->
-            Logger.warning(
-              "[Session] Stream #{stream_id} failed during buffer flush: #{inspect(reason)}"
-            )
-
-            {:noreply, close_mux_stream_with_notify(state, stream_id, pid)}
-        end
+      %{state: :connecting, connect_ref: ^connect_ref} = stream ->
+        complete_backend_connect_ok(stream_id, stream, pid, state)
 
       _ ->
-        # Stream was already closed/removed (e.g. client sent FRAME_CLOSE during connect).
-        # Close the backend we just connected since nobody needs it.
+        if Process.alive?(pid), do: BackendPool.close(pid)
+
+        Logger.warning(
+          "[Session] Stream #{stream_id} stale connect_ref result arrived, closing backend"
+        )
+
+        {:noreply, state}
+    end
+  end
+
+  # Backward-compatible untagged form for direct unit tests
+  def handle_info({:backend_connect_result, stream_id, {:ok, pid}}, state) do
+    case Map.get(state.streams, stream_id) do
+      %{state: :connecting} = stream ->
+        complete_backend_connect_ok(stream_id, stream, pid, state)
+
+      _ ->
         if Process.alive?(pid), do: BackendPool.close(pid)
 
         Logger.warning(
@@ -1521,16 +1462,25 @@ defmodule ZtlpGateway.Session do
   end
 
   # Backend connection failed — send FRAME_CLOSE to client, remove stream
-  def handle_info({:backend_connect_result, stream_id, {:error, reason}}, state) do
+  def handle_info({:backend_connect_result, stream_id, connect_ref, {:error, reason}}, state)
+      when is_reference(connect_ref) do
     case Map.get(state.streams, stream_id) do
-      %{state: :connecting, connect_timeout_ref: tref} ->
+      %{state: :connecting, connect_ref: ^connect_ref, connect_timeout_ref: tref} = stream ->
         if tref, do: Process.cancel_timer(tref)
         Logger.warning("[Session] Stream #{stream_id} backend connect failed: #{inspect(reason)}")
-        send_queue = :queue.in({:stream_close, stream_id}, state.send_queue)
-        streams = Map.delete(state.streams, stream_id)
-        state = %{state | send_queue: send_queue, streams: streams}
-        state = flush_send_queue(state)
+        {:noreply, close_connecting_stream_fail_closed(stream_id, stream, state)}
+
+      _ ->
         {:noreply, state}
+    end
+  end
+
+  def handle_info({:backend_connect_result, stream_id, {:error, reason}}, state) do
+    case Map.get(state.streams, stream_id) do
+      %{state: :connecting, connect_timeout_ref: tref} = stream ->
+        if tref, do: Process.cancel_timer(tref)
+        Logger.warning("[Session] Stream #{stream_id} backend connect failed: #{inspect(reason)}")
+        {:noreply, close_connecting_stream_fail_closed(stream_id, stream, state)}
 
       _ ->
         # Stream already gone — nothing to do
@@ -1538,16 +1488,24 @@ defmodule ZtlpGateway.Session do
     end
   end
 
-  # Connect timeout expired — close the stream if still connecting
+  # Connect timeout expired — close the stream if still connecting for this connect_ref
+  def handle_info({:connect_timeout, stream_id, connect_ref}, state)
+      when is_reference(connect_ref) do
+    case Map.get(state.streams, stream_id) do
+      %{state: :connecting, connect_ref: ^connect_ref} = stream ->
+        Logger.warning("[Session] Stream #{stream_id} connect timeout (10s), sending FRAME_CLOSE")
+        {:noreply, close_connecting_stream_fail_closed(stream_id, stream, state)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:connect_timeout, stream_id}, state) do
     case Map.get(state.streams, stream_id) do
-      %{state: :connecting} ->
+      %{state: :connecting} = stream ->
         Logger.warning("[Session] Stream #{stream_id} connect timeout (10s), sending FRAME_CLOSE")
-        send_queue = :queue.in({:stream_close, stream_id}, state.send_queue)
-        streams = Map.delete(state.streams, stream_id)
-        state = %{state | send_queue: send_queue, streams: streams}
-        state = flush_send_queue(state)
-        {:noreply, state}
+        {:noreply, close_connecting_stream_fail_closed(stream_id, stream, state)}
 
       _ ->
         # Stream already connected or gone — ignore stale timeout
@@ -2963,20 +2921,23 @@ defmodule ZtlpGateway.Session do
               # during connection is buffered and flushed on success.
               # Uses the BackendPool for connection reuse across mux streams.
               session_pid = self()
+              connect_ref = make_ref()
 
               spawn(fn ->
                 result = BackendPool.checkout(host, port, session_pid, stream_id)
-                send(session_pid, {:backend_connect_result, stream_id, result})
+                send(session_pid, {:backend_connect_result, stream_id, connect_ref, result})
               end)
 
               # 10-second connect timeout prevents hanging streams
-              timeout_ref = Process.send_after(self(), {:connect_timeout, stream_id}, 10_000)
+              timeout_ref =
+                Process.send_after(self(), {:connect_timeout, stream_id, connect_ref}, 10_000)
 
               stream_state = %{
                 state: :connecting,
                 backend_pid: nil,
                 buffer: [],
                 connect_buffer_bytes: 0,
+                connect_ref: connect_ref,
                 connect_timeout_ref: timeout_ref,
                 tls_state: if(tls_creds, do: :pending_handshake, else: nil),
                 tls_creds: tls_creds,
@@ -3178,6 +3139,95 @@ defmodule ZtlpGateway.Session do
   end
 
   defp legacy_backend_close(_), do: :ok
+
+  defp complete_backend_connect_ok(stream_id, %{connect_timeout_ref: tref} = stream, pid, state) do
+    if tref, do: Process.cancel_timer(tref)
+    Process.link(pid)
+
+    buffered_chunks = length(stream.buffer)
+    buffered_bytes = stream[:connect_buffer_bytes] || connecting_buffer_bytes(stream)
+
+    Logger.info(
+      "[Session] Stream #{stream_id} connected, buffered_chunks=#{buffered_chunks} buffered_bytes=#{buffered_bytes}"
+    )
+
+    if state.backends_paused do
+      Backend.pause_read(pid)
+    end
+
+    case flush_stream_buffer(stream, pid, state) do
+      {:ok, injector} ->
+        updated = %{
+          stream
+          | state: :connected,
+            backend_pid: pid,
+            buffer: [],
+            connect_buffer_bytes: 0,
+            connect_timeout_ref: nil,
+            first_chunk: false,
+            http_injector: injector
+        }
+
+        streams = Map.put(state.streams, stream_id, updated)
+
+        if updated.tls_creds do
+          Logger.info(
+            "[Session] Stream #{stream_id} opened with TLS termination (service=#{updated.service}), total_streams=#{map_size(streams)}"
+          )
+        else
+          Logger.info(
+            "[Session] Stream #{stream_id} opened (service=#{updated.service}), total_streams=#{map_size(streams)}"
+          )
+        end
+
+        AuditCollector.log_event(%{
+          event: "stream.opened",
+          component: "gateway",
+          level: "info",
+          service: updated.service,
+          details: %{
+            session_id: Base.encode16(state.session_id),
+            stream_id: stream_id,
+            total_streams: map_size(streams)
+          }
+        })
+
+        {:noreply, %{state | streams: streams}}
+
+      {:reject, resp} ->
+        Logger.warning(
+          "[Session] Stream #{stream_id} HTTP auth rejected during buffer flush; closing backend"
+        )
+
+        if Map.get(stream, :tls_state) == :active and Map.get(stream, :tls_bridge_pid) != nil do
+          stream_with_pid = Map.put(stream, :backend_pid, pid)
+          {:noreply, drain_and_close_tls_stream(stream_id, stream_with_pid, resp, state)}
+        else
+          state = enqueue_rejection_response(state, stream_id, resp)
+          {:noreply, close_mux_stream_with_notify(state, stream_id, pid)}
+        end
+
+      {:error, reason} ->
+        Logger.warning(
+          "[Session] Stream #{stream_id} failed during buffer flush: #{inspect(reason)}"
+        )
+
+        if Map.get(stream, :tls_state) == :active do
+          stream_with_pid = Map.put(stream, :backend_pid, pid)
+          {:noreply, close_tls_mux_stream_fail_closed(stream_id, stream_with_pid, state)}
+        else
+          {:noreply, close_mux_stream_with_notify(state, stream_id, pid)}
+        end
+    end
+  end
+
+  defp close_connecting_stream_fail_closed(stream_id, stream, state) do
+    if Map.get(stream, :tls_state) == :active or Map.get(stream, :tls_bridge_pid) != nil do
+      close_tls_mux_stream_fail_closed(stream_id, stream, state)
+    else
+      close_mux_stream_with_notify(state, stream_id, Map.get(stream, :backend_pid))
+    end
+  end
 
   defp close_tls_mux_stream_fail_closed(stream_id, stream, state) do
     if pid = Map.get(stream, :backend_pid), do: if(Process.alive?(pid), do: Backend.close(pid))

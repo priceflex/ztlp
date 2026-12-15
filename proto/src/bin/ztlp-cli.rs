@@ -6184,6 +6184,7 @@ async fn cmd_listen(
                                 use ztlp_proto::quic_transport::noise_stream;
                                 let cancelled = inject_cancel_resp.notified();
                                 tokio::pin!(cancelled);
+                                let mut cancelled_mid_write = false;
                                 loop {
                                     let Some(read_res) = read_backend_or_cancel(
                                         &mut t_read,
@@ -6203,17 +6204,29 @@ async fn cmd_listen(
                                             if let Some(obs) = resp_observer.as_mut() {
                                                 obs.feed(&read_buf[..n]);
                                             }
-                                            if noise_stream::write_ztlp_frame(
-                                                &mut q_send,
-                                                &read_buf[..n],
+                                            match run_or_cancel(
+                                                noise_stream::write_ztlp_frame(
+                                                    &mut q_send,
+                                                    &read_buf[..n],
+                                                ),
+                                                &mut cancelled,
                                             )
                                             .await
-                                            .is_err()
                                             {
-                                                eprintln!(
-                                                    "gateway TCP->QUIC write error; closing pump"
-                                                );
-                                                break;
+                                                None => {
+                                                    eprintln!(
+                                                        "gateway HTTP header injection cancelled response pump during QUIC write; resetting stream"
+                                                    );
+                                                    cancelled_mid_write = true;
+                                                    break;
+                                                }
+                                                Some(Err(_)) => {
+                                                    eprintln!(
+                                                        "gateway TCP->QUIC write error; closing pump"
+                                                    );
+                                                    break;
+                                                }
+                                                Some(Ok(())) => {}
                                             }
                                         }
                                         Err(_) => {
@@ -6222,7 +6235,11 @@ async fn cmd_listen(
                                         }
                                     }
                                 }
-                                let _ = q_send.finish();
+                                if cancelled_mid_write {
+                                    let _ = q_send.reset(0u32.into());
+                                } else {
+                                    let _ = q_send.finish();
+                                }
                             });
 
                             let pump_quic_to_backend = tokio::spawn(async move {
@@ -6278,6 +6295,20 @@ async fn cmd_listen(
     }
 }
 
+/// Run an async operation while listening for an injection-error cancellation
+/// signal. Returns `None` when cancelled before `fut` completes, or `Some(T)`
+/// with the operation's result.
+async fn run_or_cancel<F: std::future::Future>(
+    fut: F,
+    cancelled: &mut std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
+) -> Option<F::Output> {
+    tokio::select! {
+        biased;
+        _ = cancelled => None,
+        res = fut => Some(res),
+    }
+}
+
 /// Read from a backend stream while listening for an injection-error
 /// cancellation signal. Returns `None` when cancelled (so the response pump
 /// exits immediately without hanging on an open backend socket), or
@@ -6287,11 +6318,7 @@ async fn read_backend_or_cancel<R: tokio::io::AsyncRead + Unpin>(
     buf: &mut [u8],
     cancelled: &mut std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
 ) -> Option<std::io::Result<usize>> {
-    tokio::select! {
-        biased;
-        _ = cancelled => None,
-        res = tokio::io::AsyncReadExt::read(reader, buf) => Some(res),
-    }
+    run_or_cancel(tokio::io::AsyncReadExt::read(reader, buf), cancelled).await
 }
 
 /// Multi-session listener: handles concurrent ZTLP sessions.
@@ -19160,5 +19187,61 @@ mod tests {
             .expect("response pump must drain to backend EOF on normal client half-close")
             .unwrap();
         assert_eq!(drained, b"HTTP/1.1 200 OK\r\n\r\n");
+    }
+
+    #[tokio::test]
+    async fn backend_pump_cancels_blocked_write_and_finishes_on_normal_eof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Cancellation interrupts a write blocked by downstream flow control.
+        let (mut quic_tx, _quic_rx) = tokio::io::duplex(8);
+        let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
+        let cancel_resp = std::sync::Arc::clone(&cancel);
+
+        let writer_task = tokio::spawn(async move {
+            let cancelled = cancel_resp.notified();
+            tokio::pin!(cancelled);
+            run_or_cancel(quic_tx.write_all(&[b'x'; 64]), &mut cancelled).await
+        });
+
+        // Yield so the write fills the 8-byte buffer and blocks on backpressure.
+        tokio::task::yield_now().await;
+        cancel.notify_one();
+
+        let res = tokio::time::timeout(std::time::Duration::from_secs(1), writer_task)
+            .await
+            .expect("response pump must abort a blocked QUIC write promptly on cancellation")
+            .unwrap();
+        assert!(
+            res.is_none(),
+            "expected cancellation None during blocked write, got: {:?}",
+            res
+        );
+
+        // 2. Without cancellation (normal client half-close), writes complete and finish cleanly.
+        let (mut quic_tx2, mut quic_rx2) = tokio::io::duplex(64);
+        let cancel2 = std::sync::Arc::new(tokio::sync::Notify::new());
+        let cancel_resp2 = std::sync::Arc::clone(&cancel2);
+        drop(cancel2);
+
+        let finish_task = tokio::spawn(async move {
+            let cancelled = cancel_resp2.notified();
+            tokio::pin!(cancelled);
+            let write_res = run_or_cancel(
+                quic_tx2.write_all(b"HTTP/1.1 200 OK\r\n\r\n"),
+                &mut cancelled,
+            )
+            .await;
+            assert!(matches!(write_res, Some(Ok(()))));
+            quic_tx2.shutdown().await.unwrap();
+        });
+
+        let mut received = Vec::new();
+        quic_rx2.read_to_end(&mut received).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), finish_task)
+            .await
+            .expect("normal write + EOF must finish cleanly")
+            .unwrap();
+        assert_eq!(received, b"HTTP/1.1 200 OK\r\n\r\n");
     }
 }

@@ -46,8 +46,8 @@ defmodule ZtlpGateway.HttpHeaderInjector do
   @max_header_bytes 65_536
   @max_headers 256
   @max_chunk_line_bytes 4096
-  @request_line_regex ~r/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+ \S+ HTTP\/1\.[01]$/
-  @header_name_regex ~r/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
+  @request_line_regex ~r/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+ [!-~]+ HTTP\/1\.[01]\z/
+  @header_name_regex ~r/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+\z/
 
   @doc """
   Inject identity headers into an HTTP request.
@@ -79,18 +79,15 @@ defmodule ZtlpGateway.HttpHeaderInjector do
         end
 
       :enforce ->
-        if identity && Map.get(identity, :authenticated, false) do
-          min_assurance = Map.get(route_config, :min_assurance, :unknown)
-          if ZtlpGateway.TlsIdentity.meets_assurance?(identity, min_assurance) do
+        case authorize_request(:enforce, route_config, identity) do
+          :ok ->
             case inject_headers(data, identity) do
               {:ok, rewritten} -> rewritten
               {:error, reason} -> {:error, reason}
             end
-          else
-            build_403_response("Insufficient assurance level")
-          end
-        else
-          build_401_response()
+
+          {:reject, response} ->
+            response
         end
     end
   end
@@ -144,7 +141,7 @@ defmodule ZtlpGateway.HttpHeaderInjector do
     route_config = get_route_config(inj.service)
     auth_mode = Map.get(route_config, :auth_mode, :passthrough)
 
-    if auth_mode == :passthrough or not http_request?(chunk) do
+    if auth_mode == :passthrough do
       {:ok, chunk, %{inj | mode: :passthrough}}
     else
       stream_feed(%{inj | mode: :headers}, chunk)
@@ -159,7 +156,18 @@ defmodule ZtlpGateway.HttpHeaderInjector do
         if byte_size(combined) > @max_header_bytes do
           {:error, :header_too_large, %{inj | mode: :failed, buf: <<>>}}
         else
-          {:ok, <<>>, %{inj | buf: combined}}
+          case :binary.match(combined, "\r\n") do
+            {pos, 2} ->
+              <<first_line::binary-size(pos), _::binary>> = combined
+
+              case validate_request_line(first_line) do
+                :ok -> {:ok, <<>>, %{inj | buf: combined}}
+                {:error, reason} -> {:error, reason, %{inj | mode: :failed, buf: <<>>}}
+              end
+
+            :nomatch ->
+              {:ok, <<>>, %{inj | buf: combined}}
+          end
         end
 
       {pos, 4} ->
@@ -195,7 +203,10 @@ defmodule ZtlpGateway.HttpHeaderInjector do
 
     case :binary.match(combined, "\r\n") do
       :nomatch ->
-        if byte_size(combined) > @max_chunk_line_bytes do
+        size = byte_size(combined)
+
+        if size > @max_chunk_line_bytes + 1 or
+             (size == @max_chunk_line_bytes + 1 and not String.ends_with?(combined, "\r")) do
           {:error, :invalid_chunked_body, %{inj | mode: :failed, buf: <<>>}}
         else
           {:ok, <<>>, %{inj | buf: combined}}
@@ -258,27 +269,13 @@ defmodule ZtlpGateway.HttpHeaderInjector do
   Includes nonce and request ID for replay protection and audit trails.
   If no signing secret is configured, the signature header is omitted.
   """
-  @spec build_headers(map() | nil) :: [{String.t(), String.t()}]
+  @spec build_headers(map() | String.t() | nil) :: [{String.t(), String.t()}]
   def build_headers(nil), do: build_headers(ZtlpGateway.TlsIdentity.anonymous_identity())
-  def build_headers(identity_str) when is_binary(identity_str) do
-    # For plain ZTLP sessions, the identity is just the resolved string or unknown:<hex>
-    node_id = case String.split(identity_str, ":", parts: 2) do
-      ["unknown", hex] -> hex
-      _ -> identity_str
-    end
 
-    pseudo_identity = %{
-      node_id: node_id,
-      node_name: identity_str,
-      zone: zone_of(identity_str),
-      authenticated: true,
-      assurance: :device_bound,
-      key_source: "ztlp-noise",
-      attestation_verified: false,
-      cert_fingerprint: "",
-      cert_serial: ""
-    }
-    build_headers(pseudo_identity)
+  def build_headers(identity_str) when is_binary(identity_str) do
+    identity_str
+    |> noise_identity_to_map()
+    |> build_headers()
   end
 
   def build_headers(identity) when is_map(identity) do
@@ -415,20 +412,52 @@ defmodule ZtlpGateway.HttpHeaderInjector do
   end
 
   defp authorize_request(:enforce, route_config, identity) do
-    if identity && Map.get(identity, :authenticated, false) do
-      min_assurance = Map.get(route_config, :min_assurance, :unknown)
+    case normalize_identity(identity) do
+      %{} = id_map ->
+        if Map.get(id_map, :authenticated, false) do
+          min_assurance = Map.get(route_config, :min_assurance, :unknown)
 
-      if ZtlpGateway.TlsIdentity.meets_assurance?(identity, min_assurance) do
-        :ok
-      else
-        {:reject, build_403_response("Insufficient assurance level")}
-      end
-    else
-      {:reject, build_401_response()}
+          if ZtlpGateway.TlsIdentity.meets_assurance?(id_map, min_assurance) do
+            :ok
+          else
+            {:reject, build_403_response("Insufficient assurance level")}
+          end
+        else
+          {:reject, build_401_response()}
+        end
+
+      nil ->
+        {:reject, build_401_response()}
     end
   end
 
   defp authorize_request(_mode, _route_config, _identity), do: :ok
+
+  defp normalize_identity(nil), do: nil
+  defp normalize_identity(""), do: nil
+  defp normalize_identity(identity) when is_map(identity), do: identity
+  defp normalize_identity(identity_str) when is_binary(identity_str), do: noise_identity_to_map(identity_str)
+  defp normalize_identity(_), do: nil
+
+  defp noise_identity_to_map(identity_str) do
+    node_id =
+      case String.split(identity_str, ":", parts: 2) do
+        ["unknown", hex] -> hex
+        _ -> identity_str
+      end
+
+    %{
+      node_id: node_id,
+      node_name: identity_str,
+      zone: zone_of(identity_str),
+      authenticated: true,
+      assurance: :device_bound,
+      key_source: "ztlp-noise",
+      attestation_verified: false,
+      cert_fingerprint: "",
+      cert_serial: ""
+    }
+  end
 
   defp chain_feed(prefix, next_inj, <<>>), do: {:ok, prefix, next_inj}
 
@@ -478,14 +507,20 @@ defmodule ZtlpGateway.HttpHeaderInjector do
           else
             <<line::binary-size(pos), "\r\n", rest::binary>> = buf
 
-            next_acc =
-              if String.starts_with?(String.downcase(line), @ztlp_header_prefix) do
-                acc
-              else
-                acc <> line <> "\r\n"
-              end
+            case parse_header_line(line) do
+              {:ok, {name, _value}} ->
+                next_acc =
+                  if String.starts_with?(String.downcase(name), @ztlp_header_prefix) do
+                    acc
+                  else
+                    acc <> line <> "\r\n"
+                  end
 
-            drain_chunk_trailers(inj, new_seen, rest, next_acc)
+                drain_chunk_trailers(inj, new_seen, rest, next_acc)
+
+              {:error, _reason} ->
+                {:error, :invalid_chunked_body, %{inj | mode: :failed, buf: <<>>}}
+            end
           end
         end
     end
@@ -569,22 +604,45 @@ defmodule ZtlpGateway.HttpHeaderInjector do
 
   defp parse_headers_strict(header_lines) do
     Enum.reduce_while(header_lines, {:ok, []}, fn line, {:ok, acc} ->
-      case String.split(line, ":", parts: 2) do
-        [name, value] ->
-          if Regex.match?(@header_name_regex, name) do
-            {:cont, {:ok, [{name, String.trim(value)} | acc]}}
-          else
-            {:halt, {:error, :invalid_http}}
-          end
-
-        _ ->
-          {:halt, {:error, :invalid_http}}
+      case parse_header_line(line) do
+        {:ok, header} -> {:cont, {:ok, [header | acc]}}
+        {:error, reason} -> {:halt, {:error, reason}}
       end
     end)
     |> case do
       {:ok, rev} -> {:ok, Enum.reverse(rev)}
       err -> err
     end
+  end
+
+  defp parse_header_line(line) do
+    case String.split(line, ":", parts: 2) do
+      [name, value] ->
+        if Regex.match?(@header_name_regex, name) and valid_header_value?(value) do
+          {:ok, {name, trim_ows(value)}}
+        else
+          {:error, :invalid_http}
+        end
+
+      _ ->
+        {:error, :invalid_http}
+    end
+  end
+
+  # RFC 9110 §5.5: field values may contain HTAB (0x09), SP (0x20), VCHAR (0x21..0x7E),
+  # and obs-text (0x80..0xFF). Reject NUL, bare CR, bare LF, and all other CTL bytes
+  # before trimming or rebuilding.
+  defp valid_header_value?(<<>>), do: true
+
+  defp valid_header_value?(<<byte, rest::binary>>)
+       when byte == 0x09 or (byte >= 0x20 and byte <= 0x7E) or byte >= 0x80 do
+    valid_header_value?(rest)
+  end
+
+  defp valid_header_value?(_), do: false
+
+  defp trim_ows(value) do
+    Regex.replace(~r/^[ \t]+|[ \t]+$/, value, "")
   end
 
   defp parse_framing(headers) do

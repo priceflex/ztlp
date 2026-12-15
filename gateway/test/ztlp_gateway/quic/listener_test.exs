@@ -362,6 +362,51 @@ defmodule ZtlpGateway.Quic.ListenerTest do
     :quicer.async_shutdown_connection(conn, 0, 0)
   end
 
+  test "#3/#6 HTTP auth rejection on :enforce route delivers 403 cleanly over QUIC before stream closes",
+       %{port: port} do
+    # Ensure SniRouter is running and configure @service with :enforce + :hardware
+    sni_started =
+      case GenServer.whereis(ZtlpGateway.SniRouter) do
+        nil ->
+          {:ok, pid} = ZtlpGateway.SniRouter.start_link(routes: [])
+          pid
+
+        _pid ->
+          nil
+      end
+
+    ZtlpGateway.SniRouter.put_route(@service, "127.0.0.1:8080",
+      auth_mode: :enforce,
+      min_assurance: :hardware
+    )
+
+    on_exit(fn ->
+      if :ets.info(:ztlp_sni_routes) != :undefined do
+        try do
+          ZtlpGateway.SniRouter.delete_route(@service)
+        rescue
+          ArgumentError -> :ok
+        end
+      end
+
+      if sni_started && Process.alive?(sni_started) do
+        GenServer.stop(sni_started, :normal, 5_000)
+      end
+    end)
+
+    {:ok, conn} = connect(port)
+    {:ok, _hs} = client_handshake(conn, Packet.service_hash(@service))
+
+    {:ok, resp, _s} =
+      http_via_stream(conn, "GET /admin HTTP/1.1\r\nHost: demo-dashboard.defcon.ztlp\r\n\r\n")
+
+    assert resp =~ "HTTP/1.1 403 Forbidden"
+    assert resp =~ "Insufficient assurance level"
+    refute_receive {:backend_saw, _}, 200
+
+    :quicer.async_shutdown_connection(conn, 0, 0)
+  end
+
   defp assert_connection_closed(conn, stream) do
     # Either the data stream gets aborted/closed or the whole connection shuts down.
     got =

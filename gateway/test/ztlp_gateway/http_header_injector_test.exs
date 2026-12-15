@@ -16,7 +16,13 @@ defmodule ZtlpGateway.HttpHeaderInjectorTest do
     {:ok, pid} = SniRouter.start_link(routes: [])
 
     on_exit(fn ->
-      if Process.alive?(pid), do: GenServer.stop(pid, :normal, 5000)
+      if Process.alive?(pid) do
+        try do
+          GenServer.stop(pid, :normal, 5000)
+        catch
+          :exit, _ -> :ok
+        end
+      end
     end)
 
     :ok
@@ -405,10 +411,190 @@ defmodule ZtlpGateway.HttpHeaderInjectorTest do
       assert {:error, :already_failed, _} = HttpHeaderInjector.stream_feed(failed_inj, "\r\n\r\n")
     end
 
-    test "stream_feed/2 passes non-HTTP binary protocols through untouched" do
-      inj = HttpHeaderInjector.stream_new(make_identity(), "web.corp.ztlp")
+    test "stream_feed/2 passes non-HTTP binary protocols through untouched on passthrough routes" do
+      SniRouter.put_route("ssh.corp.ztlp", "127.0.0.1:22", auth_mode: :passthrough)
+      inj = HttpHeaderInjector.stream_new(make_identity(), "ssh.corp.ztlp")
       ssh_banner = "SSH-2.0-OpenSSH_9.0\r\n"
-      assert {:ok, ^ssh_banner, _inj} = HttpHeaderInjector.stream_feed(inj, ssh_banner)
+      assert {:ok, ^ssh_banner, %{mode: :passthrough}} = HttpHeaderInjector.stream_feed(inj, ssh_banner)
+    end
+  end
+
+  describe "CR #151 regression tests (#1-#5)" do
+    setup do
+      SniRouter.put_route("web.corp.ztlp", "127.0.0.1:8080", auth_mode: :identity)
+      SniRouter.put_route("secure.corp.ztlp", "127.0.0.1:9090",
+        auth_mode: :enforce, min_assurance: :device_bound)
+      SniRouter.put_route("hw.corp.ztlp", "127.0.0.1:9091",
+        auth_mode: :enforce, min_assurance: :hardware)
+      SniRouter.put_route("raw.corp.ztlp", "127.0.0.1:2222", auth_mode: :passthrough)
+      :ok
+    end
+
+    # Finding #1: Do not use method first byte to disable identity injection
+    test "#1 WebDAV methods (MOVE, PROPFIND, MKCOL, LOCK, UNLOCK, REPORT) are injected and stripped on :identity and :enforce routes" do
+      for method <- ["MOVE", "PROPFIND", "MKCOL", "LOCK", "UNLOCK", "REPORT"] do
+        inj = HttpHeaderInjector.stream_new(make_identity(node_id: "real-id", assurance: :device_bound), "web.corp.ztlp")
+
+        req1 =
+          "#{method} /dav/item HTTP/1.1\r\nHost: web.corp.ztlp\r\nX-ZTLP-Node-ID: forged\r\n\r\n"
+
+        {:ok, out1, inj} = HttpHeaderInjector.stream_feed(inj, req1)
+        assert String.contains?(out1, "#{method} /dav/item HTTP/1.1\r\n")
+        assert String.contains?(out1, "X-ZTLP-Node-ID: real-id")
+        refute String.contains?(out1, "forged")
+        refute inj.mode == :passthrough
+
+        # Subsequent request on the same stream must also be injected (not stuck in :passthrough)
+        req2 = "GET /after-dav HTTP/1.1\r\nHost: web.corp.ztlp\r\nX-ZTLP-Node-ID: forged-2\r\n\r\n"
+        {:ok, out2, _inj} = HttpHeaderInjector.stream_feed(inj, req2)
+        assert String.contains?(out2, "X-ZTLP-Node-ID: real-id")
+        refute String.contains?(out2, "forged-2")
+      end
+
+      # Also enforced on :enforce routes (unauthenticated MOVE is rejected with 401)
+      inj_enforce = HttpHeaderInjector.stream_new(nil, "secure.corp.ztlp")
+      move_req = "MOVE /secret HTTP/1.1\r\nHost: secure.corp.ztlp\r\n\r\n"
+      assert {:reject, resp, %{mode: :failed}} = HttpHeaderInjector.stream_feed(inj_enforce, move_req)
+      assert String.contains?(resp, "401 Unauthorized")
+    end
+
+    test "#1 non-HTTP traffic fails closed on :identity and :enforce routes" do
+      ssh_banner = "SSH-2.0-OpenSSH_9.0\r\n"
+
+      inj_id = HttpHeaderInjector.stream_new(make_identity(), "web.corp.ztlp")
+      assert {:error, :invalid_http, %{mode: :failed}} = HttpHeaderInjector.stream_feed(inj_id, ssh_banner)
+
+      inj_enf = HttpHeaderInjector.stream_new(make_identity(assurance: :device_bound), "secure.corp.ztlp")
+      assert {:error, :invalid_http, %{mode: :failed}} = HttpHeaderInjector.stream_feed(inj_enf, ssh_banner)
+
+      # Explicit :passthrough route still passes non-HTTP through untouched
+      inj_pt = HttpHeaderInjector.stream_new(make_identity(), "raw.corp.ztlp")
+      assert {:ok, ^ssh_banner, %{mode: :passthrough}} = HttpHeaderInjector.stream_feed(inj_pt, ssh_banner)
+    end
+
+    # Finding #2: Chunk-size line limit independent of CRLF split
+    test "#2 4096-byte chunk-size line succeeds whether CRLF is together or split across feeds" do
+      # Exact 4096-byte chunk-size line: "1;" (2 bytes) + 4094 'a's = 4096 bytes
+      max_line = "1;" <> String.duplicate("a", 4094)
+      assert byte_size(max_line) == 4096
+
+      head = "POST /chunked HTTP/1.1\r\nHost: web.corp.ztlp\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+      # Case A: CRLF arrives together
+      inj_a = HttpHeaderInjector.stream_new(make_identity(node_id: "real-id"), "web.corp.ztlp")
+      {:ok, _out_h, inj_a} = HttpHeaderInjector.stream_feed(inj_a, head)
+      {:ok, out_a, _inj_a} = HttpHeaderInjector.stream_feed(inj_a, max_line <> "\r\nX\r\n0\r\n\r\n")
+      assert String.contains?(out_a, max_line <> "\r\nX\r\n0\r\n\r\n")
+
+      # Case B: First feed ends right after CR (4097 bytes including trailing \r), LF arrives next
+      inj_b = HttpHeaderInjector.stream_new(make_identity(node_id: "real-id"), "web.corp.ztlp")
+      {:ok, _out_h, inj_b} = HttpHeaderInjector.stream_feed(inj_b, head)
+      {:ok, <<>>, inj_b} = HttpHeaderInjector.stream_feed(inj_b, max_line <> "\r")
+      {:ok, out_b, _inj_b} = HttpHeaderInjector.stream_feed(inj_b, "\nX\r\n0\r\n\r\n")
+      assert String.contains?(out_b, max_line <> "\r\nX\r\n0\r\n\r\n")
+
+      # Case C: 4097 bytes NOT ending in CR fails immediately
+      inj_c = HttpHeaderInjector.stream_new(make_identity(node_id: "real-id"), "web.corp.ztlp")
+      {:ok, _out_h, inj_c} = HttpHeaderInjector.stream_feed(inj_c, head)
+      assert {:error, :invalid_chunked_body, %{mode: :failed}} =
+               HttpHeaderInjector.stream_feed(inj_c, max_line <> "b")
+
+      # Case D: 4096 bytes + CR followed by non-LF fails when CRLF arrives beyond 4096
+      inj_d = HttpHeaderInjector.stream_new(make_identity(node_id: "real-id"), "web.corp.ztlp")
+      {:ok, _out_h, inj_d} = HttpHeaderInjector.stream_feed(inj_d, head)
+      {:ok, <<>>, inj_d} = HttpHeaderInjector.stream_feed(inj_d, max_line <> "\r")
+      assert {:error, :invalid_chunked_body, %{mode: :failed}} =
+               HttpHeaderInjector.stream_feed(inj_d, "x\r\n")
+    end
+
+    # Finding #3: Noise string identity in :enforce mode does not raise BadMapError
+    test "#3 Noise string identity is authorized cleanly on :enforce routes without BadMapError" do
+      req = make_http_request("GET", "/protected", [{"Host", "secure.corp.ztlp"}])
+
+      # Device-bound Noise identity succeeds on :device_bound route (both inject/3 and stream_feed/2)
+      res = HttpHeaderInjector.inject(req, "dev1.corp.ztlp", "secure.corp.ztlp")
+      assert is_binary(res)
+      assert String.contains?(res, "X-ZTLP-Authenticated: true")
+      assert String.contains?(res, "X-ZTLP-Assurance: device-bound")
+      assert String.contains?(res, "X-ZTLP-Node-Name: dev1.corp.ztlp")
+
+      inj = HttpHeaderInjector.stream_new("dev1.corp.ztlp", "secure.corp.ztlp")
+      assert {:ok, out, _inj} = HttpHeaderInjector.stream_feed(inj, req)
+      assert String.contains?(out, "X-ZTLP-Authenticated: true")
+
+      # Device-bound Noise identity is rejected with 403 on :hardware route
+      hw_req = make_http_request("GET", "/hw-only", [{"Host", "hw.corp.ztlp"}])
+      hw_res = HttpHeaderInjector.inject(hw_req, "dev1.corp.ztlp", "hw.corp.ztlp")
+      assert String.contains?(hw_res, "403 Forbidden")
+
+      inj_hw = HttpHeaderInjector.stream_new("dev1.corp.ztlp", "hw.corp.ztlp")
+      assert {:reject, resp_403, %{mode: :failed}} = HttpHeaderInjector.stream_feed(inj_hw, hw_req)
+      assert String.contains?(resp_403, "403 Forbidden")
+
+      # Empty string identity is rejected with 401
+      empty_res = HttpHeaderInjector.inject(req, "", "secure.corp.ztlp")
+      assert String.contains?(empty_res, "401 Unauthorized")
+
+      inj_empty = HttpHeaderInjector.stream_new("", "secure.corp.ztlp")
+      assert {:reject, resp_401, %{mode: :failed}} = HttpHeaderInjector.stream_feed(inj_empty, req)
+      assert String.contains?(resp_401, "401 Unauthorized")
+    end
+
+    # Finding #4: Reject malformed chunk trailer lines before forwarding
+    test "#4 chunk trailers preserve valid headers, strip X-ZTLP-*, and reject malformed lines" do
+      head = "POST /upload HTTP/1.1\r\nHost: web.corp.ztlp\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+      # Valid ordinary trailer kept + forged X-ZTLP-* trailer stripped
+      inj_ok = HttpHeaderInjector.stream_new(make_identity(node_id: "real-id"), "web.corp.ztlp")
+      body_ok = "4\r\ndata\r\n0\r\nX-Checksum: sha256=abc\r\nX-ZTLP-Node-ID: forged\r\n\r\n"
+      {:ok, out_ok, _inj} = HttpHeaderInjector.stream_feed(inj_ok, head <> body_ok)
+      assert String.contains?(out_ok, "X-Checksum: sha256=abc\r\n")
+      refute String.contains?(out_ok, "forged")
+
+      # Trailer without colon -> :invalid_chunked_body
+      inj_nocolon = HttpHeaderInjector.stream_new(make_identity(node_id: "real-id"), "web.corp.ztlp")
+      body_nocolon = "4\r\ndata\r\n0\r\nmalformed-trailer-without-colon\r\n\r\n"
+      assert {:error, :invalid_chunked_body, %{mode: :failed}} =
+               HttpHeaderInjector.stream_feed(inj_nocolon, head <> body_nocolon)
+
+      # Trailer with invalid field name -> :invalid_chunked_body
+      inj_badname = HttpHeaderInjector.stream_new(make_identity(node_id: "real-id"), "web.corp.ztlp")
+      body_badname = "4\r\ndata\r\n0\r\nBad Name: value\r\n\r\n"
+      assert {:error, :invalid_chunked_body, %{mode: :failed}} =
+               HttpHeaderInjector.stream_feed(inj_badname, head <> body_badname)
+
+      # Trailer with bare LF in value -> :invalid_chunked_body
+      inj_lf = HttpHeaderInjector.stream_new(make_identity(node_id: "real-id"), "web.corp.ztlp")
+      body_lf = "4\r\ndata\r\n0\r\nX-Checksum: abc\ndef\r\n\r\n"
+      assert {:error, :invalid_chunked_body, %{mode: :failed}} =
+               HttpHeaderInjector.stream_feed(inj_lf, head <> body_lf)
+    end
+
+    # Finding #5: Validate header values for disallowed control bytes before trimming/rebuilding
+    test "#5 header values with bare LF, CR, NUL, or CTL bytes are rejected; valid text and HTAB preserved" do
+      bad_requests = [
+        "GET / HTTP/1.1\r\nHost: web.corp.ztlp\r\nX-Split: foo\nX-ZTLP-Node-ID: forged\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: web.corp.ztlp\r\nX-Trail-LF: foo\n\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: web.corp.ztlp\r\nX-Lead-LF: \nfoo\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: web.corp.ztlp\r\nX-Bare-CR: foo\rbar\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: web.corp.ztlp\r\nX-Nul: foo\0bar\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: web.corp.ztlp\r\nX-Del: foo\x7fbar\r\n\r\n"
+      ]
+
+      for req <- bad_requests do
+        assert {:error, :invalid_http} =
+                 HttpHeaderInjector.inject(req, make_identity(), "web.corp.ztlp")
+
+        inj = HttpHeaderInjector.stream_new(make_identity(), "web.corp.ztlp")
+        assert {:error, :invalid_http, %{mode: :failed}} = HttpHeaderInjector.stream_feed(inj, req)
+      end
+
+      # Valid header value with spaces and HTAB is preserved
+      good_req = "GET / HTTP/1.1\r\nHost: web.corp.ztlp\r\nX-Custom: \talpha\tbeta \r\n\r\n"
+      res = HttpHeaderInjector.inject(good_req, make_identity(node_id: "real-id"), "web.corp.ztlp")
+      assert is_binary(res)
+      assert String.contains?(res, "X-Custom: alpha\tbeta\r\n")
+      assert String.contains?(res, "X-ZTLP-Node-ID: real-id")
     end
   end
 end

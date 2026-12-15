@@ -144,6 +144,7 @@ defmodule ZtlpGateway.Quic.StreamProxy do
       {:ok, payload, rest} ->
         case forward_to_tcp(payload, state) do
           {:ok, next_state} -> drain(%{next_state | buf: rest})
+          {:reject, next_state} -> maybe_finish(%{next_state | buf: <<>>})
           {:error, _} -> {:stop, :normal, %{state | buf: rest}}
         end
 
@@ -170,10 +171,15 @@ defmodule ZtlpGateway.Quic.StreamProxy do
           {:error, reason} -> {:error, reason}
         end
 
-      {:reject, resp, _injector} ->
+      {:reject, resp, failed_injector} ->
+        if state.sock, do: :gen_tcp.close(state.sock)
         _ = send_framed(state.stream, resp)
-        :quicer.async_shutdown_stream(state.stream, 6, 0)
-        {:error, :http_auth_rejected}
+        # Use graceful send shutdown (flag 1) so MsQuic flushes the queued 401/403
+        # response before closing the send half, and abort receive (flag 4) so the
+        # receive half closes cleanly.
+        :quicer.async_shutdown_stream(state.stream, 1, 0)
+        :quicer.async_shutdown_stream(state.stream, 4, 0)
+        {:reject, %{state | sock: nil, tcp_closed: true, http_injector: failed_injector}}
 
       {:error, reason, _injector} ->
         Logger.warning(

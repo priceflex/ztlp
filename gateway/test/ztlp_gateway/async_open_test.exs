@@ -11,7 +11,36 @@ defmodule ZtlpGateway.AsyncOpenTest do
   """
   use ExUnit.Case
 
-  alias ZtlpGateway.{Crypto, Handshake, Packet, Session, PolicyEngine}
+  alias ZtlpGateway.{Crypto, Handshake, Packet, Session, PolicyEngine, SniRouter}
+
+  setup do
+    sni_started =
+      case GenServer.whereis(SniRouter) do
+        nil ->
+          {:ok, pid} = SniRouter.start_link(routes: [])
+          pid
+
+        _pid ->
+          nil
+      end
+
+    # Raw TCP mux forwarding tests use explicit :passthrough mode on "default"
+    SniRouter.put_route("default", "127.0.0.1:8080", auth_mode: :passthrough)
+
+    on_exit(fn ->
+      if :ets.info(:ztlp_sni_routes) != :undefined do
+        try do
+          SniRouter.delete_route("default")
+        rescue
+          ArgumentError -> :ok
+        end
+      end
+
+      if sni_started && Process.alive?(sni_started), do: GenServer.stop(sni_started, :normal, 5000)
+    end)
+
+    :ok
+  end
 
   # ── Test helpers ──────────────────────────────────────────────────
 

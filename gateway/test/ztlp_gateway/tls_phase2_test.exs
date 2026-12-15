@@ -458,10 +458,12 @@ defmodule ZtlpGateway.TlsPhase2Test do
           cacertfile: pki.ca_cert_file
         )
 
-      # Should be able to send and receive data
-      :ssl.send(client, "hello from enforced client")
+      # Should be able to send and receive HTTP with injected identity headers
+      req = "GET /enforced HTTP/1.1\r\nHost: localhost\r\n\r\n"
+      :ssl.send(client, req)
       {:ok, response} = :ssl.recv(client, 0, 5000)
-      assert response == "hello from enforced client"
+      assert String.contains?(response, "GET /enforced HTTP/1.1")
+      assert String.contains?(response, "X-ZTLP-Authenticated: true")
 
       :ssl.close(client)
       GenServer.stop(listener)

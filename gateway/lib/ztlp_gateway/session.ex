@@ -1444,12 +1444,10 @@ defmodule ZtlpGateway.Session do
 
           {:error, reason} ->
             Logger.warning(
-              "[Session] Stream #{stream_id} HTTP header injection failed closed during buffer flush: #{inspect(reason)}"
+              "[Session] Stream #{stream_id} failed during buffer flush: #{inspect(reason)}"
             )
 
-            Backend.close(pid)
-            streams = Map.delete(state.streams, stream_id)
-            {:noreply, %{state | streams: streams}}
+            {:noreply, close_mux_stream_with_notify(state, stream_id, pid)}
         end
 
       _ ->
@@ -2104,25 +2102,32 @@ defmodule ZtlpGateway.Session do
                       %{state | streams: Map.put(state.streams, stream_id, updated)}
 
                     {:ok, data_to_send, next_inj} ->
-                      Backend.send_data(pid, data_to_send)
-                      updated = %{stream | first_chunk: false, http_injector: next_inj}
-                      %{state | streams: Map.put(state.streams, stream_id, updated)}
+                      case Backend.send_data(pid, data_to_send) do
+                        :ok ->
+                          updated = %{stream | first_chunk: false, http_injector: next_inj}
+                          %{state | streams: Map.put(state.streams, stream_id, updated)}
+
+                        {:error, reason} ->
+                          Logger.warning(
+                            "[Session] Stream #{stream_id} backend send failed: #{inspect(reason)}"
+                          )
+
+                          close_mux_stream_with_notify(state, stream_id, pid)
+                      end
 
                     {:reject, _resp, _next_inj} ->
                       Logger.warning(
                         "[Session] Stream #{stream_id} HTTP auth rejected; closing backend"
                       )
 
-                      Backend.close(pid)
-                      %{state | streams: Map.delete(state.streams, stream_id)}
+                      close_mux_stream_with_notify(state, stream_id, pid)
 
                     {:error, reason, _next_inj} ->
                       Logger.warning(
                         "[Session] Stream #{stream_id} HTTP header injection failed closed: #{inspect(reason)}"
                       )
 
-                      Backend.close(pid)
-                      %{state | streams: Map.delete(state.streams, stream_id)}
+                      close_mux_stream_with_notify(state, stream_id, pid)
                   end
                 else
                   state
@@ -2178,7 +2183,14 @@ defmodule ZtlpGateway.Session do
             case start_backend_for(reconnect_map, self()) do
               {:ok, pid} ->
                 Logger.debug("[Session] Legacy backend reconnected: #{inspect(pid)}")
-                %{state | backend_pid: pid}
+
+                %{
+                  state
+                  | backend_pid: pid,
+                    legacy_first_chunk: true,
+                    legacy_http_injector:
+                      ZtlpGateway.HttpHeaderInjector.stream_new(state.identity, state.service)
+                }
 
               {:error, reason} ->
                 Logger.warning("[Session] Legacy backend reconnect failed: #{inspect(reason)}")
@@ -2203,8 +2215,18 @@ defmodule ZtlpGateway.Session do
                 %{state | legacy_first_chunk: false, legacy_http_injector: next_inj}
 
               {:ok, data_to_send, next_inj} ->
-                Backend.send_data(state.backend_pid, data_to_send)
-                %{state | legacy_first_chunk: false, legacy_http_injector: next_inj}
+                case Backend.send_data(state.backend_pid, data_to_send) do
+                  :ok ->
+                    %{state | legacy_first_chunk: false, legacy_http_injector: next_inj}
+
+                  {:error, reason} ->
+                    Logger.warning(
+                      "[Session] Legacy backend send failed: #{inspect(reason)}; closing backend"
+                    )
+
+                    Backend.close(state.backend_pid)
+                    %{state | backend_pid: nil, legacy_first_chunk: true, legacy_http_injector: nil}
+                end
 
               {:reject, _resp, next_inj} ->
                 Logger.warning("[Session] Legacy HTTP auth rejected; closing backend")
@@ -3350,8 +3372,10 @@ defmodule ZtlpGateway.Session do
           {:cont, {:ok, next_inj}}
 
         {:ok, out, next_inj} ->
-          Backend.send_data(pid, out)
-          {:cont, {:ok, next_inj}}
+          case Backend.send_data(pid, out) do
+            :ok -> {:cont, {:ok, next_inj}}
+            {:error, reason} -> {:halt, {:error, {:backend_send_failed, reason}}}
+          end
 
         {:reject, _resp, _next_inj} ->
           {:halt, {:error, :http_auth_rejected}}
@@ -3360,6 +3384,14 @@ defmodule ZtlpGateway.Session do
           {:halt, {:error, reason}}
       end
     end)
+  end
+
+  defp close_mux_stream_with_notify(state, stream_id, pid) do
+    if pid && Process.alive?(pid), do: Backend.close(pid)
+    send_queue = :queue.in({:stream_close, stream_id}, state.send_queue)
+    streams = Map.delete(state.streams, stream_id)
+    state = %{state | send_queue: send_queue, streams: streams}
+    flush_send_queue(state)
   end
 
   @doc """

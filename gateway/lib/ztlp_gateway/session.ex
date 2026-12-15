@@ -3012,7 +3012,12 @@ defmodule ZtlpGateway.Session do
 
       draining_stream =
         stream
+        |> Map.put(:state, :draining)
         |> Map.put(:backend_pid, nil)
+        |> Map.put(:buffer, [])
+        |> Map.put(:connect_buffer_bytes, 0)
+        |> Map.put(:connect_ref, nil)
+        |> Map.put(:connect_timeout_ref, nil)
         |> Map.put(:tls_draining, true)
         |> Map.put(:tls_drain_ref, drain_ref)
         |> Map.put(:tls_drain_timer, timer_ref)

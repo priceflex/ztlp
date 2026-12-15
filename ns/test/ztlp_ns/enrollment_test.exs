@@ -776,4 +776,244 @@ defmodule ZtlpNs.EnrollmentTest do
     actual_mac = Enrollment.hmac_blake2s(secret, canonical)
     assert Base.encode16(actual_mac, case: :lower) == expected_mac_hex
   end
+
+  # ── M1: Token usage persistence across NS restart ──────────────────
+
+  describe "token usage persistence across restart (M1)" do
+    test "consumed single-use token remains exhausted after ETS table loss and init reload",
+         %{secret: s, pfx: p} do
+      token = create_token(s, max_uses: 1)
+
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(
+                 enroll_req(
+                   token,
+                   :crypto.strong_rand_bytes(32),
+                   :crypto.strong_rand_bytes(16),
+                   dev_name(p, "m1-first")
+                 )
+               )
+
+      # Simulate NS restart: in-memory ETS table is wiped and Enrollment.init/0 runs on boot.
+      :ets.delete(:ztlp_enrollment_tokens)
+      :ok = Enrollment.init()
+
+      replay_name = dev_name(p, "m1-replay")
+
+      assert <<0x08, 0x02>> =
+               Enrollment.process_enroll(
+                 enroll_req(
+                   token,
+                   :crypto.strong_rand_bytes(32),
+                   :crypto.strong_rand_bytes(16),
+                   replay_name
+                 )
+               )
+
+      assert :not_found = Store.lookup(replay_name, :key)
+    end
+
+    test "partially-used multi-use token preserves remaining count across restart",
+         %{secret: s, pfx: p} do
+      token = create_token(s, max_uses: 2)
+
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(
+                 enroll_req(
+                   token,
+                   :crypto.strong_rand_bytes(32),
+                   :crypto.strong_rand_bytes(16),
+                   dev_name(p, "m1-multi-1")
+                 )
+               )
+
+      # Simulate NS restart
+      :ets.delete(:ztlp_enrollment_tokens)
+      :ok = Enrollment.init()
+
+      # Second use still succeeds
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(
+                 enroll_req(
+                   token,
+                   :crypto.strong_rand_bytes(32),
+                   :crypto.strong_rand_bytes(16),
+                   dev_name(p, "m1-multi-2")
+                 )
+               )
+
+      # Third use is exhausted
+      assert <<0x08, 0x02>> =
+               Enrollment.process_enroll(
+                 enroll_req(
+                   token,
+                   :crypto.strong_rand_bytes(32),
+                   :crypto.strong_rand_bytes(16),
+                   dev_name(p, "m1-multi-3")
+                 )
+               )
+    end
+
+    test "expired token nonces are pruned on load while live nonces are restored",
+         %{secret: s, pfx: p} do
+      now = System.system_time(:second)
+      short_exp = now + 1
+      short_token = create_token(s, max_uses: 1, expires_at: short_exp)
+      live_token = create_token(s, max_uses: 1, expires_at: now + 3600)
+
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(
+                 enroll_req(
+                   short_token,
+                   :crypto.strong_rand_bytes(32),
+                   :crypto.strong_rand_bytes(16),
+                   dev_name(p, "m1-exp")
+                 )
+               )
+
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(
+                 enroll_req(
+                   live_token,
+                   :crypto.strong_rand_bytes(32),
+                   :crypto.strong_rand_bytes(16),
+                   dev_name(p, "m1-live")
+                 )
+               )
+
+      # Wait until short_token is strictly expired (now > short_exp)
+      wait_until_past(short_exp)
+
+      # Simulate NS restart
+      :ets.delete(:ztlp_enrollment_tokens)
+      :ok = Enrollment.init()
+
+      short_nonce = token_nonce(short_token)
+      live_nonce = token_nonce(live_token)
+
+      # Live nonce was restored; expired nonce was pruned on load
+      assert [{^live_nonce, 0}] = :ets.lookup(:ztlp_enrollment_tokens, live_nonce)
+      assert [] = :ets.lookup(:ztlp_enrollment_tokens, short_nonce)
+    end
+  end
+
+  # ── M2: register_device validation, lock, and insert failure ───────
+
+  describe "register_device validation, lock, and store failure handling (M2)" do
+    setup do
+      on_exit(fn -> System.delete_env("ZTLP_NS_MAX_RECORDS") end)
+      :ok
+    end
+
+    test "zone mismatch does not spend a single-use token", %{secret: s, pfx: p} do
+      token = create_token(s, max_uses: 1)
+      pk = :crypto.strong_rand_bytes(32)
+      nid = :crypto.strong_rand_bytes(16)
+
+      assert <<0x08, 0x04>> =
+               Enrollment.process_enroll(enroll_req(token, pk, nid, "rogue.evil.ztlp"))
+
+      valid_name = dev_name(p, "m2-after-zone")
+
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(enroll_req(token, pk, nid, valid_name))
+
+      assert {:ok, _} = Store.lookup(valid_name, :key)
+    end
+
+    test "taken name does not spend a single-use token", %{secret: s, pfx: p} do
+      taken_name = dev_name(p, "m2-taken")
+
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(
+                 enroll_req(
+                   create_token(s),
+                   :crypto.strong_rand_bytes(32),
+                   :crypto.strong_rand_bytes(16),
+                   taken_name
+                 )
+               )
+
+      token = create_token(s, max_uses: 1)
+      pk = :crypto.strong_rand_bytes(32)
+      nid = :crypto.strong_rand_bytes(16)
+
+      assert <<0x08, 0x05>> =
+               Enrollment.process_enroll(enroll_req(token, pk, nid, taken_name))
+
+      fresh_name = dev_name(p, "m2-after-taken")
+
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(enroll_req(token, pk, nid, fresh_name))
+
+      assert {:ok, _} = Store.lookup(fresh_name, :key)
+    end
+
+    test "Store.insert failure (:store_full) returns 0x08 0x07 and releases token use",
+         %{secret: s, pfx: p} do
+      token = create_token(s, max_uses: 1)
+      pk = :crypto.strong_rand_bytes(32)
+      nid = :crypto.strong_rand_bytes(16)
+      name = dev_name(p, "m2-full")
+
+      System.put_env("ZTLP_NS_MAX_RECORDS", "0")
+
+      assert <<0x08, 0x07>> =
+               Enrollment.process_enroll(enroll_req(token, pk, nid, name, "10.0.0.50:23095"))
+
+      assert :not_found = Store.lookup(name, :key)
+      assert :not_found = Store.lookup(name, :svc)
+
+      # Capacity restored: the same 1-use token succeeds
+      System.delete_env("ZTLP_NS_MAX_RECORDS")
+
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(enroll_req(token, pk, nid, name, "10.0.0.50:23095"))
+
+      assert {:ok, rec} = Store.lookup(name, :key)
+      assert rec.data["public_key"] == Base.encode16(pk, case: :lower)
+      assert {:ok, _} = Store.lookup(name, :svc)
+    end
+
+    test "concurrent register_device with different keys for one name: exactly one wins",
+         %{secret: s, pfx: p} do
+      name = dev_name(p, "m2-race")
+
+      attempts =
+        for _ <- 1..32 do
+          pk = :crypto.strong_rand_bytes(32)
+          nid = :crypto.strong_rand_bytes(16)
+          {create_token(s, max_uses: 1), pk, nid}
+        end
+
+      replies =
+        attempts
+        |> Enum.map(fn {token, pk, nid} ->
+          Task.async(fn -> {pk, Enrollment.process_enroll(enroll_req(token, pk, nid, name))} end)
+        end)
+        |> Task.await_many(10_000)
+
+      winners = for {pk, <<0x08, 0x00, _::binary>>} <- replies, do: pk
+      assert [winner] = winners
+      assert Enum.count(replies, &match?({_, <<0x08, 0x05>>}, &1)) == 31
+
+      assert {:ok, rec} = Store.lookup(name, :key)
+      assert rec.data["public_key"] == Base.encode16(winner, case: :lower)
+
+      # Only the winner's token was spent.
+      spent =
+        for {token, _, _} <- attempts,
+            :ets.lookup(:ztlp_enrollment_tokens, token_nonce(token)) == [{token_nonce(token), 0}],
+            do: token
+
+      assert length(spent) == 1
+    end
+  end
+
+  defp wait_until_past(unix_ts) do
+    if System.system_time(:second) <= unix_ts do
+      Process.sleep(100)
+      wait_until_past(unix_ts)
+    end
+  end
 end

@@ -49,6 +49,7 @@ defmodule ZtlpNs.Store do
   # asserted to be ≥ 60_000ms so a future careless edit cannot regress
   # below the documented floor).
   @mnesia_wait_timeout_ms 60_000
+  @enrollment_prune_interval_ms 600_000
 
   # ── Public API ─────────────────────────────────────────────────────
 
@@ -548,8 +549,16 @@ defmodule ZtlpNs.Store do
     # pre-existing records. Only at real startup (not from clear/0, which
     # wipes tables immediately after).
     backfill_node_id_index()
+    Process.send_after(self(), :prune_enrollment_tokens, @enrollment_prune_interval_ms)
 
     {:ok, %{}}
+  end
+
+  @impl true
+  def handle_info(:prune_enrollment_tokens, state) do
+    ZtlpNs.Enrollment.prune_expired()
+    Process.send_after(self(), :prune_enrollment_tokens, @enrollment_prune_interval_ms)
+    {:noreply, state}
   end
 
   # ── Private helpers ────────────────────────────────────────────────

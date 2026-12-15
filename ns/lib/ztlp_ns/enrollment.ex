@@ -215,47 +215,10 @@ defmodule ZtlpNs.Enrollment do
       now = System.system_time(:second)
       ets_exists? = :ets.whereis(@table) != :undefined
 
-      Enum.reduce_while(rows, :ok, fn {nonce, saved_remaining, saved_expires_at}, :ok ->
-        if expired_ts?(saved_expires_at, now) do
-          {:cont, :ok}
-        else
-          result =
-            with_token_lock(nonce, fn ->
-              case :mnesia.transaction(fn ->
-                     case :mnesia.read(@persisted_table, nonce, :write) do
-                       [{@persisted_table, ^nonce, existing_remaining, existing_expires_at}] ->
-                         merged = min(existing_remaining, saved_remaining)
-                         exp = if existing_expires_at > 0, do: existing_expires_at, else: saved_expires_at
-                         :mnesia.write({@persisted_table, nonce, merged, exp})
-                         merged
-
-                       [] ->
-                         :mnesia.write({@persisted_table, nonce, saved_remaining, saved_expires_at})
-                         saved_remaining
-                     end
-                   end) do
-                {:atomic, merged_remaining} ->
-                  if ets_exists? do
-                    case :ets.lookup(@table, nonce) do
-                      [{^nonce, ets_rem}] ->
-                        :ets.insert(@table, {nonce, min(ets_rem, merged_remaining)})
-
-                      [] ->
-                        :ets.insert(@table, {nonce, merged_remaining})
-                    end
-                  end
-
-                  :ok
-
-                {:aborted, reason} ->
-                  {:error, reason}
-              end
-            end)
-
-          case result do
-            :ok -> {:cont, :ok}
-            {:error, _} = err -> {:halt, err}
-          end
+      Enum.reduce_while(rows, :ok, fn row, :ok ->
+        case reconcile_one_row(row, now, ets_exists?) do
+          :ok -> {:cont, :ok}
+          {:error, _} = err -> {:halt, err}
         end
       end)
     rescue
@@ -263,6 +226,112 @@ defmodule ZtlpNs.Enrollment do
     catch
       kind, reason -> {:error, {:reconcile_exit, kind, reason}}
     end
+  end
+
+  defp reconcile_one_row({{:node_spent, nonce} = ledger_key, saved_ledger, saved_expires_at}, now, ets_exists?)
+       when is_binary(nonce) and is_map(saved_ledger) do
+    if expired_ts?(saved_expires_at, now) do
+      :ok
+    else
+      with_token_lock(nonce, fn ->
+        case :mnesia.transaction(fn ->
+               merged_ledger =
+                 case :mnesia.read(@persisted_table, ledger_key, :write) do
+                   [{@persisted_table, ^ledger_key, existing_ledger, existing_exp}]
+                   when is_map(existing_ledger) ->
+                     exp = max(existing_exp, saved_expires_at)
+                     merged = merge_spent_ledgers(existing_ledger, saved_ledger)
+                     :mnesia.write({@persisted_table, ledger_key, merged, exp})
+                     {merged, exp}
+
+                   _ ->
+                     :mnesia.write({@persisted_table, ledger_key, saved_ledger, saved_expires_at})
+                     {saved_ledger, saved_expires_at}
+                 end
+
+               {%{max_uses: max_uses, by_node: by_node}, exp} = merged_ledger
+               total_spent = by_node |> Map.values() |> Enum.sum()
+               crdt_remaining = max(max_uses - total_spent, 0)
+
+               final_remaining =
+                 case :mnesia.read(@persisted_table, nonce, :write) do
+                   [{@persisted_table, ^nonce, existing_rem, existing_exp}]
+                   when is_integer(existing_rem) ->
+                     merged_rem = min(existing_rem, crdt_remaining)
+                     final_exp = if existing_exp > 0, do: existing_exp, else: exp
+                     :mnesia.write({@persisted_table, nonce, merged_rem, final_exp})
+                     merged_rem
+
+                   _ ->
+                     :mnesia.write({@persisted_table, nonce, crdt_remaining, exp})
+                     crdt_remaining
+                 end
+
+               final_remaining
+             end) do
+          {:atomic, merged_remaining} ->
+            tighten_ets_remaining(ets_exists?, nonce, merged_remaining)
+            :ok
+
+          {:aborted, reason} ->
+            {:error, reason}
+        end
+      end)
+    end
+  end
+
+  defp reconcile_one_row({nonce, saved_remaining, saved_expires_at}, now, ets_exists?)
+       when is_binary(nonce) and is_integer(saved_remaining) do
+    if expired_ts?(saved_expires_at, now) do
+      :ok
+    else
+      with_token_lock(nonce, fn ->
+        case :mnesia.transaction(fn ->
+               case :mnesia.read(@persisted_table, nonce, :write) do
+                 [{@persisted_table, ^nonce, existing_remaining, existing_expires_at}]
+                 when is_integer(existing_remaining) ->
+                   merged = min(existing_remaining, saved_remaining)
+                   exp = if existing_expires_at > 0, do: existing_expires_at, else: saved_expires_at
+                   :mnesia.write({@persisted_table, nonce, merged, exp})
+                   merged
+
+                 [] ->
+                   :mnesia.write({@persisted_table, nonce, saved_remaining, saved_expires_at})
+                   saved_remaining
+               end
+             end) do
+          {:atomic, merged_remaining} ->
+            tighten_ets_remaining(ets_exists?, nonce, merged_remaining)
+            :ok
+
+          {:aborted, reason} ->
+            {:error, reason}
+        end
+      end)
+    end
+  end
+
+  defp reconcile_one_row(_other, _now, _ets_exists?), do: :ok
+
+  defp tighten_ets_remaining(true, nonce, merged_remaining) do
+    case :ets.lookup(@table, nonce) do
+      [{^nonce, ets_rem}] ->
+        :ets.insert(@table, {nonce, min(ets_rem, merged_remaining)})
+
+      [] ->
+        :ets.insert(@table, {nonce, merged_remaining})
+    end
+  end
+
+  defp tighten_ets_remaining(false, _nonce, _merged_remaining), do: :ok
+
+  @doc false
+  def merge_spent_ledgers(a, b) when is_map(a) and is_map(b) do
+    max_uses = max(Map.get(a, :max_uses, 0), Map.get(b, :max_uses, 0))
+    by_node_a = Map.get(a, :by_node, %{})
+    by_node_b = Map.get(b, :by_node, %{})
+    by_node = Map.merge(by_node_a, by_node_b, fn _node, x, y -> max(x, y) end)
+    %{max_uses: max_uses, by_node: by_node}
   end
 
   @doc """
@@ -538,12 +607,15 @@ defmodule ZtlpNs.Enrollment do
         true ->
           # 3. Authoritative remaining check (CWE-863 fix: never write 0 and
           #    return :ok for an exhausted token — abort the transaction).
+          #    Also record a per-node G-Counter spend entry so independent
+          #    standalone ledgers combine additively across distinct nodes on join.
           case read_result do
             [{@persisted_table, ^nonce, persisted_remaining, _}] when persisted_remaining <= 0 ->
               :mnesia.abort(:token_exhausted)
 
             [{@persisted_table, ^nonce, persisted_remaining, _}] ->
               :mnesia.write({@persisted_table, nonce, persisted_remaining - 1, expires_at})
+              record_node_spend_tx(nonce, max_uses, expires_at)
               :ok
 
             [] ->
@@ -551,11 +623,31 @@ defmodule ZtlpNs.Enrollment do
                 :mnesia.abort(:token_exhausted)
               else
                 :mnesia.write({@persisted_table, nonce, max_uses - 1, expires_at})
+                record_node_spend_tx(nonce, max_uses, expires_at)
                 :ok
               end
           end
       end
     end
+  end
+
+  defp record_node_spend_tx(nonce, max_uses, expires_at) do
+    ledger_key = {:node_spent, nonce}
+    local_node = node()
+
+    updated_ledger =
+      case :mnesia.read(@persisted_table, ledger_key, :write) do
+        [{@persisted_table, ^ledger_key, %{by_node: by_node} = existing, _}] ->
+          %{
+            max_uses: max(Map.get(existing, :max_uses, max_uses), max_uses),
+            by_node: Map.update(by_node, local_node, 1, &(&1 + 1))
+          }
+
+        _ ->
+          %{max_uses: max_uses, by_node: %{local_node => 1}}
+      end
+
+    :mnesia.write({@persisted_table, ledger_key, updated_ledger, expires_at})
   end
 
   # Sync ETS to 0 when Mnesia reports a token exhausted (CWE-863). A running
@@ -651,11 +743,13 @@ defmodule ZtlpNs.Enrollment do
     now = System.system_time(:second)
 
     :mnesia.dirty_match_object({@persisted_table, :_, :_, :_})
-    |> Enum.each(fn {@persisted_table, nonce, remaining, expires_at} ->
+    |> Enum.each(fn {@persisted_table, key, value, expires_at} ->
       if expired_ts?(expires_at, now) do
-        :mnesia.dirty_delete(@persisted_table, nonce)
+        :mnesia.dirty_delete(@persisted_table, key)
       else
-        :ets.insert(@table, {nonce, remaining})
+        if is_binary(key) and is_integer(value) do
+          :ets.insert(@table, {key, value})
+        end
       end
     end)
   end

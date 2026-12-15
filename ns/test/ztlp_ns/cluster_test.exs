@@ -415,5 +415,54 @@ defmodule ZtlpNs.ClusterTest do
       _ = :sys.get_state(pid)
       assert Process.alive?(pid)
     end
+
+    test "reconcile_persisted_usage/1 combines independent per-node spends via G-Counter CRDT" do
+      nonce = :crypto.strong_rand_bytes(16)
+      exp = System.system_time(:second) + 3600
+
+      # Seed node ns1 spent 1 of 2 uses independently
+      :mnesia.dirty_write({:ztlp_enrollment_token_usage, nonce, 1, exp})
+
+      :mnesia.dirty_write(
+        {:ztlp_enrollment_token_usage, {:node_spent, nonce},
+         %{max_uses: 2, by_node: %{:"ns1@host1" => 1}}, exp}
+      )
+
+      # Joining node ns2 ALSO spent 1 of 2 uses independently during standalone fallback
+      saved_from_ns2 = [
+        {nonce, 1, exp},
+        {{:node_spent, nonce}, %{max_uses: 2, by_node: %{:"ns2@host2" => 1}}, exp}
+      ]
+
+      assert :ok = ZtlpNs.Enrollment.reconcile_persisted_usage(saved_from_ns2)
+
+      # Combined spend is 1 + 1 = 2 == max_uses -> remaining MUST be 0 (exhausted)
+      assert [{:ztlp_enrollment_token_usage, ^nonce, 0, ^exp}] =
+               :mnesia.dirty_read(:ztlp_enrollment_token_usage, nonce)
+
+      # Re-reconciling the same ns2 snapshot is idempotent (does not double-count)
+      assert :ok = ZtlpNs.Enrollment.reconcile_persisted_usage(saved_from_ns2)
+
+      assert [{:ztlp_enrollment_token_usage, ^nonce, 0, ^exp}] =
+               :mnesia.dirty_read(:ztlp_enrollment_token_usage, nonce)
+
+      # Distinct case: same node re-reconciling 1 of 2 uses keeps remaining = 1
+      nonce2 = :crypto.strong_rand_bytes(16)
+      :mnesia.dirty_write({:ztlp_enrollment_token_usage, nonce2, 1, exp})
+
+      :mnesia.dirty_write(
+        {:ztlp_enrollment_token_usage, {:node_spent, nonce2},
+         %{max_uses: 2, by_node: %{:"ns1@host1" => 1}}, exp}
+      )
+
+      assert :ok =
+               ZtlpNs.Enrollment.reconcile_persisted_usage([
+                 {nonce2, 1, exp},
+                 {{:node_spent, nonce2}, %{max_uses: 2, by_node: %{:"ns1@host1" => 1}}, exp}
+               ])
+
+      assert [{:ztlp_enrollment_token_usage, ^nonce2, 1, ^exp}] =
+               :mnesia.dirty_read(:ztlp_enrollment_token_usage, nonce2)
+    end
   end
 end

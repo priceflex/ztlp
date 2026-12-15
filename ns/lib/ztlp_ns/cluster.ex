@@ -631,15 +631,24 @@ defmodule ZtlpNs.Cluster do
 
   defp merge_usage_rows(left, right) when is_list(left) and is_list(right) do
     merged =
-      Enum.reduce(right, Map.new(Enum.map(left, fn {n, r, e} -> {n, {r, e}} end)),
-        fn {n, r, e}, acc ->
-          case Map.get(acc, n) do
-            nil -> Map.put(acc, n, {r, e})
-            {pr, pe} -> Map.put(acc, n, {min(pr, r), max(pe, e)})
+      Enum.reduce(right, Map.new(Enum.map(left, fn {k, v, e} -> {k, {v, e}} end)),
+        fn {k, v, e}, acc ->
+          case Map.get(acc, k) do
+            nil ->
+              Map.put(acc, k, {v, e})
+
+            {pv, pe} when is_map(pv) and is_map(v) ->
+              Map.put(acc, k, {ZtlpNs.Enrollment.merge_spent_ledgers(pv, v), max(pe, e)})
+
+            {pr, pe} when is_integer(pr) and is_integer(v) ->
+              Map.put(acc, k, {min(pr, v), max(pe, e)})
+
+            _ ->
+              Map.put(acc, k, {v, e})
           end
         end)
 
-    Enum.map(merged, fn {n, {r, e}} -> {n, r, e} end)
+    Enum.map(merged, fn {k, {v, e}} -> {k, v, e} end)
   end
 
   defp stash_pending_usage(rows) when is_list(rows) do

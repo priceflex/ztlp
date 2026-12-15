@@ -1106,7 +1106,8 @@ defmodule ZtlpNs.EnrollmentTest do
       # Token expires 1s from now. While the enrollment waits for the write
       # lock held by another transaction, the clock crosses expires_at; the
       # post-lock recheck inside usage_commit_tx must abort with :token_expired.
-      token_bin = create_token(s, max_uses: 1, expires_at: System.system_time(:second) + 1)
+      expires_at = System.system_time(:second) + 1
+      token_bin = create_token(s, max_uses: 1, expires_at: expires_at)
       {:ok, parsed} = parse_via_process(token_bin)
       nonce = parsed.nonce
 
@@ -1136,8 +1137,12 @@ defmodule ZtlpNs.EnrollmentTest do
       # Start enrollment while token is still live; it will block waiting for `holder`'s lock.
       enroll_task = Task.async(fn -> Enrollment.process_enroll(enroll_req(token_bin, pk, nid, name)) end)
 
-      # Wait until wall clock has crossed `expires_at` while the enrollment is blocked on the lock.
-      Process.sleep(1_600)
+      # Wait until wall clock is strictly past `expires_at` (expires_at is inclusive).
+      Stream.repeatedly(fn -> System.system_time(:second) > expires_at end)
+      |> Enum.find(fn past? ->
+        if past?, do: true, else: (Process.sleep(50); false)
+      end)
+
       send(holder, :release)
 
       reply = Task.await(enroll_task, 5_000)

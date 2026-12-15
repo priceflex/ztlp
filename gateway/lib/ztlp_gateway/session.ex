@@ -1486,6 +1486,19 @@ defmodule ZtlpGateway.Session do
 
             {:noreply, %{state | streams: streams}}
 
+          {:reject, resp} ->
+            Logger.warning(
+              "[Session] Stream #{stream_id} HTTP auth rejected during buffer flush; closing backend"
+            )
+
+            if Map.get(stream, :tls_state) == :active and Map.get(stream, :tls_bridge_pid) != nil do
+              stream_with_pid = Map.put(stream, :backend_pid, pid)
+              {:noreply, drain_and_close_tls_stream(stream_id, stream_with_pid, resp, state)}
+            else
+              state = enqueue_rejection_response(state, stream_id, resp)
+              {:noreply, close_mux_stream_with_notify(state, stream_id, pid)}
+            end
+
           {:error, reason} ->
             Logger.warning(
               "[Session] Stream #{stream_id} failed during buffer flush: #{inspect(reason)}"
@@ -2171,14 +2184,7 @@ defmodule ZtlpGateway.Session do
                         "[Session] Stream #{stream_id} HTTP auth rejected; closing backend"
                       )
 
-                      state =
-                        if is_binary(resp) and byte_size(resp) > 0 do
-                          chunks = chunk_data(resp, @max_payload_bytes - 13)
-                          enqueue_stream_chunks_with_accounting(state, stream_id, chunks)
-                        else
-                          state
-                        end
-
+                      state = enqueue_rejection_response(state, stream_id, resp)
                       close_mux_stream_with_notify(state, stream_id, pid)
 
                     {:error, reason, _next_inj} ->
@@ -3105,10 +3111,55 @@ defmodule ZtlpGateway.Session do
     end
   end
 
+  defp handle_tls_decrypted_stream(stream_id, %{state: :connecting} = stream, data, state) do
+    # Buffer decrypted client request bytes while backend checkout is still in
+    # flight; flush_stream_buffer/3 will feed them through HttpHeaderInjector
+    # once the backend connects.
+    buffered_bytes = (stream[:connect_buffer_bytes] || connecting_buffer_bytes(stream)) + byte_size(data)
+
+    if buffered_bytes > @max_connecting_buffer_bytes do
+      Logger.warning(
+        "[Session] TLS stream #{stream_id} connecting buffer exceeded (#{buffered_bytes} > #{@max_connecting_buffer_bytes}); closing fail-closed"
+      )
+
+      {:noreply, close_tls_mux_stream_fail_closed(stream_id, stream, state)}
+    else
+      updated_stream = %{
+        stream
+        | buffer: [data | Map.get(stream, :buffer, [])],
+          connect_buffer_bytes: buffered_bytes
+      }
+
+      {:noreply, %{state | streams: Map.put(state.streams, stream_id, updated_stream)}}
+    end
+  end
+
   defp handle_tls_decrypted_stream(stream_id, _stream, _data, state) do
     Logger.warning("[Session] TLS decrypted data for stream #{stream_id} without active backend")
     {:noreply, state}
   end
+
+  defp enqueue_rejection_response(state, stream_id, resp)
+       when is_binary(resp) and byte_size(resp) > 0 do
+    chunks = chunk_data(resp, @max_payload_bytes - 13)
+    # Give small terminal HTTP 401/403 responses a bounded margin above
+    # @queue_high so a full regular data queue never drops the status before
+    # :stream_close, while still bounding memory under send-window stalls.
+    terminal_cap = @queue_high + 16
+
+    send_queue =
+      Enum.reduce_while(chunks, state.send_queue, fn chunk, q ->
+        if :queue.len(q) >= terminal_cap do
+          {:halt, q}
+        else
+          {:cont, :queue.in({:stream, stream_id, chunk}, q)}
+        end
+      end)
+
+    %{state | send_queue: send_queue}
+  end
+
+  defp enqueue_rejection_response(state, _stream_id, _resp), do: state
 
   defp legacy_backend_send(%{backend_protocol: :udp, backend_pid: pid}, data) do
     UdpBackend.send_data(pid, data)
@@ -3603,7 +3654,11 @@ defmodule ZtlpGateway.Session do
 
     init_inj =
       Map.get(stream, :http_injector) ||
-        ZtlpGateway.HttpHeaderInjector.stream_new(state.identity, stream.service)
+        ZtlpGateway.HttpHeaderInjector.stream_new(
+          state.identity,
+          stream.service,
+          Map.get(stream, :backend_config)
+        )
 
     Enum.reduce_while(chunks, {:ok, init_inj}, fn chunk, {:ok, inj} ->
       case ZtlpGateway.HttpHeaderInjector.stream_feed(inj, chunk) do
@@ -3616,8 +3671,8 @@ defmodule ZtlpGateway.Session do
             {:error, reason} -> {:halt, {:error, {:backend_send_failed, reason}}}
           end
 
-        {:reject, _resp, _next_inj} ->
-          {:halt, {:error, :http_auth_rejected}}
+        {:reject, resp, _next_inj} ->
+          {:halt, {:reject, resp}}
 
         {:error, reason, _next_inj} ->
           {:halt, {:error, reason}}

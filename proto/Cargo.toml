@@ -124,11 +124,11 @@ quic-transport = []
 
 [dependencies]
 # --- Always included (sync core + crypto) ---
-snow = { version = "0.9", features = ["risky-raw-split"] }
+snow = { version = "0.10.3", features = ["risky-raw-split"] }
 chacha20poly1305 = "0.10"
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 thiserror = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -141,8 +141,8 @@ sha1 = "0.10"
 subtle = "2.6"
 toml = "0.8"
 base64 = "0.22"
-ed25519-dalek = { version = "2", features = ["std"] }
-curve25519-dalek = "4"
+ed25519-dalek = { version = "3.0.0", features = ["alloc"] }
+curve25519-dalek = "5.1.0"
 libc = "0.2"
 rustls-pemfile = "2"
 ciborium = "0.2"
@@ -180,9 +180,9 @@ async-trait = "0.1"
 # - `quinn-proto` : sans-io state machine; used by iOS NE (no tokio, <15MB).
 # - `rustls`      : TLS provider required by quinn (we still tunnel Noise
 #                   inside the QUIC stream for Ed25519 identity binding).
-quinn = { version = "0.11.9" }
-quinn-proto = { version = "0.11.14" }
-rustls = { version = "0.23.40" }
+quinn = { version = "0.11.12" }
+quinn-proto = { version = "0.11.19" }
+rustls = { version = "0.23.46" }
 # Self-signed cert generator. Needed only for the tokio-backed server endpoint
 # because rustls/quinn always require a server certificate even though we pin
 # identity via the Noise XX prologue tunneled over stream 0 (so the X.509

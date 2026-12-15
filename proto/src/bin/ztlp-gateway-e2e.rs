@@ -54,6 +54,7 @@ fn main() {
         // Do Noise_XX handshake
         let mut initiator = snow::Builder::new(NOISE_PATTERN.parse().unwrap())
             .local_private_key(&our_keypair.private)
+            .expect("local_private_key failed")
             .build_initiator()
             .expect("build initiator failed");
 

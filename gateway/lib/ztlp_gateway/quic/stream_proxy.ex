@@ -38,7 +38,8 @@ defmodule ZtlpGateway.Quic.StreamProxy do
     :http_injector,
     buf: <<>>,
     tcp_closed: false,
-    quic_fin: false
+    quic_fin: false,
+    rejected: false
   ]
 
   def start(args), do: GenServer.start(__MODULE__, args)
@@ -51,7 +52,7 @@ defmodule ZtlpGateway.Quic.StreamProxy do
       identity: args.identity,
       service: args.service,
       session_id: args.session_id,
-      http_injector: HttpHeaderInjector.stream_new(args.identity, args.service)
+      http_injector: HttpHeaderInjector.stream_new(args.identity, args.service, args.backend)
     }
 
     {:ok, state, {:continue, :connect}}
@@ -83,6 +84,13 @@ defmodule ZtlpGateway.Quic.StreamProxy do
 
   # --- QUIC -> TCP -------------------------------------------------------------
 
+  def handle_info({:quic, data, stream, _props}, %{stream: stream, rejected: true} = state)
+      when is_binary(data) do
+    # Discard queued incoming frames after HTTP auth rejection so the stream owner
+    # stays alive until MsQuic finishes flushing the graceful 401/403 send shutdown.
+    {:noreply, state}
+  end
+
   def handle_info({:quic, data, stream, _props}, %{stream: stream} = state) when is_binary(data) do
     Stats.bytes_received(byte_size(data))
     drain(%{state | buf: state.buf <> data})
@@ -97,6 +105,15 @@ defmodule ZtlpGateway.Quic.StreamProxy do
     # Client finished sending: half-close TCP so the backend sees EOF.
     if state.sock, do: :gen_tcp.shutdown(state.sock, :write)
     maybe_finish(%{state | quic_fin: true})
+  end
+
+  def handle_info({:quic, :send_shutdown_complete, stream, _}, %{stream: stream, rejected: true} = state) do
+    {:stop, :normal, state}
+  end
+
+  def handle_info({:quic, :peer_send_aborted, stream, _}, %{stream: stream, rejected: true} = state) do
+    # Keep owner alive until graceful send shutdown or stream close completes.
+    {:noreply, state}
   end
 
   def handle_info({:quic, evt, stream, _}, %{stream: stream} = state)
@@ -158,6 +175,7 @@ defmodule ZtlpGateway.Quic.StreamProxy do
     end
   end
 
+  defp forward_to_tcp(_payload, %{rejected: true} = state), do: {:ok, state}
   defp forward_to_tcp(_payload, %{sock: nil}), do: {:error, :no_backend}
 
   defp forward_to_tcp(payload, state) do
@@ -179,7 +197,7 @@ defmodule ZtlpGateway.Quic.StreamProxy do
         # receive half closes cleanly.
         :quicer.async_shutdown_stream(state.stream, 1, 0)
         :quicer.async_shutdown_stream(state.stream, 4, 0)
-        {:reject, %{state | sock: nil, tcp_closed: true, http_injector: failed_injector}}
+        {:reject, %{state | sock: nil, tcp_closed: true, rejected: true, http_injector: failed_injector}}
 
       {:error, reason, _injector} ->
         Logger.warning(
@@ -212,6 +230,9 @@ defmodule ZtlpGateway.Quic.StreamProxy do
   end
 
   # Once both directions are done, let the stream close and exit.
+  # Rejected streams stay alive until :send_shutdown_complete or :stream_closed
+  # so MsQuic finishes flushing the queued 401/403 response.
+  defp maybe_finish(%{rejected: true} = state), do: {:noreply, state}
   defp maybe_finish(%{tcp_closed: true, quic_fin: true} = state), do: {:stop, :normal, state}
   defp maybe_finish(state), do: {:noreply, state}
 end

@@ -48,6 +48,29 @@ defmodule ZtlpGateway.HttpHeaderInjector do
   @max_chunk_line_bytes 4096
   @request_line_regex ~r/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+ [!-~]+ HTTP\/1\.[01]\z/
   @header_name_regex ~r/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+\z/
+  @non_http_service_names MapSet.new([
+                            "ssh",
+                            "dns",
+                            "mysql",
+                            "postgres",
+                            "postgresql",
+                            "redis",
+                            "rdp",
+                            "smb",
+                            "vnc",
+                            "syslog",
+                            "ntp",
+                            "mssql",
+                            "mongodb",
+                            "ldap",
+                            "ldaps",
+                            "smtp",
+                            "imap",
+                            "amqp",
+                            "kafka"
+                          ])
+  @non_http_service_prefixes ["tcp:", "udp:", "ssh:", "raw:"]
+  @non_http_ports MapSet.new([22, 53, 123, 143, 389, 445, 514, 636, 1433, 3306, 3389, 5432, 5900, 6379, 27017])
 
   @doc """
   Inject identity headers into an HTTP request.
@@ -100,13 +123,14 @@ defmodule ZtlpGateway.HttpHeaderInjector do
   (including `Content-Length` and `Transfer-Encoding: chunked` bodies),
   enforces `Connection: close`, and fails closed on malformed HTTP.
   """
-  @spec stream_new(map() | String.t() | nil, String.t() | nil) :: map()
-  def stream_new(identity, service) do
+  @spec stream_new(map() | String.t() | nil, String.t() | nil, map() | nil) :: map()
+  def stream_new(identity, service, backend \\ nil) do
     %{
       mode: :detect,
       buf: <<>>,
       identity: identity,
-      service: service
+      service: service,
+      backend: backend
     }
   end
 
@@ -133,22 +157,53 @@ defmodule ZtlpGateway.HttpHeaderInjector do
     {:ok, chunk, inj}
   end
 
-  def stream_feed(%{mode: :detect} = inj, <<>>) do
-    {:ok, <<>>, inj}
-  end
+  def stream_feed(inj, chunk) do
+    case do_stream_feed(inj, chunk, []) do
+      {:ok, [], next_inj} ->
+        {:ok, <<>>, next_inj}
 
-  def stream_feed(%{mode: :detect} = inj, chunk) do
-    route_config = get_route_config(inj.service)
-    auth_mode = Map.get(route_config, :auth_mode, :passthrough)
+      {:ok, [single], next_inj} ->
+        {:ok, single, next_inj}
 
-    if auth_mode == :passthrough do
-      {:ok, chunk, %{inj | mode: :passthrough}}
-    else
-      stream_feed(%{inj | mode: :headers}, chunk)
+      {:ok, rev_acc, next_inj} ->
+        {:ok, rev_acc |> Enum.reverse() |> IO.iodata_to_binary(), next_inj}
+
+      {:reject, response, failed_inj} ->
+        {:reject, response, failed_inj}
+
+      {:error, reason, failed_inj} ->
+        {:error, reason, failed_inj}
     end
   end
 
-  def stream_feed(%{mode: :headers, buf: buf} = inj, chunk) do
+  defp do_stream_feed(%{mode: :failed} = inj, _chunk, _acc) do
+    {:error, :already_failed, inj}
+  end
+
+  defp do_stream_feed(%{mode: :passthrough} = inj, <<>>, acc) do
+    {:ok, acc, inj}
+  end
+
+  defp do_stream_feed(%{mode: :passthrough} = inj, chunk, acc) do
+    {:ok, [chunk | acc], inj}
+  end
+
+  defp do_stream_feed(inj, <<>>, acc) do
+    {:ok, acc, inj}
+  end
+
+  defp do_stream_feed(%{mode: :detect} = inj, chunk, acc) do
+    route_config = get_route_config(inj.service, Map.get(inj, :backend))
+    auth_mode = Map.get(route_config, :auth_mode, :passthrough)
+
+    if auth_mode == :passthrough do
+      {:ok, [chunk | acc], %{inj | mode: :passthrough}}
+    else
+      do_stream_feed(%{inj | mode: :headers}, chunk, acc)
+    end
+  end
+
+  defp do_stream_feed(%{mode: :headers, buf: buf} = inj, chunk, acc) do
     combined = buf <> chunk
 
     case :binary.match(combined, "\r\n\r\n") do
@@ -161,12 +216,12 @@ defmodule ZtlpGateway.HttpHeaderInjector do
               <<first_line::binary-size(pos), _::binary>> = combined
 
               case validate_request_line(first_line) do
-                :ok -> {:ok, <<>>, %{inj | buf: combined}}
+                :ok -> {:ok, acc, %{inj | buf: combined}}
                 {:error, reason} -> {:error, reason, %{inj | mode: :failed, buf: <<>>}}
               end
 
             :nomatch ->
-              {:ok, <<>>, %{inj | buf: combined}}
+              {:ok, acc, %{inj | buf: combined}}
           end
         end
 
@@ -177,28 +232,28 @@ defmodule ZtlpGateway.HttpHeaderInjector do
           {:error, :header_too_large, %{inj | mode: :failed, buf: <<>>}}
         else
           <<head::binary-size(split), rest::binary>> = combined
-          process_request_head(inj, head, rest)
+          process_request_head(inj, head, rest, acc)
         end
     end
   end
 
-  def stream_feed(%{mode: {:body, remaining}} = inj, chunk) do
+  defp do_stream_feed(%{mode: {:body, remaining}} = inj, chunk, acc) do
     size = byte_size(chunk)
 
     cond do
       size < remaining ->
-        {:ok, chunk, %{inj | mode: {:body, remaining - size}}}
+        {:ok, [chunk | acc], %{inj | mode: {:body, remaining - size}}}
 
       size == remaining ->
-        {:ok, chunk, %{inj | mode: :headers}}
+        {:ok, [chunk | acc], %{inj | mode: :headers}}
 
       true ->
         <<body::binary-size(remaining), rest::binary>> = chunk
-        chain_feed(body, %{inj | mode: :headers}, rest)
+        do_stream_feed(%{inj | mode: :headers}, rest, [body | acc])
     end
   end
 
-  def stream_feed(%{mode: :chunk_size, buf: buf} = inj, chunk) do
+  defp do_stream_feed(%{mode: :chunk_size, buf: buf} = inj, chunk, acc) do
     combined = buf <> chunk
 
     case :binary.match(combined, "\r\n") do
@@ -209,7 +264,7 @@ defmodule ZtlpGateway.HttpHeaderInjector do
              (size == @max_chunk_line_bytes + 1 and not String.ends_with?(combined, "\r")) do
           {:error, :invalid_chunked_body, %{inj | mode: :failed, buf: <<>>}}
         else
-          {:ok, <<>>, %{inj | buf: combined}}
+          {:ok, acc, %{inj | buf: combined}}
         end
 
       {pos, 2} when pos > @max_chunk_line_bytes ->
@@ -220,10 +275,18 @@ defmodule ZtlpGateway.HttpHeaderInjector do
 
         case parse_chunk_size(line) do
           {:ok, 0} ->
-            chain_feed(line <> "\r\n", %{inj | mode: {:chunk_trailers, 0}, buf: <<>>}, rest)
+            do_stream_feed(
+              %{inj | mode: {:chunk_trailers, 0}, buf: <<>>},
+              rest,
+              ["\r\n", line | acc]
+            )
 
           {:ok, n} ->
-            chain_feed(line <> "\r\n", %{inj | mode: {:chunk_data, n}, buf: <<>>}, rest)
+            do_stream_feed(
+              %{inj | mode: {:chunk_data, n}, buf: <<>>},
+              rest,
+              ["\r\n", line | acc]
+            )
 
           :error ->
             {:error, :invalid_chunked_body, %{inj | mode: :failed, buf: <<>>}}
@@ -231,35 +294,35 @@ defmodule ZtlpGateway.HttpHeaderInjector do
     end
   end
 
-  def stream_feed(%{mode: {:chunk_data, remaining}} = inj, chunk) do
+  defp do_stream_feed(%{mode: {:chunk_data, remaining}} = inj, chunk, acc) do
     size = byte_size(chunk)
 
     if size < remaining do
-      {:ok, chunk, %{inj | mode: {:chunk_data, remaining - size}}}
+      {:ok, [chunk | acc], %{inj | mode: {:chunk_data, remaining - size}}}
     else
       <<data::binary-size(remaining), rest::binary>> = chunk
-      chain_feed(data, %{inj | mode: :chunk_crlf, buf: <<>>}, rest)
+      do_stream_feed(%{inj | mode: :chunk_crlf, buf: <<>>}, rest, [data | acc])
     end
   end
 
-  def stream_feed(%{mode: :chunk_crlf, buf: buf} = inj, chunk) do
+  defp do_stream_feed(%{mode: :chunk_crlf, buf: buf} = inj, chunk, acc) do
     combined = buf <> chunk
 
     cond do
       byte_size(combined) < 2 ->
-        {:ok, <<>>, %{inj | buf: combined}}
+        {:ok, acc, %{inj | buf: combined}}
 
       match?(<<"\r\n", _::binary>>, combined) ->
         <<"\r\n", rest::binary>> = combined
-        chain_feed("\r\n", %{inj | mode: :chunk_size, buf: <<>>}, rest)
+        do_stream_feed(%{inj | mode: :chunk_size, buf: <<>>}, rest, ["\r\n" | acc])
 
       true ->
         {:error, :invalid_chunked_body, %{inj | mode: :failed, buf: <<>>}}
     end
   end
 
-  def stream_feed(%{mode: {:chunk_trailers, seen}} = inj, chunk) do
-    drain_chunk_trailers(inj, seen, inj.buf <> chunk, <<>>)
+  defp do_stream_feed(%{mode: {:chunk_trailers, seen}} = inj, chunk, acc) do
+    drain_chunk_trailers(inj, seen, inj.buf <> chunk, acc)
   end
 
   @doc """
@@ -385,8 +448,8 @@ defmodule ZtlpGateway.HttpHeaderInjector do
     |> Enum.join("-")
   end
 
-  defp process_request_head(inj, head, rest) do
-    route_config = get_route_config(inj.service)
+  defp process_request_head(inj, head, rest, acc) do
+    route_config = get_route_config(inj.service, Map.get(inj, :backend))
     auth_mode = Map.get(route_config, :auth_mode, :passthrough)
 
     case authorize_request(auth_mode, route_config, inj.identity) do
@@ -403,7 +466,7 @@ defmodule ZtlpGateway.HttpHeaderInjector do
                 {:content_length, n} -> {:body, n}
               end
 
-            chain_feed(injected, %{inj | mode: next_mode, buf: <<>>}, rest)
+            do_stream_feed(%{inj | mode: next_mode, buf: <<>>}, rest, [injected | acc])
 
           {:error, reason} ->
             {:error, reason, %{inj | mode: :failed, buf: <<>>}}
@@ -439,19 +502,13 @@ defmodule ZtlpGateway.HttpHeaderInjector do
   defp normalize_identity(identity_str) when is_binary(identity_str), do: noise_identity_to_map(identity_str)
   defp normalize_identity(_), do: nil
 
-  defp noise_identity_to_map(identity_str) do
-    node_id =
-      case String.split(identity_str, ":", parts: 2) do
-        ["unknown", hex] -> hex
-        _ -> identity_str
-      end
-
+  defp noise_identity_to_map("unknown:" <> hex = identity_str) do
     %{
-      node_id: node_id,
+      node_id: hex,
       node_name: identity_str,
-      zone: zone_of(identity_str),
-      authenticated: true,
-      assurance: :device_bound,
+      zone: "",
+      authenticated: false,
+      assurance: :unknown,
       key_source: "ztlp-noise",
       attestation_verified: false,
       cert_fingerprint: "",
@@ -459,14 +516,18 @@ defmodule ZtlpGateway.HttpHeaderInjector do
     }
   end
 
-  defp chain_feed(prefix, next_inj, <<>>), do: {:ok, prefix, next_inj}
-
-  defp chain_feed(prefix, next_inj, rest) do
-    case stream_feed(next_inj, rest) do
-      {:ok, more, final_inj} -> {:ok, prefix <> more, final_inj}
-      {:reject, response, failed_inj} -> {:reject, response, failed_inj}
-      {:error, reason, failed_inj} -> {:error, reason, failed_inj}
-    end
+  defp noise_identity_to_map(identity_str) do
+    %{
+      node_id: identity_str,
+      node_name: identity_str,
+      zone: zone_of(identity_str),
+      authenticated: true,
+      assurance: :software,
+      key_source: "ztlp-noise",
+      attestation_verified: false,
+      cert_fingerprint: "",
+      cert_serial: ""
+    }
   end
 
   defp parse_chunk_size(line) do
@@ -503,7 +564,7 @@ defmodule ZtlpGateway.HttpHeaderInjector do
         else
           if pos == 0 do
             <<"\r\n", rest::binary>> = buf
-            chain_feed(acc <> "\r\n", %{inj | mode: :headers, buf: <<>>}, rest)
+            do_stream_feed(%{inj | mode: :headers, buf: <<>>}, rest, ["\r\n" | acc])
           else
             <<line::binary-size(pos), "\r\n", rest::binary>> = buf
 
@@ -513,7 +574,7 @@ defmodule ZtlpGateway.HttpHeaderInjector do
                   if String.starts_with?(String.downcase(name), @ztlp_header_prefix) do
                     acc
                   else
-                    acc <> line <> "\r\n"
+                    ["\r\n", line | acc]
                   end
 
                 drain_chunk_trailers(inj, new_seen, rest, next_acc)
@@ -744,21 +805,88 @@ defmodule ZtlpGateway.HttpHeaderInjector do
     body
   end
 
-  defp get_route_config(nil), do: %{auth_mode: :identity}
-  defp get_route_config(service) do
+  defp get_route_config(service, backend \\ nil)
+  defp get_route_config(nil, nil), do: %{auth_mode: :identity}
+  defp get_route_config(nil, backend) when is_map(backend), do: route_config_from_backend(backend)
+
+  defp get_route_config(service, backend) do
+    case lookup_sni_route(service) do
+      {:ok, route} ->
+        route
+
+      :not_found ->
+        case backend || find_configured_backend(service) do
+          %{} = matched_backend -> route_config_from_backend(matched_backend)
+          nil -> %{auth_mode: :identity}
+        end
+    end
+  end
+
+  defp lookup_sni_route(service) do
     if :ets.info(:ztlp_sni_routes) == :undefined do
-      %{auth_mode: :identity}
+      :not_found
     else
       try do
         case ZtlpGateway.SniRouter.get_route(service) do
-          {:ok, route} -> route
-          _ -> %{auth_mode: :identity}
+          {:ok, route} -> {:ok, route}
+          _ -> :not_found
         end
       rescue
-        _e in ArgumentError -> %{auth_mode: :identity}
+        _e in ArgumentError -> :not_found
       end
     end
   end
+
+  defp find_configured_backend(service) when is_binary(service) do
+    ZtlpGateway.Config.get(:backends)
+    |> Enum.find(fn
+      %{name: ^service} -> true
+      _ -> false
+    end)
+  end
+
+  defp find_configured_backend(_), do: nil
+
+  defp route_config_from_backend(backend) when is_map(backend) do
+    cond do
+      Map.get(backend, :auth_mode) in [:passthrough, :identity, :enforce] ->
+        %{
+          auth_mode: Map.get(backend, :auth_mode),
+          min_assurance: Map.get(backend, :min_assurance, :unknown)
+        }
+
+      Map.get(backend, :http_inject) == false ->
+        %{auth_mode: :passthrough}
+
+      Map.get(backend, :http_inject) == true ->
+        %{auth_mode: :identity}
+
+      non_http_backend?(backend) ->
+        %{auth_mode: :passthrough}
+
+      true ->
+        %{auth_mode: :identity}
+    end
+  end
+
+  defp non_http_backend?(backend) do
+    protocol = Map.get(backend, :protocol)
+    name = Map.get(backend, :name)
+    port = Map.get(backend, :port)
+
+    (protocol != nil and protocol not in [:tcp, :http, :https]) or
+      non_http_service_name?(name) or
+      (is_integer(port) and MapSet.member?(@non_http_ports, port))
+  end
+
+  defp non_http_service_name?(name) when is_binary(name) do
+    lower = String.downcase(name)
+
+    MapSet.member?(@non_http_service_names, lower) or
+      Enum.any?(@non_http_service_prefixes, &String.starts_with?(lower, &1))
+  end
+
+  defp non_http_service_name?(_), do: false
 
   defp assurance_to_string(:hardware), do: "hardware"
   defp assurance_to_string(:device_bound), do: "device-bound"
@@ -766,6 +894,7 @@ defmodule ZtlpGateway.HttpHeaderInjector do
   defp assurance_to_string(:unknown), do: "unknown"
   defp assurance_to_string(_), do: "unknown"
 
+  @deprecated "Protocol detection is now driven by route/backend configuration, not first-byte sniffing."
   @doc """
   Basic protocol sniffing to detect if a raw TCP payload looks like a safe
   HTTP request, rather than an SSH/RDP connection stream. 

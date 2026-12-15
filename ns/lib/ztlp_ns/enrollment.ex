@@ -328,10 +328,24 @@ defmodule ZtlpNs.Enrollment do
   @doc false
   def merge_spent_ledgers(a, b) when is_map(a) and is_map(b) do
     max_uses = max(Map.get(a, :max_uses, 0), Map.get(b, :max_uses, 0))
-    by_node_a = Map.get(a, :by_node, %{})
-    by_node_b = Map.get(b, :by_node, %{})
+    by_node_a = normalize_by_node(Map.get(a, :by_node, %{}))
+    by_node_b = normalize_by_node(Map.get(b, :by_node, %{}))
     by_node = Map.merge(by_node_a, by_node_b, fn _node, x, y -> max(x, y) end)
     %{max_uses: max_uses, by_node: by_node}
+  end
+
+  @doc false
+  def normalize_spent_ledger(%{by_node: by_node} = ledger) when is_map(by_node) do
+    %{ledger | by_node: normalize_by_node(by_node)}
+  end
+
+  def normalize_spent_ledger(other), do: other
+
+  defp normalize_by_node(map) when is_map(map) do
+    Enum.reduce(map, %{}, fn {k, v}, acc ->
+      key = if is_binary(k), do: k, else: to_string(k)
+      Map.update(acc, key, v, &max(&1, v))
+    end)
   end
 
   @doc """
@@ -633,14 +647,19 @@ defmodule ZtlpNs.Enrollment do
 
   defp record_node_spend_tx(nonce, max_uses, expires_at) do
     ledger_key = {:node_spent, nonce}
-    local_node = node()
+    # Store writer ID as a binary string (not an Erlang atom) so snapshots can
+    # always be decoded with :erlang.binary_to_term(bin, [:safe]) after a cold
+    # BEAM restart even if a former peer's node-name atom is not loaded.
+    local_node = Atom.to_string(node())
 
     updated_ledger =
       case :mnesia.read(@persisted_table, ledger_key, :write) do
         [{@persisted_table, ^ledger_key, %{by_node: by_node} = existing, _}] ->
+          normalized = normalize_by_node(by_node)
+
           %{
             max_uses: max(Map.get(existing, :max_uses, max_uses), max_uses),
-            by_node: Map.update(by_node, local_node, 1, &(&1 + 1))
+            by_node: Map.update(normalized, local_node, 1, &(&1 + 1))
           }
 
         _ ->

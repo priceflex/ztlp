@@ -416,22 +416,45 @@ defmodule ZtlpNs.ClusterTest do
       assert Process.alive?(pid)
     end
 
-    test "reconcile_persisted_usage/1 combines independent per-node spends via G-Counter CRDT" do
-      nonce = :crypto.strong_rand_bytes(16)
+    test "reconcile_persisted_usage/1 combines real local spend with independent remote spend via G-Counter CRDT" do
+      secret = :crypto.strong_rand_bytes(32)
+      ZtlpNs.Enrollment.set_zone_secret(secret)
       exp = System.system_time(:second) + 3600
+      nonce = :crypto.strong_rand_bytes(16)
 
-      # Seed node ns1 spent 1 of 2 uses independently
-      :mnesia.dirty_write({:ztlp_enrollment_token_usage, nonce, 1, exp})
+      zone = "acme.ztlp"
+      ns_addr = "203.0.113.10:5000"
+      relay = "203.0.113.11:51820"
 
-      :mnesia.dirty_write(
-        {:ztlp_enrollment_token_usage, {:node_spent, nonce},
-         %{max_uses: 2, by_node: %{:"ns1@host1" => 1}}, exp}
-      )
+      data =
+        <<0x01, 0x00, byte_size(zone)::16, zone::binary, byte_size(ns_addr)::16, ns_addr::binary,
+          1::8, byte_size(relay)::16, relay::binary, 2::16, exp::64, nonce::binary>>
+
+      token_bin = data <> ZtlpNs.Enrollment.hmac_blake2s(secret, data)
+
+      pk = :crypto.strong_rand_bytes(32)
+      nid = :crypto.strong_rand_bytes(16)
+      name = "crdt-local-#{System.unique_integer([:positive])}.#{zone}"
+      addr = "203.0.113.20:5000"
+
+      req =
+        <<byte_size(token_bin)::16, token_bin::binary, pk::binary, nid::binary,
+          byte_size(name)::16, name::binary, byte_size(addr)::16, addr::binary>>
+
+      # Real local enrollment spends 1 of 2 uses and writes the string-keyed per-node ledger
+      assert <<0x08, 0x00, _::binary>> = ZtlpNs.Enrollment.process_enroll(req)
+
+      local_id = Atom.to_string(node())
+      assert [{:ztlp_enrollment_token_usage, ^nonce, 1, ^exp}] =
+               :mnesia.dirty_read(:ztlp_enrollment_token_usage, nonce)
+
+      assert [{:ztlp_enrollment_token_usage, {:node_spent, ^nonce}, %{max_uses: 2, by_node: %{^local_id => 1}}, ^exp}] =
+               :mnesia.dirty_read(:ztlp_enrollment_token_usage, {:node_spent, nonce})
 
       # Joining node ns2 ALSO spent 1 of 2 uses independently during standalone fallback
       saved_from_ns2 = [
         {nonce, 1, exp},
-        {{:node_spent, nonce}, %{max_uses: 2, by_node: %{:"ns2@host2" => 1}}, exp}
+        {{:node_spent, nonce}, %{max_uses: 2, by_node: %{"ns2@host2" => 1}}, exp}
       ]
 
       assert :ok = ZtlpNs.Enrollment.reconcile_persisted_usage(saved_from_ns2)
@@ -446,19 +469,24 @@ defmodule ZtlpNs.ClusterTest do
       assert [{:ztlp_enrollment_token_usage, ^nonce, 0, ^exp}] =
                :mnesia.dirty_read(:ztlp_enrollment_token_usage, nonce)
 
+      # Snapshot binary decodes safely under [:safe] without creating new atoms
+      {:ok, snap_rows} = ZtlpNs.Enrollment.snapshot_persisted_usage()
+      bin = :erlang.term_to_binary(snap_rows)
+      assert is_list(:erlang.binary_to_term(bin, [:safe]))
+
       # Distinct case: same node re-reconciling 1 of 2 uses keeps remaining = 1
       nonce2 = :crypto.strong_rand_bytes(16)
       :mnesia.dirty_write({:ztlp_enrollment_token_usage, nonce2, 1, exp})
 
       :mnesia.dirty_write(
         {:ztlp_enrollment_token_usage, {:node_spent, nonce2},
-         %{max_uses: 2, by_node: %{:"ns1@host1" => 1}}, exp}
+         %{max_uses: 2, by_node: %{"ns1@host1" => 1}}, exp}
       )
 
       assert :ok =
                ZtlpNs.Enrollment.reconcile_persisted_usage([
                  {nonce2, 1, exp},
-                 {{:node_spent, nonce2}, %{max_uses: 2, by_node: %{:"ns1@host1" => 1}}, exp}
+                 {{:node_spent, nonce2}, %{max_uses: 2, by_node: %{"ns1@host1" => 1}}, exp}
                ])
 
       assert [{:ztlp_enrollment_token_usage, ^nonce2, 1, ^exp}] =

@@ -205,16 +205,69 @@ defmodule ZtlpNs.Cluster do
   defp extract_saved_rows({:error, _} = err), do: err
 
   defp run_join(node_name, storage_mode, rows) do
-    # Connect and persist the snapshot durably BEFORE touching the local schema
-    # so neither a failed connection nor a failed snapshot write disrupts Mnesia.
+    # Connect, persist the snapshot durably, and pause enrollment admission on
+    # the seed + its serving replicas BEFORE touching the local schema so
+    # neither side can commit registrations against an incomplete balance while
+    # incoming usage has not yet been reconciled (CWE-863).
     with :ok <- connect_to_node(node_name),
-         :ok <- persist_pending_usage_if_nonempty(rows) do
-      do_destructive_join(node_name, storage_mode, rows)
+         :ok <- persist_pending_usage_if_nonempty(rows),
+         {:ok, paused_peers} <- pause_remote_cluster_enrollments(node_name, rows) do
+      case do_destructive_join(node_name, storage_mode, rows) do
+        {:ok, _} = ok ->
+          resume_remote_cluster_enrollments(paused_peers)
+          ok
+
+        {:error, {:usage_reconcile_failed, _}} = err ->
+          # Joined the cluster, but usage reconciliation did not finish; keep
+          # remote peers gated until replay succeeds so no overspend occurs.
+          err
+
+        {:error, _} = err ->
+          # Join failed before completing (recovered standalone); seed cluster
+          # was not merged with this node's spends, so resume its peers.
+          resume_remote_cluster_enrollments(paused_peers)
+          err
+      end
     else
       {:error, reason} = err ->
         Logger.error("[ztlp-ns] Failed to join cluster via #{node_name}: #{inspect(reason)}")
         err
     end
+  end
+
+  defp pause_remote_cluster_enrollments(_node_name, []), do: {:ok, []}
+
+  defp pause_remote_cluster_enrollments(node_name, _rows) do
+    peers =
+      case :rpc.call(node_name, :mnesia, :system_info, [:running_db_nodes], 5_000) do
+        nodes when is_list(nodes) and nodes != [] ->
+          nodes |> Enum.reject(&(&1 == node())) |> Enum.uniq()
+
+        _ ->
+          [node_name]
+      end
+
+    paused =
+      Enum.reduce_while(peers, {:ok, []}, fn peer, {:ok, acc} ->
+        case :rpc.call(peer, ZtlpNs.Enrollment, :pause_enrollments, [], 5_000) do
+          :ok ->
+            {:cont, {:ok, [peer | acc]}}
+
+          other ->
+            resume_remote_cluster_enrollments(acc)
+            {:halt, {:error, {:remote_pause_failed, peer, other}}}
+        end
+      end)
+
+    paused
+  end
+
+  defp resume_remote_cluster_enrollments(peers) when is_list(peers) do
+    Enum.each(peers, fn peer ->
+      _ = :rpc.call(peer, ZtlpNs.Enrollment, :resume_enrollments, [], 5_000)
+    end)
+
+    :ok
   end
 
   defp do_destructive_join(node_name, storage_mode, rows) do
@@ -658,7 +711,16 @@ defmodule ZtlpNs.Cluster do
         _ -> []
       end
 
-    rows_out = merge_usage_rows(existing, rows)
+    rows_out =
+      merge_usage_rows(existing, rows)
+      |> Enum.map(fn
+        {{:node_spent, nonce}, ledger, exp} when is_map(ledger) ->
+          {{:node_spent, nonce}, ZtlpNs.Enrollment.normalize_spent_ledger(ledger), exp}
+
+        other ->
+          other
+      end)
+
     path = pending_usage_file()
     tmp = path <> ".tmp.#{System.unique_integer([:positive])}"
 

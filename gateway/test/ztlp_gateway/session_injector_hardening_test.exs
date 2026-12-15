@@ -632,5 +632,60 @@ defmodule ZtlpGateway.SessionInjectorHardeningTest do
       try_close(mux_sock)
       cleanup(ctx)
     end
+
+    test "r5 TLS-active mux stream drains encrypted response/rejection before removing stream" do
+      ctx = setup_session()
+
+      # Open mux stream 56 to default backend
+      send_encrypted_frame(ctx, <<0x06, 56::big-32, 7::8, "default">>, 0)
+      {:ok, mux_sock} = :gen_tcp.accept(ctx.listen_sock, 2_000)
+      Process.sleep(50)
+
+      # Attach a mock TLS loopback socket + bridge process to stream 56
+      {:ok, tls_listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, tls_port} = :inet.port(tls_listen)
+      {:ok, client_tls_sock} = :gen_tcp.connect({127, 0, 0, 1}, tls_port, [:binary, active: true])
+      {:ok, server_tls_sock} = :gen_tcp.accept(tls_listen, 2_000)
+      :ok = :gen_tcp.controlling_process(client_tls_sock, ctx.session_pid)
+
+      test_pid = self()
+
+      bridge_pid =
+        spawn_link(fn ->
+          receive do
+            :close ->
+              :gen_tcp.send(server_tls_sock, "ENCRYPTED_FINAL_BYTES")
+              Process.sleep(30)
+              :gen_tcp.close(server_tls_sock)
+              send(test_pid, :bridge_drained)
+          end
+        end)
+
+      :sys.replace_state(ctx.session_pid, fn st ->
+        stream =
+          st.streams[56]
+          |> Map.put(:tls_state, :active)
+          |> Map.put(:tls_socket, client_tls_sock)
+          |> Map.put(:tls_bridge_pid, bridge_pid)
+
+        %{st | streams: Map.put(st.streams, 56, stream)}
+      end)
+
+      # Trigger backend EOF — stream must stay mapped until bridge flushes and closes loopback socket
+      send(ctx.session_pid, {:backend_closed, 56})
+      assert_receive :bridge_drained, 2_000
+      Process.sleep(100)
+
+      # Stream is cleaned up AFTER encrypted bytes were delivered over client_tls_sock
+      state = :sys.get_state(ctx.session_pid)
+      refute Map.has_key?(state.streams, 56)
+
+      frames = recv_decrypted_frames(ctx, 1_500)
+      assert Enum.any?(frames, &String.contains?(&1, "ENCRYPTED_FINAL_BYTES"))
+
+      try_close(tls_listen)
+      try_close(mux_sock)
+      cleanup(ctx)
+    end
   end
 end

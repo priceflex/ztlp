@@ -73,13 +73,13 @@ jobs:
         working-directory: proto
         shell: bash
         run: |
-          ${{ matrix.cross && 'cross' || 'cargo' }} build --release --target ${{ matrix.target }} --bin ztlp --bin ztlp-node --bin ztlp-inspect --bin ztlp-load --bin ztlp-fuzz --bin ztlp-bench
+          ${{ matrix.cross && 'cross' || 'cargo' }} build --release --locked --target ${{ matrix.target }} --bin ztlp --bin ztlp-node --bin ztlp-inspect --bin ztlp-load --bin ztlp-fuzz --bin ztlp-bench
 
       - name: Build static library
         working-directory: proto
         shell: bash
         run: |
-          ${{ matrix.cross && 'cross' || 'cargo' }} build --release --target ${{ matrix.target }} --lib
+          ${{ matrix.cross && 'cross' || 'cargo' }} build --release --locked --target ${{ matrix.target }} --lib
 
       - name: Package
         shell: bash
@@ -222,7 +222,7 @@ jobs:
 
       - name: Build ZTLP core daemon
         working-directory: proto
-        run: cargo build --release --bin ztlp
+        run: cargo build --release --locked --bin ztlp
 
       - name: Prep externalBin for Desktop (Tauri)
         working-directory: desktop

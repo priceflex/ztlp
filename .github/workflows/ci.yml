@@ -56,10 +56,10 @@ jobs:
         run: cargo fmt -- --check
 
       - name: Clippy lints
-        run: cargo clippy --all-targets
+        run: cargo clippy --locked --all-targets
 
       - name: Build all binaries
-        run: cargo build --all-targets
+        run: cargo build --locked --all-targets
 
       - name: Build with diag feature (compile gate)
         # Guards against the class of bug where `diag_log!` (a no-op macro
@@ -67,10 +67,29 @@ jobs:
         # that only fail to compile when `--features diag` is on. This step
         # builds the library + binaries with the feature enabled; if the
         # diag-only code paths don't compile, CI fails here.
-        run: cargo build --all-targets --features diag
+        run: cargo build --locked --all-targets --features diag
 
       - name: Run tests
-        run: cargo test --lib --verbose
+        run: cargo test --locked --lib --verbose
+
+  # ── Rust dependency security audit ────────────────────────────
+  cargo-audit:
+    name: Cargo Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Audit proto/Cargo.lock
+        run: cargo audit -f proto/Cargo.lock
+
+      - name: Audit desktop/src-tauri/Cargo.lock
+        run: cargo audit -f desktop/src-tauri/Cargo.lock
+
+      - name: Audit service/Cargo.lock
+        run: cargo audit -f service/Cargo.lock
 
   # ── Elixir: relay tests ───────────────────────────────────────
   relay:
@@ -227,7 +246,7 @@ jobs:
 
       - name: Compile Rust binaries
         working-directory: proto
-        run: cargo build --all-targets
+        run: cargo build --locked --all-targets
 
       - name: Run full interop suite
         run: bash interop/run_full_test.sh
@@ -272,7 +291,7 @@ jobs:
   ci-pass:
     name: CI ✅
     if: always()
-    needs: [rust, relay, ns, gateway, interop, perf-gate]
+    needs: [rust, cargo-audit, relay, ns, gateway, interop, perf-gate]
     runs-on: ubuntu-latest
     steps:
       - name: Check all jobs passed

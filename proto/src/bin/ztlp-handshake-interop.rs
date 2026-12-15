@@ -63,6 +63,7 @@ fn main() {
     // Build Noise initiator
     let mut initiator = snow::Builder::new(NOISE_PATTERN.parse().unwrap())
         .local_private_key(&our_keypair.private)
+        .expect("local_private_key failed")
         .build_initiator()
         .expect("build initiator failed");
 
@@ -256,6 +257,7 @@ fn main() {
 
     let mut bad_init = snow::Builder::new(NOISE_PATTERN.parse().unwrap())
         .local_private_key(&wrong_kp.private)
+        .expect("local_private_key failed")
         .build_initiator()
         .expect("build bad initiator failed");
 
@@ -302,6 +304,7 @@ fn main() {
 
     let mut replay_init = snow::Builder::new(NOISE_PATTERN.parse().unwrap())
         .local_private_key(&replay_kp.private)
+        .expect("local_private_key failed")
         .build_initiator()
         .expect("build replay initiator failed");
 

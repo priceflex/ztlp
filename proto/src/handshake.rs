@@ -206,6 +206,7 @@ impl HandshakeContext {
             .map_err(|e: snow::Error| HandshakeError::Noise(e.to_string()))?;
         let noise = Builder::new(pattern)
             .local_private_key(&identity.static_private_key)
+            .map_err(|e| HandshakeError::Noise(e.to_string()))?
             .build_initiator()
             .map_err(|e| HandshakeError::Noise(e.to_string()))?;
 
@@ -225,6 +226,7 @@ impl HandshakeContext {
             .map_err(|e: snow::Error| HandshakeError::Noise(e.to_string()))?;
         let noise = Builder::new(pattern)
             .local_private_key(&identity.static_private_key)
+            .map_err(|e| HandshakeError::Noise(e.to_string()))?
             .build_responder()
             .map_err(|e| HandshakeError::Noise(e.to_string()))?;
 

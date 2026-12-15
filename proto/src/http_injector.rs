@@ -57,13 +57,19 @@ impl fmt::Display for InjectError {
 
 impl std::error::Error for InjectError {}
 
-/// Returns `true` if `prefix` begins with an HTTP/1.x `101 Switching Protocols`
-/// status line (`HTTP/1.1 101 ` or `HTTP/1.0 101 `).
+/// Returns `true` if `prefix` begins with a complete HTTP/1.x `101 Switching Protocols`
+/// response head that includes a non-empty `Upgrade` header.
 ///
 /// Used by the backend->client response pump to confirm a genuine protocol
 /// upgrade before allowing [`RequestInjector`] to transition into `Passthrough`.
 pub fn is_switching_protocols_response(prefix: &[u8]) -> bool {
-    prefix.starts_with(b"HTTP/1.1 101 ") || prefix.starts_with(b"HTTP/1.0 101 ")
+    let Some(pos) = find_subsequence(prefix, b"\r\n\r\n") else {
+        return false;
+    };
+    matches!(
+        parse_response_head(&prefix[..pos + 4]),
+        Ok((101, _, ref protocols)) if !protocols.is_empty()
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,11 +78,34 @@ enum BodyFraming {
     Chunked,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedFraming {
     body: BodyFraming,
-    has_upgrade: bool,
+    upgrade_protocols: Vec<String>,
     is_head: bool,
+}
+
+impl ParsedFraming {
+    fn has_upgrade(&self) -> bool {
+        !self.upgrade_protocols.is_empty()
+    }
+}
+
+fn parse_upgrade_protocols(headers: &[httparse::Header<'_>]) -> Vec<String> {
+    let mut protocols = Vec::new();
+    for h in headers {
+        if h.name.eq_ignore_ascii_case("upgrade") {
+            if let Ok(val) = std::str::from_utf8(h.value) {
+                for part in val.split(',') {
+                    let token = part.trim_matches(|c: char| c == ' ' || c == '\t');
+                    if !token.is_empty() {
+                        protocols.push(token.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+    }
+    protocols
 }
 
 fn parse_framing(
@@ -86,7 +115,6 @@ fn parse_framing(
     let mut has_te = false;
     let mut te_tokens: Vec<String> = Vec::new();
     let mut content_length: Option<usize> = None;
-    let mut has_upgrade = false;
 
     for h in headers {
         if h.name.eq_ignore_ascii_case("transfer-encoding") {
@@ -141,11 +169,6 @@ fn parse_framing(
                     "empty Content-Length header".to_string(),
                 ));
             }
-        } else if h.name.eq_ignore_ascii_case("upgrade") {
-            let val = std::str::from_utf8(h.value).unwrap_or("");
-            if !val.trim().is_empty() {
-                has_upgrade = true;
-            }
         }
     }
 
@@ -174,8 +197,8 @@ fn parse_framing(
 
     Ok(ParsedFraming {
         body,
-        has_upgrade,
-        is_head: method.eq_ignore_ascii_case("HEAD"),
+        upgrade_protocols: parse_upgrade_protocols(headers),
+        is_head: method == "HEAD",
     })
 }
 
@@ -258,7 +281,7 @@ fn inject_headers_internal(
         .ok_or_else(|| InjectError::ParseError("Missing path".to_string()))?;
 
     let framing = parse_framing(method, req.headers)?;
-    let force_close = close_on_upgrade && framing.has_upgrade;
+    let force_close = close_on_upgrade && framing.has_upgrade();
 
     // We recreate the HTTP request
     // 1. Keep the same Method and Path and HTTP version (assume 1.1)
@@ -375,10 +398,10 @@ fn inject_headers_internal(
 ///   `HTTP/1.x 101 Switching Protocols`. Without `101`, subsequent bytes
 ///   return to `Headers` (and when no response observer is attached,
 ///   `Connection: close` is injected).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct PendingRequest {
     is_head: bool,
-    has_upgrade: bool,
+    upgrade_protocols: Vec<String>,
 }
 
 struct UpgradeChannel {
@@ -414,17 +437,22 @@ impl UpgradeHook {
         }
     }
 
-    fn record_request(&self, framing: ParsedFraming) {
+    fn record_request(&self, framing: &ParsedFraming) -> Result<(), InjectError> {
         if let UpgradeHook::Channel(ch) = self {
-            if let Ok(mut queue) = ch.pending_requests.lock() {
-                if queue.len() < 4096 {
-                    queue.push_back(PendingRequest {
-                        is_head: framing.is_head,
-                        has_upgrade: framing.has_upgrade,
-                    });
-                }
+            let mut queue = ch.pending_requests.lock().map_err(|_| {
+                InjectError::ParseError("pending-response upgrade queue lock poisoned".to_string())
+            })?;
+            if queue.len() >= 4096 {
+                return Err(InjectError::ParseError(
+                    "pending-response upgrade queue full (4096)".to_string(),
+                ));
             }
+            queue.push_back(PendingRequest {
+                is_head: framing.is_head,
+                upgrade_protocols: framing.upgrade_protocols.clone(),
+            });
         }
+        Ok(())
     }
 }
 
@@ -804,21 +832,24 @@ impl RequestInjector {
 
                     // Record request metadata before forwarding so the response
                     // observer always sees the pending request before any reply.
-                    self.upgrade_hook.record_request(framing);
+                    if let Err(e) = self.upgrade_hook.record_request(&framing) {
+                        return self.fail(e);
+                    }
 
                     out.extend_from_slice(&injected);
 
+                    let has_upgrade = framing.has_upgrade();
                     self.state = match framing.body {
                         BodyFraming::Chunked => InjectorState::ChunkSize {
-                            then_upgrade: framing.has_upgrade,
+                            then_upgrade: has_upgrade,
                         },
-                        BodyFraming::ContentLength(0) if framing.has_upgrade => {
+                        BodyFraming::ContentLength(0) if has_upgrade => {
                             InjectorState::AwaitingUpgrade
                         }
                         BodyFraming::ContentLength(0) => InjectorState::Headers,
                         BodyFraming::ContentLength(n) => InjectorState::Body {
                             remaining: n,
-                            then_upgrade: framing.has_upgrade,
+                            then_upgrade: has_upgrade,
                         },
                     };
                 }
@@ -1035,26 +1066,33 @@ impl ResponseUpgradeObserver {
                         res
                     };
 
-                    let Ok((status, framing)) = parsed else {
+                    let Ok((status, framing, resp_upgrade_protocols)) = parsed else {
                         self.desync();
                         return;
                     };
 
                     if status == 101 {
-                        let allowed = self
-                            .channel
-                            .pending_requests
-                            .lock()
-                            .ok()
-                            .and_then(|mut q| {
-                                if q.front().is_some_and(|r| r.has_upgrade) {
-                                    q.pop_front();
-                                    Some(true)
-                                } else {
-                                    Some(false)
-                                }
-                            })
-                            .unwrap_or(false);
+                        let allowed = !resp_upgrade_protocols.is_empty()
+                            && self
+                                .channel
+                                .pending_requests
+                                .lock()
+                                .ok()
+                                .and_then(|mut q| {
+                                    let matches = q.front().is_some_and(|r| {
+                                        !r.upgrade_protocols.is_empty()
+                                            && resp_upgrade_protocols.iter().any(|rp| {
+                                                r.upgrade_protocols.iter().any(|cp| cp == rp)
+                                            })
+                                    });
+                                    if matches {
+                                        q.pop_front();
+                                        Some(true)
+                                    } else {
+                                        Some(false)
+                                    }
+                                })
+                                .unwrap_or(false);
                         if allowed {
                             self.channel.upgraded_101.store(true, Ordering::Release);
                             self.state = ResponseObserverState::Upgraded;
@@ -1097,7 +1135,7 @@ impl ResponseUpgradeObserver {
     }
 }
 
-fn parse_response_head(head: &[u8]) -> Result<(u16, ResponseBodyFraming), ()> {
+fn parse_response_head(head: &[u8]) -> Result<(u16, ResponseBodyFraming, Vec<String>), ()> {
     let mut headers = vec![httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut resp = httparse::Response::new(&mut headers);
     let status = resp.parse(head).map_err(|_| ())?;
@@ -1110,7 +1148,8 @@ fn parse_response_head(head: &[u8]) -> Result<(u16, ResponseBodyFraming), ()> {
     let _version = resp.version.ok_or(())?;
     let code = resp.code.ok_or(())?;
     let framing = parse_response_framing(resp.headers)?;
-    Ok((code, framing))
+    let upgrade_protocols = parse_upgrade_protocols(resp.headers);
+    Ok((code, framing, upgrade_protocols))
 }
 
 fn parse_response_framing(headers: &[httparse::Header<'_>]) -> Result<ResponseBodyFraming, ()> {
@@ -1178,24 +1217,116 @@ fn parse_response_framing(headers: &[httparse::Header<'_>]) -> Result<ResponseBo
     }
 }
 
+fn is_qdtext_byte(b: u8) -> bool {
+    b == b'\t'
+        || b == b' '
+        || b == 0x21
+        || (0x23..=0x5B).contains(&b)
+        || (0x5D..=0x7E).contains(&b)
+        || b >= 0x80
+}
+
+fn skip_ows(bytes: &[u8], i: &mut usize) {
+    while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t') {
+        *i += 1;
+    }
+}
+
 fn parse_chunk_size_line(line_bytes: &[u8]) -> Result<usize, InjectError> {
-    let line_str = std::str::from_utf8(line_bytes)
-        .map_err(|_| InjectError::InvalidChunkedBody("non-UTF-8 chunk-size line".to_string()))?;
-    // Strip optional chunk extensions (`;ext=val`) and OWS.
-    let size_part = line_str
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim_matches(|c: char| c == ' ' || c == '\t');
-    if size_part.is_empty() || !size_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let mut i = 0;
+    // RFC 9112 §7.1.1: chunk-size = 1*HEXDIG
+    let size_start = i;
+    while i < line_bytes.len() && line_bytes[i].is_ascii_hexdigit() {
+        i += 1;
+    }
+    if i == size_start {
         return Err(InjectError::InvalidChunkedBody(format!(
             "invalid chunk size: {:?}",
-            line_str
+            String::from_utf8_lossy(line_bytes)
         )));
     }
-    usize::from_str_radix(size_part, 16).map_err(|_| {
-        InjectError::InvalidChunkedBody(format!("chunk size overflow: {:?}", size_part))
-    })
+    let size_str = std::str::from_utf8(&line_bytes[size_start..i])
+        .map_err(|_| InjectError::InvalidChunkedBody("non-UTF-8 chunk size".to_string()))?;
+    let size = usize::from_str_radix(size_str, 16).map_err(|_| {
+        InjectError::InvalidChunkedBody(format!("chunk size overflow: {:?}", size_str))
+    })?;
+
+    // RFC 9112 §7.1.1:
+    // chunk-ext      = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
+    // chunk-ext-name = token
+    // chunk-ext-val  = token / quoted-string
+    skip_ows(line_bytes, &mut i);
+    while i < line_bytes.len() {
+        if line_bytes[i] != b';' {
+            return Err(InjectError::InvalidChunkedBody(format!(
+                "unexpected byte in chunk-size line: {:?}",
+                String::from_utf8_lossy(line_bytes)
+            )));
+        }
+        i += 1;
+        skip_ows(line_bytes, &mut i);
+
+        let name_start = i;
+        while i < line_bytes.len() && is_http_token_byte(line_bytes[i]) {
+            i += 1;
+        }
+        if i == name_start {
+            return Err(InjectError::InvalidChunkedBody(
+                "invalid chunk extension name".to_string(),
+            ));
+        }
+
+        skip_ows(line_bytes, &mut i);
+        if i < line_bytes.len() && line_bytes[i] == b'=' {
+            i += 1;
+            skip_ows(line_bytes, &mut i);
+            if i < line_bytes.len() && line_bytes[i] == b'"' {
+                // RFC 9110 §5.6.4: quoted-string = DQUOTE *( qdtext / quoted-pair ) DQUOTE
+                i += 1;
+                let mut closed = false;
+                while i < line_bytes.len() {
+                    let b = line_bytes[i];
+                    if b == b'"' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    } else if b == b'\\' {
+                        i += 1;
+                        if i >= line_bytes.len() || !is_valid_field_value_byte(line_bytes[i]) {
+                            return Err(InjectError::InvalidChunkedBody(
+                                "invalid escape in quoted chunk extension".to_string(),
+                            ));
+                        }
+                        i += 1;
+                    } else if is_qdtext_byte(b) {
+                        i += 1;
+                    } else {
+                        return Err(InjectError::InvalidChunkedBody(
+                            "invalid byte in quoted chunk extension".to_string(),
+                        ));
+                    }
+                }
+                if !closed {
+                    return Err(InjectError::InvalidChunkedBody(
+                        "unterminated quoted chunk extension".to_string(),
+                    ));
+                }
+            } else {
+                let val_start = i;
+                while i < line_bytes.len() && is_http_token_byte(line_bytes[i]) {
+                    i += 1;
+                }
+                if i == val_start {
+                    return Err(InjectError::InvalidChunkedBody(
+                        "invalid chunk extension value".to_string(),
+                    ));
+                }
+            }
+            skip_ows(line_bytes, &mut i);
+        }
+    }
+
+    Ok(size)
 }
 
 fn is_http_token_byte(b: u8) -> bool {
@@ -2155,7 +2286,9 @@ mod tests {
                 "t2",
             )
             .unwrap();
-        obs.feed(b"HTTP/1.1 101 Switching Protocols\r\n\r\n");
+        obs.feed(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        );
         assert!(obs.is_upgraded());
     }
 
@@ -2189,9 +2322,208 @@ mod tests {
         assert!(!s2.contains("evil@example.com"));
         assert!(s2.contains("X-ZTLP-Admin-Email: real@example.com"));
 
-        obs.feed(b"HTTP/1.1 101 Switching Protocols\r\n\r\n");
+        obs.feed(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        );
         assert!(obs.is_upgraded());
         let ws_frame = b"\x81\x03yes";
         assert_eq!(&inj.feed(ws_frame, "t3").unwrap()[..], ws_frame);
+    }
+
+    // ── CodeRabbit #151 round-2 regression tests (#7, #8, #9, #10) ──────
+
+    #[test]
+    fn test_response_observer_101_without_upgrade_header_rejected() {
+        let key = b"supersecretkey";
+        let (mut inj, mut obs) = RequestInjector::with_response_observer(
+            test_bundle("real@example.com"),
+            "svc.ztlp",
+            key,
+        );
+
+        let _ = inj
+            .feed(
+                b"GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n\r\n",
+                "t1",
+            )
+            .unwrap();
+
+        // 101 without Upgrade header must NOT confirm passthrough.
+        obs.feed(b"HTTP/1.1 101 Switching Protocols\r\n\r\n");
+        assert!(!obs.is_upgraded());
+        assert!(!is_switching_protocols_response(
+            b"HTTP/1.1 101 Switching Protocols\r\n\r\n"
+        ));
+
+        // Subsequent request is still stripped and signed.
+        let out = inj
+            .feed(
+                b"GET /admin HTTP/1.1\r\nHost: example.com\r\nX-ZTLP-Admin-Email: evil@example.com\r\n\r\n",
+                "t2",
+            )
+            .unwrap();
+        let s = String::from_utf8_lossy(&out);
+        assert!(!s.contains("evil@example.com"));
+        assert!(s.contains("X-ZTLP-Admin-Email: real@example.com"));
+    }
+
+    #[test]
+    fn test_response_observer_101_mismatched_upgrade_protocol_rejected() {
+        let key = b"supersecretkey";
+        let (mut inj, mut obs) = RequestInjector::with_response_observer(
+            test_bundle("real@example.com"),
+            "svc.ztlp",
+            key,
+        );
+
+        let _ = inj
+            .feed(
+                b"GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n\r\n",
+                "t1",
+            )
+            .unwrap();
+
+        // 101 with Upgrade: h2c when client offered Upgrade: websocket must NOT confirm passthrough.
+        obs.feed(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n",
+        );
+        assert!(!obs.is_upgraded());
+
+        // Subsequent request is still stripped and signed.
+        let out = inj
+            .feed(
+                b"GET /admin HTTP/1.1\r\nHost: example.com\r\nX-ZTLP-Admin-Email: evil@example.com\r\n\r\n",
+                "t2",
+            )
+            .unwrap();
+        let s = String::from_utf8_lossy(&out);
+        assert!(!s.contains("evil@example.com"));
+        assert!(s.contains("X-ZTLP-Admin-Email: real@example.com"));
+    }
+
+    #[test]
+    fn test_response_observer_101_matching_upgrade_protocol_case_insensitive() {
+        let key = b"supersecretkey";
+        let (mut inj, mut obs) = RequestInjector::with_response_observer(
+            test_bundle("real@example.com"),
+            "svc.ztlp",
+            key,
+        );
+
+        let _ = inj
+            .feed(
+                b"GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n\r\n",
+                "t1",
+            )
+            .unwrap();
+
+        // 101 with Upgrade: WebSocket matches client's Upgrade: websocket case-insensitively.
+        obs.feed(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nConnection: Upgrade\r\n\r\n",
+        );
+        assert!(obs.is_upgraded());
+
+        let ws_frame = b"\x81\x05hello";
+        assert_eq!(&inj.feed(ws_frame, "t2").unwrap()[..], ws_frame);
+    }
+
+    #[test]
+    fn test_response_observer_lowercase_head_not_treated_as_bodyless() {
+        let key = b"supersecretkey";
+        let (mut inj, mut obs) = RequestInjector::with_response_observer(
+            test_bundle("real@example.com"),
+            "svc.ztlp",
+            key,
+        );
+
+        // Lowercase "head" is NOT RFC 9110 "HEAD"; a 501 response with a body
+        // must have its body consumed rather than parsed as the next response head.
+        let _ = inj
+            .feed(b"head / HTTP/1.1\r\nHost: example.com\r\n\r\n", "t1")
+            .unwrap();
+        obs.feed(b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 15\r\n\r\nnot implemented");
+        assert!(!obs.is_upgraded());
+
+        // Follow-up valid Upgrade + 101 must still be observed in sync.
+        let _ = inj
+            .feed(
+                b"GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n\r\n",
+                "t2",
+            )
+            .unwrap();
+        obs.feed(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        );
+        assert!(obs.is_upgraded());
+    }
+
+    #[test]
+    fn test_request_injector_pending_queue_full_fails_closed() {
+        let key = b"supersecretkey";
+        let (mut inj, _obs) = RequestInjector::with_response_observer(
+            test_bundle("real@example.com"),
+            "svc.ztlp",
+            key,
+        );
+
+        let req = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        for _ in 0..4096 {
+            let out = inj.feed(req, "t").unwrap();
+            assert!(!out.is_empty());
+        }
+
+        // 4,097th pipelined request without responses must fail closed before forwarding.
+        let err = inj.feed(req, "t").unwrap_err();
+        assert!(
+            matches!(err, InjectError::ParseError(_)),
+            "expected ParseError when pending queue is full, got: {:?}",
+            err
+        );
+
+        // Injector must now be in terminal Failed state.
+        let err2 = inj.feed(req, "t").unwrap_err();
+        assert_eq!(err2, InjectError::AlreadyFailed);
+    }
+
+    #[test]
+    fn test_chunk_extensions_valid_and_malformed() {
+        let key = b"supersecretkey";
+
+        // Valid token and quoted chunk extensions (including escaped quote and semicolon in quotes).
+        let mut inj = RequestInjector::new(test_bundle("real@example.com"), "svc.ztlp", key);
+        let valid = b"POST /u HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n\
+                      5;foo=bar;baz=\"a\\\"b\"\r\nhello\r\n\
+                      0;flag;q=\"x;y\"\r\n\r\n\
+                      GET /next HTTP/1.1\r\nHost: example.com\r\nX-ZTLP-Admin-Email: evil@example.com\r\n\r\n";
+        let out = inj.feed(valid, "t").unwrap();
+        let s = String::from_utf8_lossy(&out);
+        assert!(s.contains("5;foo=bar;baz=\"a\\\"b\"\r\nhello\r\n0;flag;q=\"x;y\"\r\n\r\n"));
+        assert!(!s.contains("evil@example.com"));
+        assert!(s.contains("X-ZTLP-Admin-Email: real@example.com"));
+
+        // Malformed chunk extensions must fail closed with InvalidChunkedBody.
+        let malformed_cases: &[&[u8]] = &[
+            // Unterminated quoted string
+            b"POST /u HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=\"unterminated\r\nhello\r\n0\r\n\r\n",
+            // Invalid extension name (space inside name)
+            b"POST /u HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n5;bad name=val\r\nhello\r\n0\r\n\r\n",
+            // Empty extension name
+            b"POST /u HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n5;=val\r\nhello\r\n0\r\n\r\n",
+            // Control byte inside quoted extension value
+            b"POST /u HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=\"bad\x01ctl\"\r\nhello\r\n0\r\n\r\n",
+            // Trailing escape before end of line in quoted string
+            b"POST /u HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=\"abc\\\r\nhello\r\n0\r\n\r\n",
+        ];
+
+        for raw in malformed_cases {
+            let mut inj = RequestInjector::new(test_bundle("real@example.com"), "svc.ztlp", key);
+            let err = inj.feed(raw, "t").unwrap_err();
+            assert!(
+                matches!(err, InjectError::InvalidChunkedBody(_)),
+                "expected InvalidChunkedBody for {:?}, got: {:?}",
+                String::from_utf8_lossy(raw),
+                err
+            );
+        }
     }
 }

@@ -1,0 +1,48 @@
+# CodeRabbit review settings for ZTLP. Schema: https://coderabbit.ai/integrations/schema.v2.json
+reviews:
+  profile: "assertive"
+  request_changes_workflow: true
+  path_instructions:
+    # Whole-repo rules. The schema has no top-level reviews.instructions key,
+    # so repo-wide guidance is a path instruction on "**".
+    - path: "**"
+      instructions: |
+        This is a zero-trust networking protocol. Treat security as the top priority.
+        Flag as HIGH severity: hardcoded keys/secrets, nonce or IV reuse, missing
+        replay protection, non-constant-time comparison of MACs/tokens, weak or
+        homegrown crypto, missing key zeroization, and identity/auth checks that
+        can be skipped or downgraded.
+    # Crypto, handshake, sessions, identity and enrollment. ZTLP keeps these as
+    # files (Rust proto, Elixir ns/relay/gateway), not crypto/ session/ folders.
+    - path: "proto/src/{handshake,session,session_manager,session_health,rekey,anti_replay,pqkem,identity,enrollment,security,admission,ns_verify,gateway_ns_verify,quic_transport,policy}.rs"
+      instructions: |
+        Check key derivation, session key lifetime and rotation, nonce handling,
+        downgrade resistance, and error paths that leak timing or state.
+    - path: "proto/src/agent/{enroll,enroll_trust,ns_trust,ca_trust,cert_mint,cert_install,local_tls,hardware_key,session_lock,user_binding}.rs"
+      instructions: |
+        Check key derivation, session key lifetime and rotation, nonce handling,
+        downgrade resistance, and error paths that leak timing or state.
+    - path: "ns/lib/**/{crypto,enrollment,registration_auth,component_auth,endpoint_auth,zone_authority,trust_anchor,cert_authority,cert_issuer,attestation}.ex"
+      instructions: |
+        Check key derivation, session key lifetime and rotation, nonce handling,
+        downgrade resistance, and error paths that leak timing or state.
+    - path: "{relay,gateway}/lib/**/{crypto,handshake,session,identity,component_auth,attestation,admission_token,hmac_secrets,header_signer,header_verifier,tls_identity,tls_session}.ex"
+      instructions: |
+        Check key derivation, session key lifetime and rotation, nonce handling,
+        downgrade resistance, and error paths that leak timing or state.
+    - path: "ebpf/**"
+      instructions: |
+        Check every packet field read for bounds checks, integer overflow in
+        length math, and verifier-unsafe patterns. Assume all input is hostile.
+    - path: "{relay/**,gateway/lib/ztlp_gateway/federation.ex,docker-compose.federation.yml,docker-compose.mesh.yml}"
+      instructions: |
+        Check trust boundaries between relays: peer identity verification,
+        authorization on forwarded traffic, and resource exhaustion / DoS.
+    - path: "**/{Dockerfile,Dockerfile.*,*.sh,docker-compose*.yml}"
+      instructions: |
+        Flag secrets in images, running as root, and unpinned base images.
+  tools:
+    semgrep:
+      enabled: true
+    gitleaks:
+      enabled: true

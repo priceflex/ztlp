@@ -115,8 +115,8 @@ defmodule ZtlpGateway.Quic.ListenerTest do
     end
   end
 
-  defp client_handshake(conn, service_hash) do
-    {c_pub, c_priv} = Crypto.generate_keypair()
+  defp client_handshake(conn, service_hash, opts \\ []) do
+    {c_pub, c_priv} = Keyword.get_lazy(opts, :keypair, fn -> Crypto.generate_keypair() end)
     c_nid = :crypto.strong_rand_bytes(16)
 
     {:ok, s0} = :quicer.start_stream(conn, %{active: true})
@@ -359,6 +359,176 @@ defmodule ZtlpGateway.Quic.ListenerTest do
     assert eventually(fn -> match?({:ok, _}, ZtlpGateway.SessionRegistry.lookup(hs.session_id)) end)
     after_ = ZtlpGateway.Stats.snapshot()
     assert after_.handshakes_ok == before.handshakes_ok + 1
+    :quicer.async_shutdown_connection(conn, 0, 0)
+  end
+
+  test "#3/#6 HTTP auth rejection on :enforce route delivers 403 cleanly over QUIC before stream closes",
+       %{port: port} do
+    # Ensure SniRouter is running and configure @service with :enforce + :hardware
+    sni_started =
+      case GenServer.whereis(ZtlpGateway.SniRouter) do
+        nil ->
+          {:ok, pid} = ZtlpGateway.SniRouter.start_link(routes: [])
+          pid
+
+        _pid ->
+          nil
+      end
+
+    ZtlpGateway.SniRouter.put_route(@service, "127.0.0.1:8080",
+      auth_mode: :enforce,
+      min_assurance: :hardware
+    )
+
+    on_exit(fn ->
+      if :ets.info(:ztlp_sni_routes) != :undefined do
+        try do
+          ZtlpGateway.SniRouter.delete_route(@service)
+        rescue
+          ArgumentError -> :ok
+        end
+      end
+
+      if sni_started && Process.alive?(sni_started) do
+        GenServer.stop(sni_started, :normal, 5_000)
+      end
+    end)
+
+    {c_pub, c_priv} = Crypto.generate_keypair()
+    ZtlpGateway.Identity.register(c_pub, "dev1.defcon.ztlp")
+
+    {:ok, conn} = connect(port)
+    {:ok, _hs} = client_handshake(conn, Packet.service_hash(@service), keypair: {c_pub, c_priv})
+
+    {:ok, resp, _s} =
+      http_via_stream(conn, "GET /admin HTTP/1.1\r\nHost: demo-dashboard.defcon.ztlp\r\n\r\n")
+
+    assert resp =~ "HTTP/1.1 403 Forbidden"
+    assert resp =~ "Insufficient assurance level"
+    refute_receive {:backend_saw, _}, 200
+
+    :quicer.async_shutdown_connection(conn, 0, 0)
+  end
+
+  test "r2 #4 queued frames after HTTP auth rejection do not stop StreamProxy prematurely" do
+    # Start a StreamProxy connected to a dummy TCP backend and trigger an HTTP 403 rejection,
+    # then deliver an extra queued QUIC data frame before :send_shutdown_complete.
+    sni_started =
+      case GenServer.whereis(ZtlpGateway.SniRouter) do
+        nil ->
+          {:ok, pid} = ZtlpGateway.SniRouter.start_link(routes: [])
+          pid
+
+        _pid ->
+          nil
+      end
+
+    ZtlpGateway.SniRouter.put_route("enforce-r2-4", "127.0.0.1:8080",
+      auth_mode: :enforce,
+      min_assurance: :hardware
+    )
+
+    {:ok, lsock} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+    {:ok, bport} = :inet.port(lsock)
+
+    on_exit(fn ->
+      :gen_tcp.close(lsock)
+
+      if :ets.info(:ztlp_sni_routes) != :undefined do
+        try do
+          ZtlpGateway.SniRouter.delete_route("enforce-r2-4")
+        rescue
+          ArgumentError -> :ok
+        end
+      end
+
+      if sni_started && Process.alive?(sni_started) do
+        GenServer.stop(sni_started, :normal, 5_000)
+      end
+    end)
+
+    # Use a real StreamProxy GenServer with a fake stream ref; :quicer calls fail cleanly
+    # or return error tuples, and we verify StreamProxy stays alive on queued frames after rejection.
+    fake_stream = make_ref()
+
+    {:ok, proxy_pid} =
+      ZtlpGateway.Quic.StreamProxy.start(%{
+        stream: fake_stream,
+        backend: %{name: "enforce-r2-4", host: ~c"127.0.0.1", port: bport, protocol: :tcp},
+        identity: "dev1.defcon.ztlp",
+        service: "enforce-r2-4",
+        session_id: :crypto.strong_rand_bytes(12)
+      })
+
+    {:ok, accepted} = :gen_tcp.accept(lsock, 2_000)
+    ref = Process.monitor(proxy_pid)
+
+    # Simulate already-rejected state (sock: nil, tcp_closed: true, rejected: true)
+    # and verify subsequent queued QUIC data frames are discarded without stopping the proxy.
+    :sys.replace_state(proxy_pid, fn st ->
+      :gen_tcp.close(st.sock)
+      %{st | sock: nil, tcp_closed: true, rejected: true}
+    end)
+
+    send(proxy_pid, {:quic, Frame.encode("trailing-frame-1"), fake_stream, %{}})
+    send(proxy_pid, {:quic, Frame.encode("trailing-frame-2"), fake_stream, %{}})
+    send(proxy_pid, {:quic, :peer_send_shutdown, fake_stream, %{}})
+    send(proxy_pid, {:quic, :peer_send_aborted, fake_stream, %{}})
+
+    refute_receive {:DOWN, ^ref, :process, ^proxy_pid, _}, 150
+    assert Process.alive?(proxy_pid)
+
+    # Once MsQuic completes graceful send shutdown, the proxy exits cleanly.
+    send(proxy_pid, {:quic, :send_shutdown_complete, fake_stream, %{}})
+    assert_receive {:DOWN, ^ref, :process, ^proxy_pid, :normal}, 1_000
+
+    :gen_tcp.close(accepted)
+  end
+
+  test "r2 #1 configured ssh backend without SNI route forwards SSH banner raw over QUIC", %{
+    port: port,
+    backend_port: _backend_port
+  } do
+    # Start a raw TCP echo server that echoes whatever bytes it receives (no HTTP parsing)
+    {:ok, raw_lsock} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, packet: :raw])
+    {:ok, raw_port} = :inet.port(raw_lsock)
+    parent = self()
+
+    spawn_link(fn ->
+      case :gen_tcp.accept(raw_lsock, 5_000) do
+        {:ok, sock} ->
+          {:ok, data} = :gen_tcp.recv(sock, 0, 2_000)
+          send(parent, {:raw_backend_saw, data})
+          :ok = :gen_tcp.send(sock, "SSH-2.0-Server\r\n")
+          :gen_tcp.shutdown(sock, :write)
+          :gen_tcp.close(sock)
+
+        _ ->
+          :ok
+      end
+    end)
+
+    prev_backends = Application.get_env(:ztlp_gateway, :backends)
+
+    Application.put_env(:ztlp_gateway, :backends, [
+      %{name: "ssh", host: ~c"127.0.0.1", port: raw_port, protocol: :tcp}
+    ])
+
+    PolicyEngine.put_rule("ssh", :all)
+
+    on_exit(fn ->
+      :gen_tcp.close(raw_lsock)
+      PolicyEngine.delete_rule("ssh")
+      Application.put_env(:ztlp_gateway, :backends, prev_backends || [])
+    end)
+
+    {:ok, conn} = connect(port)
+    {:ok, _hs} = client_handshake(conn, Packet.service_hash("ssh"))
+
+    {:ok, resp, _s} = http_via_stream(conn, "SSH-2.0-OpenSSH_9.0\r\n")
+    assert resp == "SSH-2.0-Server\r\n"
+    assert_receive {:raw_backend_saw, "SSH-2.0-OpenSSH_9.0\r\n"}, 2_000
+
     :quicer.async_shutdown_connection(conn, 0, 0)
   end
 

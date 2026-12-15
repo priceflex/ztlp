@@ -99,7 +99,7 @@ defmodule ZtlpGateway.TlsTerminator do
       rescue
         e ->
           Logger.error("[TlsTerminator] Bridge error for stream #{stream_id}: #{inspect(e)}")
-          send(owner, {:tls_closed, stream_id})
+          send(owner, {:tls_closed, stream_id, self()})
           cleanup_files(cert_path, key_path)
       end
     end)
@@ -112,7 +112,7 @@ defmodule ZtlpGateway.TlsTerminator do
     receive do
       # Decrypted data from client (TLS decrypted automatically by :ssl)
       {:ssl, ^ssl_socket, data} ->
-        send(owner, {:tls_decrypted, stream_id, data})
+        send(owner, {:tls_decrypted, stream_id, self(), data})
         proxy_loop(ssl_socket, owner, stream_id, cert_path, key_path)
 
       # Backend response to send to client (will be TLS-encrypted by :ssl)
@@ -127,12 +127,12 @@ defmodule ZtlpGateway.TlsTerminator do
       # TLS connection closed by client
       {:ssl_closed, ^ssl_socket} ->
         Logger.info("[TlsTerminator] TLS closed for stream #{stream_id}")
-        send(owner, {:tls_closed, stream_id})
+        send(owner, {:tls_closed, stream_id, self()})
         cleanup_files(cert_path, key_path)
 
       {:ssl_error, ^ssl_socket, reason} ->
         Logger.warning("[TlsTerminator] TLS error for stream #{stream_id}: #{inspect(reason)}")
-        send(owner, {:tls_closed, stream_id})
+        send(owner, {:tls_closed, stream_id, self()})
         cleanup_files(cert_path, key_path)
 
       :close ->
@@ -143,7 +143,7 @@ defmodule ZtlpGateway.TlsTerminator do
       300_000 ->
         Logger.info("[TlsTerminator] TLS idle timeout for stream #{stream_id}")
         :ssl.close(ssl_socket)
-        send(owner, {:tls_closed, stream_id})
+        send(owner, {:tls_closed, stream_id, self()})
         cleanup_files(cert_path, key_path)
     end
   end

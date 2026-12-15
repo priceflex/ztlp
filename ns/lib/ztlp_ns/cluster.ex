@@ -162,30 +162,42 @@ defmodule ZtlpNs.Cluster do
   defp do_join(node_name, saved_usage) do
     storage_mode = ZtlpNs.Config.storage_mode()
 
-    # Finding #2: snapshot BEFORE touching the local schema. `[]` is only a
-    # legitimate snapshot when the table does not exist yet (fresh/pre-upgrade
-    # node) or holds no live rows; a read failure on an existing table must
-    # abort the join before we delete anything.
-    saved_usage =
+    # Pause enrollments across snapshot + transition so no debit commits in
+    # the window between snapshot_persisted_usage/0 and local schema removal.
+    ZtlpNs.Enrollment.pause_enrollments()
+
+    try do
+      # Finding #2: snapshot BEFORE touching the local schema. `[]` is only a
+      # legitimate snapshot when the table does not exist yet (fresh/pre-upgrade
+      # node) or holds no live rows; a read failure on an existing table must
+      # abort the join before we delete anything.
+      saved_usage =
+        case saved_usage do
+          nil -> ZtlpNs.Enrollment.snapshot_persisted_usage()
+          tagged -> tagged
+        end
+
       case saved_usage do
-        nil -> ZtlpNs.Enrollment.snapshot_persisted_usage()
-        tagged -> tagged
+        {:error, reason} ->
+          # Abort immediately — the local Mnesia schema is still intact.
+          Logger.error(
+            "[ztlp-ns] Aborting join via #{node_name}: could not read durable token usage: #{inspect(reason)}"
+          )
+          {:error, {:usage_snapshot_failed, reason}}
+
+        {:ok, rows} ->
+          run_join(node_name, storage_mode, rows)
       end
-
-    case saved_usage do
-      {:error, reason} ->
-        # Abort immediately — the local Mnesia schema is still intact.
-        Logger.error(
-          "[ztlp-ns] Aborting join via #{node_name}: could not read durable token usage: #{inspect(reason)}"
-        )
-        {:error, {:usage_snapshot_failed, reason}}
-
-      {:ok, rows} ->
-        run_join(node_name, storage_mode, rows)
+    after
+      ZtlpNs.Enrollment.resume_enrollments()
     end
   end
 
   defp run_join(node_name, storage_mode, rows) do
+    # Persist the snapshot durably OUTSIDE the Mnesia schema before touching
+    # or removing source data so a BEAM restart mid-join cannot lose counts.
+    if rows != [], do: stash_pending_usage(rows)
+
     with :ok <- connect_to_node(node_name),
          :ok <- stop_and_reset_mnesia(storage_mode),
          :ok <- start_mnesia(),
@@ -324,22 +336,31 @@ defmodule ZtlpNs.Cluster do
   defp do_leave do
     storage_mode = ZtlpNs.Config.storage_mode()
 
-    # Finding #1: snapshot durable usage BEFORE removing local table copies —
-    # after Step 1 the counts are gone from this node and a standalone restart
-    # would load an empty table.
-    case ZtlpNs.Enrollment.snapshot_persisted_usage() do
-      {:error, reason} ->
-        Logger.error(
-          "[ztlp-ns] Aborting leave: could not read durable token usage: #{inspect(reason)}"
-        )
-        {:error, {:usage_snapshot_failed, reason}}
+    ZtlpNs.Enrollment.pause_enrollments()
 
-      {:ok, rows} ->
-        do_leave_steps(storage_mode, rows)
+    try do
+      # Finding #1: snapshot durable usage BEFORE removing local table copies —
+      # after Step 1 the counts are gone from this node and a standalone restart
+      # would load an empty table.
+      case ZtlpNs.Enrollment.snapshot_persisted_usage() do
+        {:error, reason} ->
+          Logger.error(
+            "[ztlp-ns] Aborting leave: could not read durable token usage: #{inspect(reason)}"
+          )
+          {:error, {:usage_snapshot_failed, reason}}
+
+        {:ok, rows} ->
+          do_leave_steps(storage_mode, rows)
+      end
+    after
+      ZtlpNs.Enrollment.resume_enrollments()
     end
   end
 
   defp do_leave_steps(storage_mode, rows) do
+    # Persist durable snapshot outside Mnesia schema before deleting copies.
+    if rows != [], do: stash_pending_usage(rows)
+
     # Step 1: Remove table copies from this node
     Enum.each(@ns_tables, fn table ->
       :mnesia.del_table_copy(table, node())
@@ -470,12 +491,13 @@ defmodule ZtlpNs.Cluster do
       {:ok, _members} ->
         :ok
 
-      {:error, {:usage_reconcile_failed, reason}} ->
-        # The node actually joined (or recovered standalone); only usage
-        # restoration failed and the snapshot is kept pending. Do NOT try the
-        # next seed — that would tear down the schema again.
+      {:error, {:usage_reconcile_failed, reason}} = err ->
+        # The node actually joined; only usage restoration failed and the
+        # snapshot is kept durably pending. Do NOT try the next seed — return
+        # the error so Application.start/2 retries replay before enabling
+        # enrollment.
         Logger.error("[ztlp-ns] Joined #{seed_atom} but usage restore failed: #{inspect(reason)}")
-        :ok
+        err
 
       {:error, reason} ->
         Logger.warning("[ztlp-ns] Failed to join #{seed_atom}: #{inspect(reason)}, trying next seed")
@@ -484,12 +506,53 @@ defmodule ZtlpNs.Cluster do
     end
   end
 
+  @doc """
+  Replay any durable pending enrollment token usage snapshot left behind by an
+  interrupted or failed cluster join/leave. Returns `:ok` when no pending
+  snapshot exists or reconciliation succeeded and cleared it.
+  """
+  @spec replay_pending_usage() :: :ok | {:error, term()}
+  def replay_pending_usage do
+    case pending_usage() do
+      {:ok, rows} when is_list(rows) and rows != [] ->
+        case ZtlpNs.Enrollment.reconcile_persisted_usage(rows) do
+          :ok ->
+            clear_pending_usage()
+            :ok
+
+          {:error, reason} ->
+            {:error, {:usage_reconcile_failed, reason}}
+        end
+
+      {:ok, []} ->
+        clear_pending_usage()
+        :ok
+
+      nil ->
+        :ok
+    end
+  end
+
   # ── Private: pending usage stash ───────────────────────────────────
-  # A usage snapshot that could not be reconciled (join/recovery failure).
-  # Stashed in the application env — it survives Mnesia stop/start but not a
-  # BEAM restart; on restart the durable table itself is the source of truth.
+  # A usage snapshot that has not yet been reconciled into the target schema.
+  # Stored both in application env and atomically on disk outside the Mnesia
+  # directory so it survives a BEAM restart mid-join or mid-leave.
 
   @pending_usage_key :pending_usage_snapshot
+
+  defp pending_usage_file do
+    dir =
+      try do
+        :mnesia.system_info(:directory) |> to_string() |> Path.dirname()
+      rescue
+        _ -> System.tmp_dir!()
+      catch
+        _, _ -> System.tmp_dir!()
+      end
+
+    node_tag = node() |> Atom.to_string() |> String.replace(~r/[^a-zA-Z0-9_.-]/, "_")
+    Path.join(dir, "ztlp_enrollment_usage_snapshot_#{node_tag}.etf")
+  end
 
   defp stash_pending_usage(rows) when is_list(rows) do
     existing =
@@ -509,14 +572,56 @@ defmodule ZtlpNs.Cluster do
 
     rows_out = Enum.map(merged, fn {n, {r, e}} -> {n, r, e} end)
     Application.put_env(:ztlp_ns, @pending_usage_key, {:ok, rows_out})
+
+    path = pending_usage_file()
+    tmp = path <> ".tmp.#{System.unique_integer([:positive])}"
+
+    try do
+      File.mkdir_p!(Path.dirname(path))
+      File.write!(tmp, :erlang.term_to_binary(rows_out))
+      File.rename!(tmp, path)
+    rescue
+      e ->
+        _ = File.rm(tmp)
+        Logger.warning("[ztlp-ns] Could not persist pending usage snapshot to #{path}: #{inspect(e)}")
+    end
+
+    :ok
   end
 
   defp pending_usage do
-    Application.get_env(:ztlp_ns, @pending_usage_key)
+    case Application.get_env(:ztlp_ns, @pending_usage_key) do
+      {:ok, _} = cached ->
+        cached
+
+      _ ->
+        path = pending_usage_file()
+
+        case File.read(path) do
+          {:ok, bin} ->
+            try do
+              case :erlang.binary_to_term(bin, [:safe]) do
+                rows when is_list(rows) -> {:ok, rows}
+                _ -> nil
+              end
+            rescue
+              _ -> nil
+            end
+
+          {:error, :enoent} ->
+            nil
+
+          {:error, reason} ->
+            Logger.warning("[ztlp-ns] Failed to read pending usage snapshot #{path}: #{inspect(reason)}")
+            nil
+        end
+    end
   end
 
   defp clear_pending_usage do
     Application.delete_env(:ztlp_ns, @pending_usage_key)
+    _ = File.rm(pending_usage_file())
+    :ok
   end
 
   # ── Private: table info helper ─────────────────────────────────────

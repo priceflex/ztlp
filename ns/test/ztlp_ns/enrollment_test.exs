@@ -1110,23 +1110,37 @@ defmodule ZtlpNs.EnrollmentTest do
       {:ok, parsed} = parse_via_process(token_bin)
       nonce = parsed.nonce
 
+      parent = self()
+
       holder =
-        spawn(fn ->
+        spawn_link(fn ->
           :mnesia.transaction(fn ->
             :mnesia.read(:ztlp_enrollment_token_usage, nonce, :write)
-            Process.sleep(2_100)
+            send(parent, :lock_acquired)
+
+            receive do
+              :release -> :ok
+            after
+              5_000 -> :ok
+            end
           end)
         end)
 
-      # Give the holder time to grab the lock before we enroll.
-      Process.sleep(150)
+      # Synchronize deterministically on the holder actually owning the nonce write lock.
+      assert_receive :lock_acquired, 2_000
 
       pk = :crypto.strong_rand_bytes(32)
       nid = :crypto.strong_rand_bytes(16)
       name = dev_name(p, "cr4-toctou")
 
-      reply = Enrollment.process_enroll(enroll_req(token_bin, pk, nid, name))
-      if Process.alive?(holder), do: Process.sleep(50)
+      # Start enrollment while token is still live; it will block waiting for `holder`'s lock.
+      enroll_task = Task.async(fn -> Enrollment.process_enroll(enroll_req(token_bin, pk, nid, name)) end)
+
+      # Wait until wall clock has crossed `expires_at` while the enrollment is blocked on the lock.
+      Process.sleep(1_600)
+      send(holder, :release)
+
+      reply = Task.await(enroll_task, 5_000)
 
       # The lock was released only after expiry passed → the recheck rejects.
       assert <<0x08, 0x01>> = reply

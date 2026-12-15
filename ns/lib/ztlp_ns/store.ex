@@ -29,6 +29,8 @@ defmodule ZtlpNs.Store do
 
   use GenServer
 
+  require Logger
+
   alias ZtlpNs.{NameValidator, Record}
 
   @records_table :ztlp_ns_records
@@ -696,7 +698,16 @@ defmodule ZtlpNs.Store do
 
   @impl true
   def handle_info(:prune_enrollment_tokens, state) do
-    ZtlpNs.Enrollment.prune_expired()
+    try do
+      ZtlpNs.Enrollment.prune_expired()
+    rescue
+      e ->
+        Logger.warning("[ztlp-ns] Enrollment token pruning failed: #{inspect(e)}")
+    catch
+      kind, reason ->
+        Logger.warning("[ztlp-ns] Enrollment token pruning exited (#{kind}): #{inspect(reason)}")
+    end
+
     Process.send_after(self(), :prune_enrollment_tokens, @enrollment_prune_interval_ms)
     {:noreply, state}
   end

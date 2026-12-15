@@ -336,4 +336,61 @@ defmodule ZtlpNs.ClusterTest do
       assert Enum.any?(errors, &String.contains?(&1, "cluster"))
     end
   end
+
+  describe "durable usage snapshot replay & enrollment pause (PR #153 r3)" do
+    test "replay_pending_usage/0 restores a snapshot persisted to disk outside Mnesia and deletes the file" do
+      nonce = :crypto.strong_rand_bytes(16)
+      exp = System.system_time(:second) + 3600
+      dir = :mnesia.system_info(:directory) |> to_string() |> Path.dirname()
+      node_tag = node() |> Atom.to_string() |> String.replace(~r/[^a-zA-Z0-9_.-]/, "_")
+      path = Path.join(dir, "ztlp_enrollment_usage_snapshot_#{node_tag}.etf")
+
+      Application.delete_env(:ztlp_ns, :pending_usage_snapshot)
+      File.write!(path, :erlang.term_to_binary([{nonce, 0, exp}]))
+
+      on_exit(fn ->
+        _ = File.rm(path)
+        Application.delete_env(:ztlp_ns, :pending_usage_snapshot)
+      end)
+
+      assert :ok = Cluster.replay_pending_usage()
+      refute File.exists?(path)
+      assert [{:ztlp_enrollment_token_usage, ^nonce, 0, ^exp}] =
+               :mnesia.dirty_read(:ztlp_enrollment_token_usage, nonce)
+    end
+
+    test "pause_enrollments/0 rejects enrollments transiently with 0x07 and resumes cleanly" do
+      secret = :crypto.strong_rand_bytes(32)
+      ZtlpNs.Enrollment.set_zone_secret(secret)
+      ZtlpNs.Enrollment.pause_enrollments()
+
+      on_exit(fn -> ZtlpNs.Enrollment.resume_enrollments() end)
+
+      assert ZtlpNs.Enrollment.enrollments_paused?()
+      pk = :crypto.strong_rand_bytes(32)
+      nid = :crypto.strong_rand_bytes(16)
+      name = "paused-node.acme.ztlp"
+      addr = "203.0.113.10:5000"
+      token = :crypto.strong_rand_bytes(48)
+
+      req =
+        <<byte_size(token)::16, token::binary, pk::binary, nid::binary,
+          byte_size(name)::16, name::binary, byte_size(addr)::16, addr::binary>>
+
+      assert <<0x08, 0x07>> = ZtlpNs.Enrollment.process_enroll(req)
+
+      ZtlpNs.Enrollment.resume_enrollments()
+      refute ZtlpNs.Enrollment.enrollments_paused?()
+    end
+
+    test "Store survives :prune_enrollment_tokens even if pruning fails" do
+      pid = Process.whereis(ZtlpNs.Store)
+      assert is_pid(pid) and Process.alive?(pid)
+
+      send(pid, :prune_enrollment_tokens)
+      # Synchronize with Store GenServer mailbox to ensure handle_info completed
+      _ = :sys.get_state(pid)
+      assert Process.alive?(pid)
+    end
+  end
 end

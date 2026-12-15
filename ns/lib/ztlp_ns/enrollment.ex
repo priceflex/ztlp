@@ -280,12 +280,46 @@ defmodule ZtlpNs.Enrollment do
   # a malformed request never consumes a single-use token.
   def process_enroll(_), do: <<0x08, 0x06>>
 
+  @pause_key {__MODULE__, :enrollments_paused}
+
+  @doc false
+  @spec pause_enrollments() :: :ok
+  def pause_enrollments do
+    :persistent_term.put(@pause_key, true)
+    :ok
+  end
+
+  @doc false
+  @spec resume_enrollments() :: :ok
+  def resume_enrollments do
+    :persistent_term.put(@pause_key, false)
+    :ok
+  end
+
+  @doc false
+  @spec enrollments_paused?() :: boolean()
+  def enrollments_paused? do
+    :persistent_term.get(@pause_key, false) == true
+  end
+
   defp do_process_enroll(token_bin, pubkey, node_id, name, addr, signing_pubkey) do
-    # Get zone enrollment secret
-    case get_zone_secret() do
-      nil ->
-        # No enrollment secret configured — enrollment disabled
-        <<0x08, 0x06>>
+    if enrollments_paused?() do
+      <<0x08, 0x07>>
+    else
+      # Get zone enrollment secret
+      case get_zone_secret() do
+        nil ->
+          # No enrollment secret configured — enrollment disabled
+          <<0x08, 0x06>>
+
+        secret ->
+          do_process_enroll_with_secret(secret, token_bin, pubkey, node_id, name, addr, signing_pubkey)
+      end
+    end
+  end
+
+  defp do_process_enroll_with_secret(secret, token_bin, pubkey, node_id, name, addr, signing_pubkey) do
+    case secret do
 
       secret ->
         case authenticate_token(token_bin, secret) do
@@ -478,29 +512,36 @@ defmodule ZtlpNs.Enrollment do
       # 1. Acquire durable write lock FIRST (blocks while another tx holds it).
       read_result = :mnesia.read(@persisted_table, nonce, :write)
 
-      # 2. Recheck expiry AFTER the lock is acquired (CWE-367 fix: clock may
-      #    have crossed expires_at while we were blocked on the lock above).
-      if expired_ts?(expires_at, System.system_time(:second)) do
-        {:error, :token_expired}
-      else
-        # 3. Authoritative remaining check (CWE-863 fix: never write 0 and
-        #    return :ok for an exhausted token — abort the transaction).
-        case read_result do
-          [{@persisted_table, ^nonce, persisted_remaining, _}] when persisted_remaining <= 0 ->
-            :mnesia.abort(:token_exhausted)
+      # 1b. Reject if enrollments were paused for a cluster join/leave transition
+      #     so no debit commits after the transition snapshot was taken.
+      cond do
+        enrollments_paused?() ->
+          {:error, :enrollments_paused}
 
-          [{@persisted_table, ^nonce, persisted_remaining, _}] ->
-            :mnesia.write({@persisted_table, nonce, persisted_remaining - 1, expires_at})
-            :ok
+        # 2. Recheck expiry AFTER the lock is acquired (CWE-367 fix: clock may
+        #    have crossed expires_at while we were blocked on the lock above).
+        expired_ts?(expires_at, System.system_time(:second)) ->
+          {:error, :token_expired}
 
-          [] ->
-            if max_uses <= 0 do
+        true ->
+          # 3. Authoritative remaining check (CWE-863 fix: never write 0 and
+          #    return :ok for an exhausted token — abort the transaction).
+          case read_result do
+            [{@persisted_table, ^nonce, persisted_remaining, _}] when persisted_remaining <= 0 ->
               :mnesia.abort(:token_exhausted)
-            else
-              :mnesia.write({@persisted_table, nonce, max_uses - 1, expires_at})
+
+            [{@persisted_table, ^nonce, persisted_remaining, _}] ->
+              :mnesia.write({@persisted_table, nonce, persisted_remaining - 1, expires_at})
               :ok
-            end
-        end
+
+            [] ->
+              if max_uses <= 0 do
+                :mnesia.abort(:token_exhausted)
+              else
+                :mnesia.write({@persisted_table, nonce, max_uses - 1, expires_at})
+                :ok
+              end
+          end
       end
     end
   end

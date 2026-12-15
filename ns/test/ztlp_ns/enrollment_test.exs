@@ -900,11 +900,6 @@ defmodule ZtlpNs.EnrollmentTest do
   # ── M2: register_device validation, lock, and insert failure ───────
 
   describe "register_device validation, lock, and store failure handling (M2)" do
-    setup do
-      on_exit(fn -> System.delete_env("ZTLP_NS_MAX_RECORDS") end)
-      :ok
-    end
-
     test "zone mismatch does not spend a single-use token", %{secret: s, pfx: p} do
       token = create_token(s, max_uses: 1)
       pk = :crypto.strong_rand_bytes(32)
@@ -951,6 +946,12 @@ defmodule ZtlpNs.EnrollmentTest do
 
     test "Store.insert failure (:store_full) returns 0x08 0x07 and releases token use",
          %{secret: s, pfx: p} do
+      original_max = System.get_env("ZTLP_NS_MAX_RECORDS")
+
+      on_exit(fn ->
+        restore_env("ZTLP_NS_MAX_RECORDS", original_max)
+      end)
+
       token = create_token(s, max_uses: 1)
       pk = :crypto.strong_rand_bytes(32)
       nid = :crypto.strong_rand_bytes(16)
@@ -964,7 +965,7 @@ defmodule ZtlpNs.EnrollmentTest do
       assert :not_found = Store.lookup(name, :key)
       assert :not_found = Store.lookup(name, :svc)
 
-      # Capacity restored: the same 1-use token succeeds
+      # Capacity restored: remove override for retry without discarding original_max
       System.delete_env("ZTLP_NS_MAX_RECORDS")
 
       assert <<0x08, 0x00, _::binary>> =
@@ -1008,7 +1009,156 @@ defmodule ZtlpNs.EnrollmentTest do
 
       assert length(spent) == 1
     end
+
+    test "reserve_usage rejects token expired after authentication and accepts inclusive boundary (CWE-367)" do
+      now = System.system_time(:second)
+      expired_token = %{nonce: :crypto.strong_rand_bytes(16), max_uses: 1, expires_at: now - 1}
+      assert {:error, :expired} = Enrollment.reserve_usage(expired_token)
+      assert [] = :mnesia.dirty_read(:ztlp_enrollment_token_usage, expired_token.nonce)
+
+      # Inclusive expiry boundary (expires_at == now) is still accepted if a use remains
+      boundary_token = %{nonce: :crypto.strong_rand_bytes(16), max_uses: 1, expires_at: now}
+      assert :ok = Enrollment.reserve_usage(boundary_token)
+      # Cleanup ETS reservation
+      Enrollment.release_usage(boundary_token)
+    end
+
+    test "failed or aborted registration does not persist a spent debit in Mnesia",
+         %{secret: s, pfx: p} do
+      original_max = System.get_env("ZTLP_NS_MAX_RECORDS")
+      on_exit(fn -> restore_env("ZTLP_NS_MAX_RECORDS", original_max) end)
+
+      # 1. Aborted/interrupted reservation before commit leaves Mnesia untouched
+      aborted_token = %{
+        nonce: :crypto.strong_rand_bytes(16),
+        max_uses: 1,
+        expires_at: System.system_time(:second) + 3600
+      }
+
+      assert :ok = Enrollment.reserve_usage(aborted_token)
+      assert [] = :mnesia.dirty_read(:ztlp_enrollment_token_usage, aborted_token.nonce)
+
+      # 2. Failed device enrollment (:store_full) does not persist debit in Mnesia
+      token = create_token(s, max_uses: 1)
+      nonce = token_nonce(token)
+      pk = :crypto.strong_rand_bytes(32)
+      nid = :crypto.strong_rand_bytes(16)
+      name = dev_name(p, "cr4-fail")
+
+      System.put_env("ZTLP_NS_MAX_RECORDS", "0")
+
+      assert <<0x08, 0x07>> =
+               Enrollment.process_enroll(enroll_req(token, pk, nid, name, "10.0.0.50:23095"))
+
+      assert [] = :mnesia.dirty_read(:ztlp_enrollment_token_usage, nonce)
+
+      # Simulate restart: token must still be usable once capacity returns
+      :ets.delete(:ztlp_enrollment_tokens)
+      :ok = Enrollment.init()
+      System.delete_env("ZTLP_NS_MAX_RECORDS")
+
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(enroll_req(token, pk, nid, name, "10.0.0.50:23095"))
+
+      assert [{:ztlp_enrollment_token_usage, ^nonce, 0, _}] =
+               :mnesia.dirty_read(:ztlp_enrollment_token_usage, nonce)
+    end
+
+    test "malformed device name (lab..OFFICE.acme.ztlp) is rejected without spending token",
+         %{secret: s} do
+      zone = "office.acme.ztlp"
+      token = create_token(s, zone: zone, max_uses: 1)
+      pk = :crypto.strong_rand_bytes(32)
+      nid = :crypto.strong_rand_bytes(16)
+
+      bad_name = "lab..OFFICE.acme.ztlp"
+
+      assert <<0x08, 0x06>> =
+               Enrollment.process_enroll(enroll_req(token, pk, nid, bad_name))
+
+      assert :not_found = Store.lookup(bad_name, :key)
+      assert [] = :mnesia.dirty_read(:ztlp_enrollment_token_usage, token_nonce(token))
+
+      # Valid mixed-case name in the same zone still succeeds using the unspent token
+      good_name = "Lab.OFFICE.acme.ztlp"
+
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(enroll_req(token, pk, nid, good_name))
+
+      assert {:ok, _} = Store.lookup(good_name, :key)
+    end
+
+    test "1-slot store rejects KEY+SVC enrollment atomically without leaving KEY behind",
+         %{secret: s, pfx: p} do
+      original_max = System.get_env("ZTLP_NS_MAX_RECORDS")
+      on_exit(fn -> restore_env("ZTLP_NS_MAX_RECORDS", original_max) end)
+
+      Store.clear()
+      System.put_env("ZTLP_NS_MAX_RECORDS", "1")
+
+      token = create_token(s, max_uses: 1)
+      pk = :crypto.strong_rand_bytes(32)
+      nid = :crypto.strong_rand_bytes(16)
+      name = dev_name(p, "cr6-atomic")
+
+      # KEY+SVC needs 2 slots; with 1 slot free, neither record is written
+      assert <<0x08, 0x07>> =
+               Enrollment.process_enroll(enroll_req(token, pk, nid, name, "10.0.0.50:23095"))
+
+      assert :not_found = Store.lookup(name, :key)
+      assert :not_found = Store.lookup(name, :svc)
+      assert Store.count() == 0
+      assert [] = :mnesia.dirty_read(:ztlp_enrollment_token_usage, token_nonce(token))
+
+      # KEY-only needs 1 slot and succeeds with the unspent token
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(enroll_req(token, pk, nid, name))
+
+      assert {:ok, _} = Store.lookup(name, :key)
+      assert :not_found = Store.lookup(name, :svc)
+    end
+
+    test "3 same-second enrollments with address for the same device all succeed",
+         %{secret: s, pfx: p} do
+      pk = :crypto.strong_rand_bytes(32)
+      nid = :crypto.strong_rand_bytes(16)
+      name = dev_name(p, "cr7-same-sec")
+      addr = "10.0.0.77:23095"
+      token = create_token(s, max_uses: 3)
+
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(enroll_req(token, pk, nid, name, addr))
+
+      assert {:ok, svc1} = Store.lookup(name, :svc)
+
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(enroll_req(token, pk, nid, name, addr))
+
+      assert {:ok, svc2} = Store.lookup(name, :svc)
+      assert svc2.serial > svc1.serial
+
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(enroll_req(token, pk, nid, name, addr))
+
+      assert {:ok, svc3} = Store.lookup(name, :svc)
+      assert svc3.serial > svc2.serial
+    end
+
+    test "restore_env preserves a preset ZTLP_NS_MAX_RECORDS value" do
+      original_max = System.get_env("ZTLP_NS_MAX_RECORDS")
+      on_exit(fn -> restore_env("ZTLP_NS_MAX_RECORDS", original_max) end)
+
+      System.put_env("ZTLP_NS_MAX_RECORDS", "4242")
+      captured = System.get_env("ZTLP_NS_MAX_RECORDS")
+      System.put_env("ZTLP_NS_MAX_RECORDS", "0")
+      System.delete_env("ZTLP_NS_MAX_RECORDS")
+      restore_env("ZTLP_NS_MAX_RECORDS", captured)
+      assert System.get_env("ZTLP_NS_MAX_RECORDS") == "4242"
+    end
   end
+
+  defp restore_env(var, nil), do: System.delete_env(var)
+  defp restore_env(var, val), do: System.put_env(var, val)
 
   defp wait_until_past(unix_ts) do
     if System.system_time(:second) <= unix_ts do

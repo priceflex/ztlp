@@ -112,6 +112,14 @@ defmodule ZtlpNs.ClusterTest do
       assert Map.has_key?(copies, :ztlp_ns_revoked)
     end
 
+    test "table_copies includes enrollment token usage table with local copy" do
+      copies = Cluster.status().table_copies
+      assert Map.has_key?(copies, :ztlp_enrollment_token_usage)
+      usage_info = copies[:ztlp_enrollment_token_usage]
+      storage_mode = Config.storage_mode()
+      assert node() in usage_info[storage_mode]
+    end
+
     test "table_copies contain copy type info" do
       copies = Cluster.status().table_copies
       records_info = copies[:ztlp_ns_records]
@@ -239,6 +247,54 @@ defmodule ZtlpNs.ClusterTest do
       assert found.name == "after-failed-join.ztlp"
 
       Store.clear()
+    end
+
+    test "failed join preserves standalone enrollment token usage counts" do
+      ZtlpNs.Enrollment.reset()
+      now = System.system_time(:second)
+      nonce = :crypto.strong_rand_bytes(16)
+      :mnesia.dirty_write({:ztlp_enrollment_token_usage, nonce, 0, now + 3600})
+
+      # Attempt to join a non-existent node (will fail and recover standalone)
+      {:error, _} = Cluster.join(:"phantom@nowhere.invalid")
+
+      assert [{:ztlp_enrollment_token_usage, ^nonce, 0, _}] =
+               :mnesia.dirty_read(:ztlp_enrollment_token_usage, nonce)
+
+      ZtlpNs.Enrollment.reset()
+    end
+
+    test "snapshot_persisted_usage and reconcile_persisted_usage preserve spent counts and take min remaining" do
+      ZtlpNs.Enrollment.reset()
+      now = System.system_time(:second)
+      spent_nonce = :crypto.strong_rand_bytes(16)
+      partial_nonce = :crypto.strong_rand_bytes(16)
+      expired_nonce = :crypto.strong_rand_bytes(16)
+
+      :mnesia.dirty_write({:ztlp_enrollment_token_usage, spent_nonce, 0, now + 3600})
+      :mnesia.dirty_write({:ztlp_enrollment_token_usage, partial_nonce, 1, now + 3600})
+      :mnesia.dirty_write({:ztlp_enrollment_token_usage, expired_nonce, 0, now - 10})
+
+      snapshot = ZtlpNs.Enrollment.snapshot_persisted_usage()
+      assert Enum.any?(snapshot, fn {n, rem, _} -> n == spent_nonce and rem == 0 end)
+      assert Enum.any?(snapshot, fn {n, rem, _} -> n == partial_nonce and rem == 1 end)
+      refute Enum.any?(snapshot, fn {n, _, _} -> n == expired_nonce end)
+
+      # Simulate schema reset + joined seed table with higher remaining count on partial_nonce
+      ZtlpNs.Enrollment.reset()
+      :mnesia.dirty_write({:ztlp_enrollment_token_usage, partial_nonce, 2, now + 3600})
+
+      assert :ok = ZtlpNs.Enrollment.reconcile_persisted_usage(snapshot)
+
+      assert [{:ztlp_enrollment_token_usage, ^spent_nonce, 0, _}] =
+               :mnesia.dirty_read(:ztlp_enrollment_token_usage, spent_nonce)
+
+      assert [{:ztlp_enrollment_token_usage, ^partial_nonce, 1, _}] =
+               :mnesia.dirty_read(:ztlp_enrollment_token_usage, partial_nonce)
+
+      assert [] = :mnesia.dirty_read(:ztlp_enrollment_token_usage, expired_nonce)
+
+      ZtlpNs.Enrollment.reset()
     end
   end
 

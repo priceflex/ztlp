@@ -130,6 +130,119 @@ defmodule ZtlpNs.Store do
     end
   end
 
+  @doc """
+  Atomically validate and insert a list of signed records in a single Mnesia
+  transaction. Either every record in `records` (plus optional `:extra_tx`
+  writes) commits, or none do.
+
+  Capacity is checked for the entire batch (counting only distinct keys not
+  already present in the store), so multi-record enrollments (e.g. KEY+SVC)
+  never leave partial records behind when capacity is insufficient.
+
+  Secondary indexes and eager replication run only after the transaction
+  commits.
+
+  Options:
+  - `:replicated` — when `true`, skip eager replication to peers.
+  - `:extra_tx` — optional 0-arity function executed inside the same Mnesia
+    transaction; returning `:ok` commits, `{:error, reason}` aborts the whole
+    transaction.
+  """
+  @spec insert_atomic([Record.t()], keyword()) :: :ok | {:error, atom()}
+  def insert_atomic(records, opts \\ []) when is_list(records) and is_list(opts) do
+    with :ok <- validate_records(records),
+         :ok <- do_insert_atomic(records, Keyword.get(opts, :extra_tx)) do
+      Enum.each(records, fn record ->
+        index_pubkey(record)
+        index_device_owner(record)
+        index_group_members(record)
+        index_node_id(record)
+
+        unless opts[:replicated] do
+          ZtlpNs.Replication.replicate_async(record)
+        end
+      end)
+
+      :ok
+    end
+  end
+
+  defp validate_records([]), do: :ok
+
+  defp validate_records([%Record{} = record | rest]) do
+    cond do
+      not Record.verify(record) ->
+        {:error, :invalid_signature}
+
+      byte_size(Record.encode(record)) > ZtlpNs.Config.max_record_size() ->
+        {:error, :record_too_large}
+
+      true ->
+        validate_records(rest)
+    end
+  end
+
+  defp do_insert_atomic(records, extra_tx) do
+    max_records = ZtlpNs.Config.max_records()
+
+    tx_result =
+      :mnesia.transaction(fn ->
+        keyed =
+          Enum.map(records, fn record ->
+            key = {NameValidator.canonicalize(record.name), record.type}
+            {key, record}
+          end)
+
+        new_keys =
+          Enum.reduce(keyed, MapSet.new(), fn {key, record}, acc ->
+            case :mnesia.read(@records_table, key, :write) do
+              [{@records_table, _key, existing}] when existing.serial >= record.serial ->
+                :mnesia.abort(:stale_serial)
+
+              [{@records_table, _key, _existing}] ->
+                acc
+
+              [] ->
+                MapSet.put(acc, key)
+            end
+          end)
+
+        current_size = :mnesia.table_info(@records_table, :size)
+
+        if current_size + MapSet.size(new_keys) > max_records do
+          :mnesia.abort(:store_full)
+        end
+
+        Enum.each(keyed, fn {key, record} ->
+          :mnesia.write({@records_table, key, record})
+
+          if record.type == :revoke do
+            ids = Map.get(record.data, :revoked_ids) || Map.get(record.data, "revoked_ids") || []
+
+            Enum.each(ids, fn id ->
+              :mnesia.write({@revoked_table, id, record})
+            end)
+          end
+        end)
+
+        case extra_tx do
+          nil ->
+            :ok
+
+          fun when is_function(fun, 0) ->
+            case fun.() do
+              :ok -> :ok
+              {:error, reason} -> :mnesia.abort(reason)
+            end
+        end
+      end)
+
+    case tx_result do
+      {:atomic, :ok} -> :ok
+      {:aborted, reason} -> {:error, reason}
+    end
+  end
+
   # Separated from insert/1 to avoid deep nesting.
   # Checks serial monotonicity and capacity before inserting.
   defp do_insert(%Record{} = record) do

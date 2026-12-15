@@ -32,7 +32,7 @@ defmodule ZtlpNs.Cluster do
 
   require Logger
 
-  @ns_tables [:ztlp_ns_records, :ztlp_ns_revoked]
+  @ns_tables [:ztlp_ns_records, :ztlp_ns_revoked, :ztlp_enrollment_token_usage]
 
   # ── Public API ─────────────────────────────────────────────────────
 
@@ -137,6 +137,7 @@ defmodule ZtlpNs.Cluster do
 
   defp do_join(node_name) do
     storage_mode = ZtlpNs.Config.storage_mode()
+    saved_usage = ZtlpNs.Enrollment.snapshot_persisted_usage()
 
     with :ok <- connect_to_node(node_name),
          :ok <- stop_and_reset_mnesia(storage_mode),
@@ -145,13 +146,15 @@ defmodule ZtlpNs.Cluster do
          :ok <- copy_schema(storage_mode),
          :ok <- replicate_tables(storage_mode),
          :ok <- wait_for_tables() do
+      ZtlpNs.Enrollment.reconcile_persisted_usage(saved_usage)
       Logger.info("[ztlp-ns] Joined cluster via #{node_name}, members: #{inspect(members())}")
       {:ok, members()}
     else
       {:error, reason} = err ->
         Logger.error("[ztlp-ns] Failed to join cluster via #{node_name}: #{inspect(reason)}")
-        # Try to recover to standalone mode
+        # Try to recover to standalone mode and restore any standalone token usage counts
         recover_standalone(storage_mode)
+        ZtlpNs.Enrollment.reconcile_persisted_usage(saved_usage)
         err
     end
   end
@@ -208,6 +211,13 @@ defmodule ZtlpNs.Cluster do
 
         {:aborted, {:already_exists, ^table, _}} ->
           {:cont, :ok}
+
+        {:aborted, {:no_exists, _}} when table == :ztlp_enrollment_token_usage ->
+          case :mnesia.create_table(table, table_opts(table, storage_mode)) do
+            {:atomic, :ok} -> {:cont, :ok}
+            {:aborted, {:already_exists, ^table}} -> {:cont, :ok}
+            {:aborted, reason} -> {:halt, {:error, {:replicate_failed, table, reason}}}
+          end
 
         {:aborted, reason} ->
           {:halt, {:error, {:replicate_failed, table, reason}}}
@@ -299,6 +309,10 @@ defmodule ZtlpNs.Cluster do
 
   defp table_opts(:ztlp_ns_revoked, storage_mode) do
     [{:attributes, [:id, :record]}, {:type, :set}, {storage_mode, [node()]}]
+  end
+
+  defp table_opts(:ztlp_enrollment_token_usage, storage_mode) do
+    [{:attributes, [:nonce, :remaining, :expires_at]}, {:type, :set}, {storage_mode, [node()]}]
   end
 
   # ── Private: seed node joining ─────────────────────────────────────

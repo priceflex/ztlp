@@ -275,7 +275,7 @@ defmodule ZtlpNs.ClusterTest do
       :mnesia.dirty_write({:ztlp_enrollment_token_usage, partial_nonce, 1, now + 3600})
       :mnesia.dirty_write({:ztlp_enrollment_token_usage, expired_nonce, 0, now - 10})
 
-      snapshot = ZtlpNs.Enrollment.snapshot_persisted_usage()
+      assert {:ok, snapshot} = ZtlpNs.Enrollment.snapshot_persisted_usage()
       assert Enum.any?(snapshot, fn {n, rem, _} -> n == spent_nonce and rem == 0 end)
       assert Enum.any?(snapshot, fn {n, rem, _} -> n == partial_nonce and rem == 1 end)
       refute Enum.any?(snapshot, fn {n, _, _} -> n == expired_nonce end)

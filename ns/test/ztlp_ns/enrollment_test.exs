@@ -77,6 +77,35 @@ defmodule ZtlpNs.EnrollmentTest do
 
   defp dev_name(pfx, label), do: "#{pfx}-#{label}.#{@test_zone}"
 
+  # Gateway install token (FLAG_BOUND_NAME = 0x20): valid only for `bound`.
+  defp create_gateway_token(secret, bound_name, opts) do
+    zone = Keyword.get(opts, :zone, @test_zone)
+    ns_addr = Keyword.get(opts, :ns_addr, @test_ns_addr)
+    relay_addrs = Keyword.get(opts, :relay_addrs, [@test_relay])
+    max_uses = Keyword.get(opts, :max_uses, 1)
+    expires_at = Keyword.get(opts, :expires_at, System.system_time(:second) + 3600)
+    nonce = :crypto.strong_rand_bytes(16)
+
+    data =
+      <<0x01, 0x20::8>> <>
+        enc(zone) <> enc(ns_addr) <>
+        <<length(relay_addrs)::8>> <>
+        Enum.reduce(relay_addrs, <<>>, fn a, acc -> acc <> enc(a) end) <>
+        enc(bound_name) <>
+        <<max_uses::16, expires_at::64>> <> nonce
+
+    data <> Enrollment.hmac_blake2s(secret, data)
+  end
+
+  # Extract the parsed fields the test needs (nonce) by round-tripping through
+  # the NS's own token pipeline: process_enroll with a name whose KEY record
+  # carries enrollment_ref is too indirect — instead read the nonce directly
+  # from the token tail (nonce sits 32 bytes before the end, after mac split).
+  defp parse_via_process(token_bin, max_uses \\ 1) do
+    nonce = token_nonce(token_bin)
+    {:ok, %{nonce: nonce, max_uses: max_uses, expires_at: System.system_time(:second) + 3600}}
+  end
+
   # v0.35.19 ENROLL extension: the client appends its Ed25519 signing pubkey
   # (sk_len::16, sk::binary-size(32)) after the address so the NS can later
   # accept that device's own signed hourly check-in (refresh).
@@ -1010,17 +1039,115 @@ defmodule ZtlpNs.EnrollmentTest do
       assert length(spent) == 1
     end
 
-    test "reserve_usage rejects token expired after authentication and accepts inclusive boundary (CWE-367)" do
+    test "reserve_usage rejects an unambiguously expired token (CWE-367)" do
       now = System.system_time(:second)
-      expired_token = %{nonce: :crypto.strong_rand_bytes(16), max_uses: 1, expires_at: now - 1}
+      expired_token = %{nonce: :crypto.strong_rand_bytes(16), max_uses: 1, expires_at: now - 10}
       assert {:error, :expired} = Enrollment.reserve_usage(expired_token)
       assert [] = :mnesia.dirty_read(:ztlp_enrollment_token_usage, expired_token.nonce)
+    end
 
-      # Inclusive expiry boundary (expires_at == now) is still accepted if a use remains
-      boundary_token = %{nonce: :crypto.strong_rand_bytes(16), max_uses: 1, expires_at: now}
-      assert :ok = Enrollment.reserve_usage(boundary_token)
-      # Cleanup ETS reservation
-      Enrollment.release_usage(boundary_token)
+    test "exhausted durable Mnesia count rejects enrollment with 0x02 and syncs stale ETS to 0 (CWE-863)",
+         %{secret: s, pfx: p} do
+      # Simulate a replica whose ETS cache holds a stale positive count while
+      # the durable Mnesia row says the token is spent (remaining = 0).
+      token_bin = create_token(s, max_uses: 5)
+      {:ok, parsed} = parse_via_process(token_bin, 5)
+      nonce = parsed.nonce
+      now = System.system_time(:second)
+
+      Enrollment.init()
+      :ets.insert(:ztlp_enrollment_tokens, {nonce, 4})
+      :mnesia.dirty_write({:ztlp_enrollment_token_usage, nonce, 0, now + 3600})
+
+      pk = :crypto.strong_rand_bytes(32)
+      nid = :crypto.strong_rand_bytes(16)
+      name = dev_name(p, "cr5-exhaust")
+
+      # reserve_usage/1 passes on the stale ETS count — the durable tx must
+      # still reject: 0x08 0x02, no record written, Mnesia row NOT rewritten.
+      assert <<0x08, 0x02>> = Enrollment.process_enroll(enroll_req(token_bin, pk, nid, name))
+      assert :not_found = Store.lookup(name, :key)
+
+      assert [{:ztlp_enrollment_token_usage, ^nonce, 0, _}] =
+               :mnesia.dirty_read(:ztlp_enrollment_token_usage, nonce)
+
+      # ETS synced to 0 — a second attempt is refused even before the tx.
+      assert [{^nonce, 0}] = :ets.lookup(:ztlp_enrollment_tokens, nonce)
+      assert {:error, :exhausted} = Enrollment.reserve_usage(parsed)
+    end
+
+    test "exhausted durable Mnesia count rejects GATEWAY token with 0x02 (CWE-863)",
+         %{secret: s} do
+      gw_name = "gw#{Base.encode16(:crypto.strong_rand_bytes(4), case: :lower)}.#{@test_zone}"
+      token_bin = create_gateway_token(s, gw_name, max_uses: 5)
+      {:ok, parsed} = parse_via_process(token_bin, 5)
+      nonce = parsed.nonce
+      now = System.system_time(:second)
+
+      # Stale positive ETS cache; durable row exhausted.
+      Enrollment.init()
+      :ets.insert(:ztlp_enrollment_tokens, {nonce, 4})
+      :mnesia.dirty_write({:ztlp_enrollment_token_usage, nonce, 0, now + 3600})
+
+      signing = :crypto.strong_rand_bytes(32)
+      nid = :crypto.strong_rand_bytes(16)
+
+      assert <<0x08, 0x02>> =
+               Enrollment.process_enroll(enroll_req_signed(token_bin, <<0::256>>, nid, gw_name, signing))
+
+      assert :not_found = Store.lookup(gw_name, :key)
+
+      assert [{:ztlp_enrollment_token_usage, ^nonce, 0, _}] =
+               :mnesia.dirty_read(:ztlp_enrollment_token_usage, nonce)
+    end
+
+    test "expiry crossing while blocked on the durable nonce lock aborts the debit (CWE-367)",
+         %{secret: s, pfx: p} do
+      # Token expires 1s from now. While the enrollment waits for the write
+      # lock held by another transaction, the clock crosses expires_at; the
+      # post-lock recheck inside usage_commit_tx must abort with :token_expired.
+      token_bin = create_token(s, max_uses: 1, expires_at: System.system_time(:second) + 1)
+      {:ok, parsed} = parse_via_process(token_bin)
+      nonce = parsed.nonce
+
+      holder =
+        spawn(fn ->
+          :mnesia.transaction(fn ->
+            :mnesia.read(:ztlp_enrollment_token_usage, nonce, :write)
+            Process.sleep(2_100)
+          end)
+        end)
+
+      # Give the holder time to grab the lock before we enroll.
+      Process.sleep(150)
+
+      pk = :crypto.strong_rand_bytes(32)
+      nid = :crypto.strong_rand_bytes(16)
+      name = dev_name(p, "cr4-toctou")
+
+      reply = Enrollment.process_enroll(enroll_req(token_bin, pk, nid, name))
+      if Process.alive?(holder), do: Process.sleep(50)
+
+      # The lock was released only after expiry passed → the recheck rejects.
+      assert <<0x08, 0x01>> = reply
+      assert :not_found = Store.lookup(name, :key)
+      # No debit persisted for the expired token.
+      assert [] = :mnesia.dirty_read(:ztlp_enrollment_token_usage, nonce)
+    end
+
+    test "expired_ts?/2 inclusive boundary is deterministic (fixed clock, CWE-367)" do
+      # Pure check with an explicit current time — no wall-clock race: the
+      # old test captured `now` and then called reserve_usage/1, so a clock
+      # tick between the two made the correct result :expired and flaked.
+      ts = 1_765_000_000
+      # expires_at == now → NOT expired (inclusive acceptance at boundary)
+      refute Enrollment.expired_ts?(ts, ts)
+      # one second past expiry → expired
+      assert Enrollment.expired_ts?(ts, ts + 1)
+      # still before expiry → not expired
+      refute Enrollment.expired_ts?(ts, ts - 1)
+      # expires_at == 0 means "never expires"
+      refute Enrollment.expired_ts?(0, ts)
     end
 
     test "failed or aborted registration does not persist a spent debit in Mnesia",

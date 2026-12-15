@@ -169,7 +169,34 @@ defmodule ZtlpNs.Store do
 
   defp validate_records([]), do: :ok
 
-  defp validate_records([%Record{} = record | rest]) do
+  defp validate_records(records) when is_list(records) do
+    with :ok <- check_unique_keys(records) do
+      validate_each(records)
+    end
+  end
+
+  # Finding #6: reject duplicate {canonical_name, type} keys before writing.
+  # A batch containing e.g. serial 12 for "Lab.office.acme.ztlp" and serial 11
+  # for "lab.office.acme.ztlp" would check both against the stored serial 10,
+  # pass both, then silently collapse to the final write — breaking the
+  # monotonic-serial contract that sequential Store.insert/2 calls enforce.
+  # A :key and a :svc with the same name remain legal (different types).
+  defp check_unique_keys(records) do
+    keys =
+      Enum.map(records, fn record ->
+        {NameValidator.canonicalize(record.name), record.type}
+      end)
+
+    if length(keys) == MapSet.size(MapSet.new(keys)) do
+      :ok
+    else
+      {:error, :duplicate_key}
+    end
+  end
+
+  defp validate_each([]), do: :ok
+
+  defp validate_each([%Record{} = record | rest]) do
     cond do
       not Record.verify(record) ->
         {:error, :invalid_signature}
@@ -178,7 +205,7 @@ defmodule ZtlpNs.Store do
         {:error, :record_too_large}
 
       true ->
-        validate_records(rest)
+        validate_each(rest)
     end
   end
 

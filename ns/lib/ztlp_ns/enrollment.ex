@@ -158,77 +158,99 @@ defmodule ZtlpNs.Enrollment do
   end
 
   @doc false
-  @spec snapshot_persisted_usage() :: [{binary(), non_neg_integer(), non_neg_integer()}]
+  @spec snapshot_persisted_usage() :: {:ok, [{binary(), non_neg_integer(), non_neg_integer()}]} | {:error, term()}
   def snapshot_persisted_usage do
     now = System.system_time(:second)
 
     try do
-      if @persisted_table in :mnesia.system_info(:tables) do
+      if :mnesia.system_info(:is_running) == :yes and @persisted_table in :mnesia.system_info(:tables) do
         case :mnesia.wait_for_tables([@persisted_table], ZtlpNs.Store.mnesia_wait_timeout()) do
           :ok ->
-            :mnesia.dirty_match_object({@persisted_table, :_, :_, :_})
-            |> Enum.reduce([], fn {@persisted_table, nonce, remaining, expires_at}, acc ->
-              if expired_ts?(expires_at, now) do
-                acc
-              else
-                [{nonce, remaining, expires_at} | acc]
-              end
-            end)
+            rows =
+              :mnesia.dirty_match_object({@persisted_table, :_, :_, :_})
+              |> Enum.reduce([], fn {@persisted_table, nonce, remaining, expires_at}, acc ->
+                if expired_ts?(expires_at, now) do
+                  acc
+                else
+                  [{nonce, remaining, expires_at} | acc]
+                end
+              end)
+            {:ok, rows}
 
-          _ ->
-            []
+          {:timeout, _} = err ->
+            {:error, err}
+
+          {:error, reason} ->
+            {:error, reason}
         end
       else
-        []
+        {:ok, []}
       end
     rescue
-      _ -> []
+      e -> {:error, {:snapshot_crashed, e}}
     catch
-      :exit, _ -> []
+      kind, reason -> {:error, {:snapshot_exit, kind, reason}}
     end
   end
 
   @doc false
-  @spec reconcile_persisted_usage([{binary(), non_neg_integer(), non_neg_integer()}]) :: :ok
+  @spec reconcile_persisted_usage([{binary(), non_neg_integer(), non_neg_integer()}]) :: :ok | {:error, term()}
   def reconcile_persisted_usage([]), do: :ok
 
   def reconcile_persisted_usage(rows) when is_list(rows) do
-    ensure_persisted_table()
-    now = System.system_time(:second)
-    ets_exists? = :ets.whereis(@table) != :undefined
+    try do
+      ensure_persisted_table()
+      now = System.system_time(:second)
+      ets_exists? = :ets.whereis(@table) != :undefined
 
-    Enum.each(rows, fn {nonce, saved_remaining, saved_expires_at} ->
-      unless expired_ts?(saved_expires_at, now) do
-        with_token_lock(nonce, fn ->
-          {:atomic, merged_remaining} =
-            :mnesia.transaction(fn ->
-              case :mnesia.read(@persisted_table, nonce, :write) do
-                [{@persisted_table, ^nonce, existing_remaining, existing_expires_at}] ->
-                  merged = min(existing_remaining, saved_remaining)
-                  exp = if existing_expires_at > 0, do: existing_expires_at, else: saved_expires_at
-                  :mnesia.write({@persisted_table, nonce, merged, exp})
-                  merged
+      Enum.reduce_while(rows, :ok, fn {nonce, saved_remaining, saved_expires_at}, :ok ->
+        if expired_ts?(saved_expires_at, now) do
+          {:cont, :ok}
+        else
+          result =
+            with_token_lock(nonce, fn ->
+              case :mnesia.transaction(fn ->
+                     case :mnesia.read(@persisted_table, nonce, :write) do
+                       [{@persisted_table, ^nonce, existing_remaining, existing_expires_at}] ->
+                         merged = min(existing_remaining, saved_remaining)
+                         exp = if existing_expires_at > 0, do: existing_expires_at, else: saved_expires_at
+                         :mnesia.write({@persisted_table, nonce, merged, exp})
+                         merged
 
-                [] ->
-                  :mnesia.write({@persisted_table, nonce, saved_remaining, saved_expires_at})
-                  saved_remaining
+                       [] ->
+                         :mnesia.write({@persisted_table, nonce, saved_remaining, saved_expires_at})
+                         saved_remaining
+                     end
+                   end) do
+                {:atomic, merged_remaining} ->
+                  if ets_exists? do
+                    case :ets.lookup(@table, nonce) do
+                      [{^nonce, ets_rem}] ->
+                        :ets.insert(@table, {nonce, min(ets_rem, merged_remaining)})
+
+                      [] ->
+                        :ets.insert(@table, {nonce, merged_remaining})
+                    end
+                  end
+
+                  :ok
+
+                {:aborted, reason} ->
+                  {:error, reason}
               end
             end)
 
-          if ets_exists? do
-            case :ets.lookup(@table, nonce) do
-              [{^nonce, ets_rem}] ->
-                :ets.insert(@table, {nonce, min(ets_rem, merged_remaining)})
-
-              [] ->
-                :ets.insert(@table, {nonce, merged_remaining})
-            end
+          case result do
+            :ok -> {:cont, :ok}
+            {:error, _} = err -> {:halt, err}
           end
-        end)
-      end
-    end)
-
-    :ok
+        end
+      end)
+    rescue
+      e -> {:error, {:reconcile_crashed, e}}
+    catch
+      kind, reason -> {:error, {:reconcile_exit, kind, reason}}
+    end
   end
 
   @doc """
@@ -437,7 +459,7 @@ defmodule ZtlpNs.Enrollment do
     expires_at = Map.get(token, :expires_at, 0)
 
     fn ->
-      if expired_ts?(expires_at, System.system_time(:second)), do: {:error, :expired}, else: :ok
+      if expired_ts?(expires_at, System.system_time(:second)), do: {:error, :token_expired}, else: :ok
     end
   end
 
@@ -445,7 +467,7 @@ defmodule ZtlpNs.Enrollment do
     expires_at = Map.get(token, :expires_at, 0)
 
     fn ->
-      if expired_ts?(expires_at, System.system_time(:second)), do: {:error, :expired}, else: :ok
+      if expired_ts?(expires_at, System.system_time(:second)), do: {:error, :token_expired}, else: :ok
     end
   end
 
@@ -453,21 +475,50 @@ defmodule ZtlpNs.Enrollment do
     expires_at = Map.get(token, :expires_at, 0)
 
     fn ->
+      # 1. Acquire durable write lock FIRST (blocks while another tx holds it).
+      read_result = :mnesia.read(@persisted_table, nonce, :write)
+
+      # 2. Recheck expiry AFTER the lock is acquired (CWE-367 fix: clock may
+      #    have crossed expires_at while we were blocked on the lock above).
       if expired_ts?(expires_at, System.system_time(:second)) do
-        {:error, :expired}
+        {:error, :token_expired}
       else
-        case :mnesia.read(@persisted_table, nonce, :write) do
+        # 3. Authoritative remaining check (CWE-863 fix: never write 0 and
+        #    return :ok for an exhausted token — abort the transaction).
+        case read_result do
+          [{@persisted_table, ^nonce, persisted_remaining, _}] when persisted_remaining <= 0 ->
+            :mnesia.abort(:token_exhausted)
+
           [{@persisted_table, ^nonce, persisted_remaining, _}] ->
-            :mnesia.write({@persisted_table, nonce, max(persisted_remaining - 1, 0), expires_at})
+            :mnesia.write({@persisted_table, nonce, persisted_remaining - 1, expires_at})
+            :ok
 
           [] ->
-            :mnesia.write({@persisted_table, nonce, max(max_uses - 1, 0), expires_at})
+            if max_uses <= 0 do
+              :mnesia.abort(:token_exhausted)
+            else
+              :mnesia.write({@persisted_table, nonce, max_uses - 1, expires_at})
+              :ok
+            end
         end
-
-        :ok
       end
     end
   end
+
+  # Sync ETS to 0 when Mnesia reports a token exhausted (CWE-863). A running
+  # replica can hold a stale positive ETS count; on :token_exhausted we must
+  # NOT restore it — pin the cache to 0 so reserve_usage/1 rejects too.
+  defp sync_ets_exhausted(%{nonce: nonce}) when is_binary(nonce) do
+    with_token_lock(nonce, fn ->
+      if :ets.whereis(@table) != :undefined do
+        :ets.insert(@table, {nonce, 0})
+      end
+
+      :ok
+    end)
+  end
+
+  defp sync_ets_exhausted(_token), do: :ok
 
   defp with_token_lock(nonce, fun) do
     :global.trans({{__MODULE__, :token_usage, nonce}, self()}, fun, [node()])
@@ -556,10 +607,16 @@ defmodule ZtlpNs.Enrollment do
     end)
   end
 
-  defp expired_ts?(expires_at, now) when is_integer(expires_at) and expires_at > 0,
+  @doc """
+  Pure inclusive-expiry check: a token with `expires_at == now` is NOT yet
+  expired (acceptance at the boundary is intentional). Exposed for tests so
+  the boundary can be asserted against a fixed clock instead of wall time.
+  """
+  @spec expired_ts?(integer(), integer()) :: boolean()
+  def expired_ts?(expires_at, now) when is_integer(expires_at) and expires_at > 0,
     do: now > expires_at
 
-  defp expired_ts?(_, _), do: false
+  def expired_ts?(_, _), do: false
 
   # ── Token Parsing ──────────────────────────────────────────────────
 
@@ -895,9 +952,15 @@ defmodule ZtlpNs.Enrollment do
         config = build_config_response(token)
         <<0x08, 0x00, config::binary>>
 
-      {:error, :expired} ->
+      {:error, reason} when reason in [:expired, :token_expired] ->
         release_usage(token)
         <<0x08, 0x01>>
+
+      {:error, reason} when reason in [:exhausted, :token_exhausted] ->
+        # ETS may hold a stale positive count on a replica; sync it to 0 so
+        # subsequent reserve_usage/1 calls also reject this nonce.
+        sync_ets_exhausted(token)
+        <<0x08, 0x02>>
 
       {:error, reason} ->
         release_usage(token)
@@ -1031,9 +1094,15 @@ defmodule ZtlpNs.Enrollment do
         log_enrollment(name, node_id_hex, signing_hex, token, :gateway)
         <<0x08, 0x00, build_config_response(token)::binary>>
 
-      {:error, :expired} ->
+      {:error, reason} when reason in [:expired, :token_expired] ->
         release_usage(token)
         <<0x08, 0x01>>
+
+      {:error, reason} when reason in [:exhausted, :token_exhausted] ->
+        # ETS may hold a stale positive count on a replica; sync it to 0 so
+        # subsequent reserve_usage/1 calls also reject this nonce.
+        sync_ets_exhausted(token)
+        <<0x08, 0x02>>
 
       {:error, reason} ->
         # Nothing committed (e.g. :store_full): give the use back so the same

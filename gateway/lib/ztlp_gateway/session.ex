@@ -736,6 +736,8 @@ defmodule ZtlpGateway.Session do
         timeout_ms: timeout_ms,
         timer_ref: schedule_timeout(timeout_ms),
         identity: nil,
+        backend_name: nil,
+        backend_config: nil,
         legacy_first_chunk: false,
         legacy_http_injector: nil,
         # Buffer for packets that arrive before handshake completes
@@ -1656,13 +1658,20 @@ defmodule ZtlpGateway.Session do
                           # remains :tcp for any state initialized without this
                           # field (older clauses + tests).
                           backend_protocol: Map.get(backend_map, :protocol, :tcp),
+                          backend_name: resolved_name,
+                          backend_config: backend_map,
                           pending_packets: [],
                           rekey_timer_ref: rekey_timer_ref,
                           client_profile: client_profile,
                           cc_profile: cc_profile,
                           identity: identity,
                           legacy_first_chunk: true,
-                          legacy_http_injector: nil,
+                          legacy_http_injector:
+                            ZtlpGateway.HttpHeaderInjector.stream_new(
+                              identity,
+                              resolved_name,
+                              backend_map
+                            ),
                           cwnd: cc_profile.initial_cwnd,
                           ssthresh: cc_profile.ssthresh,
                           recovery_cwnd: cc_profile.initial_cwnd,
@@ -2178,7 +2187,12 @@ defmodule ZtlpGateway.Session do
             # owner_when_first_launched} — we re-use host+port and pass the
             # current self() so the new backend reports back to us.
             {host, port, _old_owner} = state.backend_addr
-            reconnect_map = %{host: host, port: port, protocol: state.backend_protocol}
+
+            reconnect_map =
+              case Map.get(state, :backend_config) do
+                %{} = cfg -> Map.merge(cfg, %{host: host, port: port, protocol: state.backend_protocol})
+                _ -> %{host: host, port: port, protocol: state.backend_protocol}
+              end
 
             case start_backend_for(reconnect_map, self()) do
               {:ok, pid} ->
@@ -2189,7 +2203,11 @@ defmodule ZtlpGateway.Session do
                   | backend_pid: pid,
                     legacy_first_chunk: true,
                     legacy_http_injector:
-                      ZtlpGateway.HttpHeaderInjector.stream_new(state.identity, state.service)
+                      ZtlpGateway.HttpHeaderInjector.stream_new(
+                        state.identity,
+                        legacy_service_name(state),
+                        reconnect_map
+                      )
                 }
 
               {:error, reason} ->
@@ -2208,7 +2226,11 @@ defmodule ZtlpGateway.Session do
 
             injector =
               Map.get(state, :legacy_http_injector) ||
-                ZtlpGateway.HttpHeaderInjector.stream_new(state.identity, state.service)
+                ZtlpGateway.HttpHeaderInjector.stream_new(
+                  state.identity,
+                  legacy_service_name(state),
+                  Map.get(state, :backend_config)
+                )
 
             case ZtlpGateway.HttpHeaderInjector.stream_feed(injector, payload) do
               {:ok, <<>>, next_inj} ->
@@ -2519,7 +2541,7 @@ defmodule ZtlpGateway.Session do
     backends = Config.get(:backends)
 
     case find_backend(backends, state.service) do
-      {:ok, %{} = backend_map} ->
+      {:ok, %{name: resolved_name} = backend_map} ->
         case start_backend_for(backend_map, self()) do
           {:ok, new_pid} ->
             # Reset all send state for new stream, including congestion control
@@ -2530,6 +2552,8 @@ defmodule ZtlpGateway.Session do
              %{
                state
                | backend_pid: new_pid,
+                 backend_name: resolved_name,
+                 backend_config: backend_map,
                  backend_protocol: Map.get(backend_map, :protocol, :tcp),
                  send_data_seq: 0,
                  send_queue: :queue.new(),
@@ -2547,7 +2571,12 @@ defmodule ZtlpGateway.Session do
                  bbr: if(@use_bbr, do: Bbr.new(), else: nil),
                  last_ack_advance_at: System.monotonic_time(:millisecond),
                  legacy_first_chunk: true,
-                 legacy_http_injector: nil
+                 legacy_http_injector:
+                   ZtlpGateway.HttpHeaderInjector.stream_new(
+                     state.identity,
+                     resolved_name,
+                     backend_map
+                   )
              }}
 
           {:error, _reason} ->
@@ -2570,10 +2599,11 @@ defmodule ZtlpGateway.Session do
   end
 
   # FRAME_OPEN without service name: [0x06 | stream_id(4)]
-  # Legacy VIP proxy sends bare FRAME_OPEN; use session-level service.
+  # Legacy VIP proxy sends bare FRAME_OPEN; use session-level resolved backend name.
   defp handle_tunnel_frame(<<@frame_open, stream_id::big-32>>, state) do
-    Logger.info("[Session] FRAME_OPEN stream_id=#{stream_id} (session service=#{state.service})")
-    open_mux_stream(stream_id, state.service, state)
+    svc = legacy_service_name(state)
+    Logger.info("[Session] FRAME_OPEN stream_id=#{stream_id} (session service=#{inspect(svc)})")
+    open_mux_stream(stream_id, svc, state)
   end
 
   # FRAME_CLOSE: client is closing a stream
@@ -2824,13 +2854,13 @@ defmodule ZtlpGateway.Session do
         # tunnel to ANY configured backend (lateral-movement authz bypass,
         # CWE-639). [SAST: mux-per-stream-authz]
         case find_backend(backends, service_name) do
-          {:ok, %{name: resolved_service, host: host, port: port}} ->
+          {:ok, %{name: resolved_service, host: host, port: port} = backend_map} ->
             if PolicyEngine.authorize?(state.identity, resolved_service) do
               # Check if we should do TLS termination for this stream.
               # When a cert is provisioned for this service, gateway terminates
               # TLS and forwards plain HTTP to the backend.
               tls_creds =
-                case CertProvisioner.lookup(service_name) do
+                case CertProvisioner.lookup(resolved_service) do
                   {:ok, creds} -> creds
                   :error -> nil
                 end
@@ -2859,10 +2889,14 @@ defmodule ZtlpGateway.Session do
                 tls_creds: tls_creds,
                 tls_socket: nil,
                 tls_bridge_pid: nil,
-                service: service_name,
+                service: resolved_service,
                 first_chunk: true,
                 http_injector:
-                  ZtlpGateway.HttpHeaderInjector.stream_new(state.identity, service_name)
+                  ZtlpGateway.HttpHeaderInjector.stream_new(
+                    state.identity,
+                    resolved_service,
+                    backend_map
+                  )
               }
 
               streams = Map.put(state.streams, stream_id, stream_state)
@@ -3443,6 +3477,10 @@ defmodule ZtlpGateway.Session do
   # sentinel (client sent no service) or any unmatched hash falls through to
   # the backend named "default" — preserving the historic single-service
   # convenience behaviour.
+  defp legacy_service_name(state) do
+    Map.get(state, :backend_name) || state.service
+  end
+
   defp find_backend(backends, <<service_hash::binary-size(16)>>) do
     case Enum.find(backends, fn b -> Packet.service_hash(b.name) == service_hash end) do
       nil ->

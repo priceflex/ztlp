@@ -509,20 +509,32 @@ defmodule ZtlpGateway.HttpHeaderInjectorTest do
 
     # Finding #3: Noise string identity in :enforce mode does not raise BadMapError
     test "#3 Noise string identity is authorized cleanly on :enforce routes without BadMapError" do
-      req = make_http_request("GET", "/protected", [{"Host", "secure.corp.ztlp"}])
+      SniRouter.put_route("soft.corp.ztlp", "127.0.0.1:9092",
+        auth_mode: :enforce, min_assurance: :software)
 
-      # Device-bound Noise identity succeeds on :device_bound route (both inject/3 and stream_feed/2)
-      res = HttpHeaderInjector.inject(req, "dev1.corp.ztlp", "secure.corp.ztlp")
+      soft_req = make_http_request("GET", "/protected", [{"Host", "soft.corp.ztlp"}])
+
+      # Resolved Noise identity has :software assurance -> succeeds on :software route
+      res = HttpHeaderInjector.inject(soft_req, "dev1.corp.ztlp", "soft.corp.ztlp")
       assert is_binary(res)
       assert String.contains?(res, "X-ZTLP-Authenticated: true")
-      assert String.contains?(res, "X-ZTLP-Assurance: device-bound")
+      assert String.contains?(res, "X-ZTLP-Assurance: software")
       assert String.contains?(res, "X-ZTLP-Node-Name: dev1.corp.ztlp")
 
-      inj = HttpHeaderInjector.stream_new("dev1.corp.ztlp", "secure.corp.ztlp")
-      assert {:ok, out, _inj} = HttpHeaderInjector.stream_feed(inj, req)
+      inj = HttpHeaderInjector.stream_new("dev1.corp.ztlp", "soft.corp.ztlp")
+      assert {:ok, out, _inj} = HttpHeaderInjector.stream_feed(inj, soft_req)
       assert String.contains?(out, "X-ZTLP-Authenticated: true")
+      assert String.contains?(out, "X-ZTLP-Assurance: software")
 
-      # Device-bound Noise identity is rejected with 403 on :hardware route
+      # Resolved Noise identity is rejected with 403 on :device_bound and :hardware routes
+      req = make_http_request("GET", "/protected", [{"Host", "secure.corp.ztlp"}])
+      db_res = HttpHeaderInjector.inject(req, "dev1.corp.ztlp", "secure.corp.ztlp")
+      assert String.contains?(db_res, "403 Forbidden")
+
+      inj_db = HttpHeaderInjector.stream_new("dev1.corp.ztlp", "secure.corp.ztlp")
+      assert {:reject, resp_db_403, %{mode: :failed}} = HttpHeaderInjector.stream_feed(inj_db, req)
+      assert String.contains?(resp_db_403, "403 Forbidden")
+
       hw_req = make_http_request("GET", "/hw-only", [{"Host", "hw.corp.ztlp"}])
       hw_res = HttpHeaderInjector.inject(hw_req, "dev1.corp.ztlp", "hw.corp.ztlp")
       assert String.contains?(hw_res, "403 Forbidden")
@@ -595,6 +607,120 @@ defmodule ZtlpGateway.HttpHeaderInjectorTest do
       assert is_binary(res)
       assert String.contains?(res, "X-Custom: alpha\tbeta\r\n")
       assert String.contains?(res, "X-ZTLP-Node-ID: real-id")
+    end
+  end
+
+  describe "CR #151 round-2 regression tests (Elixir #1-#3 + unknown:<hex>)" do
+    setup do
+      prev_backends = Application.get_env(:ztlp_gateway, :backends)
+
+      SniRouter.put_route("enforce-soft.corp.ztlp", "127.0.0.1:9090",
+        auth_mode: :enforce, min_assurance: :software)
+      SniRouter.put_route("enforce-db.corp.ztlp", "127.0.0.1:9091",
+        auth_mode: :enforce, min_assurance: :device_bound)
+      SniRouter.put_route("enforce-any.corp.ztlp", "127.0.0.1:9092",
+        auth_mode: :enforce, min_assurance: :unknown)
+
+      on_exit(fn ->
+        Application.put_env(:ztlp_gateway, :backends, prev_backends || [])
+      end)
+
+      :ok
+    end
+
+    test "r2 #2 unknown:<hex> Noise identity is unauthenticated and rejected with 401 on :enforce routes" do
+      unknown_id = "unknown:" <> String.duplicate("ab", 32)
+      headers = Map.new(HttpHeaderInjector.build_headers(unknown_id))
+      assert headers["X-ZTLP-Authenticated"] == "false"
+      assert headers["X-ZTLP-Assurance"] == "unknown"
+      assert headers["X-ZTLP-Key-Attestation"] == "unverified"
+
+      for svc <- ["enforce-any.corp.ztlp", "enforce-soft.corp.ztlp", "enforce-db.corp.ztlp"] do
+        req = make_http_request("GET", "/secret", [{"Host", svc}])
+        assert String.contains?(HttpHeaderInjector.inject(req, unknown_id, svc), "401 Unauthorized")
+
+        inj = HttpHeaderInjector.stream_new(unknown_id, svc)
+        assert {:reject, resp, %{mode: :failed}} = HttpHeaderInjector.stream_feed(inj, req)
+        assert String.contains?(resp, "401 Unauthorized")
+      end
+    end
+
+    test "r2 #2 resolved Noise string gets :software assurance (403 on :device_bound, passes on :software)" do
+      id = "laptop.corp.ztlp"
+      headers = Map.new(HttpHeaderInjector.build_headers(id))
+      assert headers["X-ZTLP-Authenticated"] == "true"
+      assert headers["X-ZTLP-Assurance"] == "software"
+      assert headers["X-ZTLP-Key-Attestation"] == "unverified"
+
+      req_db = make_http_request("GET", "/db", [{"Host", "enforce-db.corp.ztlp"}])
+      assert String.contains?(HttpHeaderInjector.inject(req_db, id, "enforce-db.corp.ztlp"), "403 Forbidden")
+
+      inj_db = HttpHeaderInjector.stream_new(id, "enforce-db.corp.ztlp")
+      assert {:reject, resp_403, %{mode: :failed}} = HttpHeaderInjector.stream_feed(inj_db, req_db)
+      assert String.contains?(resp_403, "403 Forbidden")
+
+      req_soft = make_http_request("GET", "/soft", [{"Host", "enforce-soft.corp.ztlp"}])
+      res_soft = HttpHeaderInjector.inject(req_soft, id, "enforce-soft.corp.ztlp")
+      assert String.contains?(res_soft, "X-ZTLP-Authenticated: true")
+      assert String.contains?(res_soft, "X-ZTLP-Assurance: software")
+
+      inj_soft = HttpHeaderInjector.stream_new(id, "enforce-soft.corp.ztlp")
+      assert {:ok, out_soft, _} = HttpHeaderInjector.stream_feed(inj_soft, req_soft)
+      assert String.contains?(out_soft, "X-ZTLP-Assurance: software")
+    end
+
+    test "r2 #1 configured non-HTTP backends pass through untouched without an SNI route" do
+      Application.put_env(:ztlp_gateway, :backends, [
+        %{name: "ssh", host: {127, 0, 0, 1}, port: 2222, protocol: :tcp},
+        %{name: "dns", host: {8, 8, 8, 8}, port: 53, protocol: :udp},
+        %{name: "custom-raw", host: {127, 0, 0, 1}, port: 9000, protocol: :raw},
+        %{name: "custom-no-http", host: {127, 0, 0, 1}, port: 9001, http_inject: false},
+        %{name: "custom-pt", host: {127, 0, 0, 1}, port: 9002, auth_mode: :passthrough},
+        %{name: "tcp:443", host: {127, 0, 0, 1}, port: 443, protocol: :tcp},
+        %{name: "web", host: {127, 0, 0, 1}, port: 8080, protocol: :tcp}
+      ])
+
+      ssh_banner = "SSH-2.0-OpenSSH_9.0\r\n"
+      dns_query = <<0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00>>
+
+      for {svc, payload} <- [
+            {"ssh", ssh_banner},
+            {"dns", dns_query},
+            {"custom-raw", ssh_banner},
+            {"custom-no-http", ssh_banner},
+            {"custom-pt", ssh_banner},
+            {"tcp:443", <<0x16, 0x03, 0x01, 0x00, 0x05>>}
+          ] do
+        assert HttpHeaderInjector.inject(payload, "dev1.corp.ztlp", svc) == payload
+        inj = HttpHeaderInjector.stream_new("dev1.corp.ztlp", svc)
+        assert {:ok, ^payload, %{mode: :passthrough}} = HttpHeaderInjector.stream_feed(inj, payload)
+      end
+
+      # Configured HTTP backend without SNI route stays fail-closed (:identity) and injects WebDAV MOVE
+      inj_web_bad = HttpHeaderInjector.stream_new("dev1.corp.ztlp", "web")
+      assert {:error, :invalid_http, %{mode: :failed}} = HttpHeaderInjector.stream_feed(inj_web_bad, ssh_banner)
+
+      move_req = "MOVE /dav HTTP/1.1\r\nHost: web\r\nX-ZTLP-Node-ID: forged\r\n\r\n"
+      inj_web_move = HttpHeaderInjector.stream_new("dev1.corp.ztlp", "web")
+      assert {:ok, out_move, _} = HttpHeaderInjector.stream_feed(inj_web_move, move_req)
+      assert String.contains?(out_move, "X-ZTLP-Node-Name: dev1.corp.ztlp")
+      refute String.contains?(out_move, "forged")
+    end
+
+    test "r2 #3 stream_feed/2 handles 6,000 1-byte chunks in a single payload fast with exact output" do
+      SniRouter.put_route("chunked.corp.ztlp", "127.0.0.1:8080", auth_mode: :identity)
+      head = "POST /many HTTP/1.1\r\nHost: chunked.corp.ztlp\r\nTransfer-Encoding: chunked\r\n\r\n"
+      chunks = String.duplicate("1\r\na\r\n", 6_000) <> "0\r\n\r\n"
+      payload = head <> chunks
+
+      inj = HttpHeaderInjector.stream_new(make_identity(node_id: "real-id"), "chunked.corp.ztlp")
+      {elapsed_us, {:ok, out, next_inj}} = :timer.tc(fn -> HttpHeaderInjector.stream_feed(inj, payload) end)
+
+      assert next_inj.mode == :headers
+      assert String.contains?(out, "X-ZTLP-Node-ID: real-id")
+      assert String.ends_with?(out, "\r\n\r\n" <> chunks)
+      # Must complete well under 2 seconds (O(N) iodata accumulation, not O(N^2) binary copy)
+      assert elapsed_us < 2_000_000, "chunked feed took #{elapsed_us}us (expected < 2s)"
     end
   end
 end

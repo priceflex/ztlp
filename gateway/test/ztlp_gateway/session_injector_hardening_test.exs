@@ -396,4 +396,113 @@ defmodule ZtlpGateway.SessionInjectorHardeningTest do
       cleanup(ctx)
     end
   end
+
+  describe "r2 #5 legacy session uses resolved backend name (not 16-byte hash) for HTTP policy" do
+    test "initial forwarding, reconnect, and RESET honor SNI passthrough route by resolved backend name" do
+      {gw_pub, gw_priv} = Crypto.generate_keypair()
+      {client_pub, client_priv} = Crypto.generate_keypair()
+
+      {:ok, client_sock} = :gen_udp.open(0, [:binary, {:active, false}])
+      {:ok, client_port} = :inet.port(client_sock)
+      client_addr = {{127, 0, 0, 1}, client_port}
+
+      {:ok, gw_sock} = :gen_udp.open(0, [:binary, {:active, false}])
+      {:ok, listen_sock} = :gen_tcp.listen(0, [:binary, {:active, false}, {:reuseaddr, true}])
+      {:ok, backend_port} = :inet.port(listen_sock)
+
+      service_name = "raw-hashed-svc"
+      service_hash = Packet.service_hash(service_name)
+      assert byte_size(service_hash) == 16
+
+      prev_backends = Application.get_env(:ztlp_gateway, :backends)
+
+      Application.put_env(:ztlp_gateway, :backends, [
+        %{name: service_name, host: ~c"127.0.0.1", port: backend_port, protocol: :tcp}
+      ])
+
+      PolicyEngine.put_rule(service_name, :all)
+      SniRouter.put_route(service_name, "127.0.0.1:#{backend_port}", auth_mode: :passthrough)
+
+      on_exit(fn ->
+        if :ets.info(:ztlp_sni_routes) != :undefined do
+          try do
+            SniRouter.delete_route(service_name)
+          rescue
+            ArgumentError -> :ok
+          end
+        end
+
+        PolicyEngine.delete_rule(service_name)
+        Application.put_env(:ztlp_gateway, :backends, prev_backends || [])
+      end)
+
+      session_id = :crypto.strong_rand_bytes(12)
+
+      {:ok, session_pid} =
+        Session.start_link(%{
+          session_id: session_id,
+          client_addr: client_addr,
+          udp_socket: gw_sock,
+          static_pub: gw_pub,
+          static_priv: gw_priv,
+          service: service_hash
+        })
+
+      initiator = Handshake.init_initiator(client_pub, client_priv)
+      {initiator, msg1_payload} = Handshake.create_msg1(initiator)
+      Session.handle_packet(session_pid, Packet.build_hello(msg1_payload), client_addr)
+
+      Process.sleep(50)
+      {:ok, {_ip, _port, msg2_raw}} = :gen_udp.recv(client_sock, 0, 2_000)
+      {:ok, %{payload: msg2_payload}} = Packet.parse(msg2_raw)
+      {initiator, _} = Handshake.process_msg2(initiator, msg2_payload)
+
+      {initiator, msg3_payload} = Handshake.create_msg3(initiator)
+      msg3_pkt = Packet.build_handshake(:hello, session_id, payload: msg3_payload)
+      Session.handle_packet(session_pid, Packet.serialize_handshake(msg3_pkt), client_addr)
+
+      {:ok, client_keys} = Handshake.split(initiator, session_id)
+      {:ok, sock1} = :gen_tcp.accept(listen_sock, 2_000)
+      Process.sleep(50)
+
+      ctx = %{
+        session_pid: session_pid,
+        session_id: session_id,
+        client_addr: client_addr,
+        client_sock: client_sock,
+        gw_sock: gw_sock,
+        i2r_key: client_keys.i2r_key,
+        r2i_key: client_keys.r2i_key,
+        listen_sock: listen_sock,
+        legacy_backend_sock: sock1
+      }
+
+      # 1. Initial forwarding: raw non-HTTP datagram passes through untouched (not buffered/rejected as HTTP)
+      raw1 = <<0xDE, 0xAD, 0xBE, 0xEF, "hello-initial">>
+      send_encrypted_frame(ctx, <<0x00, 0::big-64, raw1::binary>>, 0)
+      assert {:ok, ^raw1} = :gen_tcp.recv(sock1, 0, 2_000)
+
+      # 2. Reconnect after backend EOF: still uses resolved backend name ("raw-hashed-svc")
+      :gen_tcp.close(sock1)
+      Process.sleep(150)
+
+      raw2 = <<0xCA, 0xFE, 0xBA, 0xBE, "hello-reconnect">>
+      send_encrypted_frame(ctx, <<0x00, 1::big-64, raw2::binary>>, 1)
+      {:ok, sock2} = :gen_tcp.accept(listen_sock, 2_000)
+      assert {:ok, ^raw2} = :gen_tcp.recv(sock2, 0, 2_000)
+
+      # 3. FRAME_RESET: still uses resolved backend name ("raw-hashed-svc")
+      send_encrypted_frame(ctx, <<0x04>>, 2)
+      {:ok, sock3} = :gen_tcp.accept(listen_sock, 2_000)
+      Process.sleep(50)
+
+      raw3 = <<0x01, 0x02, 0x03, 0x04, "hello-reset">>
+      send_encrypted_frame(ctx, <<0x00, 2::big-64, raw3::binary>>, 3)
+      assert {:ok, ^raw3} = :gen_tcp.recv(sock3, 0, 2_000)
+
+      try_close(sock2)
+      try_close(sock3)
+      cleanup(ctx)
+    end
+  end
 end

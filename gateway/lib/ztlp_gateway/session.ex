@@ -957,57 +957,24 @@ defmodule ZtlpGateway.Session do
 
   # ── TLS terminator messages ──
 
-  # Decrypted data from TLS bridge — strip/inject HTTP identity headers
-  # (fail-closed) before forwarding to the backend.
+  # Decrypted data from TLS bridge (scoped by bridge_pid so a retired bridge
+  # can never inject plaintext into a replacement stream that reused stream_id).
+  def handle_info({:tls_decrypted, stream_id, bridge_pid, data}, state) when is_pid(bridge_pid) do
+    case Map.get(state.streams, stream_id) do
+      %{tls_bridge_pid: ^bridge_pid} = stream ->
+        handle_tls_decrypted_stream(stream_id, stream, data, state)
+
+      _ ->
+        Logger.debug("[Session] Ignoring stale {:tls_decrypted, #{stream_id}} from retired bridge")
+        {:noreply, state}
+    end
+  end
+
+  # Backward-compatible untagged form for direct unit tests
   def handle_info({:tls_decrypted, stream_id, data}, state) do
     case Map.get(state.streams, stream_id) do
-      %{tls_draining: true} ->
-        # Backend already closed / auth rejected; ignore any trailing client bytes
-        # while the TLS bridge finishes flushing encrypted response bytes.
-        {:noreply, state}
-
-      %{backend_pid: pid} = stream when pid != nil ->
-        injector =
-          Map.get(stream, :http_injector) ||
-            ZtlpGateway.HttpHeaderInjector.stream_new(
-              state.identity,
-              Map.get(stream, :service),
-              Map.get(stream, :backend_config)
-            )
-
-        case ZtlpGateway.HttpHeaderInjector.stream_feed(injector, data) do
-          {:ok, out, next_inj} ->
-            updated_stream = Map.put(stream, :http_injector, next_inj)
-            streams = Map.put(state.streams, stream_id, updated_stream)
-
-            send_res =
-              if byte_size(out) > 0, do: Backend.send_data(pid, out), else: :ok
-
-            case send_res do
-              :ok ->
-                {:noreply, %{state | streams: streams}}
-
-              {:error, reason} ->
-                Logger.warning(
-                  "[Session] TLS stream #{stream_id} backend send failed: #{inspect(reason)}; closing stream"
-                )
-
-                {:noreply, close_tls_mux_stream_fail_closed(stream_id, updated_stream, state)}
-            end
-
-          {:reject, resp, next_inj} ->
-            Logger.warning("[Session] TLS stream #{stream_id} HTTP auth rejected; draining TLS rejection")
-            updated_stream = Map.put(stream, :http_injector, next_inj)
-            {:noreply, drain_and_close_tls_stream(stream_id, updated_stream, resp, state)}
-
-          {:error, reason, next_inj} ->
-            Logger.warning(
-              "[Session] TLS stream #{stream_id} HTTP header injection failed closed: #{inspect(reason)}"
-            )
-
-            updated_stream = Map.put(stream, :http_injector, next_inj)
-            {:noreply, close_tls_mux_stream_fail_closed(stream_id, updated_stream, state)}
-        end
+      %{} = stream ->
+        handle_tls_decrypted_stream(stream_id, stream, data, state)
 
       _ ->
         Logger.warning("[Session] TLS decrypted data for unknown stream #{stream_id}")
@@ -1015,25 +982,32 @@ defmodule ZtlpGateway.Session do
     end
   end
 
-  # TLS bridge closed — close the mux stream and cancel any pending drain timer
+  # TLS bridge closed (scoped by bridge_pid so a retired bridge cannot close a
+  # replacement stream that reused stream_id).
+  def handle_info({:tls_closed, stream_id, bridge_pid}, state) when is_pid(bridge_pid) do
+    case Map.get(state.streams, stream_id) do
+      %{tls_bridge_pid: ^bridge_pid} = stream ->
+        Logger.info("[Session] TLS bridge closed for stream #{stream_id}")
+        if timer = Map.get(stream, :tls_drain_timer), do: Process.cancel_timer(timer)
+        {:noreply, close_tls_mux_stream_fail_closed(stream_id, stream, state)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  # Backward-compatible untagged form
   def handle_info({:tls_closed, stream_id}, state) do
     Logger.info("[Session] TLS bridge closed for stream #{stream_id}")
 
     case Map.get(state.streams, stream_id) do
-      %{backend_pid: pid, tls_socket: sock} = stream ->
+      %{} = stream ->
         if timer = Map.get(stream, :tls_drain_timer), do: Process.cancel_timer(timer)
-        if pid && Process.alive?(pid), do: Backend.close(pid)
-        if sock, do: :gen_tcp.close(sock)
+        {:noreply, close_tls_mux_stream_fail_closed(stream_id, stream, state)}
 
       _ ->
-        :ok
+        {:noreply, state}
     end
-
-    send_queue = :queue.in({:stream_close, stream_id}, state.send_queue)
-    streams = Map.delete(state.streams, stream_id)
-    state = %{state | send_queue: send_queue, streams: streams}
-    state = flush_send_queue(state)
-    {:noreply, state}
   end
 
   # Bounded fallback for TLS response draining, scoped to the exact drain
@@ -2192,10 +2166,18 @@ defmodule ZtlpGateway.Session do
                           close_mux_stream_with_notify(state, stream_id, pid)
                       end
 
-                    {:reject, _resp, _next_inj} ->
+                    {:reject, resp, _next_inj} ->
                       Logger.warning(
                         "[Session] Stream #{stream_id} HTTP auth rejected; closing backend"
                       )
+
+                      state =
+                        if is_binary(resp) and byte_size(resp) > 0 do
+                          chunks = chunk_data(resp, @max_payload_bytes - 13)
+                          enqueue_stream_chunks_with_accounting(state, stream_id, chunks)
+                        else
+                          state
+                        end
 
                       close_mux_stream_with_notify(state, stream_id, pid)
 
@@ -2305,7 +2287,7 @@ defmodule ZtlpGateway.Session do
                 %{state | legacy_first_chunk: false, legacy_http_injector: next_inj}
 
               {:ok, data_to_send, next_inj} ->
-                case Backend.send_data(state.backend_pid, data_to_send) do
+                case legacy_backend_send(state, data_to_send) do
                   :ok ->
                     %{state | legacy_first_chunk: false, legacy_http_injector: next_inj}
 
@@ -2314,7 +2296,7 @@ defmodule ZtlpGateway.Session do
                       "[Session] Legacy backend send failed: #{inspect(reason)}; closing backend"
                     )
 
-                    Backend.close(state.backend_pid)
+                    legacy_backend_close(state)
                     send_queue = :queue.in(:legacy_fin, state.send_queue)
 
                     %{
@@ -2329,7 +2311,7 @@ defmodule ZtlpGateway.Session do
 
               {:reject, resp, next_inj} ->
                 Logger.warning("[Session] Legacy HTTP auth rejected; closing backend")
-                Backend.close(state.backend_pid)
+                legacy_backend_close(state)
 
                 send_queue =
                   state.send_queue
@@ -2350,7 +2332,7 @@ defmodule ZtlpGateway.Session do
                   "[Session] Legacy HTTP header injection failed closed: #{inspect(reason)}"
                 )
 
-                Backend.close(state.backend_pid)
+                legacy_backend_close(state)
                 send_queue = :queue.in(:legacy_fin, state.send_queue)
 
                 %{
@@ -3074,8 +3056,81 @@ defmodule ZtlpGateway.Session do
     end
   end
 
+  defp handle_tls_decrypted_stream(_stream_id, %{tls_draining: true}, _data, state) do
+    {:noreply, state}
+  end
+
+  defp handle_tls_decrypted_stream(stream_id, %{backend_pid: pid} = stream, data, state)
+       when pid != nil do
+    injector =
+      Map.get(stream, :http_injector) ||
+        ZtlpGateway.HttpHeaderInjector.stream_new(
+          state.identity,
+          Map.get(stream, :service),
+          Map.get(stream, :backend_config)
+        )
+
+    case ZtlpGateway.HttpHeaderInjector.stream_feed(injector, data) do
+      {:ok, out, next_inj} ->
+        updated_stream = Map.put(stream, :http_injector, next_inj)
+        streams = Map.put(state.streams, stream_id, updated_stream)
+
+        send_res =
+          if byte_size(out) > 0, do: Backend.send_data(pid, out), else: :ok
+
+        case send_res do
+          :ok ->
+            {:noreply, %{state | streams: streams}}
+
+          {:error, reason} ->
+            Logger.warning(
+              "[Session] TLS stream #{stream_id} backend send failed: #{inspect(reason)}; closing stream"
+            )
+
+            {:noreply, close_tls_mux_stream_fail_closed(stream_id, updated_stream, state)}
+        end
+
+      {:reject, resp, next_inj} ->
+        Logger.warning("[Session] TLS stream #{stream_id} HTTP auth rejected; draining TLS rejection")
+        updated_stream = Map.put(stream, :http_injector, next_inj)
+        {:noreply, drain_and_close_tls_stream(stream_id, updated_stream, resp, state)}
+
+      {:error, reason, next_inj} ->
+        Logger.warning(
+          "[Session] TLS stream #{stream_id} HTTP header injection failed closed: #{inspect(reason)}"
+        )
+
+        updated_stream = Map.put(stream, :http_injector, next_inj)
+        {:noreply, close_tls_mux_stream_fail_closed(stream_id, updated_stream, state)}
+    end
+  end
+
+  defp handle_tls_decrypted_stream(stream_id, _stream, _data, state) do
+    Logger.warning("[Session] TLS decrypted data for stream #{stream_id} without active backend")
+    {:noreply, state}
+  end
+
+  defp legacy_backend_send(%{backend_protocol: :udp, backend_pid: pid}, data) do
+    UdpBackend.send_data(pid, data)
+  end
+
+  defp legacy_backend_send(%{backend_pid: pid}, data) do
+    Backend.send_data(pid, data)
+  end
+
+  defp legacy_backend_close(%{backend_protocol: :udp, backend_pid: pid}) when is_pid(pid) do
+    if Process.alive?(pid), do: UdpBackend.close(pid)
+  end
+
+  defp legacy_backend_close(%{backend_pid: pid}) when is_pid(pid) do
+    if Process.alive?(pid), do: Backend.close(pid)
+  end
+
+  defp legacy_backend_close(_), do: :ok
+
   defp close_tls_mux_stream_fail_closed(stream_id, stream, state) do
     if pid = Map.get(stream, :backend_pid), do: if(Process.alive?(pid), do: Backend.close(pid))
+    if bridge = Map.get(stream, :tls_bridge_pid), do: if(Process.alive?(bridge), do: send(bridge, :close))
     if sock = Map.get(stream, :tls_socket), do: :gen_tcp.close(sock)
     send_queue = :queue.in({:stream_close, stream_id}, state.send_queue)
     streams = Map.delete(state.streams, stream_id)

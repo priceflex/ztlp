@@ -603,5 +603,34 @@ defmodule ZtlpGateway.SessionInjectorHardeningTest do
       try_close(mux_sock)
       cleanup(ctx)
     end
+
+    test "r4 {:tls_decrypted, stream_id, data} strips forged X-ZTLP headers and fails closed on malformed HTTP" do
+      ctx = setup_session()
+
+      # Open mux stream 55 to default HTTP backend
+      send_encrypted_frame(ctx, <<0x06, 55::big-32, 7::8, "default">>, 0)
+      {:ok, mux_sock} = :gen_tcp.accept(ctx.listen_sock, 2_000)
+      Process.sleep(50)
+
+      # Deliver decrypted HTTP with forged X-ZTLP-Node-ID over {:tls_decrypted, 55, ...}
+      send(
+        ctx.session_pid,
+        {:tls_decrypted, 55,
+         "GET /private HTTP/1.1\r\nHost: default\r\nX-ZTLP-Node-ID: forged-attacker\r\n\r\n"}
+      )
+
+      assert {:ok, forwarded} = :gen_tcp.recv(mux_sock, 0, 2_000)
+      refute String.contains?(forwarded, "forged-attacker")
+      assert String.contains?(forwarded, "X-ZTLP-Node-Name:")
+
+      # Malformed HTTP on same TLS stream fails closed and closes backend/stream
+      send(ctx.session_pid, {:tls_decrypted, 55, "NOT_HTTP\r\n\r\n"})
+      Process.sleep(100)
+      state = :sys.get_state(ctx.session_pid)
+      refute Map.has_key?(state.streams, 55)
+
+      try_close(mux_sock)
+      cleanup(ctx)
+    end
   end
 end

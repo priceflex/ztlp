@@ -882,12 +882,14 @@ defmodule ZtlpGateway.HttpHeaderInjector do
   end
 
   defp build_401_response do
+    body = "Client cert required.\r\n"
+
     "HTTP/1.1 401 Unauthorized\r\n" <>
-    "Content-Type: text/plain\r\n" <>
-    "Content-Length: 24\r\n" <>
-    "Connection: close\r\n" <>
-    "\r\n" <>
-    "Client cert required.\r\n"
+      "Content-Type: text/plain\r\n" <>
+      "Content-Length: #{byte_size(body)}\r\n" <>
+      "Connection: close\r\n" <>
+      "\r\n" <>
+      body
   end
 
   defp build_403_response(reason) do

@@ -757,5 +757,16 @@ defmodule ZtlpGateway.HttpHeaderInjectorTest do
         refute String.contains?(out, "forged")
       end
     end
+
+    test "r4 401 rejection response Content-Length matches actual body byte size" do
+      SniRouter.put_route("strict401.corp.ztlp", "127.0.0.1:8080", auth_mode: :enforce)
+      req = "GET /secret HTTP/1.1\r\nHost: strict401.corp.ztlp\r\n\r\n"
+
+      inj = HttpHeaderInjector.stream_new("unknown:deadbeef", "strict401.corp.ztlp")
+      assert {:reject, resp, _} = HttpHeaderInjector.stream_feed(inj, req)
+      [head, body] = String.split(resp, "\r\n\r\n", parts: 2)
+      assert head =~ "HTTP/1.1 401 Unauthorized"
+      assert head =~ "Content-Length: #{byte_size(body)}"
+    end
   end
 end

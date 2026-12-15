@@ -531,13 +531,24 @@ defmodule ZtlpGateway.HttpHeaderInjector do
   end
 
   defp parse_chunk_size(line) do
-    size_part =
-      line
-      |> String.split(";", parts: 2)
-      |> hd()
-      |> String.trim()
+    case String.split(line, ";", parts: 2) do
+      [raw_size] ->
+        parse_chunk_size_hex(raw_size)
 
-    if size_part != "" and Regex.match?(~r/^[0-9A-Fa-f]+$/, size_part) do
+      [raw_size, ext_part] ->
+        with {:ok, n} <- parse_chunk_size_hex(raw_size),
+             :ok <- validate_chunk_extensions(";" <> ext_part) do
+          {:ok, n}
+        else
+          _ -> :error
+        end
+    end
+  end
+
+  defp parse_chunk_size_hex(raw_size) do
+    size_part = trim_ows(raw_size)
+
+    if size_part != "" and Regex.match?(~r/^[0-9A-Fa-f]+\z/, size_part) do
       case Integer.parse(size_part, 16) do
         {n, ""} -> {:ok, n}
         _ -> :error
@@ -546,6 +557,90 @@ defmodule ZtlpGateway.HttpHeaderInjector do
       :error
     end
   end
+
+  # RFC 9112 §7.1.1:
+  #   chunk-ext      = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
+  #   chunk-ext-name = token
+  #   chunk-ext-val  = token / quoted-string
+  defp validate_chunk_extensions(<<>>), do: :ok
+
+  defp validate_chunk_extensions(bin) do
+    bin = skip_ows(bin)
+
+    case bin do
+      <<>> ->
+        :ok
+
+      <<";", rest::binary>> ->
+        rest = skip_ows(rest)
+
+        case take_token(rest) do
+          {<<>>, _} ->
+            :error
+
+          {_name, after_name} ->
+            after_name = skip_ows(after_name)
+
+            case after_name do
+              <<"=", after_eq::binary>> ->
+                after_eq = skip_ows(after_eq)
+
+                case consume_chunk_ext_val(after_eq) do
+                  {:ok, tail} -> validate_chunk_extensions(tail)
+                  :error -> :error
+                end
+
+              <<>> ->
+                :ok
+
+              <<";", _::binary>> ->
+                validate_chunk_extensions(after_name)
+
+              _ ->
+                :error
+            end
+        end
+
+      _ ->
+        :error
+    end
+  end
+
+  defp skip_ows(<<b, rest::binary>>) when b in [0x20, 0x09], do: skip_ows(rest)
+  defp skip_ows(bin), do: bin
+
+  defp take_token(bin), do: take_token(bin, <<>>)
+
+  defp take_token(<<b, rest::binary>>, acc)
+       when (b >= ?0 and b <= ?9) or (b >= ?A and b <= ?Z) or (b >= ?a and b <= ?z) or
+              b in [?!, ?#, ?$, ?%, ?&, ?', ?*, ?+, ?-, ?., ?^, ?_, ?`, ?|, ?~] do
+    take_token(rest, <<acc::binary, b>>)
+  end
+
+  defp take_token(rest, acc), do: {acc, rest}
+
+  defp consume_chunk_ext_val(<<"\"", rest::binary>>), do: consume_quoted_string(rest)
+
+  defp consume_chunk_ext_val(bin) do
+    case take_token(bin) do
+      {<<>>, _} -> :error
+      {_val, tail} -> {:ok, tail}
+    end
+  end
+
+  defp consume_quoted_string(<<"\"", rest::binary>>), do: {:ok, rest}
+
+  defp consume_quoted_string(<<"\\", b, rest::binary>>)
+       when b == 0x09 or (b >= 0x20 and b <= 0x7E) or b >= 0x80 do
+    consume_quoted_string(rest)
+  end
+
+  defp consume_quoted_string(<<b, rest::binary>>)
+       when b != ?\\ and b != ?" and (b == 0x09 or (b >= 0x20 and b <= 0x7E) or b >= 0x80) do
+    consume_quoted_string(rest)
+  end
+
+  defp consume_quoted_string(_), do: :error
 
   defp drain_chunk_trailers(inj, seen, buf, acc) do
     case :binary.match(buf, "\r\n") do
@@ -859,6 +954,9 @@ defmodule ZtlpGateway.HttpHeaderInjector do
         %{auth_mode: :passthrough}
 
       Map.get(backend, :http_inject) == true ->
+        %{auth_mode: :identity}
+
+      Map.get(backend, :protocol) in [:http, :https] ->
         %{auth_mode: :identity}
 
       non_http_backend?(backend) ->

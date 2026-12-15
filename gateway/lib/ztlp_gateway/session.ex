@@ -2247,13 +2247,35 @@ defmodule ZtlpGateway.Session do
                     )
 
                     Backend.close(state.backend_pid)
-                    %{state | backend_pid: nil, legacy_first_chunk: true, legacy_http_injector: nil}
+                    send_queue = :queue.in(:legacy_fin, state.send_queue)
+
+                    %{
+                      state
+                      | backend_pid: nil,
+                        legacy_first_chunk: true,
+                        legacy_http_injector: nil,
+                        send_queue: send_queue
+                    }
+                    |> flush_send_queue()
                 end
 
-              {:reject, _resp, next_inj} ->
+              {:reject, resp, next_inj} ->
                 Logger.warning("[Session] Legacy HTTP auth rejected; closing backend")
                 Backend.close(state.backend_pid)
-                %{state | backend_pid: nil, legacy_first_chunk: false, legacy_http_injector: next_inj}
+
+                send_queue =
+                  state.send_queue
+                  |> then(fn q -> if is_binary(resp) and byte_size(resp) > 0, do: :queue.in(resp, q), else: q end)
+                  |> then(&:queue.in(:legacy_fin, &1))
+
+                %{
+                  state
+                  | backend_pid: nil,
+                    legacy_first_chunk: false,
+                    legacy_http_injector: next_inj,
+                    send_queue: send_queue
+                }
+                |> flush_send_queue()
 
               {:error, reason, next_inj} ->
                 Logger.warning(
@@ -2261,7 +2283,16 @@ defmodule ZtlpGateway.Session do
                 )
 
                 Backend.close(state.backend_pid)
-                %{state | backend_pid: nil, legacy_first_chunk: false, legacy_http_injector: next_inj}
+                send_queue = :queue.in(:legacy_fin, state.send_queue)
+
+                %{
+                  state
+                  | backend_pid: nil,
+                    legacy_first_chunk: false,
+                    legacy_http_injector: next_inj,
+                    send_queue: send_queue
+                }
+                |> flush_send_queue()
             end
           else
             state
@@ -2595,13 +2626,19 @@ defmodule ZtlpGateway.Session do
          state
        ) do
     Logger.info("[Session] FRAME_OPEN stream_id=#{stream_id} service=#{svc_name}")
-    open_mux_stream(stream_id, svc_name, state)
+    open_mux_stream(stream_id, {:name, svc_name}, state)
   end
 
   # FRAME_OPEN without service name: [0x06 | stream_id(4)]
-  # Legacy VIP proxy sends bare FRAME_OPEN; use session-level resolved backend name.
+  # Legacy VIP proxy sends bare FRAME_OPEN; use session-level resolved backend name
+  # (tagged {:name, name} so 16-byte names are never misread as routing hashes).
   defp handle_tunnel_frame(<<@frame_open, stream_id::big-32>>, state) do
-    svc = legacy_service_name(state)
+    svc =
+      case Map.get(state, :backend_name) do
+        name when is_binary(name) -> {:name, name}
+        _ -> state.service
+      end
+
     Logger.info("[Session] FRAME_OPEN stream_id=#{stream_id} (session service=#{inspect(svc)})")
     open_mux_stream(stream_id, svc, state)
   end
@@ -2902,7 +2939,7 @@ defmodule ZtlpGateway.Session do
               streams = Map.put(state.streams, stream_id, stream_state)
 
               Logger.info(
-                "[Session] Stream #{stream_id} connecting async (service=#{service_name}), total_streams=#{map_size(streams)}, queue=#{queue_len}"
+                "[Session] Stream #{stream_id} connecting async (service=#{resolved_service}), total_streams=#{map_size(streams)}, queue=#{queue_len}"
               )
 
               {:noreply, %{state | streams: streams}}
@@ -2922,11 +2959,11 @@ defmodule ZtlpGateway.Session do
                 :not_authorized
               )
 
-              reject_mux_stream(stream_id, "policy denied for service #{service_name}", state)
+              reject_mux_stream(stream_id, "policy denied for service #{resolved_service}", state)
             end
 
           :error ->
-            Logger.warning("[Session] No backend for service #{service_name}")
+            Logger.warning("[Session] No backend for service #{inspect(service_name)}")
             {:noreply, state}
         end
     end
@@ -3479,6 +3516,19 @@ defmodule ZtlpGateway.Session do
   # convenience behaviour.
   defp legacy_service_name(state) do
     Map.get(state, :backend_name) || state.service
+  end
+
+  defp find_backend(backends, {:name, service}) when is_binary(service) do
+    case Enum.find(backends, fn b -> b.name == service end) do
+      nil ->
+        case Enum.find(backends, fn b -> b.name == "default" end) do
+          nil -> :error
+          backend -> {:ok, backend}
+        end
+
+      backend ->
+        {:ok, backend}
+    end
   end
 
   defp find_backend(backends, <<service_hash::binary-size(16)>>) do

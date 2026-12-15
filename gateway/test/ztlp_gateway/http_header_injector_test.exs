@@ -722,5 +722,40 @@ defmodule ZtlpGateway.HttpHeaderInjectorTest do
       # Must complete well under 2 seconds (O(N) iodata accumulation, not O(N^2) binary copy)
       assert elapsed_us < 2_000_000, "chunked feed took #{elapsed_us}us (expected < 2s)"
     end
+
+    test "r3 #1 chunk-size extensions validate token/quoted syntax and reject malformed or NUL extensions" do
+      SniRouter.put_route("chunked.corp.ztlp", "127.0.0.1:8080", auth_mode: :identity)
+      head = "POST /ext HTTP/1.1\r\nHost: chunked.corp.ztlp\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+      # Valid token + quoted extensions succeed
+      valid_body = "1;foo=bar;baz=\"a\\\"b\"\r\nx\r\n0;last\r\n\r\n"
+      inj_ok = HttpHeaderInjector.stream_new(make_identity(node_id: "real-id"), "chunked.corp.ztlp")
+      assert {:ok, out_ok, %{mode: :headers}} = HttpHeaderInjector.stream_feed(inj_ok, head <> valid_body)
+      assert String.ends_with?(out_ok, valid_body)
+
+      # Unterminated quoted extension fails closed
+      inj_unterm = HttpHeaderInjector.stream_new(make_identity(node_id: "real-id"), "chunked.corp.ztlp")
+      assert {:error, :invalid_chunked_body, %{mode: :failed}} =
+               HttpHeaderInjector.stream_feed(inj_unterm, head <> "1;ext=\"unterminated\r\nx\r\n0\r\n\r\n")
+
+      # NUL byte in chunk extension fails closed
+      inj_nul = HttpHeaderInjector.stream_new(make_identity(node_id: "real-id"), "chunked.corp.ztlp")
+      assert {:error, :invalid_chunked_body, %{mode: :failed}} =
+               HttpHeaderInjector.stream_feed(inj_nul, head <> "1;ext=a\0b\r\nx\r\n0\r\n\r\n")
+    end
+
+    test "r3 #2 explicit :http/:https protocol takes precedence over non-HTTP port/name heuristics" do
+      # Backend on port 6379 (redis port) or named "redis" with explicit protocol: :http MUST inject/strip
+      http_on_redis_port = %{name: "web", host: {127, 0, 0, 1}, port: 6379, protocol: :http}
+      https_named_redis = %{name: "redis", host: {127, 0, 0, 1}, port: 443, protocol: :https}
+      req = "GET /admin HTTP/1.1\r\nHost: web\r\nX-ZTLP-Node-ID: forged\r\n\r\n"
+
+      for backend <- [http_on_redis_port, https_named_redis] do
+        inj = HttpHeaderInjector.stream_new("dev1.corp.ztlp", backend.name, backend)
+        assert {:ok, out, _} = HttpHeaderInjector.stream_feed(inj, req)
+        assert String.contains?(out, "X-ZTLP-Node-Name: dev1.corp.ztlp")
+        refute String.contains?(out, "forged")
+      end
+    end
   end
 end

@@ -504,5 +504,104 @@ defmodule ZtlpGateway.SessionInjectorHardeningTest do
       try_close(sock3)
       cleanup(ctx)
     end
+
+    test "r3 #3 legacy injection failure sends FIN to client so it does not hang" do
+      ctx = setup_session()
+
+      # Feed malformed HTTP on legacy path -> fails closed and sends legacy FIN control frame
+      send_encrypted_frame(ctx, <<0x00, 0::big-64, "NOT_HTTP\r\n\r\n">>, 0)
+      Process.sleep(100)
+
+      state = :sys.get_state(ctx.session_pid)
+      assert state.backend_pid == nil
+      assert state.legacy_http_injector.mode == :failed
+
+      # Client UDP socket receives a decrypted legacy FIN control frame (0x02 | seq::64)
+      frames = recv_decrypted_frames(ctx, 1_500)
+      assert Enum.any?(frames, &match?(<<0x02, _::big-64>>, &1))
+
+      cleanup(ctx)
+    end
+
+    test "r3 #4 16-byte resolved backend name is not misread as a routing hash on bare FRAME_OPEN" do
+      orig_backends = Application.get_env(:ztlp_gateway, :backends)
+      {:ok, listen_sock} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, port} = :inet.port(listen_sock)
+
+      # Exactly 16 bytes!
+      name16 = "internal-service"
+      assert byte_size(name16) == 16
+
+      Application.put_env(:ztlp_gateway, :backends, [
+        %{name: name16, host: {127, 0, 0, 1}, port: port, protocol: :tcp, http_inject: false}
+      ])
+
+      PolicyEngine.put_rule(name16, :all)
+
+      on_exit(fn ->
+        try_close(listen_sock)
+        PolicyEngine.delete_rule(name16)
+        if orig_backends == nil,
+          do: Application.delete_env(:ztlp_gateway, :backends),
+          else: Application.put_env(:ztlp_gateway, :backends, orig_backends)
+      end)
+
+      # Handshake using the 16-byte service hash of "internal-service"
+      svc_hash = Packet.service_hash(name16)
+      {gw_pub, gw_priv} = :crypto.generate_key(:ecdh, :x25519)
+      {client_pub, client_priv} = :crypto.generate_key(:ecdh, :x25519)
+      {:ok, gw_sock} = :gen_udp.open(0, [:binary, active: false])
+      {:ok, client_sock} = :gen_udp.open(0, [:binary, active: false])
+      {:ok, client_port} = :inet.port(client_sock)
+      client_addr = {{127, 0, 0, 1}, client_port}
+      session_id = :crypto.strong_rand_bytes(12)
+
+      {:ok, session_pid} =
+        Session.start_link(%{
+          session_id: session_id,
+          client_addr: client_addr,
+          udp_socket: gw_sock,
+          static_pub: gw_pub,
+          static_priv: gw_priv,
+          service: svc_hash
+        })
+
+      initiator = Handshake.init_initiator(client_pub, client_priv)
+      {initiator, msg1_payload} = Handshake.create_msg1(initiator)
+      Session.handle_packet(session_pid, Packet.build_hello(msg1_payload), client_addr)
+      Process.sleep(50)
+      {:ok, {_ip, _port, msg2_raw}} = :gen_udp.recv(client_sock, 0, 2_000)
+      {:ok, %{payload: msg2_payload}} = Packet.parse(msg2_raw)
+      {initiator, _} = Handshake.process_msg2(initiator, msg2_payload)
+      {initiator, msg3_payload} = Handshake.create_msg3(initiator)
+      msg3_pkt = Packet.build_handshake(:hello, session_id, payload: msg3_payload)
+      Session.handle_packet(session_pid, Packet.serialize_handshake(msg3_pkt), client_addr)
+      {:ok, client_keys} = Handshake.split(initiator, session_id)
+      {:ok, legacy_sock} = :gen_tcp.accept(listen_sock, 2_000)
+      Process.sleep(50)
+
+      ctx = %{
+        session_pid: session_pid,
+        session_id: session_id,
+        client_addr: client_addr,
+        client_sock: client_sock,
+        gw_sock: gw_sock,
+        i2r_key: client_keys.i2r_key,
+        r2i_key: client_keys.r2i_key,
+        listen_sock: listen_sock,
+        legacy_backend_sock: legacy_sock
+      }
+
+      # Send bare FRAME_OPEN (0x06 | stream_id=1) — must resolve "internal-service" by name, not hash!
+      send_encrypted_frame(ctx, <<0x06, 1::big-32>>, 0)
+      {:ok, mux_sock} = :gen_tcp.accept(listen_sock, 2_000)
+      Process.sleep(50)
+
+      state = :sys.get_state(session_pid)
+      assert %{service: ^name16, state: :connected} = Map.get(state.streams, 1)
+
+      try_close(mux_sock)
+      cleanup(ctx)
+    end
   end
 end

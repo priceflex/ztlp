@@ -1015,12 +1015,13 @@ defmodule ZtlpGateway.Session do
     end
   end
 
-  # TLS bridge closed — close the mux stream
+  # TLS bridge closed — close the mux stream and cancel any pending drain timer
   def handle_info({:tls_closed, stream_id}, state) do
     Logger.info("[Session] TLS bridge closed for stream #{stream_id}")
 
     case Map.get(state.streams, stream_id) do
-      %{backend_pid: pid, tls_socket: sock} ->
+      %{backend_pid: pid, tls_socket: sock} = stream ->
+        if timer = Map.get(stream, :tls_drain_timer), do: Process.cancel_timer(timer)
         if pid && Process.alive?(pid), do: Backend.close(pid)
         if sock, do: :gen_tcp.close(sock)
 
@@ -1033,6 +1034,20 @@ defmodule ZtlpGateway.Session do
     state = %{state | send_queue: send_queue, streams: streams}
     state = flush_send_queue(state)
     {:noreply, state}
+  end
+
+  # Bounded fallback for TLS response draining, scoped to the exact drain
+  # instance token so an expired timer can never close a replacement stream
+  # that later reused the same numeric stream_id.
+  def handle_info({:tls_drain_timeout, stream_id, drain_ref}, state) do
+    case Map.get(state.streams, stream_id) do
+      %{tls_drain_ref: ^drain_ref} = stream ->
+        Logger.warning("[Session] TLS drain timeout for stream #{stream_id}; forcing close")
+        {:noreply, close_tls_mux_stream_fail_closed(stream_id, stream, state)}
+
+      _ ->
+        {:noreply, state}
+    end
   end
 
   # Encrypted TLS response data from the local socket pair.
@@ -3044,12 +3059,15 @@ defmodule ZtlpGateway.Session do
       end
 
       send(bridge_pid, :close)
-      Process.send_after(self(), {:tls_closed, stream_id}, 5_000)
+      drain_ref = make_ref()
+      timer_ref = Process.send_after(self(), {:tls_drain_timeout, stream_id, drain_ref}, 5_000)
 
       draining_stream =
         stream
         |> Map.put(:backend_pid, nil)
         |> Map.put(:tls_draining, true)
+        |> Map.put(:tls_drain_ref, drain_ref)
+        |> Map.put(:tls_drain_timer, timer_ref)
 
       %{state | streams: Map.put(state.streams, stream_id, draining_stream)}
     else

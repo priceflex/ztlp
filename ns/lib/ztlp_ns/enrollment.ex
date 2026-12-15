@@ -166,16 +166,28 @@ defmodule ZtlpNs.Enrollment do
       if :mnesia.system_info(:is_running) == :yes and @persisted_table in :mnesia.system_info(:tables) do
         case :mnesia.wait_for_tables([@persisted_table], ZtlpNs.Store.mnesia_wait_timeout()) do
           :ok ->
-            rows =
-              :mnesia.dirty_match_object({@persisted_table, :_, :_, :_})
-              |> Enum.reduce([], fn {@persisted_table, nonce, remaining, expires_at}, acc ->
-                if expired_ts?(expires_at, now) do
-                  acc
-                else
-                  [{nonce, remaining, expires_at} | acc]
-                end
-              end)
-            {:ok, rows}
+            # Take a table-level write lock inside a transaction so any in-flight
+            # usage_commit_tx that passed the pause check before pause_enrollments/0
+            # finishes committing before we read the snapshot.
+            case :mnesia.transaction(fn ->
+                   :mnesia.write_lock_table(@persisted_table)
+                   :mnesia.match_object({@persisted_table, :_, :_, :_})
+                 end) do
+              {:atomic, objects} ->
+                rows =
+                  Enum.reduce(objects, [], fn {@persisted_table, nonce, remaining, expires_at}, acc ->
+                    if expired_ts?(expires_at, now) do
+                      acc
+                    else
+                      [{nonce, remaining, expires_at} | acc]
+                    end
+                  end)
+
+                {:ok, rows}
+
+              {:aborted, reason} ->
+                {:error, {:snapshot_tx_aborted, reason}}
+            end
 
           {:timeout, _} = err ->
             {:error, err}
@@ -299,7 +311,7 @@ defmodule ZtlpNs.Enrollment do
   @doc false
   @spec enrollments_paused?() :: boolean()
   def enrollments_paused? do
-    :persistent_term.get(@pause_key, false) == true
+    :persistent_term.get(@pause_key, false) == true or ZtlpNs.Cluster.has_pending_usage?()
   end
 
   defp do_process_enroll(token_bin, pubkey, node_id, name, addr, signing_pubkey) do

@@ -337,15 +337,16 @@ defmodule ZtlpNs.ClusterTest do
     end
   end
 
-  describe "durable usage snapshot replay & enrollment pause (PR #153 r3)" do
-    test "replay_pending_usage/0 restores a snapshot persisted to disk outside Mnesia and deletes the file" do
+  describe "durable usage snapshot replay & enrollment pause (PR #153 r3/r4)" do
+    test "replay_pending_usage/0 restores a snapshot persisted under Mnesia .ztlp_snapshots and deletes the file" do
       nonce = :crypto.strong_rand_bytes(16)
       exp = System.system_time(:second) + 3600
-      dir = :mnesia.system_info(:directory) |> to_string() |> Path.dirname()
+      dir = Path.join(:mnesia.system_info(:directory) |> to_string(), ".ztlp_snapshots")
       node_tag = node() |> Atom.to_string() |> String.replace(~r/[^a-zA-Z0-9_.-]/, "_")
       path = Path.join(dir, "ztlp_enrollment_usage_snapshot_#{node_tag}.etf")
 
       Application.delete_env(:ztlp_ns, :pending_usage_snapshot)
+      File.mkdir_p!(dir)
       File.write!(path, :erlang.term_to_binary([{nonce, 0, exp}]))
 
       on_exit(fn ->
@@ -353,10 +354,32 @@ defmodule ZtlpNs.ClusterTest do
         Application.delete_env(:ztlp_ns, :pending_usage_snapshot)
       end)
 
+      # While pending snapshot exists, enrollment stays gated
+      assert ZtlpNs.Enrollment.enrollments_paused?()
+
       assert :ok = Cluster.replay_pending_usage()
       refute File.exists?(path)
+      refute ZtlpNs.Enrollment.enrollments_paused?()
       assert [{:ztlp_enrollment_token_usage, ^nonce, 0, ^exp}] =
                :mnesia.dirty_read(:ztlp_enrollment_token_usage, nonce)
+    end
+
+    test "replay_pending_usage/0 propagates corrupt snapshot decode errors instead of returning :ok" do
+      dir = Path.join(:mnesia.system_info(:directory) |> to_string(), ".ztlp_snapshots")
+      node_tag = node() |> Atom.to_string() |> String.replace(~r/[^a-zA-Z0-9_.-]/, "_")
+      path = Path.join(dir, "ztlp_enrollment_usage_snapshot_#{node_tag}.etf")
+
+      Application.delete_env(:ztlp_ns, :pending_usage_snapshot)
+      File.mkdir_p!(dir)
+      File.write!(path, <<0, 1, 2, 3, 255>>)
+
+      on_exit(fn ->
+        _ = File.rm(path)
+        Application.delete_env(:ztlp_ns, :pending_usage_snapshot)
+      end)
+
+      assert {:error, {:usage_snapshot_unreadable, {:snapshot_decode_failed, _}}} =
+               Cluster.replay_pending_usage()
     end
 
     test "pause_enrollments/0 rejects enrollments transiently with 0x07 and resumes cleanly" do

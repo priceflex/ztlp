@@ -227,11 +227,17 @@ defmodule ZtlpNs.Cluster do
       # Finding #3: reconciliation failure must not crash the join. Keep the
       # snapshot pending so a later join/leave retries restoration from it
       # instead of an (empty) re-snapshot of the replaced schema.
-      case ZtlpNs.Enrollment.reconcile_persisted_usage(rows) do
-        :ok ->
-          clear_pending_usage()
-          Logger.info("[ztlp-ns] Joined cluster via #{node_name}, members: #{inspect(members())}")
-          {:ok, members()}
+      with :ok <- ZtlpNs.Enrollment.reconcile_persisted_usage(rows),
+           :ok <- clear_pending_usage() do
+        Logger.info("[ztlp-ns] Joined cluster via #{node_name}, members: #{inspect(members())}")
+        {:ok, members()}
+      else
+        {:error, {:snapshot_cleanup_failed, _} = reason} ->
+          Logger.error(
+            "[ztlp-ns] Joined cluster via #{node_name} and restored token usage, but failed to clear snapshot: #{inspect(reason)}"
+          )
+
+          {:error, {:usage_reconcile_failed, reason}}
 
         {:error, reason} ->
           stash_pending_usage(rows)
@@ -358,18 +364,19 @@ defmodule ZtlpNs.Cluster do
     ZtlpNs.Enrollment.pause_enrollments()
 
     try do
-      # Finding #1: snapshot durable usage BEFORE removing local table copies —
-      # after Step 1 the counts are gone from this node and a standalone restart
-      # would load an empty table.
-      case ZtlpNs.Enrollment.snapshot_persisted_usage() do
+      # Merge any prior pending snapshot with the current table snapshot BEFORE
+      # removing local copies so spent nonces from a previously-failed join are
+      # restored alongside current counts before clearing pending state.
+      with {:ok, prior_rows} <- extract_saved_rows(nil),
+           {:ok, local_rows} <- ZtlpNs.Enrollment.snapshot_persisted_usage() do
+        merged_rows = merge_usage_rows(prior_rows, local_rows)
+        do_leave_steps(storage_mode, merged_rows)
+      else
         {:error, reason} ->
           Logger.error(
             "[ztlp-ns] Aborting leave: could not read durable token usage: #{inspect(reason)}"
           )
           {:error, {:usage_snapshot_failed, reason}}
-
-        {:ok, rows} ->
-          do_leave_steps(storage_mode, rows)
       end
     after
       ZtlpNs.Enrollment.resume_enrollments()
@@ -417,11 +424,14 @@ defmodule ZtlpNs.Cluster do
         # Finding #1: restore the snapshot into the fresh standalone table
         # BEFORE reporting success. If restoration fails, report the error —
         # a leave that lost the durable counts is not completed.
-        case ZtlpNs.Enrollment.reconcile_persisted_usage(rows) do
-          :ok ->
-            clear_pending_usage()
-            Logger.info("[ztlp-ns] Left cluster, now operating standalone")
-            :ok
+        with :ok <- ZtlpNs.Enrollment.reconcile_persisted_usage(rows),
+             :ok <- clear_pending_usage() do
+          Logger.info("[ztlp-ns] Left cluster, now operating standalone")
+          :ok
+        else
+          {:error, {:snapshot_cleanup_failed, _} = reason} ->
+            Logger.error("[ztlp-ns] Left cluster and restored token usage, but failed to clear snapshot: #{inspect(reason)}")
+            {:error, {:usage_reconcile_failed, reason}}
 
           {:error, reason} ->
             stash_pending_usage(rows)
@@ -570,18 +580,19 @@ defmodule ZtlpNs.Cluster do
   def replay_pending_usage do
     case pending_usage() do
       {:ok, rows} when is_list(rows) and rows != [] ->
-        case ZtlpNs.Enrollment.reconcile_persisted_usage(rows) do
-          :ok ->
-            clear_pending_usage()
-            :ok
-
+        with :ok <- ZtlpNs.Enrollment.reconcile_persisted_usage(rows),
+             :ok <- clear_pending_usage() do
+          :ok
+        else
           {:error, reason} ->
             {:error, {:usage_reconcile_failed, reason}}
         end
 
       {:ok, []} ->
-        clear_pending_usage()
-        :ok
+        case clear_pending_usage() do
+          :ok -> :ok
+          {:error, reason} -> {:error, {:usage_reconcile_failed, reason}}
+        end
 
       :none ->
         :ok
@@ -686,9 +697,17 @@ defmodule ZtlpNs.Cluster do
   end
 
   defp clear_pending_usage do
-    Application.delete_env(:ztlp_ns, @pending_usage_key)
-    _ = File.rm(pending_usage_file())
-    :ok
+    path = pending_usage_file()
+
+    case File.rm(path) do
+      res when res in [:ok, {:error, :enoent}] ->
+        Application.delete_env(:ztlp_ns, @pending_usage_key)
+        :ok
+
+      {:error, reason} ->
+        Logger.error("[ztlp-ns] Failed to remove pending usage snapshot #{path}: #{inspect(reason)}")
+        {:error, {:snapshot_cleanup_failed, reason}}
+    end
   end
 
   # ── Private: table info helper ─────────────────────────────────────

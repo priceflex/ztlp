@@ -6156,39 +6156,52 @@ async fn cmd_listen(
                             // Each direction owns its half of the stream:
                             //   backend -> client:  t_read (ReadHalf)  -> q_send
                             //   client -> backend:  q_recv             -> t_write
-                            // Shared flag set by pump_backend_to_quic ONLY
-                            // when the backend's initial response line begins
-                            // with `HTTP/1.x 101 ` (Switching Protocols), so
-                            // fake `Upgrade:` headers cannot trick
-                            // RequestInjector into entering Passthrough.
-                            let upgraded_101 =
-                                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                            let upgraded_101_resp = std::sync::Arc::clone(&upgraded_101);
+                            // Paired per-request injector + response observer:
+                            // the observer tracks HTTP/1.x response boundaries
+                            // across keep-alive responses and confirms upgrade
+                            // ONLY after a complete `HTTP/1.x 101` response
+                            // head arrives for a pending upgrade request.
+                            let (mut injector, mut resp_observer) = if inject_enabled {
+                                let (inj, obs) = ztlp_proto::http_injector::RequestInjector::with_response_observer(
+                                    bundle,
+                                    &aud,
+                                    hmac.as_bytes(),
+                                );
+                                (Some(inj), Some(obs))
+                            } else {
+                                (None, None)
+                            };
+
+                            // Signalled ONLY when header injection fails closed
+                            // so `pump_backend_to_quic` terminates promptly
+                            // instead of hanging on an idle backend socket.
+                            // Normal client EOF does NOT trigger this signal,
+                            // preserving standard half-close drain behavior.
+                            let inject_cancel = std::sync::Arc::new(tokio::sync::Notify::new());
+                            let inject_cancel_resp = std::sync::Arc::clone(&inject_cancel);
 
                             let pump_backend_to_quic = tokio::spawn(async move {
-                                use std::sync::atomic::Ordering;
-                                use tokio::io::AsyncReadExt;
                                 use ztlp_proto::quic_transport::noise_stream;
-                                let mut resp_prefix: Vec<u8> = Vec::with_capacity(16);
-                                let mut prefix_checked = false;
+                                let cancelled = inject_cancel_resp.notified();
+                                tokio::pin!(cancelled);
                                 loop {
-                                    match t_read.read(&mut read_buf).await {
+                                    let Some(read_res) = read_backend_or_cancel(
+                                        &mut t_read,
+                                        &mut read_buf,
+                                        &mut cancelled,
+                                    )
+                                    .await
+                                    else {
+                                        eprintln!(
+                                            "gateway HTTP header injection cancelled response pump; closing"
+                                        );
+                                        break;
+                                    };
+                                    match read_res {
                                         Ok(0) => break, // backend EOF
                                         Ok(n) => {
-                                            if !prefix_checked {
-                                                let need =
-                                                    13usize.saturating_sub(resp_prefix.len());
-                                                let take = n.min(need);
-                                                resp_prefix.extend_from_slice(&read_buf[..take]);
-                                                if resp_prefix.len() >= 13 {
-                                                    if ztlp_proto::http_injector::is_switching_protocols_response(
-                                                        &resp_prefix,
-                                                    ) {
-                                                        upgraded_101_resp
-                                                            .store(true, Ordering::Release);
-                                                    }
-                                                    prefix_checked = true;
-                                                }
+                                            if let Some(obs) = resp_observer.as_mut() {
+                                                obs.feed(&read_buf[..n]);
                                             }
                                             if noise_stream::write_ztlp_frame(
                                                 &mut q_send,
@@ -6216,20 +6229,6 @@ async fn cmd_listen(
                                 use tokio::io::AsyncWriteExt;
                                 use ztlp_proto::quic_transport::noise_stream;
 
-                                // Streaming per-request injector: stamps the
-                                // cached identity bundle onto EVERY HTTP
-                                // request on this tunnel (not just the first
-                                // frame), so HTTP keep-alive works normally
-                                // instead of forcing a new tunnel per request.
-                                let mut injector = inject_enabled.then(|| {
-                                    ztlp_proto::http_injector::RequestInjector::with_upgrade_flag(
-                                        bundle,
-                                        &aud,
-                                        hmac.as_bytes(),
-                                        upgraded_101,
-                                    )
-                                });
-
                                 loop {
                                     match noise_stream::read_ztlp_frame(&mut q_recv).await {
                                         Ok(frame) => {
@@ -6245,6 +6244,7 @@ async fn cmd_listen(
                                                         eprintln!(
                                                             "gateway HTTP header injection failed closed: {e}; closing pump"
                                                         );
+                                                        inject_cancel.notify_one();
                                                         break;
                                                     }
                                                 }
@@ -6275,6 +6275,22 @@ async fn cmd_listen(
                 }
             });
         });
+    }
+}
+
+/// Read from a backend stream while listening for an injection-error
+/// cancellation signal. Returns `None` when cancelled (so the response pump
+/// exits immediately without hanging on an open backend socket), or
+/// `Some(io::Result<usize>)` on normal read / backend EOF.
+async fn read_backend_or_cancel<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+    cancelled: &mut std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
+) -> Option<std::io::Result<usize>> {
+    tokio::select! {
+        biased;
+        _ = cancelled => None,
+        res = tokio::io::AsyncReadExt::read(reader, buf) => Some(res),
     }
 }
 
@@ -19074,5 +19090,75 @@ mod tests {
             r.group_members("eng.acme.ztlp").await,
             vec!["a@acme.ztlp".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn backend_pump_cancels_on_injection_error_but_drains_on_normal_eof() {
+        use tokio::io::AsyncWriteExt;
+
+        // 1. Injection error signal cancels an idle open backend stream immediately.
+        let (backend_tx, mut backend_rx) = tokio::io::duplex(64);
+        let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
+        let cancel_resp = std::sync::Arc::clone(&cancel);
+
+        let reader_task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let cancelled = cancel_resp.notified();
+            tokio::pin!(cancelled);
+            read_backend_or_cancel(&mut backend_rx, &mut buf, &mut cancelled).await
+        });
+
+        // Yield so the reader task is blocked waiting on the open backend.
+        tokio::task::yield_now().await;
+        cancel.notify_one();
+
+        let res = tokio::time::timeout(std::time::Duration::from_secs(1), reader_task)
+            .await
+            .expect("response pump must terminate promptly on injection error")
+            .unwrap();
+        assert!(
+            res.is_none(),
+            "expected cancellation None, got read result: {:?}",
+            res
+        );
+        drop(backend_tx);
+
+        // 2. Normal client EOF drops the sender-side Arc<Notify> WITHOUT notifying:
+        //    response pump must continue draining backend data until backend EOF.
+        let (mut backend_tx2, mut backend_rx2) = tokio::io::duplex(64);
+        let cancel2 = std::sync::Arc::new(tokio::sync::Notify::new());
+        let cancel_resp2 = std::sync::Arc::clone(&cancel2);
+
+        // Simulate client EOF: request pump exits and drops its Notify clone.
+        drop(cancel2);
+
+        let drain_task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let mut collected = Vec::new();
+            let cancelled = cancel_resp2.notified();
+            tokio::pin!(cancelled);
+            while let Some(res) =
+                read_backend_or_cancel(&mut backend_rx2, &mut buf, &mut cancelled).await
+            {
+                let n = res.unwrap();
+                if n == 0 {
+                    break;
+                }
+                collected.extend_from_slice(&buf[..n]);
+            }
+            collected
+        });
+
+        backend_tx2
+            .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+            .await
+            .unwrap();
+        backend_tx2.shutdown().await.unwrap();
+
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(1), drain_task)
+            .await
+            .expect("response pump must drain to backend EOF on normal client half-close")
+            .unwrap();
+        assert_eq!(drained, b"HTTP/1.1 200 OK\r\n\r\n");
     }
 }

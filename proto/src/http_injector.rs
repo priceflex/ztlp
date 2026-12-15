@@ -1,9 +1,10 @@
 use hmac::{Hmac, Mac};
 use httparse;
 use sha2::Sha256;
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 // Create alias for HMAC-SHA256
 type HmacSha256 = Hmac<Sha256>;
@@ -75,9 +76,13 @@ enum BodyFraming {
 struct ParsedFraming {
     body: BodyFraming,
     has_upgrade: bool,
+    is_head: bool,
 }
 
-fn parse_framing(headers: &[httparse::Header<'_>]) -> Result<ParsedFraming, InjectError> {
+fn parse_framing(
+    method: &str,
+    headers: &[httparse::Header<'_>],
+) -> Result<ParsedFraming, InjectError> {
     let mut has_te = false;
     let mut te_tokens: Vec<String> = Vec::new();
     let mut content_length: Option<usize> = None;
@@ -167,7 +172,11 @@ fn parse_framing(headers: &[httparse::Header<'_>]) -> Result<ParsedFraming, Inje
         BodyFraming::ContentLength(content_length.unwrap_or(0))
     };
 
-    Ok(ParsedFraming { body, has_upgrade })
+    Ok(ParsedFraming {
+        body,
+        has_upgrade,
+        is_head: method.eq_ignore_ascii_case("HEAD"),
+    })
 }
 
 /// Resolved, NS-authoritative identity for one authenticated ZTLP tunnel.
@@ -248,7 +257,7 @@ fn inject_headers_internal(
         .path
         .ok_or_else(|| InjectError::ParseError("Missing path".to_string()))?;
 
-    let framing = parse_framing(req.headers)?;
+    let framing = parse_framing(method, req.headers)?;
     let force_close = close_on_upgrade && framing.has_upgrade;
 
     // We recreate the HTTP request
@@ -366,13 +375,66 @@ fn inject_headers_internal(
 ///   `HTTP/1.x 101 Switching Protocols`. Without `101`, subsequent bytes
 ///   return to `Headers` (and when no response observer is attached,
 ///   `Connection: close` is injected).
+#[derive(Debug, Clone, Copy)]
+struct PendingRequest {
+    is_head: bool,
+    has_upgrade: bool,
+}
+
+struct UpgradeChannel {
+    upgraded_101: AtomicBool,
+    pending_requests: Mutex<VecDeque<PendingRequest>>,
+}
+
+impl UpgradeChannel {
+    fn new() -> Self {
+        Self {
+            upgraded_101: AtomicBool::new(false),
+            pending_requests: Mutex::new(VecDeque::new()),
+        }
+    }
+}
+
+enum UpgradeHook {
+    None,
+    Flag(Arc<AtomicBool>),
+    Channel(Arc<UpgradeChannel>),
+}
+
+impl UpgradeHook {
+    fn is_none(&self) -> bool {
+        matches!(self, UpgradeHook::None)
+    }
+
+    fn is_confirmed(&self) -> bool {
+        match self {
+            UpgradeHook::None => false,
+            UpgradeHook::Flag(flag) => flag.load(Ordering::Acquire),
+            UpgradeHook::Channel(ch) => ch.upgraded_101.load(Ordering::Acquire),
+        }
+    }
+
+    fn record_request(&self, framing: ParsedFraming) {
+        if let UpgradeHook::Channel(ch) = self {
+            if let Ok(mut queue) = ch.pending_requests.lock() {
+                if queue.len() < 4096 {
+                    queue.push_back(PendingRequest {
+                        is_head: framing.is_head,
+                        has_upgrade: framing.has_upgrade,
+                    });
+                }
+            }
+        }
+    }
+}
+
 pub struct RequestInjector {
     bundle: IdentityBundle,
     audience: String,
     hmac_key: Vec<u8>,
     buf: Vec<u8>,
     state: InjectorState,
-    upgraded_101: Option<Arc<AtomicBool>>,
+    upgrade_hook: UpgradeHook,
 }
 
 enum InjectorState {
@@ -381,11 +443,19 @@ enum InjectorState {
         remaining: usize,
         then_upgrade: bool,
     },
-    ChunkSize,
-    ChunkData(usize),
-    ChunkDataCrlf,
+    ChunkSize {
+        then_upgrade: bool,
+    },
+    ChunkData {
+        remaining: usize,
+        then_upgrade: bool,
+    },
+    ChunkDataCrlf {
+        then_upgrade: bool,
+    },
     ChunkTrailers {
         seen_bytes: usize,
+        then_upgrade: bool,
     },
     AwaitingUpgrade,
     Passthrough,
@@ -403,13 +473,13 @@ impl RequestInjector {
             hmac_key: hmac_key.to_vec(),
             buf: Vec::new(),
             state: InjectorState::Headers,
-            upgraded_101: None,
+            upgrade_hook: UpgradeHook::None,
         }
     }
 
     /// Construct a `RequestInjector` paired with a shared flag that the
-    /// backend->client pump sets to `true` only after observing an HTTP/1.x
-    /// `101 Switching Protocols` response status line.
+    /// backend->client pump sets to `true` only after observing a complete
+    /// HTTP/1.x `101 Switching Protocols` response head.
     pub fn with_upgrade_flag(
         bundle: IdentityBundle,
         audience: &str,
@@ -422,8 +492,39 @@ impl RequestInjector {
             hmac_key: hmac_key.to_vec(),
             buf: Vec::new(),
             state: InjectorState::Headers,
-            upgraded_101: Some(upgraded_101),
+            upgrade_hook: UpgradeHook::Flag(upgraded_101),
         }
+    }
+
+    /// Construct a paired `RequestInjector` and [`ResponseUpgradeObserver`]
+    /// sharing request/response correlation state across HTTP/1.x keep-alive
+    /// connections.
+    ///
+    /// The observer tracks HTTP/1.x response boundaries (`Content-Length`,
+    /// `Transfer-Encoding: chunked`, and bodyless `1xx`/`204`/`304`/`HEAD`
+    /// responses), waits for a complete `\r\n\r\n` response head, and ONLY
+    /// enables passthrough when a valid `HTTP/1.x 101` response head arrives
+    /// for a pending request that included an `Upgrade` header.
+    pub fn with_response_observer(
+        bundle: IdentityBundle,
+        audience: &str,
+        hmac_key: &[u8],
+    ) -> (Self, ResponseUpgradeObserver) {
+        let channel = Arc::new(UpgradeChannel::new());
+        let injector = RequestInjector {
+            bundle,
+            audience: audience.to_string(),
+            hmac_key: hmac_key.to_vec(),
+            buf: Vec::new(),
+            state: InjectorState::Headers,
+            upgrade_hook: UpgradeHook::Channel(Arc::clone(&channel)),
+        };
+        let observer = ResponseUpgradeObserver {
+            buf: Vec::new(),
+            state: ResponseObserverState::Headers,
+            channel,
+        };
+        (injector, observer)
     }
 
     fn fail(&mut self, err: InjectError) -> Result<Vec<u8>, InjectError> {
@@ -438,10 +539,14 @@ impl RequestInjector {
     /// Returns `Err(InjectError)` on any parse/framing violation; callers MUST
     /// close the connection without forwarding raw bytes.
     pub fn feed(&mut self, chunk: &[u8], timestamp: &str) -> Result<Vec<u8>, InjectError> {
+        if matches!(self.state, InjectorState::Failed) {
+            return Err(InjectError::AlreadyFailed);
+        }
+
         let mut out = Vec::with_capacity(chunk.len() + 256);
         let mut input = chunk;
 
-        loop {
+        while !input.is_empty() {
             match self.state {
                 InjectorState::Failed => {
                     return Err(InjectError::AlreadyFailed);
@@ -451,14 +556,7 @@ impl RequestInjector {
                     return Ok(out);
                 }
                 InjectorState::AwaitingUpgrade => {
-                    if input.is_empty() {
-                        return Ok(out);
-                    }
-                    let confirmed = self
-                        .upgraded_101
-                        .as_ref()
-                        .is_some_and(|flag| flag.load(Ordering::Acquire));
-                    if confirmed {
+                    if self.upgrade_hook.is_confirmed() {
                         self.state = InjectorState::Passthrough;
                     } else {
                         self.state = InjectorState::Headers;
@@ -489,14 +587,18 @@ impl RequestInjector {
                     };
                     input = rest;
                 }
-                InjectorState::ChunkSize => {
-                    self.buf.extend_from_slice(input);
-                    let Some(pos) = find_subsequence(&self.buf, b"\r\n") else {
-                        if self.buf.len() > MAX_CHUNK_LINE_LEN {
+                InjectorState::ChunkSize { then_upgrade } => {
+                    let Some(pos) = find_crlf_split(&self.buf, input) else {
+                        let total = self.buf.len() + input.len();
+                        // Do not count a single trailing CR against MAX_CHUNK_LINE_LEN
+                        // while waiting for LF on a split CRLF.
+                        let effective_len = total - usize::from(input.ends_with(b"\r"));
+                        if effective_len > MAX_CHUNK_LINE_LEN {
                             return self.fail(InjectError::InvalidChunkedBody(
                                 "chunk-size line too long".to_string(),
                             ));
                         }
+                        self.buf.extend_from_slice(input);
                         return Ok(out);
                     };
 
@@ -506,55 +608,44 @@ impl RequestInjector {
                         ));
                     }
 
-                    let line_bytes = &self.buf[..pos];
-                    let line_str = match std::str::from_utf8(line_bytes) {
-                        Ok(s) => s,
-                        Err(_) => {
-                            return self.fail(InjectError::InvalidChunkedBody(
-                                "non-UTF-8 chunk-size line".to_string(),
-                            ));
-                        }
+                    let chunk_size = if self.buf.is_empty() {
+                        let line_bytes = &input[..pos];
+                        let size = match parse_chunk_size_line(line_bytes) {
+                            Ok(n) => n,
+                            Err(e) => return self.fail(e),
+                        };
+                        out.extend_from_slice(&input[..pos + 2]);
+                        input = &input[pos + 2..];
+                        size
+                    } else {
+                        let take = (pos + 2) - self.buf.len();
+                        self.buf.extend_from_slice(&input[..take]);
+                        input = &input[take..];
+                        let size = match parse_chunk_size_line(&self.buf[..pos]) {
+                            Ok(n) => n,
+                            Err(e) => return self.fail(e),
+                        };
+                        out.extend_from_slice(&self.buf[..pos + 2]);
+                        self.buf.clear();
+                        size
                     };
-                    // Strip optional chunk extensions (`;ext=val`) and OWS.
-                    let size_part = line_str
-                        .split(';')
-                        .next()
-                        .unwrap_or("")
-                        .trim_matches(|c: char| c == ' ' || c == '\t');
-                    if size_part.is_empty() || !size_part.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return self.fail(InjectError::InvalidChunkedBody(format!(
-                            "invalid chunk size: {:?}",
-                            line_str
-                        )));
-                    }
-                    let chunk_size = match usize::from_str_radix(size_part, 16) {
-                        Ok(n) => n,
-                        Err(_) => {
-                            return self.fail(InjectError::InvalidChunkedBody(format!(
-                                "chunk size overflow: {:?}",
-                                size_part
-                            )));
-                        }
-                    };
-
-                    // Emit chunk-size line + CRLF verbatim.
-                    out.extend_from_slice(&self.buf[..pos + 2]);
-                    let rest = self.buf[pos + 2..].to_vec();
-                    self.buf.clear();
 
                     if chunk_size == 0 {
-                        self.state = InjectorState::ChunkTrailers { seen_bytes: 0 };
+                        self.state = InjectorState::ChunkTrailers {
+                            seen_bytes: 0,
+                            then_upgrade,
+                        };
                     } else {
-                        self.state = InjectorState::ChunkData(chunk_size);
+                        self.state = InjectorState::ChunkData {
+                            remaining: chunk_size,
+                            then_upgrade,
+                        };
                     }
-
-                    if !rest.is_empty() {
-                        let mut sub = self.feed(&rest, timestamp)?;
-                        out.append(&mut sub);
-                    }
-                    return Ok(out);
                 }
-                InjectorState::ChunkData(ref mut remaining) => {
+                InjectorState::ChunkData {
+                    ref mut remaining,
+                    then_upgrade,
+                } => {
                     if input.len() < *remaining {
                         *remaining -= input.len();
                         out.extend_from_slice(input);
@@ -562,133 +653,622 @@ impl RequestInjector {
                     }
                     let (data, rest) = input.split_at(*remaining);
                     out.extend_from_slice(data);
-                    self.state = InjectorState::ChunkDataCrlf;
+                    self.state = InjectorState::ChunkDataCrlf { then_upgrade };
                     input = rest;
                 }
-                InjectorState::ChunkDataCrlf => {
-                    self.buf.extend_from_slice(input);
-                    if self.buf.len() < 2 {
+                InjectorState::ChunkDataCrlf { then_upgrade } => {
+                    let need = 2usize.saturating_sub(self.buf.len());
+                    if input.len() < need {
+                        self.buf.extend_from_slice(input);
                         return Ok(out);
                     }
-                    if &self.buf[..2] != b"\r\n" {
+                    let (take, rest) = input.split_at(need);
+                    let crlf_ok = if self.buf.is_empty() {
+                        take == b"\r\n"
+                    } else {
+                        self.buf.extend_from_slice(take);
+                        self.buf.as_slice() == b"\r\n"
+                    };
+                    self.buf.clear();
+                    if !crlf_ok {
                         return self.fail(InjectError::InvalidChunkedBody(
                             "missing CRLF after chunk data".to_string(),
                         ));
                     }
                     out.extend_from_slice(b"\r\n");
-                    let rest = self.buf[2..].to_vec();
-                    self.buf.clear();
-                    self.state = InjectorState::ChunkSize;
-                    if !rest.is_empty() {
-                        let mut sub = self.feed(&rest, timestamp)?;
-                        out.append(&mut sub);
-                    }
-                    return Ok(out);
+                    self.state = InjectorState::ChunkSize { then_upgrade };
+                    input = rest;
                 }
-                InjectorState::ChunkTrailers { mut seen_bytes } => {
-                    self.buf.extend_from_slice(input);
-                    loop {
-                        let Some(pos) = find_subsequence(&self.buf, b"\r\n") else {
-                            if seen_bytes + self.buf.len() > MAX_HEADER_BUF {
-                                return self.fail(InjectError::InvalidChunkedBody(
-                                    "chunk trailers exceeded limit".to_string(),
-                                ));
-                            }
-                            self.state = InjectorState::ChunkTrailers { seen_bytes };
-                            return Ok(out);
+                InjectorState::ChunkTrailers {
+                    mut seen_bytes,
+                    then_upgrade,
+                } => loop {
+                    if input.is_empty() {
+                        self.state = InjectorState::ChunkTrailers {
+                            seen_bytes,
+                            then_upgrade,
                         };
-
-                        seen_bytes += pos + 2;
-                        if seen_bytes > MAX_HEADER_BUF {
+                        return Ok(out);
+                    }
+                    let Some(pos) = find_crlf_split(&self.buf, input) else {
+                        if seen_bytes + self.buf.len() + input.len() > MAX_HEADER_BUF {
                             return self.fail(InjectError::InvalidChunkedBody(
                                 "chunk trailers exceeded limit".to_string(),
                             ));
                         }
+                        self.buf.extend_from_slice(input);
+                        self.state = InjectorState::ChunkTrailers {
+                            seen_bytes,
+                            then_upgrade,
+                        };
+                        return Ok(out);
+                    };
 
-                        if pos == 0 {
-                            // Terminating empty line of chunked body.
-                            out.extend_from_slice(b"\r\n");
-                            let rest = self.buf[2..].to_vec();
-                            self.buf.clear();
-                            self.state = InjectorState::Headers;
-                            if !rest.is_empty() {
-                                let mut sub = self.feed(&rest, timestamp)?;
-                                out.append(&mut sub);
-                            }
-                            return Ok(out);
-                        }
+                    seen_bytes += pos + 2;
+                    if seen_bytes > MAX_HEADER_BUF {
+                        return self.fail(InjectError::InvalidChunkedBody(
+                            "chunk trailers exceeded limit".to_string(),
+                        ));
+                    }
 
-                        // Trailer header line: strip any forged X-ZTLP-* trailer.
-                        let line = &self.buf[..pos];
+                    if pos == 0 {
+                        // Terminating empty line of chunked body.
+                        let take = 2 - self.buf.len();
+                        input = &input[take..];
+                        self.buf.clear();
+                        out.extend_from_slice(b"\r\n");
+                        self.state = if then_upgrade {
+                            InjectorState::AwaitingUpgrade
+                        } else {
+                            InjectorState::Headers
+                        };
+                        break;
+                    }
+
+                    // Validate trailer field syntax BEFORE stripping X-ZTLP-* or forwarding.
+                    if self.buf.is_empty() {
+                        let line = &input[..pos];
+                        let name = match validate_trailer_line(line) {
+                            Ok(n) => n,
+                            Err(e) => return self.fail(e),
+                        };
                         let is_forged_ztlp =
-                            line.len() >= 7 && line[..7].eq_ignore_ascii_case(b"x-ztlp-");
+                            name.len() >= 7 && name[..7].eq_ignore_ascii_case(b"x-ztlp-");
+                        if !is_forged_ztlp {
+                            out.extend_from_slice(&input[..pos + 2]);
+                        }
+                        input = &input[pos + 2..];
+                    } else {
+                        let take = (pos + 2) - self.buf.len();
+                        self.buf.extend_from_slice(&input[..take]);
+                        input = &input[take..];
+                        let name = match validate_trailer_line(&self.buf[..pos]) {
+                            Ok(n) => n,
+                            Err(e) => return self.fail(e),
+                        };
+                        let is_forged_ztlp =
+                            name.len() >= 7 && name[..7].eq_ignore_ascii_case(b"x-ztlp-");
                         if !is_forged_ztlp {
                             out.extend_from_slice(&self.buf[..pos + 2]);
                         }
-                        self.buf.drain(..pos + 2);
+                        self.buf.clear();
+                    }
+                },
+                InjectorState::Headers => {
+                    let Some(pos) = find_crlfcrlf_split(&self.buf, input) else {
+                        if self.buf.len() + input.len() > MAX_HEADER_BUF {
+                            return self.fail(InjectError::HeaderTooLarge);
+                        }
+                        self.buf.extend_from_slice(input);
+                        return Ok(out);
+                    };
+
+                    let split = pos + 4;
+                    if split > MAX_HEADER_BUF {
+                        return self.fail(InjectError::HeaderTooLarge);
+                    }
+
+                    let close_on_upgrade = self.upgrade_hook.is_none();
+                    let (injected, framing) = if self.buf.is_empty() {
+                        let res = inject_headers_internal(
+                            &input[..split],
+                            &self.bundle,
+                            &self.audience,
+                            timestamp,
+                            &self.hmac_key,
+                            close_on_upgrade,
+                        );
+                        input = &input[split..];
+                        match res {
+                            Ok(r) => r,
+                            Err(e) => return self.fail(e),
+                        }
+                    } else {
+                        let take = split - self.buf.len();
+                        self.buf.extend_from_slice(&input[..take]);
+                        input = &input[take..];
+                        let res = inject_headers_internal(
+                            &self.buf,
+                            &self.bundle,
+                            &self.audience,
+                            timestamp,
+                            &self.hmac_key,
+                            close_on_upgrade,
+                        );
+                        self.buf.clear();
+                        match res {
+                            Ok(r) => r,
+                            Err(e) => return self.fail(e),
+                        }
+                    };
+
+                    // Record request metadata before forwarding so the response
+                    // observer always sees the pending request before any reply.
+                    self.upgrade_hook.record_request(framing);
+
+                    out.extend_from_slice(&injected);
+
+                    self.state = match framing.body {
+                        BodyFraming::Chunked => InjectorState::ChunkSize {
+                            then_upgrade: framing.has_upgrade,
+                        },
+                        BodyFraming::ContentLength(0) if framing.has_upgrade => {
+                            InjectorState::AwaitingUpgrade
+                        }
+                        BodyFraming::ContentLength(0) => InjectorState::Headers,
+                        BodyFraming::ContentLength(n) => InjectorState::Body {
+                            remaining: n,
+                            then_upgrade: framing.has_upgrade,
+                        },
+                    };
+                }
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+/// Streaming HTTP/1.x backend->client response observer paired with a
+/// [`RequestInjector`] via [`RequestInjector::with_response_observer`].
+///
+/// Tracks HTTP/1.x response boundaries across keep-alive connections
+/// (`Content-Length`, `Transfer-Encoding: chunked`, and bodyless
+/// `1xx`/`204`/`304`/`HEAD` responses), waits for a complete `\r\n\r\n`
+/// response head, and publishes upgrade confirmation ONLY when a complete
+/// `HTTP/1.x 101` response head arrives for a pending upgrade request.
+pub struct ResponseUpgradeObserver {
+    buf: Vec<u8>,
+    state: ResponseObserverState,
+    channel: Arc<UpgradeChannel>,
+}
+
+enum ResponseObserverState {
+    Headers,
+    Body(usize),
+    ChunkSize,
+    ChunkData(usize),
+    ChunkDataCrlf,
+    ChunkTrailers { seen_bytes: usize },
+    Upgraded,
+    CloseDelimited,
+    Desynced,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseBodyFraming {
+    ContentLength(usize),
+    Chunked,
+    CloseDelimited,
+}
+
+impl ResponseUpgradeObserver {
+    /// Returns `true` once a complete `HTTP/1.x 101 Switching Protocols`
+    /// response head has been confirmed for a pending upgrade request.
+    pub fn is_upgraded(&self) -> bool {
+        self.channel.upgraded_101.load(Ordering::Acquire)
+    }
+
+    fn desync(&mut self) {
+        self.buf.clear();
+        self.state = ResponseObserverState::Desynced;
+    }
+
+    /// Observe a chunk of backend->client response bytes. Never modifies or
+    /// blocks the response stream; only updates the shared upgrade flag when
+    /// a complete, validated `101` response head matches a pending upgrade
+    /// request.
+    pub fn feed(&mut self, chunk: &[u8]) {
+        let mut input = chunk;
+
+        while !input.is_empty() {
+            match self.state {
+                ResponseObserverState::Upgraded
+                | ResponseObserverState::CloseDelimited
+                | ResponseObserverState::Desynced => return,
+                ResponseObserverState::Body(ref mut remaining) => {
+                    if input.len() <= *remaining {
+                        *remaining -= input.len();
+                        if *remaining == 0 {
+                            self.state = ResponseObserverState::Headers;
+                        }
+                        return;
+                    }
+                    let rest = &input[*remaining..];
+                    self.state = ResponseObserverState::Headers;
+                    input = rest;
+                }
+                ResponseObserverState::ChunkSize => {
+                    let Some(pos) = find_crlf_split(&self.buf, input) else {
+                        let total = self.buf.len() + input.len();
+                        let effective_len = total - usize::from(input.ends_with(b"\r"));
+                        if effective_len > MAX_CHUNK_LINE_LEN {
+                            self.desync();
+                            return;
+                        }
+                        self.buf.extend_from_slice(input);
+                        return;
+                    };
+
+                    if pos > MAX_CHUNK_LINE_LEN {
+                        self.desync();
+                        return;
+                    }
+
+                    let chunk_size = if self.buf.is_empty() {
+                        let size = match parse_chunk_size_line(&input[..pos]) {
+                            Ok(n) => n,
+                            Err(_) => {
+                                self.desync();
+                                return;
+                            }
+                        };
+                        input = &input[pos + 2..];
+                        size
+                    } else {
+                        let take = (pos + 2) - self.buf.len();
+                        self.buf.extend_from_slice(&input[..take]);
+                        input = &input[take..];
+                        let size = match parse_chunk_size_line(&self.buf[..pos]) {
+                            Ok(n) => n,
+                            Err(_) => {
+                                self.desync();
+                                return;
+                            }
+                        };
+                        self.buf.clear();
+                        size
+                    };
+
+                    if chunk_size == 0 {
+                        self.state = ResponseObserverState::ChunkTrailers { seen_bytes: 0 };
+                    } else {
+                        self.state = ResponseObserverState::ChunkData(chunk_size);
                     }
                 }
-                InjectorState::Headers => {
-                    self.buf.extend_from_slice(input);
-
-                    // Find end of headers in the buffer.
-                    let hdr_end = find_subsequence(&self.buf, b"\r\n\r\n");
-                    match hdr_end {
-                        None => {
-                            if self.buf.len() > MAX_HEADER_BUF {
-                                return self.fail(InjectError::HeaderTooLarge);
-                            }
-                            return Ok(out);
-                        }
-                        Some(pos) => {
-                            let split = pos + 4;
-                            if split > MAX_HEADER_BUF {
-                                return self.fail(InjectError::HeaderTooLarge);
-                            }
-                            let request_head = self.buf[..split].to_vec();
-                            let rest: Vec<u8> = self.buf[split..].to_vec();
-                            self.buf.clear();
-
-                            let close_on_upgrade = self.upgraded_101.is_none();
-                            let (injected, framing) = match inject_headers_internal(
-                                &request_head,
-                                &self.bundle,
-                                &self.audience,
-                                timestamp,
-                                &self.hmac_key,
-                                close_on_upgrade,
-                            ) {
-                                Ok(res) => res,
-                                Err(e) => {
-                                    return self.fail(e);
-                                }
-                            };
-
-                            out.extend_from_slice(&injected);
-
-                            self.state = match framing.body {
-                                BodyFraming::Chunked => InjectorState::ChunkSize,
-                                BodyFraming::ContentLength(0) if framing.has_upgrade => {
-                                    InjectorState::AwaitingUpgrade
-                                }
-                                BodyFraming::ContentLength(0) => InjectorState::Headers,
-                                BodyFraming::ContentLength(n) => InjectorState::Body {
-                                    remaining: n,
-                                    then_upgrade: framing.has_upgrade,
-                                },
-                            };
-
-                            if !rest.is_empty() {
-                                let mut sub = self.feed(&rest, timestamp)?;
-                                out.append(&mut sub);
-                            }
-                            return Ok(out);
-                        }
+                ResponseObserverState::ChunkData(ref mut remaining) => {
+                    if input.len() < *remaining {
+                        *remaining -= input.len();
+                        return;
                     }
+                    let rest = &input[*remaining..];
+                    self.state = ResponseObserverState::ChunkDataCrlf;
+                    input = rest;
+                }
+                ResponseObserverState::ChunkDataCrlf => {
+                    let need = 2usize.saturating_sub(self.buf.len());
+                    if input.len() < need {
+                        self.buf.extend_from_slice(input);
+                        return;
+                    }
+                    let (take, rest) = input.split_at(need);
+                    let crlf_ok = if self.buf.is_empty() {
+                        take == b"\r\n"
+                    } else {
+                        self.buf.extend_from_slice(take);
+                        self.buf.as_slice() == b"\r\n"
+                    };
+                    self.buf.clear();
+                    if !crlf_ok {
+                        self.desync();
+                        return;
+                    }
+                    self.state = ResponseObserverState::ChunkSize;
+                    input = rest;
+                }
+                ResponseObserverState::ChunkTrailers { mut seen_bytes } => loop {
+                    if input.is_empty() {
+                        self.state = ResponseObserverState::ChunkTrailers { seen_bytes };
+                        return;
+                    }
+                    let Some(pos) = find_crlf_split(&self.buf, input) else {
+                        if seen_bytes + self.buf.len() + input.len() > MAX_HEADER_BUF {
+                            self.desync();
+                            return;
+                        }
+                        self.buf.extend_from_slice(input);
+                        self.state = ResponseObserverState::ChunkTrailers { seen_bytes };
+                        return;
+                    };
+
+                    seen_bytes += pos + 2;
+                    if seen_bytes > MAX_HEADER_BUF {
+                        self.desync();
+                        return;
+                    }
+
+                    let take = (pos + 2) - self.buf.len();
+                    input = &input[take..];
+                    self.buf.clear();
+
+                    if pos == 0 {
+                        self.state = ResponseObserverState::Headers;
+                        break;
+                    }
+                },
+                ResponseObserverState::Headers => {
+                    let Some(pos) = find_crlfcrlf_split(&self.buf, input) else {
+                        if self.buf.len() + input.len() > MAX_HEADER_BUF {
+                            self.desync();
+                            return;
+                        }
+                        self.buf.extend_from_slice(input);
+                        return;
+                    };
+
+                    let split = pos + 4;
+                    if split > MAX_HEADER_BUF {
+                        self.desync();
+                        return;
+                    }
+
+                    let parsed = if self.buf.is_empty() {
+                        let head = &input[..split];
+                        input = &input[split..];
+                        parse_response_head(head)
+                    } else {
+                        let take = split - self.buf.len();
+                        self.buf.extend_from_slice(&input[..take]);
+                        input = &input[take..];
+                        let res = parse_response_head(&self.buf);
+                        self.buf.clear();
+                        res
+                    };
+
+                    let Ok((status, framing)) = parsed else {
+                        self.desync();
+                        return;
+                    };
+
+                    if status == 101 {
+                        let allowed = self
+                            .channel
+                            .pending_requests
+                            .lock()
+                            .ok()
+                            .and_then(|mut q| {
+                                if q.front().is_some_and(|r| r.has_upgrade) {
+                                    q.pop_front();
+                                    Some(true)
+                                } else {
+                                    Some(false)
+                                }
+                            })
+                            .unwrap_or(false);
+                        if allowed {
+                            self.channel.upgraded_101.store(true, Ordering::Release);
+                            self.state = ResponseObserverState::Upgraded;
+                        } else {
+                            self.desync();
+                        }
+                        return;
+                    }
+
+                    // Interim 1xx responses (100 Continue, 102 Processing, 103 Early Hints, etc.)
+                    // carry no body and do not consume the pending request.
+                    if (100..200).contains(&status) {
+                        continue;
+                    }
+
+                    let is_head = self
+                        .channel
+                        .pending_requests
+                        .lock()
+                        .ok()
+                        .and_then(|mut q| q.pop_front())
+                        .is_some_and(|r| r.is_head);
+
+                    if is_head || status == 204 || status == 304 {
+                        self.state = ResponseObserverState::Headers;
+                        continue;
+                    }
+
+                    self.state = match framing {
+                        ResponseBodyFraming::Chunked => ResponseObserverState::ChunkSize,
+                        ResponseBodyFraming::ContentLength(0) => ResponseObserverState::Headers,
+                        ResponseBodyFraming::ContentLength(n) => ResponseObserverState::Body(n),
+                        ResponseBodyFraming::CloseDelimited => {
+                            ResponseObserverState::CloseDelimited
+                        }
+                    };
                 }
             }
         }
     }
+}
+
+fn parse_response_head(head: &[u8]) -> Result<(u16, ResponseBodyFraming), ()> {
+    let mut headers = vec![httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut resp = httparse::Response::new(&mut headers);
+    let status = resp.parse(head).map_err(|_| ())?;
+    let httparse::Status::Complete(parsed_len) = status else {
+        return Err(());
+    };
+    if parsed_len != head.len() {
+        return Err(());
+    }
+    let _version = resp.version.ok_or(())?;
+    let code = resp.code.ok_or(())?;
+    let framing = parse_response_framing(resp.headers)?;
+    Ok((code, framing))
+}
+
+fn parse_response_framing(headers: &[httparse::Header<'_>]) -> Result<ResponseBodyFraming, ()> {
+    let mut has_te = false;
+    let mut te_tokens: Vec<String> = Vec::new();
+    let mut content_length: Option<usize> = None;
+
+    for h in headers {
+        if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            has_te = true;
+            let val = std::str::from_utf8(h.value).map_err(|_| ())?;
+            let mut found_any = false;
+            for part in val.split(',') {
+                let token = part.trim_matches(|c: char| c == ' ' || c == '\t');
+                if token.is_empty() {
+                    continue;
+                }
+                found_any = true;
+                te_tokens.push(token.to_ascii_lowercase());
+            }
+            if !found_any {
+                return Err(());
+            }
+        } else if h.name.eq_ignore_ascii_case("content-length") {
+            let val = std::str::from_utf8(h.value).map_err(|_| ())?;
+            let mut found_any = false;
+            for part in val.split(',') {
+                let trimmed = part.trim_matches(|c: char| c == ' ' || c == '\t');
+                if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(());
+                }
+                let parsed = trimmed.parse::<usize>().map_err(|_| ())?;
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err(());
+                    }
+                } else {
+                    content_length = Some(parsed);
+                }
+                found_any = true;
+            }
+            if !found_any {
+                return Err(());
+            }
+        }
+    }
+
+    if has_te && content_length.is_some() {
+        return Err(());
+    }
+
+    if has_te {
+        let chunked_count = te_tokens.iter().filter(|t| t.as_str() == "chunked").count();
+        if chunked_count == 1 && te_tokens.last().map(|s| s.as_str()) == Some("chunked") {
+            Ok(ResponseBodyFraming::Chunked)
+        } else if chunked_count > 1 {
+            Err(())
+        } else {
+            Ok(ResponseBodyFraming::CloseDelimited)
+        }
+    } else if let Some(n) = content_length {
+        Ok(ResponseBodyFraming::ContentLength(n))
+    } else {
+        Ok(ResponseBodyFraming::CloseDelimited)
+    }
+}
+
+fn parse_chunk_size_line(line_bytes: &[u8]) -> Result<usize, InjectError> {
+    let line_str = std::str::from_utf8(line_bytes)
+        .map_err(|_| InjectError::InvalidChunkedBody("non-UTF-8 chunk-size line".to_string()))?;
+    // Strip optional chunk extensions (`;ext=val`) and OWS.
+    let size_part = line_str
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| c == ' ' || c == '\t');
+    if size_part.is_empty() || !size_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(InjectError::InvalidChunkedBody(format!(
+            "invalid chunk size: {:?}",
+            line_str
+        )));
+    }
+    usize::from_str_radix(size_part, 16).map_err(|_| {
+        InjectError::InvalidChunkedBody(format!("chunk size overflow: {:?}", size_part))
+    })
+}
+
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_valid_field_value_byte(b: u8) -> bool {
+    b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80
+}
+
+fn validate_trailer_line(line: &[u8]) -> Result<&[u8], InjectError> {
+    let Some(colon) = line.iter().position(|&b| b == b':') else {
+        return Err(InjectError::InvalidChunkedBody(
+            "malformed chunk trailer: missing colon".to_string(),
+        ));
+    };
+    let name = &line[..colon];
+    let value = &line[colon + 1..];
+    if name.is_empty() || !name.iter().all(|&b| is_http_token_byte(b)) {
+        return Err(InjectError::InvalidChunkedBody(
+            "malformed chunk trailer: invalid field name".to_string(),
+        ));
+    }
+    if !value.iter().all(|&b| is_valid_field_value_byte(b)) {
+        return Err(InjectError::InvalidChunkedBody(
+            "malformed chunk trailer: invalid control byte in field value".to_string(),
+        ));
+    }
+    Ok(name)
+}
+
+/// Find the offset of `\r\n` across the logical concatenation `buf ++ input`,
+/// assuming `buf` itself does not already contain `\r\n`.
+fn find_crlf_split(buf: &[u8], input: &[u8]) -> Option<usize> {
+    if buf.ends_with(b"\r") && input.starts_with(b"\n") {
+        return Some(buf.len() - 1);
+    }
+    find_subsequence(input, b"\r\n").map(|p| buf.len() + p)
+}
+
+/// Find the offset of `\r\n\r\n` across the logical concatenation `buf ++ input`,
+/// assuming `buf` itself does not already contain `\r\n\r\n`.
+fn find_crlfcrlf_split(buf: &[u8], input: &[u8]) -> Option<usize> {
+    let blen = buf.len();
+    if blen > 0 && !input.is_empty() {
+        if blen >= 3 && &buf[blen - 3..] == b"\r\n\r" && input.starts_with(b"\n") {
+            return Some(blen - 3);
+        }
+        if blen >= 2 && &buf[blen - 2..] == b"\r\n" && input.starts_with(b"\r\n") {
+            return Some(blen - 2);
+        }
+        if buf[blen - 1] == b'\r' && input.starts_with(b"\n\r\n") {
+            return Some(blen - 1);
+        }
+    }
+    find_subsequence(input, b"\r\n\r\n").map(|p| blen + p)
 }
 
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1291,5 +1871,327 @@ mod tests {
             .unwrap_or("")
             .trim()
             .to_string()
+    }
+
+    // ── CodeRabbit #151 regression tests (#13-#16) ──────────────────────
+
+    #[test]
+    fn test_chunk_size_line_at_max_len_split_crlf() {
+        let key = b"supersecretkey";
+        let mut inj = RequestInjector::new(test_bundle("real@example.com"), "svc.ztlp", key);
+
+        let headers =
+            b"POST /u HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let _ = inj.feed(headers, "t").unwrap();
+
+        // Exact MAX_CHUNK_LINE_LEN bytes ("1;" + 'a' * (MAX_CHUNK_LINE_LEN - 2))
+        // followed by a split CRLF where '\r' arrives in the first feed and '\n' in the next.
+        let mut part1 = Vec::with_capacity(MAX_CHUNK_LINE_LEN + 1);
+        part1.extend_from_slice(b"1;");
+        part1.extend(std::iter::repeat(b'a').take(MAX_CHUNK_LINE_LEN - 2));
+        assert_eq!(part1.len(), MAX_CHUNK_LINE_LEN);
+        part1.push(b'\r');
+
+        let out1 = inj
+            .feed(&part1, "t")
+            .expect("exact MAX_CHUNK_LINE_LEN + trailing CR must not fail before LF");
+        assert!(out1.is_empty());
+
+        let out2 = inj
+            .feed(b"\nx\r\n0\r\n\r\n", "t")
+            .expect("completing LF for MAX_CHUNK_LINE_LEN chunk line must succeed");
+        assert!(out2.ends_with(b"\r\nx\r\n0\r\n\r\n"));
+
+        // Over MAX_CHUNK_LINE_LEN by 1 byte with split CRLF must still fail closed.
+        let mut inj2 = RequestInjector::new(test_bundle("real@example.com"), "svc.ztlp", key);
+        let _ = inj2.feed(headers, "t").unwrap();
+        let mut too_long = Vec::with_capacity(MAX_CHUNK_LINE_LEN + 2);
+        too_long.extend_from_slice(b"1;");
+        too_long.extend(std::iter::repeat(b'a').take(MAX_CHUNK_LINE_LEN - 1));
+        assert_eq!(too_long.len(), MAX_CHUNK_LINE_LEN + 1);
+        too_long.push(b'\r');
+        let err = inj2.feed(&too_long, "t").unwrap_err();
+        assert!(matches!(err, InjectError::InvalidChunkedBody(_)));
+    }
+
+    #[test]
+    fn test_many_small_chunks_in_single_frame_no_recursion_blowup() {
+        // Run on a modest stack (512 KiB) so any per-chunk recursion overflows immediately.
+        let handle = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let key = b"supersecretkey";
+                let mut inj =
+                    RequestInjector::new(test_bundle("real@example.com"), "svc.ztlp", key);
+
+                let mut stream = Vec::with_capacity(64 * 1024);
+                stream.extend_from_slice(
+                    b"POST /u HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n",
+                );
+                // 6,000 tiny 1-byte chunks in a single frame (~36 KiB).
+                for _ in 0..6_000 {
+                    stream.extend_from_slice(b"1\r\na\r\n");
+                }
+                stream.extend_from_slice(b"0\r\n\r\n");
+                stream.extend_from_slice(
+                    b"GET /after HTTP/1.1\r\nHost: example.com\r\nX-ZTLP-Admin-Email: evil@example.com\r\n\r\n",
+                );
+
+                let out = inj.feed(&stream, "2026-05-20T12:00:00Z").unwrap();
+                let s = String::from_utf8_lossy(&out);
+                assert!(!s.contains("evil@example.com"));
+                assert_eq!(s.matches("X-ZTLP-Signature: ").count(), 2);
+            })
+            .unwrap();
+        handle
+            .join()
+            .expect("chunked feed must not overflow stack on thousands of small chunks");
+    }
+
+    #[test]
+    fn test_malformed_chunk_trailer_fails_closed() {
+        let key = b"supersecretkey";
+        let malformed_cases: &[&[u8]] = &[
+            // Missing colon
+            b"POST /u HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nNotAHeaderLine\r\n\r\n",
+            // Empty field name
+            b"POST /u HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n: value\r\n\r\n",
+            // Space in field name (invalid RFC 7230 token)
+            b"POST /u HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nBad Name: value\r\n\r\n",
+            // Disallowed control byte in value (0x01)
+            b"POST /u HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Good: val\x01ue\r\n\r\n",
+            // Forged X-ZTLP-* prefix without colon must still fail closed
+            b"POST /u HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-ZTLP-NoColon\r\n\r\n",
+        ];
+
+        for raw in malformed_cases {
+            let mut inj = RequestInjector::new(test_bundle("real@example.com"), "svc.ztlp", key);
+            let err = inj.feed(raw, "t").unwrap_err();
+            assert!(
+                matches!(err, InjectError::InvalidChunkedBody(_)),
+                "expected InvalidChunkedBody for {:?}, got: {:?}",
+                String::from_utf8_lossy(raw),
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn test_chunked_upgrade_request_transitions_to_awaiting_upgrade() {
+        let key = b"supersecretkey";
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut inj = RequestInjector::with_upgrade_flag(
+            test_bundle("real@example.com"),
+            "svc.ztlp",
+            key,
+            Arc::clone(&flag),
+        );
+
+        let req = b"POST /ws HTTP/1.1\r\n\
+                    Host: example.com\r\n\
+                    Connection: Upgrade\r\n\
+                    Upgrade: websocket\r\n\
+                    Transfer-Encoding: chunked\r\n\
+                    \r\n\
+                    4\r\ninit\r\n\
+                    0\r\n\
+                    \r\n";
+        let out1 = inj.feed(req, "t1").unwrap();
+        let s1 = String::from_utf8_lossy(&out1);
+        assert!(s1.contains("X-ZTLP-Signature: "));
+        assert!(s1.ends_with("4\r\ninit\r\n0\r\n\r\n"));
+
+        // Backend confirms 101 Switching Protocols after consuming the chunked body.
+        flag.store(true, Ordering::Release);
+
+        // Next bytes are raw WebSocket protocol traffic and must pass through untouched.
+        let ws_frame = b"\x81\x05hello";
+        let out2 = inj.feed(ws_frame, "t2").unwrap();
+        assert_eq!(&out2[..], ws_frame);
+    }
+
+    // ── CodeRabbit #151 regression tests (#10 & #11: ResponseUpgradeObserver) ─
+
+    #[test]
+    fn test_response_observer_keepalive_200_then_101_upgrade() {
+        let key = b"supersecretkey";
+        let (mut inj, mut obs) = RequestInjector::with_response_observer(
+            test_bundle("real@example.com"),
+            "svc.ztlp",
+            key,
+        );
+
+        // 1. Keep-alive GET -> 200 OK with Content-Length
+        let _ = inj
+            .feed(b"GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n", "t1")
+            .unwrap();
+        obs.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+        assert!(!obs.is_upgraded());
+
+        // 2. Keep-alive GET -> 200 OK with Transfer-Encoding: chunked
+        let _ = inj
+            .feed(b"GET /b HTTP/1.1\r\nHost: example.com\r\n\r\n", "t2")
+            .unwrap();
+        obs.feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n");
+        assert!(!obs.is_upgraded());
+
+        // 3. Keep-alive GET -> 204 No Content (bodyless)
+        let _ = inj
+            .feed(b"GET /c HTTP/1.1\r\nHost: example.com\r\n\r\n", "t3")
+            .unwrap();
+        obs.feed(b"HTTP/1.1 204 No Content\r\n\r\n");
+        assert!(!obs.is_upgraded());
+
+        // 4. Keep-alive WebSocket upgrade -> interim 100 Continue, then 101 Switching Protocols
+        let _ = inj
+            .feed(
+                b"GET /ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+                "t4",
+            )
+            .unwrap();
+        obs.feed(b"HTTP/1.1 100 Continue\r\n\r\n");
+        assert!(!obs.is_upgraded());
+        obs.feed(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        );
+        assert!(obs.is_upgraded());
+
+        // Raw WebSocket binary frame now passes through untouched!
+        let ws_frame = b"\x81\x05hello";
+        let out = inj.feed(ws_frame, "t5").unwrap();
+        assert_eq!(&out[..], ws_frame);
+    }
+
+    #[test]
+    fn test_response_observer_waits_for_complete_101_head() {
+        let key = b"supersecretkey";
+        let (mut inj, mut obs) = RequestInjector::with_response_observer(
+            test_bundle("real@example.com"),
+            "svc.ztlp",
+            key,
+        );
+
+        let _ = inj
+            .feed(
+                b"GET /ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+                "t1",
+            )
+            .unwrap();
+
+        // Feed >13 bytes (the full status line and a header), but NOT the final \r\n\r\n.
+        obs.feed(b"HTTP/1.1 101 Switching Protocols\r\n");
+        assert!(
+            !obs.is_upgraded(),
+            "must NOT set upgraded_101 after status line alone"
+        );
+        obs.feed(b"Upgrade: websocket\r\nConnection: Upgrade\r\n");
+        assert!(
+            !obs.is_upgraded(),
+            "must NOT set upgraded_101 before terminating CRLF"
+        );
+
+        // Complete the response head with the final \r\n (split byte-by-byte).
+        obs.feed(b"\r");
+        assert!(!obs.is_upgraded());
+        obs.feed(b"\n");
+        assert!(
+            obs.is_upgraded(),
+            "must set upgraded_101 once complete 101 head arrives"
+        );
+
+        let ws_frame = b"\x81\x02hi";
+        assert_eq!(&inj.feed(ws_frame, "t2").unwrap()[..], ws_frame);
+    }
+
+    #[test]
+    fn test_response_observer_ignores_unsolicited_101_without_upgrade_request() {
+        let key = b"supersecretkey";
+        let (mut inj, mut obs) = RequestInjector::with_response_observer(
+            test_bundle("real@example.com"),
+            "svc.ztlp",
+            key,
+        );
+
+        // Ordinary GET without Upgrade header.
+        let _ = inj
+            .feed(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", "t1")
+            .unwrap();
+        // Backend unexpectedly sends 101 -> MUST NOT enable passthrough.
+        obs.feed(b"HTTP/1.1 101 Switching Protocols\r\n\r\n");
+        assert!(!obs.is_upgraded());
+
+        // Subsequent request is still stripped & signed.
+        let out = inj
+            .feed(
+                b"GET /admin HTTP/1.1\r\nHost: example.com\r\nX-ZTLP-Admin-Email: evil@example.com\r\n\r\n",
+                "t2",
+            )
+            .unwrap();
+        let s = String::from_utf8_lossy(&out);
+        assert!(!s.contains("evil@example.com"));
+        assert!(s.contains("X-ZTLP-Admin-Email: real@example.com"));
+    }
+
+    #[test]
+    fn test_response_observer_head_request_bodyless_then_101() {
+        let key = b"supersecretkey";
+        let (mut inj, mut obs) = RequestInjector::with_response_observer(
+            test_bundle("real@example.com"),
+            "svc.ztlp",
+            key,
+        );
+
+        // HEAD request gets 200 OK with Content-Length: 9999 but NO body.
+        let _ = inj
+            .feed(b"HEAD /file HTTP/1.1\r\nHost: example.com\r\n\r\n", "t1")
+            .unwrap();
+        obs.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 9999\r\n\r\n");
+        assert!(!obs.is_upgraded());
+
+        // Follow-up Upgrade request + 101 must still be observed in sync.
+        let _ = inj
+            .feed(
+                b"GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n\r\n",
+                "t2",
+            )
+            .unwrap();
+        obs.feed(b"HTTP/1.1 101 Switching Protocols\r\n\r\n");
+        assert!(obs.is_upgraded());
+    }
+
+    #[test]
+    fn test_response_observer_rejected_upgrade_then_confirmed_upgrade() {
+        let key = b"supersecretkey";
+        let (mut inj, mut obs) = RequestInjector::with_response_observer(
+            test_bundle("real@example.com"),
+            "svc.ztlp",
+            key,
+        );
+
+        // First upgrade request rejected with 200 OK.
+        let _ = inj
+            .feed(
+                b"GET /ws1 HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n\r\n",
+                "t1",
+            )
+            .unwrap();
+        obs.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nno");
+        assert!(!obs.is_upgraded());
+
+        // Second upgrade request on same connection succeeds with 101.
+        let out2 = inj
+            .feed(
+                b"GET /ws2 HTTP/1.1\r\nHost: example.com\r\nX-ZTLP-Admin-Email: evil@example.com\r\nUpgrade: websocket\r\n\r\n",
+                "t2",
+            )
+            .unwrap();
+        let s2 = String::from_utf8_lossy(&out2);
+        assert!(!s2.contains("evil@example.com"));
+        assert!(s2.contains("X-ZTLP-Admin-Email: real@example.com"));
+
+        obs.feed(b"HTTP/1.1 101 Switching Protocols\r\n\r\n");
+        assert!(obs.is_upgraded());
+        let ws_frame = b"\x81\x03yes";
+        assert_eq!(&inj.feed(ws_frame, "t3").unwrap()[..], ws_frame);
     }
 }

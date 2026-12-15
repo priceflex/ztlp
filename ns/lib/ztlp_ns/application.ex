@@ -35,8 +35,32 @@ defmodule ZtlpNs.Application do
 
     :ok = ensure_mnesia_started()
 
-    # Try to join cluster if seed nodes are configured
-    ZtlpNs.Cluster.ensure_replicated()
+    # Try to join cluster if seed nodes are configured. If usage restoration
+    # fails after joining (or a durable snapshot file remains from a previous
+    # interrupted join/leave), retry replay before enabling enrollment and
+    # refuse to start serving if durable counts cannot be restored.
+    case ZtlpNs.Cluster.ensure_replicated() do
+      :ok ->
+        :ok
+
+      {:error, {:usage_reconcile_failed, _reason}} ->
+        Logger.warning("[ztlp-ns] Retrying pending token usage replay after cluster join")
+
+      {:error, reason} ->
+        Logger.warning("[ztlp-ns] Cluster replication setup returned: #{inspect(reason)}")
+    end
+
+    case ZtlpNs.Cluster.replay_pending_usage() do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.error(
+          "[ztlp-ns] Refusing to enable enrollment: pending token usage could not be restored: #{inspect(reason)}"
+        )
+
+        raise "Failed to restore pending enrollment token usage: #{inspect(reason)}"
+    end
 
     # Initialize enrollment token tracking table
     ZtlpNs.Enrollment.init()

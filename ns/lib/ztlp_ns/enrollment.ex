@@ -16,8 +16,11 @@ defmodule ZtlpNs.Enrollment do
 
   ## Token Store
 
-  Enrollment tokens are tracked in an ETS table keyed by nonce (16 bytes).
-  Each entry tracks remaining uses. Tokens with max_uses=0 are unlimited.
+  Enrollment tokens are tracked in an ETS table keyed by nonce (16 bytes),
+  backed by a Mnesia table (`:ztlp_enrollment_token_usage`, using the same
+  storage mode as `ZtlpNs.Store`) so remaining usage counts survive NS
+  restarts. Expired nonces are pruned on load and periodically. Tokens with
+  `max_uses=0` are unlimited.
 
   ## Wire Protocol
 
@@ -95,6 +98,7 @@ defmodule ZtlpNs.Enrollment do
   @blake2s_block_size 64
 
   @table :ztlp_enrollment_tokens
+  @persisted_table :ztlp_enrollment_token_usage
   @enrollments_table :ztlp_enrollment_log
 
   # ── Public API ─────────────────────────────────────────────────────
@@ -102,8 +106,12 @@ defmodule ZtlpNs.Enrollment do
   @doc "Initialize the enrollment token tracking tables."
   @spec init() :: :ok
   def init do
+    ensure_persisted_table()
+
     if :ets.whereis(@table) == :undefined do
       :ets.new(@table, [:named_table, :public, :set])
+      :ok = :mnesia.wait_for_tables([@persisted_table], ZtlpNs.Store.mnesia_wait_timeout())
+      load_and_prune_persisted()
     end
 
     if :ets.whereis(@enrollments_table) == :undefined do
@@ -111,6 +119,233 @@ defmodule ZtlpNs.Enrollment do
     end
 
     :ok
+  end
+
+  @doc """
+  Prune expired token usage entries from both the persistent Mnesia table and
+  the in-memory ETS cache. Coordinated with the per-nonce lock so pruning
+  cannot race with an in-flight usage check.
+  """
+  @spec prune_expired() :: non_neg_integer()
+  def prune_expired do
+    ensure_persisted_table()
+    now = System.system_time(:second)
+    ets_exists? = :ets.whereis(@table) != :undefined
+
+    :mnesia.dirty_match_object({@persisted_table, :_, :_, :_})
+    |> Enum.reduce(0, fn {@persisted_table, nonce, _remaining, expires_at}, count ->
+      if expired_ts?(expires_at, now) do
+        with_token_lock(nonce, fn ->
+          case :mnesia.dirty_read(@persisted_table, nonce) do
+            [{@persisted_table, ^nonce, _rem, current_exp}] ->
+              if expired_ts?(current_exp, System.system_time(:second)) do
+                :mnesia.dirty_delete(@persisted_table, nonce)
+                if ets_exists?, do: :ets.delete(@table, nonce)
+                count + 1
+              else
+                count
+              end
+
+            [] ->
+              if ets_exists?, do: :ets.delete(@table, nonce)
+              count
+          end
+        end)
+      else
+        count
+      end
+    end)
+  end
+
+  @doc false
+  @spec snapshot_persisted_usage() :: {:ok, [{binary(), non_neg_integer(), non_neg_integer()}]} | {:error, term()}
+  def snapshot_persisted_usage do
+    now = System.system_time(:second)
+
+    try do
+      if :mnesia.system_info(:is_running) == :yes and @persisted_table in :mnesia.system_info(:tables) do
+        case :mnesia.wait_for_tables([@persisted_table], ZtlpNs.Store.mnesia_wait_timeout()) do
+          :ok ->
+            # Take a table-level write lock inside a transaction so any in-flight
+            # usage_commit_tx that passed the pause check before pause_enrollments/0
+            # finishes committing before we read the snapshot.
+            case :mnesia.transaction(fn ->
+                   :mnesia.write_lock_table(@persisted_table)
+                   :mnesia.match_object({@persisted_table, :_, :_, :_})
+                 end) do
+              {:atomic, objects} ->
+                rows =
+                  Enum.reduce(objects, [], fn {@persisted_table, nonce, remaining, expires_at}, acc ->
+                    if expired_ts?(expires_at, now) do
+                      acc
+                    else
+                      [{nonce, remaining, expires_at} | acc]
+                    end
+                  end)
+
+                {:ok, rows}
+
+              {:aborted, reason} ->
+                {:error, {:snapshot_tx_aborted, reason}}
+            end
+
+          {:timeout, _} = err ->
+            {:error, err}
+
+          {:error, reason} ->
+            {:error, reason}
+        end
+      else
+        {:ok, []}
+      end
+    rescue
+      e -> {:error, {:snapshot_crashed, e}}
+    catch
+      kind, reason -> {:error, {:snapshot_exit, kind, reason}}
+    end
+  end
+
+  @doc false
+  @spec reconcile_persisted_usage([{binary(), non_neg_integer(), non_neg_integer()}]) :: :ok | {:error, term()}
+  def reconcile_persisted_usage([]), do: :ok
+
+  def reconcile_persisted_usage(rows) when is_list(rows) do
+    try do
+      ensure_persisted_table()
+      now = System.system_time(:second)
+      ets_exists? = :ets.whereis(@table) != :undefined
+
+      Enum.reduce_while(rows, :ok, fn row, :ok ->
+        case reconcile_one_row(row, now, ets_exists?) do
+          :ok -> {:cont, :ok}
+          {:error, _} = err -> {:halt, err}
+        end
+      end)
+    rescue
+      e -> {:error, {:reconcile_crashed, e}}
+    catch
+      kind, reason -> {:error, {:reconcile_exit, kind, reason}}
+    end
+  end
+
+  defp reconcile_one_row({{:node_spent, nonce} = ledger_key, saved_ledger, saved_expires_at}, now, ets_exists?)
+       when is_binary(nonce) and is_map(saved_ledger) do
+    if expired_ts?(saved_expires_at, now) do
+      :ok
+    else
+      with_token_lock(nonce, fn ->
+        case :mnesia.transaction(fn ->
+               merged_ledger =
+                 case :mnesia.read(@persisted_table, ledger_key, :write) do
+                   [{@persisted_table, ^ledger_key, existing_ledger, existing_exp}]
+                   when is_map(existing_ledger) ->
+                     exp = max(existing_exp, saved_expires_at)
+                     merged = merge_spent_ledgers(existing_ledger, saved_ledger)
+                     :mnesia.write({@persisted_table, ledger_key, merged, exp})
+                     {merged, exp}
+
+                   _ ->
+                     :mnesia.write({@persisted_table, ledger_key, saved_ledger, saved_expires_at})
+                     {saved_ledger, saved_expires_at}
+                 end
+
+               {%{max_uses: max_uses, by_node: by_node}, exp} = merged_ledger
+               total_spent = by_node |> Map.values() |> Enum.sum()
+               crdt_remaining = max(max_uses - total_spent, 0)
+
+               final_remaining =
+                 case :mnesia.read(@persisted_table, nonce, :write) do
+                   [{@persisted_table, ^nonce, existing_rem, existing_exp}]
+                   when is_integer(existing_rem) ->
+                     merged_rem = min(existing_rem, crdt_remaining)
+                     final_exp = if existing_exp > 0, do: existing_exp, else: exp
+                     :mnesia.write({@persisted_table, nonce, merged_rem, final_exp})
+                     merged_rem
+
+                   _ ->
+                     :mnesia.write({@persisted_table, nonce, crdt_remaining, exp})
+                     crdt_remaining
+                 end
+
+               final_remaining
+             end) do
+          {:atomic, merged_remaining} ->
+            tighten_ets_remaining(ets_exists?, nonce, merged_remaining)
+            :ok
+
+          {:aborted, reason} ->
+            {:error, reason}
+        end
+      end)
+    end
+  end
+
+  defp reconcile_one_row({nonce, saved_remaining, saved_expires_at}, now, ets_exists?)
+       when is_binary(nonce) and is_integer(saved_remaining) do
+    if expired_ts?(saved_expires_at, now) do
+      :ok
+    else
+      with_token_lock(nonce, fn ->
+        case :mnesia.transaction(fn ->
+               case :mnesia.read(@persisted_table, nonce, :write) do
+                 [{@persisted_table, ^nonce, existing_remaining, existing_expires_at}]
+                 when is_integer(existing_remaining) ->
+                   merged = min(existing_remaining, saved_remaining)
+                   exp = if existing_expires_at > 0, do: existing_expires_at, else: saved_expires_at
+                   :mnesia.write({@persisted_table, nonce, merged, exp})
+                   merged
+
+                 [] ->
+                   :mnesia.write({@persisted_table, nonce, saved_remaining, saved_expires_at})
+                   saved_remaining
+               end
+             end) do
+          {:atomic, merged_remaining} ->
+            tighten_ets_remaining(ets_exists?, nonce, merged_remaining)
+            :ok
+
+          {:aborted, reason} ->
+            {:error, reason}
+        end
+      end)
+    end
+  end
+
+  defp reconcile_one_row(_other, _now, _ets_exists?), do: :ok
+
+  defp tighten_ets_remaining(true, nonce, merged_remaining) do
+    case :ets.lookup(@table, nonce) do
+      [{^nonce, ets_rem}] ->
+        :ets.insert(@table, {nonce, min(ets_rem, merged_remaining)})
+
+      [] ->
+        :ets.insert(@table, {nonce, merged_remaining})
+    end
+  end
+
+  defp tighten_ets_remaining(false, _nonce, _merged_remaining), do: :ok
+
+  @doc false
+  def merge_spent_ledgers(a, b) when is_map(a) and is_map(b) do
+    max_uses = max(Map.get(a, :max_uses, 0), Map.get(b, :max_uses, 0))
+    by_node_a = normalize_by_node(Map.get(a, :by_node, %{}))
+    by_node_b = normalize_by_node(Map.get(b, :by_node, %{}))
+    by_node = Map.merge(by_node_a, by_node_b, fn _node, x, y -> max(x, y) end)
+    %{max_uses: max_uses, by_node: by_node}
+  end
+
+  @doc false
+  def normalize_spent_ledger(%{by_node: by_node} = ledger) when is_map(by_node) do
+    %{ledger | by_node: normalize_by_node(by_node)}
+  end
+
+  def normalize_spent_ledger(other), do: other
+
+  defp normalize_by_node(map) when is_map(map) do
+    Enum.reduce(map, %{}, fn {k, v}, acc ->
+      key = if is_binary(k), do: k, else: to_string(k)
+      Map.update(acc, key, v, &max(&1, v))
+    end)
   end
 
   @doc """
@@ -140,12 +375,46 @@ defmodule ZtlpNs.Enrollment do
   # a malformed request never consumes a single-use token.
   def process_enroll(_), do: <<0x08, 0x06>>
 
+  @pause_key {__MODULE__, :enrollments_paused}
+
+  @doc false
+  @spec pause_enrollments() :: :ok
+  def pause_enrollments do
+    :persistent_term.put(@pause_key, true)
+    :ok
+  end
+
+  @doc false
+  @spec resume_enrollments() :: :ok
+  def resume_enrollments do
+    :persistent_term.put(@pause_key, false)
+    :ok
+  end
+
+  @doc false
+  @spec enrollments_paused?() :: boolean()
+  def enrollments_paused? do
+    :persistent_term.get(@pause_key, false) == true or ZtlpNs.Cluster.has_pending_usage?()
+  end
+
   defp do_process_enroll(token_bin, pubkey, node_id, name, addr, signing_pubkey) do
-    # Get zone enrollment secret
-    case get_zone_secret() do
-      nil ->
-        # No enrollment secret configured — enrollment disabled
-        <<0x08, 0x06>>
+    if enrollments_paused?() do
+      <<0x08, 0x07>>
+    else
+      # Get zone enrollment secret
+      case get_zone_secret() do
+        nil ->
+          # No enrollment secret configured — enrollment disabled
+          <<0x08, 0x06>>
+
+        secret ->
+          do_process_enroll_with_secret(secret, token_bin, pubkey, node_id, name, addr, signing_pubkey)
+      end
+    end
+  end
+
+  defp do_process_enroll_with_secret(secret, token_bin, pubkey, node_id, name, addr, signing_pubkey) do
+    case secret do
 
       secret ->
         case authenticate_token(token_bin, secret) do
@@ -155,14 +424,8 @@ defmodule ZtlpNs.Enrollment do
             register_gateway(token, node_id, name, signing_pubkey)
 
           {:ok, token} ->
-            case check_usage(token) do
-              :ok ->
-                addr_str = if byte_size(addr) > 0, do: addr, else: nil
-                register_device(token, pubkey, node_id, name, addr_str, signing_pubkey)
-
-              {:error, :exhausted} ->
-                <<0x08, 0x02>>
-            end
+            addr_str = if byte_size(addr) > 0, do: addr, else: nil
+            register_device(token, pubkey, node_id, name, addr_str, signing_pubkey)
 
           {:error, :expired} ->
             <<0x08, 0x01>>
@@ -198,6 +461,14 @@ defmodule ZtlpNs.Enrollment do
 
     if :ets.whereis(@enrollments_table) != :undefined do
       :ets.delete_all_objects(@enrollments_table)
+    end
+
+    try do
+      {:atomic, :ok} = :mnesia.clear_table(@persisted_table)
+    rescue
+      _ -> :ok
+    catch
+      :exit, _ -> :ok
     end
 
     :ok
@@ -243,45 +514,275 @@ defmodule ZtlpNs.Enrollment do
     end
   end
 
-  defp check_usage(%{max_uses: 0}), do: :ok
+  # Reserve a token use in memory (ETS) under the per-nonce lock, rechecking
+  # token expiry inside the critical section (CWE-367). Does NOT write to
+  # Mnesia yet — the durable debit commits atomically with the registration
+  # records inside Store.insert_atomic/2 via usage_commit_tx/1.
+  @doc false
+  @spec reserve_usage(map()) :: :ok | {:error, :exhausted | :expired}
+  def reserve_usage(%{max_uses: 0} = token) do
+    if expired_ts?(Map.get(token, :expires_at, 0), System.system_time(:second)),
+      do: {:error, :expired},
+      else: :ok
+  end
 
   # Skip usage tracking for zero-nonce tokens (Bootstrap query-param format).
   # Bootstrap manages token validity server-side; the NS shouldn't reject
   # subsequent enrollments just because an earlier zero-nonce token was used.
-  defp check_usage(%{nonce: <<0::128>>, max_uses: _}), do: :ok
+  def reserve_usage(%{nonce: <<0::128>>, max_uses: _} = token) do
+    if expired_ts?(Map.get(token, :expires_at, 0), System.system_time(:second)),
+      do: {:error, :expired},
+      else: :ok
+  end
 
-  defp check_usage(%{nonce: nonce, max_uses: max_uses}) do
+  def reserve_usage(%{nonce: nonce, max_uses: max_uses} = token) do
     init()
+    expires_at = Map.get(token, :expires_at, 0)
 
-    # The 4th arg to ets:update_counter/4 is the default entry to insert when
-    # the nonce is not yet in the table. For a :set table it must be a
-    # {object, counter} TUPLE — passing a bare integer raises
-    # "4th argument: not a tuple". (Bug: this was `max_uses`, an integer, which
-    # crashed every first-use of a fresh max_uses token.)
-    case :ets.update_counter(@table, nonce, -1, {nonce, max_uses}) do
-      remaining when is_integer(remaining) and remaining >= 0 ->
-        :ok
+    with_token_lock(nonce, fn ->
+      if expired_ts?(expires_at, System.system_time(:second)) do
+        {:error, :expired}
+      else
+        # The 4th arg to ets:update_counter/4 is the default entry to insert
+        # when the nonce is not yet in the table. For a :set table it must be a
+        # {object, counter} TUPLE — passing a bare integer raises
+        # "4th argument: not a tuple".
+        case :ets.update_counter(@table, nonce, -1, {nonce, max_uses}) do
+          remaining when is_integer(remaining) and remaining >= 0 ->
+            :ok
 
-      # Counter dropped below zero — all max_uses already consumed.
-      # The atomically-negative value must be reset to 0 so subsequent
-      # calls don't keep drifting further negative.
-      remaining when is_integer(remaining) and remaining < 0 ->
-        :ets.update_counter(@table, nonce, -remaining)
-        {:error, :exhausted}
+          # Counter dropped below zero — all max_uses already consumed.
+          # The atomically-negative value must be reset to 0 so subsequent
+          # calls don't keep drifting further negative.
+          remaining when is_integer(remaining) and remaining < 0 ->
+            :ets.update_counter(@table, nonce, -remaining)
+            {:error, :exhausted}
 
-      :undefined ->
-        :ok
+          :undefined ->
+            :ok
+        end
+      end
+    end)
+  end
+
+  # Undo an in-memory reserve_usage/1 when nothing committed. Mnesia was not
+  # written until commit, so only ETS needs to be restored.
+  @doc false
+  @spec release_usage(map()) :: :ok
+  def release_usage(%{max_uses: 0}), do: :ok
+  def release_usage(%{nonce: <<0::128>>}), do: :ok
+
+  def release_usage(%{nonce: nonce}) do
+    with_token_lock(nonce, fn ->
+      if :ets.whereis(@table) != :undefined and :ets.member(@table, nonce) do
+        :ets.update_counter(@table, nonce, 1)
+      end
+
+      :ok
+    end)
+  end
+
+  # Transaction callback passed to Store.insert_atomic/2 so the durable Mnesia
+  # debit commits atomically with the registration record(s).
+  defp usage_commit_tx(%{max_uses: 0} = token) do
+    expires_at = Map.get(token, :expires_at, 0)
+
+    fn ->
+      if expired_ts?(expires_at, System.system_time(:second)), do: {:error, :token_expired}, else: :ok
     end
   end
 
-  # Undo a check_usage/1 that spent a use when nothing was committed.
-  defp release_usage(%{max_uses: 0}), do: :ok
-  defp release_usage(%{nonce: <<0::128>>}), do: :ok
+  defp usage_commit_tx(%{nonce: <<0::128>>} = token) do
+    expires_at = Map.get(token, :expires_at, 0)
 
-  defp release_usage(%{nonce: nonce}) do
-    if :ets.member(@table, nonce), do: :ets.update_counter(@table, nonce, 1)
-    :ok
+    fn ->
+      if expired_ts?(expires_at, System.system_time(:second)), do: {:error, :token_expired}, else: :ok
+    end
   end
+
+  defp usage_commit_tx(%{nonce: nonce, max_uses: max_uses} = token) do
+    expires_at = Map.get(token, :expires_at, 0)
+
+    fn ->
+      # 1. Acquire durable write lock FIRST (blocks while another tx holds it).
+      read_result = :mnesia.read(@persisted_table, nonce, :write)
+
+      # 1b. Reject if enrollments were paused for a cluster join/leave transition
+      #     so no debit commits after the transition snapshot was taken.
+      cond do
+        enrollments_paused?() ->
+          {:error, :enrollments_paused}
+
+        # 2. Recheck expiry AFTER the lock is acquired (CWE-367 fix: clock may
+        #    have crossed expires_at while we were blocked on the lock above).
+        expired_ts?(expires_at, System.system_time(:second)) ->
+          {:error, :token_expired}
+
+        true ->
+          # 3. Authoritative remaining check (CWE-863 fix: never write 0 and
+          #    return :ok for an exhausted token — abort the transaction).
+          #    Also record a per-node G-Counter spend entry so independent
+          #    standalone ledgers combine additively across distinct nodes on join.
+          case read_result do
+            [{@persisted_table, ^nonce, persisted_remaining, _}] when persisted_remaining <= 0 ->
+              :mnesia.abort(:token_exhausted)
+
+            [{@persisted_table, ^nonce, persisted_remaining, _}] ->
+              :mnesia.write({@persisted_table, nonce, persisted_remaining - 1, expires_at})
+              record_node_spend_tx(nonce, max_uses, expires_at)
+              :ok
+
+            [] ->
+              if max_uses <= 0 do
+                :mnesia.abort(:token_exhausted)
+              else
+                :mnesia.write({@persisted_table, nonce, max_uses - 1, expires_at})
+                record_node_spend_tx(nonce, max_uses, expires_at)
+                :ok
+              end
+          end
+      end
+    end
+  end
+
+  defp record_node_spend_tx(nonce, max_uses, expires_at) do
+    ledger_key = {:node_spent, nonce}
+    # Store writer ID as a binary string (not an Erlang atom) so snapshots can
+    # always be decoded with :erlang.binary_to_term(bin, [:safe]) after a cold
+    # BEAM restart even if a former peer's node-name atom is not loaded.
+    local_node = Atom.to_string(node())
+
+    updated_ledger =
+      case :mnesia.read(@persisted_table, ledger_key, :write) do
+        [{@persisted_table, ^ledger_key, %{by_node: by_node} = existing, _}] ->
+          normalized = normalize_by_node(by_node)
+
+          %{
+            max_uses: max(Map.get(existing, :max_uses, max_uses), max_uses),
+            by_node: Map.update(normalized, local_node, 1, &(&1 + 1))
+          }
+
+        _ ->
+          %{max_uses: max_uses, by_node: %{local_node => 1}}
+      end
+
+    :mnesia.write({@persisted_table, ledger_key, updated_ledger, expires_at})
+  end
+
+  # Sync ETS to 0 when Mnesia reports a token exhausted (CWE-863). A running
+  # replica can hold a stale positive ETS count; on :token_exhausted we must
+  # NOT restore it — pin the cache to 0 so reserve_usage/1 rejects too.
+  defp sync_ets_exhausted(%{nonce: nonce}) when is_binary(nonce) do
+    with_token_lock(nonce, fn ->
+      if :ets.whereis(@table) != :undefined do
+        :ets.insert(@table, {nonce, 0})
+      end
+
+      :ok
+    end)
+  end
+
+  defp sync_ets_exhausted(_token), do: :ok
+
+  defp with_token_lock(nonce, fun) do
+    :global.trans({{__MODULE__, :token_usage, nonce}, self()}, fun, [node()])
+  end
+
+  defp ensure_persisted_table do
+    try do
+      :mnesia.table_info(@persisted_table, :type)
+      ensure_local_copy()
+    catch
+      :exit, {:aborted, {:no_exists, @persisted_table, _}} ->
+        create_persisted_table()
+
+      :exit, {:aborted, {:node_not_running, _}} ->
+        :mnesia.start()
+        create_persisted_table()
+    end
+  end
+
+  defp ensure_local_copy do
+    storage_mode = ZtlpNs.Config.storage_mode()
+    copies = :mnesia.table_info(@persisted_table, storage_mode)
+
+    if node() in copies do
+      :ok
+    else
+      case :mnesia.add_table_copy(@persisted_table, node(), storage_mode) do
+        {:atomic, :ok} ->
+          :ok
+
+        {:aborted, {:already_exists, @persisted_table, _}} ->
+          case :mnesia.change_table_copy_type(@persisted_table, node(), storage_mode) do
+            {:atomic, :ok} ->
+              :ok
+
+            {:aborted, {:already_exists, @persisted_table, _, _}} ->
+              :ok
+
+            {:aborted, reason} ->
+              raise "Failed to change Mnesia copy type for #{@persisted_table}: #{inspect(reason)}"
+          end
+
+        {:aborted, reason} ->
+          raise "Failed to add local Mnesia copy for #{@persisted_table}: #{inspect(reason)}"
+      end
+    end
+  end
+
+  defp create_persisted_table do
+    storage_mode = ZtlpNs.Config.storage_mode()
+
+    opts = [
+      {:attributes, [:nonce, :remaining, :expires_at]},
+      {:type, :set},
+      {storage_mode, [node()]}
+    ]
+
+    case :mnesia.create_table(@persisted_table, opts) do
+      {:atomic, :ok} ->
+        :ok
+
+      {:aborted, {:already_exists, @persisted_table}} ->
+        :ok
+
+      {:aborted, {:node_not_running, _}} ->
+        :mnesia.start()
+        create_persisted_table()
+
+      {:aborted, reason} ->
+        raise "Failed to create Mnesia table #{@persisted_table}: #{inspect(reason)}"
+    end
+
+    :ok = :mnesia.wait_for_tables([@persisted_table], ZtlpNs.Store.mnesia_wait_timeout())
+  end
+
+  defp load_and_prune_persisted do
+    now = System.system_time(:second)
+
+    :mnesia.dirty_match_object({@persisted_table, :_, :_, :_})
+    |> Enum.each(fn {@persisted_table, key, value, expires_at} ->
+      if expired_ts?(expires_at, now) do
+        :mnesia.dirty_delete(@persisted_table, key)
+      else
+        if is_binary(key) and is_integer(value) do
+          :ets.insert(@table, {key, value})
+        end
+      end
+    end)
+  end
+
+  @doc """
+  Pure inclusive-expiry check: a token with `expires_at == now` is NOT yet
+  expired (acceptance at the boundary is intentional). Exposed for tests so
+  the boundary can be asserted against a fixed clock instead of wall time.
+  """
+  @spec expired_ts?(integer(), integer()) :: boolean()
+  def expired_ts?(expires_at, now) when is_integer(expires_at) and expires_at > 0,
+    do: now > expires_at
+
+  def expired_ts?(_, _), do: false
 
   # ── Token Parsing ──────────────────────────────────────────────────
 
@@ -423,40 +924,84 @@ defmodule ZtlpNs.Enrollment do
 
   # ── Device Registration ────────────────────────────────────────────
 
+  # MAC and expiry were already checked by authenticate_token/2. Name/zone
+  # validation and the taken-name check happen before reserve_usage/1 under the
+  # per-name lock, mirroring register_gateway/4 so refused attempts never burn
+  # a token use and concurrent ENROLLs for the same name cannot race.
   defp register_device(token, pubkey, node_id, name, addr_str, signing_pubkey) do
-    # Verify name is within the token's zone
-    zone = token.zone
+    cond do
+      not String.valid?(name) or ZtlpNs.NameValidator.validate(name) != :ok ->
+        <<0x08, 0x06>>
 
-    unless String.ends_with?(name, ".#{zone}") or name == zone do
-      # Return zone mismatch
-      return_error(0x04)
-    else
-      # Check if name is already taken
-      case Store.lookup(name, :key) do
-        {:ok, existing_record} ->
-          # Name exists — check if it's the same device (same pubkey)
-          existing_pubkey = existing_record.data["public_key"]
-          pubkey_hex = Base.encode16(pubkey, case: :lower)
+      not name_in_zone?(name, token.zone) ->
+        return_error(0x04)
 
-          if existing_pubkey == pubkey_hex do
-            # Same tunnel key re-enrolling — refresh the record. The tunnel
-            # key is public and ENROLL carries no proof of the existing
-            # owner's keys, so the owner fields (enrollment_ref, signing key)
-            # stay as they are: a token holder who copied the key must not
-            # move the device to their token or take over its check-ins.
-            do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, existing_record)
-          else
-            # Different device — name taken
-            <<0x08, 0x05>>
+      true ->
+        with_reservation_lock(name, fn ->
+          reserve_device(token, pubkey, node_id, name, addr_str, signing_pubkey)
+        end)
+    end
+  end
+
+  defp name_in_zone?(name, zone) do
+    canonical_name = ZtlpNs.NameValidator.canonicalize(name)
+    canonical_zone = ZtlpNs.NameValidator.canonicalize(zone)
+    String.ends_with?(canonical_name, ".#{canonical_zone}") or canonical_name == canonical_zone
+  end
+
+  defp reserve_device(token, pubkey, node_id, name, addr_str, signing_pubkey) do
+    # Check if name is already taken
+    case Store.lookup(name, :key) do
+      {:ok, existing_record} ->
+        # Name exists — check if it's the same device (same pubkey)
+        existing_pubkey = existing_public_key(existing_record.data)
+        pubkey_hex = Base.encode16(pubkey, case: :lower)
+
+        if existing_pubkey == pubkey_hex do
+          # Same tunnel key re-enrolling — refresh the record. The tunnel
+          # key is public and ENROLL carries no proof of the existing
+          # owner's keys, so the owner fields (enrollment_ref, signing key)
+          # stay as they are: a token holder who copied the key must not
+          # move the device to their token or take over its check-ins.
+          case reserve_usage(token) do
+            :ok ->
+              do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, existing_record)
+
+            {:error, :expired} ->
+              <<0x08, 0x01>>
+
+            {:error, :exhausted} ->
+              <<0x08, 0x02>>
           end
+        else
+          # Different device — name taken (do not spend a token use)
+          <<0x08, 0x05>>
+        end
 
-        :not_found ->
-          do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, nil)
+      :not_found ->
+        case reserve_usage(token) do
+          :ok ->
+            do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, nil)
 
-        {:error, :revoked} ->
-          # Name was revoked — allow re-registration
-          do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, nil)
-      end
+          {:error, :expired} ->
+            <<0x08, 0x01>>
+
+          {:error, :exhausted} ->
+            <<0x08, 0x02>>
+        end
+
+      {:error, :revoked} ->
+        # Name was revoked — allow re-registration
+        case reserve_usage(token) do
+          :ok ->
+            do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, nil)
+
+          {:error, :expired} ->
+            <<0x08, 0x01>>
+
+          {:error, :exhausted} ->
+            <<0x08, 0x02>>
+        end
     end
   end
 
@@ -511,68 +1056,90 @@ defmodule ZtlpNs.Enrollment do
           key_data
       end
 
+    now = System.system_time(:second)
+
+    serial =
+      case existing do
+        %Record{serial: existing_serial} -> max(now, existing_serial + 1)
+        nil -> now
+      end
+
     # Create KEY record. Enrolled devices live for a sliding year
     # (RecordDefaults.enrolled_device_ttl/0); every check-in restarts it.
     key_record = %Record{
       name: name,
       type: :key,
       data: key_data,
-      created_at: System.system_time(:second),
+      created_at: now,
       ttl: ZtlpNs.RecordDefaults.enrolled_device_ttl(),
-      serial: System.system_time(:second),
+      serial: serial,
       signature: nil,
       signer_public_key: nil
     }
 
     signed_key = Record.sign(key_record, priv)
 
-    case Store.insert(signed_key) do
-      :ok ->
-        :ok
+    records =
+      case addr_str do
+        nil ->
+          [signed_key]
 
-      {:error, _} ->
-        # Bump serial and retry
-        bumped = %{signed_key | serial: signed_key.serial + 1}
-        bumped2 = Record.sign(bumped, priv)
-        Store.insert(bumped2)
-    end
+        addr ->
+          svc_serial =
+            case Store.lookup(name, :svc) do
+              {:ok, %Record{serial: existing_svc_serial}} -> max(now, existing_svc_serial + 1)
+              _ -> now
+            end
 
-    # Create SVC record if address provided
-    if addr_str do
-      svc_record = %Record{
-        name: name,
-        type: :svc,
-        data: %{
-          "address" => addr_str,
-          "node_id" => node_id_hex,
-          "zone" => token.zone
-        },
-        created_at: System.system_time(:second),
-        ttl: ZtlpNs.RecordDefaults.default_ttl(:svc),
-        serial: System.system_time(:second),
-        signature: nil,
-        signer_public_key: nil
-      }
+          svc_record = %Record{
+            name: name,
+            type: :svc,
+            data: %{
+              "address" => addr,
+              "node_id" => node_id_hex,
+              "zone" => token.zone
+            },
+            created_at: now,
+            ttl: ZtlpNs.RecordDefaults.default_ttl(:svc),
+            serial: svc_serial,
+            signature: nil,
+            signer_public_key: nil
+          }
 
-      signed_svc = Record.sign(svc_record, priv)
-
-      case Store.insert(signed_svc) do
-        :ok ->
-          :ok
-
-        {:error, _} ->
-          bumped = %{signed_svc | serial: signed_svc.serial + 1}
-          bumped2 = Record.sign(bumped, priv)
-          Store.insert(bumped2)
+          [signed_key, Record.sign(svc_record, priv)]
       end
+
+    case insert_reservations(records, priv, token) do
+      :ok ->
+        # Log the enrollment for status tracking
+        log_enrollment(name, node_id_hex, pubkey_hex, token, :device)
+
+        # Build success response with network config
+        config = build_config_response(token)
+        <<0x08, 0x00, config::binary>>
+
+      {:error, reason} when reason in [:expired, :token_expired] ->
+        release_usage(token)
+        <<0x08, 0x01>>
+
+      {:error, reason} when reason in [:exhausted, :token_exhausted] ->
+        # ETS may hold a stale positive count on a replica; sync it to 0 so
+        # subsequent reserve_usage/1 calls also reject this nonce.
+        sync_ets_exhausted(token)
+        <<0x08, 0x02>>
+
+      {:error, reason} ->
+        release_usage(token)
+
+        ZtlpNs.StructuredLog.warn(:registration_rejected,
+          name: name,
+          type: :key,
+          via: :device_token,
+          reason: reason
+        )
+
+        <<0x08, 0x07>>
     end
-
-    # Log the enrollment for status tracking
-    log_enrollment(name, node_id_hex, pubkey_hex, token, :device)
-
-    # Build success response with network config
-    config = build_config_response(token)
-    <<0x08, 0x00, config::binary>>
   end
 
   # ── Gateway Reservation (token flag 0x20) ──────────────────────────
@@ -631,8 +1198,9 @@ defmodule ZtlpNs.Enrollment do
             <<0x08, 0x00, build_config_response(token)::binary>>
 
           true ->
-            case check_usage(token) do
+            case reserve_usage(token) do
               :ok -> do_register_gateway(token, node_id, name, signing_hex, existing.serial)
+              {:error, :expired} -> <<0x08, 0x01>>
               {:error, :exhausted} -> <<0x08, 0x02>>
             end
         end
@@ -641,8 +1209,9 @@ defmodule ZtlpNs.Enrollment do
         <<0x08, 0x05>>
 
       :not_found ->
-        case check_usage(token) do
+        case reserve_usage(token) do
           :ok -> do_register_gateway(token, node_id, name, signing_hex, nil)
+          {:error, :expired} -> <<0x08, 0x01>>
           {:error, :exhausted} -> <<0x08, 0x02>>
         end
     end
@@ -685,11 +1254,21 @@ defmodule ZtlpNs.Enrollment do
 
     signed_key = Record.sign(key_record, priv)
 
-    case insert_reservation(signed_key, priv) do
+    case insert_reservations([signed_key], priv, token) do
       :ok ->
         ZtlpNs.StructuredLog.info(:registration_accepted, name: name, type: :key, via: :gateway_token)
         log_enrollment(name, node_id_hex, signing_hex, token, :gateway)
         <<0x08, 0x00, build_config_response(token)::binary>>
+
+      {:error, reason} when reason in [:expired, :token_expired] ->
+        release_usage(token)
+        <<0x08, 0x01>>
+
+      {:error, reason} when reason in [:exhausted, :token_exhausted] ->
+        # ETS may hold a stale positive count on a replica; sync it to 0 so
+        # subsequent reserve_usage/1 calls also reject this nonce.
+        sync_ets_exhausted(token)
+        <<0x08, 0x02>>
 
       {:error, reason} ->
         # Nothing committed (e.g. :store_full): give the use back so the same
@@ -709,12 +1288,19 @@ defmodule ZtlpNs.Enrollment do
   end
 
   # A leftover record (e.g. expired, not yet purged) can hold a serial >= now:
-  # bump once. Any other failure, or a failed retry, is returned.
-  defp insert_reservation(signed_key, priv) do
-    case Store.insert(signed_key) do
+  # bump once. Commits all records + token usage debit in one atomic Mnesia
+  # transaction. Any other failure, or a failed retry, is returned.
+  defp insert_reservations(records, priv, token) do
+    extra_tx = usage_commit_tx(token)
+
+    case Store.insert_atomic(records, extra_tx: extra_tx) do
       {:error, :stale_serial} ->
-        bumped = %{signed_key | serial: signed_key.serial + 1}
-        Store.insert(Record.sign(bumped, priv))
+        bumped =
+          Enum.map(records, fn rec ->
+            Record.sign(%{rec | serial: rec.serial + 1}, priv)
+          end)
+
+        Store.insert_atomic(bumped, extra_tx: extra_tx)
 
       other ->
         other

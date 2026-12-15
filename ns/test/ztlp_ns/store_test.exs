@@ -277,4 +277,80 @@ defmodule ZtlpNs.StoreTest do
       assert found.serial == 2
     end
   end
+
+  # ──────────────────────────────────────────────────────────────────
+  # insert_atomic/2 duplicate-key guard (CodeRabbit #153 round-2, finding #6)
+  #
+  # A batch with two records collapsing to the SAME {canonical_name, type}
+  # key must be rejected BEFORE writing. Without the guard, a batch of
+  # serial 12 for "Lab.office.acme.ztlp" followed by serial 11 for
+  # "lab.office.acme.ztlp" checks both against the stored serial 10, passes
+  # both, and silently commits serial 11 — breaking the monotonic-serial
+  # contract that sequential insert/2 calls enforce.
+  # ──────────────────────────────────────────────────────────────────
+  describe "insert_atomic/2 duplicate canonical key rejection" do
+    test "batch with same-name different-case KEY records is rejected :duplicate_key" do
+      stored = make_signed_key("Lab.office.acme.ztlp", serial: 10)
+      assert :ok = Store.insert(stored)
+
+      rec_hi = make_signed_key("Lab.office.acme.ztlp", serial: 12)
+      rec_lo = make_signed_key("lab.office.acme.ztlp", serial: 11)
+
+      assert {:error, :duplicate_key} = Store.insert_atomic([rec_hi, rec_lo])
+
+      # Nothing was written — the stored record is untouched at serial 10.
+      assert {:ok, found} = Store.lookup("lab.office.acme.ztlp", :key)
+      assert found.serial == 10
+    end
+
+    test "batch with exact duplicate KEY names is rejected :duplicate_key" do
+      a = make_signed_key("dup.acme.ztlp", serial: 5)
+      b = make_signed_key("dup.acme.ztlp", serial: 6)
+      assert {:error, :duplicate_key} = Store.insert_atomic([a, b])
+      assert :not_found = Store.lookup("dup.acme.ztlp", :key)
+    end
+
+    test "KEY and SVC with the same name in one batch remain legal" do
+      {_pub, priv} = Crypto.generate_keypair()
+      node_id = :crypto.strong_rand_bytes(16)
+      {node_pub, _} = Crypto.generate_keypair()
+      now = System.system_time(:second)
+
+      key_rec =
+        Record.new_key("svcname.acme.ztlp", node_id, node_pub,
+          created_at: now,
+          ttl: 86400,
+          serial: 1
+        )
+        |> Record.sign(priv)
+
+      svc_rec =
+        Record.new_svc(
+          "svcname.acme.ztlp",
+          :crypto.strong_rand_bytes(16),
+          [],
+          "policy-ref",
+          created_at: now,
+          ttl: 86400,
+          serial: 1
+        )
+        |> Record.sign(priv)
+
+      assert :ok = Store.insert_atomic([key_rec, svc_rec])
+      assert {:ok, _} = Store.lookup("svcname.acme.ztlp", :key)
+      assert {:ok, _} = Store.lookup("svcname.acme.ztlp", :svc)
+    end
+
+    test "sequential inserts still enforce monotonic serial after rejection" do
+      # The guard preserves the sequential contract: 12 then 11 for the same
+      # canonical key must end with 11 rejected, not silently stored.
+      rec12 = make_signed_key("Lab.office.acme.ztlp", serial: 12)
+      rec11 = make_signed_key("lab.office.acme.ztlp", serial: 11)
+
+      assert {:error, :duplicate_key} = Store.insert_atomic([rec12, rec11])
+
+      assert :ok = Store.insert(rec12)
+      assert {:error, :stale_serial} = Store.insert(rec11)
+    end
+  end
 end

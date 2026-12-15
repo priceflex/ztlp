@@ -112,6 +112,14 @@ defmodule ZtlpNs.ClusterTest do
       assert Map.has_key?(copies, :ztlp_ns_revoked)
     end
 
+    test "table_copies includes enrollment token usage table with local copy" do
+      copies = Cluster.status().table_copies
+      assert Map.has_key?(copies, :ztlp_enrollment_token_usage)
+      usage_info = copies[:ztlp_enrollment_token_usage]
+      storage_mode = Config.storage_mode()
+      assert node() in usage_info[storage_mode]
+    end
+
     test "table_copies contain copy type info" do
       copies = Cluster.status().table_copies
       records_info = copies[:ztlp_ns_records]
@@ -240,6 +248,54 @@ defmodule ZtlpNs.ClusterTest do
 
       Store.clear()
     end
+
+    test "failed join preserves standalone enrollment token usage counts" do
+      ZtlpNs.Enrollment.reset()
+      now = System.system_time(:second)
+      nonce = :crypto.strong_rand_bytes(16)
+      :mnesia.dirty_write({:ztlp_enrollment_token_usage, nonce, 0, now + 3600})
+
+      # Attempt to join a non-existent node (will fail and recover standalone)
+      {:error, _} = Cluster.join(:"phantom@nowhere.invalid")
+
+      assert [{:ztlp_enrollment_token_usage, ^nonce, 0, _}] =
+               :mnesia.dirty_read(:ztlp_enrollment_token_usage, nonce)
+
+      ZtlpNs.Enrollment.reset()
+    end
+
+    test "snapshot_persisted_usage and reconcile_persisted_usage preserve spent counts and take min remaining" do
+      ZtlpNs.Enrollment.reset()
+      now = System.system_time(:second)
+      spent_nonce = :crypto.strong_rand_bytes(16)
+      partial_nonce = :crypto.strong_rand_bytes(16)
+      expired_nonce = :crypto.strong_rand_bytes(16)
+
+      :mnesia.dirty_write({:ztlp_enrollment_token_usage, spent_nonce, 0, now + 3600})
+      :mnesia.dirty_write({:ztlp_enrollment_token_usage, partial_nonce, 1, now + 3600})
+      :mnesia.dirty_write({:ztlp_enrollment_token_usage, expired_nonce, 0, now - 10})
+
+      assert {:ok, snapshot} = ZtlpNs.Enrollment.snapshot_persisted_usage()
+      assert Enum.any?(snapshot, fn {n, rem, _} -> n == spent_nonce and rem == 0 end)
+      assert Enum.any?(snapshot, fn {n, rem, _} -> n == partial_nonce and rem == 1 end)
+      refute Enum.any?(snapshot, fn {n, _, _} -> n == expired_nonce end)
+
+      # Simulate schema reset + joined seed table with higher remaining count on partial_nonce
+      ZtlpNs.Enrollment.reset()
+      :mnesia.dirty_write({:ztlp_enrollment_token_usage, partial_nonce, 2, now + 3600})
+
+      assert :ok = ZtlpNs.Enrollment.reconcile_persisted_usage(snapshot)
+
+      assert [{:ztlp_enrollment_token_usage, ^spent_nonce, 0, _}] =
+               :mnesia.dirty_read(:ztlp_enrollment_token_usage, spent_nonce)
+
+      assert [{:ztlp_enrollment_token_usage, ^partial_nonce, 1, _}] =
+               :mnesia.dirty_read(:ztlp_enrollment_token_usage, partial_nonce)
+
+      assert [] = :mnesia.dirty_read(:ztlp_enrollment_token_usage, expired_nonce)
+
+      ZtlpNs.Enrollment.reset()
+    end
   end
 
   describe "YAML config cluster.seed_nodes" do
@@ -278,6 +334,163 @@ defmodule ZtlpNs.ClusterTest do
       raw = %{"cluster" => "invalid"}
       assert {:error, errors} = ZtlpNs.YamlConfig.validate(raw)
       assert Enum.any?(errors, &String.contains?(&1, "cluster"))
+    end
+  end
+
+  describe "durable usage snapshot replay & enrollment pause (PR #153 r3/r4)" do
+    test "replay_pending_usage/0 restores a snapshot persisted under Mnesia .ztlp_snapshots and deletes the file" do
+      nonce = :crypto.strong_rand_bytes(16)
+      exp = System.system_time(:second) + 3600
+      dir = Path.join(:mnesia.system_info(:directory) |> to_string(), ".ztlp_snapshots")
+      node_tag = node() |> Atom.to_string() |> String.replace(~r/[^a-zA-Z0-9_.-]/, "_")
+      path = Path.join(dir, "ztlp_enrollment_usage_snapshot_#{node_tag}.etf")
+
+      Application.delete_env(:ztlp_ns, :pending_usage_snapshot)
+      File.mkdir_p!(dir)
+      File.write!(path, :erlang.term_to_binary([{nonce, 0, exp}]))
+
+      on_exit(fn ->
+        _ = File.rm(path)
+        Application.delete_env(:ztlp_ns, :pending_usage_snapshot)
+      end)
+
+      # While pending snapshot exists, enrollment stays gated
+      assert ZtlpNs.Enrollment.enrollments_paused?()
+
+      assert :ok = Cluster.replay_pending_usage()
+      refute File.exists?(path)
+      refute ZtlpNs.Enrollment.enrollments_paused?()
+      assert [{:ztlp_enrollment_token_usage, ^nonce, 0, ^exp}] =
+               :mnesia.dirty_read(:ztlp_enrollment_token_usage, nonce)
+    end
+
+    test "replay_pending_usage/0 propagates corrupt snapshot decode errors instead of returning :ok" do
+      dir = Path.join(:mnesia.system_info(:directory) |> to_string(), ".ztlp_snapshots")
+      node_tag = node() |> Atom.to_string() |> String.replace(~r/[^a-zA-Z0-9_.-]/, "_")
+      path = Path.join(dir, "ztlp_enrollment_usage_snapshot_#{node_tag}.etf")
+
+      Application.delete_env(:ztlp_ns, :pending_usage_snapshot)
+      File.mkdir_p!(dir)
+      File.write!(path, <<0, 1, 2, 3, 255>>)
+
+      on_exit(fn ->
+        _ = File.rm(path)
+        Application.delete_env(:ztlp_ns, :pending_usage_snapshot)
+      end)
+
+      assert {:error, {:usage_snapshot_unreadable, {:snapshot_decode_failed, _}}} =
+               Cluster.replay_pending_usage()
+    end
+
+    test "pause_enrollments/0 rejects enrollments transiently with 0x07 and resumes cleanly" do
+      secret = :crypto.strong_rand_bytes(32)
+      ZtlpNs.Enrollment.set_zone_secret(secret)
+      ZtlpNs.Enrollment.pause_enrollments()
+
+      on_exit(fn -> ZtlpNs.Enrollment.resume_enrollments() end)
+
+      assert ZtlpNs.Enrollment.enrollments_paused?()
+      pk = :crypto.strong_rand_bytes(32)
+      nid = :crypto.strong_rand_bytes(16)
+      name = "paused-node.acme.ztlp"
+      addr = "203.0.113.10:5000"
+      token = :crypto.strong_rand_bytes(48)
+
+      req =
+        <<byte_size(token)::16, token::binary, pk::binary, nid::binary,
+          byte_size(name)::16, name::binary, byte_size(addr)::16, addr::binary>>
+
+      assert <<0x08, 0x07>> = ZtlpNs.Enrollment.process_enroll(req)
+
+      ZtlpNs.Enrollment.resume_enrollments()
+      refute ZtlpNs.Enrollment.enrollments_paused?()
+    end
+
+    test "Store survives :prune_enrollment_tokens even if pruning fails" do
+      pid = Process.whereis(ZtlpNs.Store)
+      assert is_pid(pid) and Process.alive?(pid)
+
+      send(pid, :prune_enrollment_tokens)
+      # Synchronize with Store GenServer mailbox to ensure handle_info completed
+      _ = :sys.get_state(pid)
+      assert Process.alive?(pid)
+    end
+
+    test "reconcile_persisted_usage/1 combines real local spend with independent remote spend via G-Counter CRDT" do
+      secret = :crypto.strong_rand_bytes(32)
+      ZtlpNs.Enrollment.set_zone_secret(secret)
+      exp = System.system_time(:second) + 3600
+      nonce = :crypto.strong_rand_bytes(16)
+
+      zone = "acme.ztlp"
+      ns_addr = "203.0.113.10:5000"
+      relay = "203.0.113.11:51820"
+
+      data =
+        <<0x01, 0x00, byte_size(zone)::16, zone::binary, byte_size(ns_addr)::16, ns_addr::binary,
+          1::8, byte_size(relay)::16, relay::binary, 2::16, exp::64, nonce::binary>>
+
+      token_bin = data <> ZtlpNs.Enrollment.hmac_blake2s(secret, data)
+
+      pk = :crypto.strong_rand_bytes(32)
+      nid = :crypto.strong_rand_bytes(16)
+      name = "crdt-local-#{System.unique_integer([:positive])}.#{zone}"
+      addr = "203.0.113.20:5000"
+
+      req =
+        <<byte_size(token_bin)::16, token_bin::binary, pk::binary, nid::binary,
+          byte_size(name)::16, name::binary, byte_size(addr)::16, addr::binary>>
+
+      # Real local enrollment spends 1 of 2 uses and writes the string-keyed per-node ledger
+      assert <<0x08, 0x00, _::binary>> = ZtlpNs.Enrollment.process_enroll(req)
+
+      local_id = Atom.to_string(node())
+      assert [{:ztlp_enrollment_token_usage, ^nonce, 1, ^exp}] =
+               :mnesia.dirty_read(:ztlp_enrollment_token_usage, nonce)
+
+      assert [{:ztlp_enrollment_token_usage, {:node_spent, ^nonce}, %{max_uses: 2, by_node: %{^local_id => 1}}, ^exp}] =
+               :mnesia.dirty_read(:ztlp_enrollment_token_usage, {:node_spent, nonce})
+
+      # Joining node ns2 ALSO spent 1 of 2 uses independently during standalone fallback
+      saved_from_ns2 = [
+        {nonce, 1, exp},
+        {{:node_spent, nonce}, %{max_uses: 2, by_node: %{"ns2@host2" => 1}}, exp}
+      ]
+
+      assert :ok = ZtlpNs.Enrollment.reconcile_persisted_usage(saved_from_ns2)
+
+      # Combined spend is 1 + 1 = 2 == max_uses -> remaining MUST be 0 (exhausted)
+      assert [{:ztlp_enrollment_token_usage, ^nonce, 0, ^exp}] =
+               :mnesia.dirty_read(:ztlp_enrollment_token_usage, nonce)
+
+      # Re-reconciling the same ns2 snapshot is idempotent (does not double-count)
+      assert :ok = ZtlpNs.Enrollment.reconcile_persisted_usage(saved_from_ns2)
+
+      assert [{:ztlp_enrollment_token_usage, ^nonce, 0, ^exp}] =
+               :mnesia.dirty_read(:ztlp_enrollment_token_usage, nonce)
+
+      # Snapshot binary decodes safely under [:safe] without creating new atoms
+      {:ok, snap_rows} = ZtlpNs.Enrollment.snapshot_persisted_usage()
+      bin = :erlang.term_to_binary(snap_rows)
+      assert is_list(:erlang.binary_to_term(bin, [:safe]))
+
+      # Distinct case: same node re-reconciling 1 of 2 uses keeps remaining = 1
+      nonce2 = :crypto.strong_rand_bytes(16)
+      :mnesia.dirty_write({:ztlp_enrollment_token_usage, nonce2, 1, exp})
+
+      :mnesia.dirty_write(
+        {:ztlp_enrollment_token_usage, {:node_spent, nonce2},
+         %{max_uses: 2, by_node: %{"ns1@host1" => 1}}, exp}
+      )
+
+      assert :ok =
+               ZtlpNs.Enrollment.reconcile_persisted_usage([
+                 {nonce2, 1, exp},
+                 {{:node_spent, nonce2}, %{max_uses: 2, by_node: %{"ns1@host1" => 1}}, exp}
+               ])
+
+      assert [{:ztlp_enrollment_token_usage, ^nonce2, 1, ^exp}] =
+               :mnesia.dirty_read(:ztlp_enrollment_token_usage, nonce2)
     end
   end
 end

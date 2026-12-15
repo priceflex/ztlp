@@ -392,8 +392,9 @@ defmodule ZtlpGateway.TlsSession do
     # Switch SSL socket to active mode for bidirectional streaming
     :ssl.setopts(state.ssl_socket, [{:active, true}])
 
+    injector = HttpHeaderInjector.stream_new(state.identity, state.service)
     # Enter the message receive loop
-    proxy_receive_loop(state)
+    proxy_receive_loop(Map.put(state, :http_injector, injector))
   end
 
   defp proxy_receive_loop(state) do
@@ -405,22 +406,31 @@ defmodule ZtlpGateway.TlsSession do
       {:ssl, ^client_socket, data} ->
         state = %{state | bytes_in: state.bytes_in + byte_size(data)}
 
-        # On first chunk, inject headers if HTTP
-        {data, state} =
-          if state.first_chunk and http_request?(data) do
-            {HttpHeaderInjector.inject(data, state.identity, state.service),
-             %{state | first_chunk: false}}
-          else
-            {data, %{state | first_chunk: false}}
-          end
+        case HttpHeaderInjector.stream_feed(state.http_injector, data) do
+          {:ok, <<>>, injector} ->
+            proxy_receive_loop(%{state | http_injector: injector, first_chunk: false})
 
-        case backend_send(state.backend_socket, data) do
-          :ok ->
-            proxy_receive_loop(state)
+          {:ok, out, injector} ->
+            state = %{state | http_injector: injector, first_chunk: false}
 
-          {:error, reason} ->
-            audit_connection_closed(state, {:backend_send_error, reason})
-            {:error, reason}
+            case backend_send(state.backend_socket, out) do
+              :ok ->
+                proxy_receive_loop(state)
+
+              {:error, reason} ->
+                audit_connection_closed(state, {:backend_send_error, reason})
+                {:error, reason}
+            end
+
+          {:reject, resp, _injector} ->
+            _ = :ssl.send(state.ssl_socket, resp)
+            audit_connection_closed(state, :http_auth_rejected)
+            {:error, :http_auth_rejected}
+
+          {:error, reason, _injector} ->
+            Logger.warning("[TlsSession] HTTP header injection failed closed: #{inspect(reason)}")
+            audit_connection_closed(state, {:http_injection_failed, reason})
+            {:error, {:http_injection_failed, reason}}
         end
 
       # Data from TCP backend → forward to TLS client
@@ -661,11 +671,6 @@ defmodule ZtlpGateway.TlsSession do
   end
 
   defp get_backend_cacertfile(_), do: nil
-
-  defp http_request?(<<method, _::binary>>) when method in [?G, ?P, ?H, ?D, ?O, ?T, ?C],
-    do: true
-
-  defp http_request?(_), do: false
 
   defp format_cipher(nil), do: nil
   defp format_cipher(cipher) when is_map(cipher), do: inspect(cipher)

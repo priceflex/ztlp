@@ -28,7 +28,18 @@ defmodule ZtlpGateway.Quic.StreamProxy do
   @active_n 32
   @max_tcp_read 65_000
 
-  defstruct [:stream, :sock, :backend, :identity, :service, :session_id, buf: <<>>, tcp_closed: false, quic_fin: false]
+  defstruct [
+    :stream,
+    :sock,
+    :backend,
+    :identity,
+    :service,
+    :session_id,
+    :http_injector,
+    buf: <<>>,
+    tcp_closed: false,
+    quic_fin: false
+  ]
 
   def start(args), do: GenServer.start(__MODULE__, args)
 
@@ -39,7 +50,8 @@ defmodule ZtlpGateway.Quic.StreamProxy do
       backend: args.backend,
       identity: args.identity,
       service: args.service,
-      session_id: args.session_id
+      session_id: args.session_id,
+      http_injector: HttpHeaderInjector.stream_new(args.identity, args.service)
     }
 
     {:ok, state, {:continue, :connect}}
@@ -131,7 +143,7 @@ defmodule ZtlpGateway.Quic.StreamProxy do
     case Frame.decode(buf) do
       {:ok, payload, rest} ->
         case forward_to_tcp(payload, state) do
-          :ok -> drain(%{state | buf: rest})
+          {:ok, next_state} -> drain(%{next_state | buf: rest})
           {:error, _} -> {:stop, :normal, %{state | buf: rest}}
         end
 
@@ -148,14 +160,29 @@ defmodule ZtlpGateway.Quic.StreamProxy do
   defp forward_to_tcp(_payload, %{sock: nil}), do: {:error, :no_backend}
 
   defp forward_to_tcp(payload, state) do
-    data =
-      if HttpHeaderInjector.http_request?(payload) do
-        HttpHeaderInjector.inject(payload, state.identity, state.service)
-      else
-        payload
-      end
+    case HttpHeaderInjector.stream_feed(state.http_injector, payload) do
+      {:ok, <<>>, injector} ->
+        {:ok, %{state | http_injector: injector}}
 
-    :gen_tcp.send(state.sock, data)
+      {:ok, data, injector} ->
+        case :gen_tcp.send(state.sock, data) do
+          :ok -> {:ok, %{state | http_injector: injector}}
+          {:error, reason} -> {:error, reason}
+        end
+
+      {:reject, resp, _injector} ->
+        _ = send_framed(state.stream, resp)
+        :quicer.async_shutdown_stream(state.stream, 6, 0)
+        {:error, :http_auth_rejected}
+
+      {:error, reason, _injector} ->
+        Logger.warning(
+          "[Quic.StreamProxy] HTTP header injection failed closed: #{inspect(reason)}"
+        )
+
+        :quicer.async_shutdown_stream(state.stream, 6, 0)
+        {:error, reason}
+    end
   end
 
   defp send_framed(_stream, <<>>), do: :ok

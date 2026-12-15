@@ -737,6 +737,7 @@ defmodule ZtlpGateway.Session do
         timer_ref: schedule_timeout(timeout_ms),
         identity: nil,
         legacy_first_chunk: false,
+        legacy_http_injector: nil,
         # Buffer for packets that arrive before handshake completes
         pending_packets: [],
         # Send buffer for retransmission (KCP-inspired ARQ)
@@ -1401,44 +1402,55 @@ defmodule ZtlpGateway.Session do
         end
 
         # Flush buffered data to the backend (buffer is prepend-order, reverse for FIFO)
-        flush_stream_buffer(stream, pid, state)
+        case flush_stream_buffer(stream, pid, state) do
+          {:ok, injector} ->
+            updated = %{
+              stream
+              | state: :connected,
+                backend_pid: pid,
+                buffer: [],
+                connect_buffer_bytes: 0,
+                connect_timeout_ref: nil,
+                first_chunk: false,
+                http_injector: injector
+            }
 
-        updated = %{
-          stream
-          | state: :connected,
-            backend_pid: pid,
-            buffer: [],
-            connect_buffer_bytes: 0,
-            connect_timeout_ref: nil,
-            first_chunk: false
-        }
+            streams = Map.put(state.streams, stream_id, updated)
 
-        streams = Map.put(state.streams, stream_id, updated)
+            if updated.tls_creds do
+              Logger.info(
+                "[Session] Stream #{stream_id} opened with TLS termination (service=#{updated.service}), total_streams=#{map_size(streams)}"
+              )
+            else
+              Logger.info(
+                "[Session] Stream #{stream_id} opened (service=#{updated.service}), total_streams=#{map_size(streams)}"
+              )
+            end
 
-        if updated.tls_creds do
-          Logger.info(
-            "[Session] Stream #{stream_id} opened with TLS termination (service=#{updated.service}), total_streams=#{map_size(streams)}"
-          )
-        else
-          Logger.info(
-            "[Session] Stream #{stream_id} opened (service=#{updated.service}), total_streams=#{map_size(streams)}"
-          )
+            # Audit: stream opened
+            AuditCollector.log_event(%{
+              event: "stream.opened",
+              component: "gateway",
+              level: "info",
+              service: updated.service,
+              details: %{
+                session_id: Base.encode16(state.session_id),
+                stream_id: stream_id,
+                total_streams: map_size(streams)
+              }
+            })
+
+            {:noreply, %{state | streams: streams}}
+
+          {:error, reason} ->
+            Logger.warning(
+              "[Session] Stream #{stream_id} HTTP header injection failed closed during buffer flush: #{inspect(reason)}"
+            )
+
+            Backend.close(pid)
+            streams = Map.delete(state.streams, stream_id)
+            {:noreply, %{state | streams: streams}}
         end
-
-        # Audit: stream opened
-        AuditCollector.log_event(%{
-          event: "stream.opened",
-          component: "gateway",
-          level: "info",
-          service: updated.service,
-          details: %{
-            session_id: Base.encode16(state.session_id),
-            stream_id: stream_id,
-            total_streams: map_size(streams)
-          }
-        })
-
-        {:noreply, %{state | streams: streams}}
 
       _ ->
         # Stream was already closed/removed (e.g. client sent FRAME_CLOSE during connect).
@@ -1652,6 +1664,7 @@ defmodule ZtlpGateway.Session do
                           cc_profile: cc_profile,
                           identity: identity,
                           legacy_first_chunk: true,
+                          legacy_http_injector: nil,
                           cwnd: cc_profile.initial_cwnd,
                           ssthresh: cc_profile.ssthresh,
                           recovery_cwnd: cc_profile.initial_cwnd,
@@ -2074,24 +2087,46 @@ defmodule ZtlpGateway.Session do
               end
 
             %{backend_pid: pid} = stream when pid != nil ->
-              # Plain stream: forward directly to backend
-              state = if byte_size(payload) > 0 do
-                Logger.debug(
-                  "[Session] Stream #{stream_id} forwarding #{byte_size(payload)} bytes to backend: #{inspect(String.slice(payload, 0..60))}"
-                )
+              # Plain stream: forward through streaming HTTP header injector (fail-closed)
+              state =
+                if byte_size(payload) > 0 do
+                  Logger.debug(
+                    "[Session] Stream #{stream_id} forwarding #{byte_size(payload)} bytes to backend: #{inspect(String.slice(payload, 0..60))}"
+                  )
 
-                {data_to_send, stream} = 
-                  if Map.get(stream, :first_chunk) and ZtlpGateway.HttpHeaderInjector.http_request?(payload) do
-                    {ZtlpGateway.HttpHeaderInjector.inject(payload, state.identity, stream.service), %{stream | first_chunk: false}}
-                  else
-                    {payload, %{stream | first_chunk: false}}
+                  injector =
+                    Map.get(stream, :http_injector) ||
+                      ZtlpGateway.HttpHeaderInjector.stream_new(state.identity, stream.service)
+
+                  case ZtlpGateway.HttpHeaderInjector.stream_feed(injector, payload) do
+                    {:ok, <<>>, next_inj} ->
+                      updated = %{stream | first_chunk: false, http_injector: next_inj}
+                      %{state | streams: Map.put(state.streams, stream_id, updated)}
+
+                    {:ok, data_to_send, next_inj} ->
+                      Backend.send_data(pid, data_to_send)
+                      updated = %{stream | first_chunk: false, http_injector: next_inj}
+                      %{state | streams: Map.put(state.streams, stream_id, updated)}
+
+                    {:reject, _resp, _next_inj} ->
+                      Logger.warning(
+                        "[Session] Stream #{stream_id} HTTP auth rejected; closing backend"
+                      )
+
+                      Backend.close(pid)
+                      %{state | streams: Map.delete(state.streams, stream_id)}
+
+                    {:error, reason, _next_inj} ->
+                      Logger.warning(
+                        "[Session] Stream #{stream_id} HTTP header injection failed closed: #{inspect(reason)}"
+                      )
+
+                      Backend.close(pid)
+                      %{state | streams: Map.delete(state.streams, stream_id)}
                   end
-                
-                Backend.send_data(pid, data_to_send)
-                %{state | streams: Map.put(state.streams, stream_id, stream)}
-              else
-                state
-              end
+                else
+                  state
+                end
 
               state
 
@@ -2153,23 +2188,40 @@ defmodule ZtlpGateway.Session do
             state
           end
 
-        state = if state.backend_pid && byte_size(payload) > 0 do
-          Logger.debug(
-            "[Session] Forwarding #{byte_size(payload)} bytes to backend: #{inspect(String.slice(payload, 0..60))}"
-          )
+        state =
+          if state.backend_pid && byte_size(payload) > 0 do
+            Logger.debug(
+              "[Session] Forwarding #{byte_size(payload)} bytes to backend: #{inspect(String.slice(payload, 0..60))}"
+            )
 
-          {data_to_send, next_state} = 
-            if Map.get(state, :legacy_first_chunk) and ZtlpGateway.HttpHeaderInjector.http_request?(payload) do
-              {ZtlpGateway.HttpHeaderInjector.inject(payload, state.identity, state.service), %{state | legacy_first_chunk: false}}
-            else
-              {payload, %{state | legacy_first_chunk: false}}
+            injector =
+              Map.get(state, :legacy_http_injector) ||
+                ZtlpGateway.HttpHeaderInjector.stream_new(state.identity, state.service)
+
+            case ZtlpGateway.HttpHeaderInjector.stream_feed(injector, payload) do
+              {:ok, <<>>, next_inj} ->
+                %{state | legacy_first_chunk: false, legacy_http_injector: next_inj}
+
+              {:ok, data_to_send, next_inj} ->
+                Backend.send_data(state.backend_pid, data_to_send)
+                %{state | legacy_first_chunk: false, legacy_http_injector: next_inj}
+
+              {:reject, _resp, next_inj} ->
+                Logger.warning("[Session] Legacy HTTP auth rejected; closing backend")
+                Backend.close(state.backend_pid)
+                %{state | backend_pid: nil, legacy_first_chunk: false, legacy_http_injector: next_inj}
+
+              {:error, reason, next_inj} ->
+                Logger.warning(
+                  "[Session] Legacy HTTP header injection failed closed: #{inspect(reason)}"
+                )
+
+                Backend.close(state.backend_pid)
+                %{state | backend_pid: nil, legacy_first_chunk: false, legacy_http_injector: next_inj}
             end
-
-          Backend.send_data(next_state.backend_pid, data_to_send)
-          next_state
-        else
-          state
-        end
+          else
+            state
+          end
 
         # ACK is sent by deliver_recv_window after in-order delivery
         {:noreply, state}
@@ -2472,7 +2524,8 @@ defmodule ZtlpGateway.Session do
                  retransmit_timer_ref: retransmit_ref,
                  bbr: if(@use_bbr, do: Bbr.new(), else: nil),
                  last_ack_advance_at: System.monotonic_time(:millisecond),
-                 legacy_first_chunk: true
+                 legacy_first_chunk: true,
+                 legacy_http_injector: nil
              }}
 
           {:error, _reason} ->
@@ -2785,7 +2838,9 @@ defmodule ZtlpGateway.Session do
                 tls_socket: nil,
                 tls_bridge_pid: nil,
                 service: service_name,
-                first_chunk: true
+                first_chunk: true,
+                http_injector:
+                  ZtlpGateway.HttpHeaderInjector.stream_new(state.identity, service_name)
               }
 
               streams = Map.put(state.streams, stream_id, stream_state)
@@ -3281,23 +3336,30 @@ defmodule ZtlpGateway.Session do
   # Buffer is a list with most recent data prepended (O(1) append), so we
   # reverse to restore original order before sending.
   defp flush_stream_buffer(stream, pid, state) do
-    # When flushing the accumulated buffer, if the first chunk is HTTP, we must inject headers.
-    # The buffer was prepended, so reversing makes it chronologically correct.
+    # Feed buffered chunks in chronological order through the streaming
+    # HTTP header injector (fail-closed).
     chunks = Enum.reverse(stream.buffer)
 
-    case chunks do
-      [first | rest] ->
-        {data_to_send, _stream_first_chunk} = 
-          if Map.get(stream, :first_chunk, true) and ZtlpGateway.HttpHeaderInjector.http_request?(first) do
-            {ZtlpGateway.HttpHeaderInjector.inject(first, state.identity, stream.service), false}
-          else
-            {first, false}
-          end
-        
-        Backend.send_data(pid, data_to_send)
-        Enum.each(rest, fn data -> Backend.send_data(pid, data) end)
-      [] -> :ok
-    end
+    init_inj =
+      Map.get(stream, :http_injector) ||
+        ZtlpGateway.HttpHeaderInjector.stream_new(state.identity, stream.service)
+
+    Enum.reduce_while(chunks, {:ok, init_inj}, fn chunk, {:ok, inj} ->
+      case ZtlpGateway.HttpHeaderInjector.stream_feed(inj, chunk) do
+        {:ok, <<>>, next_inj} ->
+          {:cont, {:ok, next_inj}}
+
+        {:ok, out, next_inj} ->
+          Backend.send_data(pid, out)
+          {:cont, {:ok, next_inj}}
+
+        {:reject, _resp, _next_inj} ->
+          {:halt, {:error, :http_auth_rejected}}
+
+        {:error, reason, _next_inj} ->
+          {:halt, {:error, reason}}
+      end
+    end)
   end
 
   @doc """

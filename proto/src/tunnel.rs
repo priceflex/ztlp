@@ -5000,13 +5000,16 @@ pub async fn run_bridge_demuxed_with_http_injection(
                     initial_bytes.push(injected);
                 }
                 Err(e) => {
-                    // Not a valid HTTP request (binary data, keep-alive
-                    // fragment, etc.) — pass through unmodified.
-                    debug!(
-                        "http_injection: skipping request {} (not HTTP or injection failed: {})",
+                    // Fail closed: never forward raw unstripped bytes when
+                    // HTTP header injection is enabled.
+                    warn!(
+                        "http_injection: rejecting request {} (fail-closed: {})",
                         i, e
                     );
-                    initial_bytes.push(raw);
+                    return Err(format!(
+                        "http_injection: rejected request {} (fail-closed: {})",
+                        i, e
+                    ));
                 }
             }
         } else {

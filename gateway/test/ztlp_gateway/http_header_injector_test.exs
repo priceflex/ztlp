@@ -309,4 +309,106 @@ defmodule ZtlpGateway.HttpHeaderInjectorTest do
       assert String.contains?(result, "X-ZTLP-Authenticated: true")
     end
   end
+
+  describe "H1 fail-closed & Connection: close hardening" do
+    setup do
+      SniRouter.put_route("web.corp.ztlp", "127.0.0.1:8080", auth_mode: :identity)
+      SniRouter.put_route("secure.corp.ztlp", "127.0.0.1:9090",
+        auth_mode: :enforce, min_assurance: :software)
+      :ok
+    end
+
+    test "inject/3 fails closed on malformed HTTP instead of forwarding raw bytes" do
+      forged = "NOT_HTTP\r\nX-ZTLP-Node-ID: forged-id\r\n\r\n"
+      assert {:error, :invalid_http} = HttpHeaderInjector.inject(forged, make_identity(), "web.corp.ztlp")
+      assert {:error, :invalid_http} = HttpHeaderInjector.inject(forged, make_identity(), "secure.corp.ztlp")
+    end
+
+    test "inject/3 fails closed on incomplete headers without CRLFCRLF" do
+      partial = "GET / HTTP/1.1\r\nHost: web.corp.ztlp\r\nX-ZTLP-Node-ID: forged-id\r\n"
+      assert {:error, :invalid_http} = HttpHeaderInjector.inject(partial, make_identity(), "web.corp.ztlp")
+    end
+
+    test "inject/3 forces Connection: close and strips Keep-Alive and Upgrade" do
+      request =
+        make_http_request("GET", "/", [
+          {"Host", "web.corp.ztlp"},
+          {"Connection", "keep-alive, Upgrade"},
+          {"Keep-Alive", "timeout=5"},
+          {"Upgrade", "bogus"}
+        ])
+
+      result = HttpHeaderInjector.inject(request, make_identity(), "web.corp.ztlp")
+      assert String.contains?(result, "Connection: close\r\n")
+      refute String.contains?(result, "keep-alive")
+      refute String.contains?(result, "Keep-Alive")
+      refute String.contains?(result, "Upgrade: bogus")
+    end
+
+    test "inject/3 fails closed on conflicting Content-Length or CL+TE smuggling" do
+      cl_conflict =
+        "POST / HTTP/1.1\r\nHost: web.corp.ztlp\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\n"
+
+      cl_te =
+        "POST / HTTP/1.1\r\nHost: web.corp.ztlp\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n"
+
+      assert {:error, :ambiguous_framing} =
+               HttpHeaderInjector.inject(cl_conflict, make_identity(), "web.corp.ztlp")
+
+      assert {:error, :ambiguous_framing} =
+               HttpHeaderInjector.inject(cl_te, make_identity(), "web.corp.ztlp")
+    end
+
+    test "stream_feed/2 buffers cross-frame headers and strips forged headers on 2nd keep-alive request" do
+      inj = HttpHeaderInjector.stream_new(make_identity(node_id: "real-id"), "web.corp.ztlp")
+
+      # Request 1 split across two frames
+      {:ok, <<>>, inj} = HttpHeaderInjector.stream_feed(inj, "GET /one HTTP/1.1\r\nHost: web.corp.ztlp\r\n")
+      {:ok, out1, inj} = HttpHeaderInjector.stream_feed(inj, "X-ZTLP-Node-ID: forged-1\r\n\r\n")
+      assert String.contains?(out1, "X-ZTLP-Node-ID: real-id")
+      assert String.contains?(out1, "Connection: close\r\n")
+      refute String.contains?(out1, "forged-1")
+
+      # Request 2 on same connection with forged header is ALSO stripped & injected
+      {:ok, out2, _inj} =
+        HttpHeaderInjector.stream_feed(
+          inj,
+          "GET /two HTTP/1.1\r\nHost: web.corp.ztlp\r\nX-ZTLP-Node-ID: forged-2\r\n\r\n"
+        )
+
+      assert String.contains?(out2, "GET /two HTTP/1.1")
+      assert String.contains?(out2, "X-ZTLP-Node-ID: real-id")
+      refute String.contains?(out2, "forged-2")
+    end
+
+    test "stream_feed/2 handles chunked body followed by 2nd request with forged X-ZTLP headers" do
+      inj = HttpHeaderInjector.stream_new(make_identity(node_id: "real-id"), "web.corp.ztlp")
+
+      stream =
+        "POST /upload HTTP/1.1\r\nHost: web.corp.ztlp\r\nTransfer-Encoding: gzip, chunked\r\n\r\n" <>
+          "5\r\nhello\r\n0\r\nX-ZTLP-Node-ID: trailer-forged\r\n\r\n" <>
+          "GET /admin HTTP/1.1\r\nHost: web.corp.ztlp\r\nX-ZTLP-Node-ID: second-forged\r\n\r\n"
+
+      {:ok, out, _inj} = HttpHeaderInjector.stream_feed(inj, stream)
+      assert String.contains?(out, "POST /upload HTTP/1.1")
+      assert String.contains?(out, "GET /admin HTTP/1.1")
+      refute String.contains?(out, "trailer-forged")
+      refute String.contains?(out, "second-forged")
+      assert length(String.split(out, "X-ZTLP-Node-ID: real-id")) == 3
+    end
+
+    test "stream_feed/2 fails closed on oversized headers (>64KB)" do
+      inj = HttpHeaderInjector.stream_new(make_identity(node_id: "real-id"), "web.corp.ztlp")
+      big = "GET / HTTP/1.1\r\nHost: web.corp.ztlp\r\nX-Big: " <> String.duplicate("A", 70_000)
+
+      assert {:error, :header_too_large, failed_inj} = HttpHeaderInjector.stream_feed(inj, big)
+      assert {:error, :already_failed, _} = HttpHeaderInjector.stream_feed(failed_inj, "\r\n\r\n")
+    end
+
+    test "stream_feed/2 passes non-HTTP binary protocols through untouched" do
+      inj = HttpHeaderInjector.stream_new(make_identity(), "web.corp.ztlp")
+      ssh_banner = "SSH-2.0-OpenSSH_9.0\r\n"
+      assert {:ok, ^ssh_banner, _inj} = HttpHeaderInjector.stream_feed(inj, ssh_banner)
+    end
+  end
 end

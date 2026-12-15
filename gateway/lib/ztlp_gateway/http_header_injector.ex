@@ -43,6 +43,11 @@ defmodule ZtlpGateway.HttpHeaderInjector do
   require Logger
 
   @ztlp_header_prefix "x-ztlp-"
+  @max_header_bytes 65_536
+  @max_headers 256
+  @max_chunk_line_bytes 4096
+  @request_line_regex ~r/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+ \S+ HTTP\/1\.[01]$/
+  @header_name_regex ~r/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
 
   @doc """
   Inject identity headers into an HTTP request.
@@ -52,9 +57,13 @@ defmodule ZtlpGateway.HttpHeaderInjector do
   - `identity` — identity map from TlsIdentity
   - `service` — service name for route config lookup
 
-  Returns the modified HTTP request bytes.
+  Returns the modified HTTP request bytes (with `Connection: close` enforced
+  and client `X-ZTLP-*` headers stripped), a 401/403 HTTP response in
+  `:enforce` mode when auth fails, or `{:error, reason}` (fail-closed) when
+  the input is not a valid complete HTTP/1.x request.
   """
-  @spec inject(binary(), map() | nil, String.t() | nil) :: binary()
+  @spec inject(binary(), map() | String.t() | nil, String.t() | nil) ::
+          binary() | {:error, atom()}
   def inject(data, identity, service) do
     route_config = get_route_config(service)
     auth_mode = Map.get(route_config, :auth_mode, :passthrough)
@@ -64,13 +73,19 @@ defmodule ZtlpGateway.HttpHeaderInjector do
         data
 
       :identity ->
-        inject_headers(data, identity)
+        case inject_headers(data, identity) do
+          {:ok, rewritten} -> rewritten
+          {:error, reason} -> {:error, reason}
+        end
 
       :enforce ->
         if identity && Map.get(identity, :authenticated, false) do
           min_assurance = Map.get(route_config, :min_assurance, :unknown)
           if ZtlpGateway.TlsIdentity.meets_assurance?(identity, min_assurance) do
-            inject_headers(data, identity)
+            case inject_headers(data, identity) do
+              {:ok, rewritten} -> rewritten
+              {:error, reason} -> {:error, reason}
+            end
           else
             build_403_response("Insufficient assurance level")
           end
@@ -78,6 +93,162 @@ defmodule ZtlpGateway.HttpHeaderInjector do
           build_401_response()
         end
     end
+  end
+
+  @doc """
+  Create a streaming per-request HTTP header injector for a connection/stream.
+
+  Handles cross-frame header buffering (capped at 64 KB), per-request
+  `X-ZTLP-*` stripping & signing across keep-alive/pipelined requests
+  (including `Content-Length` and `Transfer-Encoding: chunked` bodies),
+  enforces `Connection: close`, and fails closed on malformed HTTP.
+  """
+  @spec stream_new(map() | String.t() | nil, String.t() | nil) :: map()
+  def stream_new(identity, service) do
+    %{
+      mode: :detect,
+      buf: <<>>,
+      identity: identity,
+      service: service
+    }
+  end
+
+  @doc """
+  Feed a chunk of client→backend bytes into a streaming injector.
+
+  Returns:
+  - `{:ok, out_bytes, next_injector}` — bytes to forward to backend (`out_bytes`
+    may be `<<>>` while headers or chunk metadata are buffering)
+  - `{:reject, http_response, failed_injector}` — `:enforce` auth rejection
+    (401/403) that should be sent back to the client and the connection closed
+  - `{:error, reason, failed_injector}` — fail-closed parse/framing error;
+    caller MUST close the connection without forwarding raw bytes
+  """
+  @spec stream_feed(map(), binary()) ::
+          {:ok, binary(), map()}
+          | {:reject, binary(), map()}
+          | {:error, atom(), map()}
+  def stream_feed(%{mode: :failed} = inj, _chunk) do
+    {:error, :already_failed, inj}
+  end
+
+  def stream_feed(%{mode: :passthrough} = inj, chunk) do
+    {:ok, chunk, inj}
+  end
+
+  def stream_feed(%{mode: :detect} = inj, <<>>) do
+    {:ok, <<>>, inj}
+  end
+
+  def stream_feed(%{mode: :detect} = inj, chunk) do
+    route_config = get_route_config(inj.service)
+    auth_mode = Map.get(route_config, :auth_mode, :passthrough)
+
+    if auth_mode == :passthrough or not http_request?(chunk) do
+      {:ok, chunk, %{inj | mode: :passthrough}}
+    else
+      stream_feed(%{inj | mode: :headers}, chunk)
+    end
+  end
+
+  def stream_feed(%{mode: :headers, buf: buf} = inj, chunk) do
+    combined = buf <> chunk
+
+    case :binary.match(combined, "\r\n\r\n") do
+      :nomatch ->
+        if byte_size(combined) > @max_header_bytes do
+          {:error, :header_too_large, %{inj | mode: :failed, buf: <<>>}}
+        else
+          {:ok, <<>>, %{inj | buf: combined}}
+        end
+
+      {pos, 4} ->
+        split = pos + 4
+
+        if split > @max_header_bytes do
+          {:error, :header_too_large, %{inj | mode: :failed, buf: <<>>}}
+        else
+          <<head::binary-size(split), rest::binary>> = combined
+          process_request_head(inj, head, rest)
+        end
+    end
+  end
+
+  def stream_feed(%{mode: {:body, remaining}} = inj, chunk) do
+    size = byte_size(chunk)
+
+    cond do
+      size < remaining ->
+        {:ok, chunk, %{inj | mode: {:body, remaining - size}}}
+
+      size == remaining ->
+        {:ok, chunk, %{inj | mode: :headers}}
+
+      true ->
+        <<body::binary-size(remaining), rest::binary>> = chunk
+        chain_feed(body, %{inj | mode: :headers}, rest)
+    end
+  end
+
+  def stream_feed(%{mode: :chunk_size, buf: buf} = inj, chunk) do
+    combined = buf <> chunk
+
+    case :binary.match(combined, "\r\n") do
+      :nomatch ->
+        if byte_size(combined) > @max_chunk_line_bytes do
+          {:error, :invalid_chunked_body, %{inj | mode: :failed, buf: <<>>}}
+        else
+          {:ok, <<>>, %{inj | buf: combined}}
+        end
+
+      {pos, 2} when pos > @max_chunk_line_bytes ->
+        {:error, :invalid_chunked_body, %{inj | mode: :failed, buf: <<>>}}
+
+      {pos, 2} ->
+        <<line::binary-size(pos), "\r\n", rest::binary>> = combined
+
+        case parse_chunk_size(line) do
+          {:ok, 0} ->
+            chain_feed(line <> "\r\n", %{inj | mode: {:chunk_trailers, 0}, buf: <<>>}, rest)
+
+          {:ok, n} ->
+            chain_feed(line <> "\r\n", %{inj | mode: {:chunk_data, n}, buf: <<>>}, rest)
+
+          :error ->
+            {:error, :invalid_chunked_body, %{inj | mode: :failed, buf: <<>>}}
+        end
+    end
+  end
+
+  def stream_feed(%{mode: {:chunk_data, remaining}} = inj, chunk) do
+    size = byte_size(chunk)
+
+    if size < remaining do
+      {:ok, chunk, %{inj | mode: {:chunk_data, remaining - size}}}
+    else
+      <<data::binary-size(remaining), rest::binary>> = chunk
+      chain_feed(data, %{inj | mode: :chunk_crlf, buf: <<>>}, rest)
+    end
+  end
+
+  def stream_feed(%{mode: :chunk_crlf, buf: buf} = inj, chunk) do
+    combined = buf <> chunk
+
+    cond do
+      byte_size(combined) < 2 ->
+        {:ok, <<>>, %{inj | buf: combined}}
+
+      match?(<<"\r\n", _::binary>>, combined) ->
+        <<"\r\n", rest::binary>> = combined
+        chain_feed("\r\n", %{inj | mode: :chunk_size, buf: <<>>}, rest)
+
+      true ->
+        {:error, :invalid_chunked_body, %{inj | mode: :failed, buf: <<>>}}
+    end
+  end
+
+  def stream_feed(%{mode: {:chunk_trailers, seen}} = inj, chunk) do
+    drain_chunk_trailers(inj, seen, inj.buf <> chunk, <<>>)
   end
 
   @doc """
@@ -172,12 +343,16 @@ defmodule ZtlpGateway.HttpHeaderInjector do
   @spec strip_ztlp_headers(binary()) :: binary()
   def strip_ztlp_headers(data) do
     case split_http_request(data) do
-      {:ok, request_line, headers, body} ->
-        filtered = Enum.reject(headers, fn {name, _} ->
-          String.starts_with?(String.downcase(name), @ztlp_header_prefix)
-        end)
+      {:ok, request_line, headers, body, _framing} ->
+        filtered =
+          Enum.reject(headers, fn {name, _} ->
+            String.starts_with?(String.downcase(name), @ztlp_header_prefix)
+          end)
+
         rebuild_http_request(request_line, filtered, body)
-      _ -> data
+
+      _ ->
+        data
     end
   end
 
@@ -213,54 +388,275 @@ defmodule ZtlpGateway.HttpHeaderInjector do
     |> Enum.join("-")
   end
 
+  defp process_request_head(inj, head, rest) do
+    route_config = get_route_config(inj.service)
+    auth_mode = Map.get(route_config, :auth_mode, :passthrough)
+
+    case authorize_request(auth_mode, route_config, inj.identity) do
+      {:reject, response} ->
+        {:reject, response, %{inj | mode: :failed, buf: <<>>}}
+
+      :ok ->
+        case inject_headers_with_framing(head, inj.identity) do
+          {:ok, injected, framing} ->
+            next_mode =
+              case framing do
+                :chunked -> :chunk_size
+                {:content_length, 0} -> :headers
+                {:content_length, n} -> {:body, n}
+              end
+
+            chain_feed(injected, %{inj | mode: next_mode, buf: <<>>}, rest)
+
+          {:error, reason} ->
+            {:error, reason, %{inj | mode: :failed, buf: <<>>}}
+        end
+    end
+  end
+
+  defp authorize_request(:enforce, route_config, identity) do
+    if identity && Map.get(identity, :authenticated, false) do
+      min_assurance = Map.get(route_config, :min_assurance, :unknown)
+
+      if ZtlpGateway.TlsIdentity.meets_assurance?(identity, min_assurance) do
+        :ok
+      else
+        {:reject, build_403_response("Insufficient assurance level")}
+      end
+    else
+      {:reject, build_401_response()}
+    end
+  end
+
+  defp authorize_request(_mode, _route_config, _identity), do: :ok
+
+  defp chain_feed(prefix, next_inj, <<>>), do: {:ok, prefix, next_inj}
+
+  defp chain_feed(prefix, next_inj, rest) do
+    case stream_feed(next_inj, rest) do
+      {:ok, more, final_inj} -> {:ok, prefix <> more, final_inj}
+      {:reject, response, failed_inj} -> {:reject, response, failed_inj}
+      {:error, reason, failed_inj} -> {:error, reason, failed_inj}
+    end
+  end
+
+  defp parse_chunk_size(line) do
+    size_part =
+      line
+      |> String.split(";", parts: 2)
+      |> hd()
+      |> String.trim()
+
+    if size_part != "" and Regex.match?(~r/^[0-9A-Fa-f]+$/, size_part) do
+      case Integer.parse(size_part, 16) do
+        {n, ""} -> {:ok, n}
+        _ -> :error
+      end
+    else
+      :error
+    end
+  end
+
+  defp drain_chunk_trailers(inj, seen, buf, acc) do
+    case :binary.match(buf, "\r\n") do
+      :nomatch ->
+        if seen + byte_size(buf) > @max_header_bytes do
+          {:error, :invalid_chunked_body, %{inj | mode: :failed, buf: <<>>}}
+        else
+          {:ok, acc, %{inj | mode: {:chunk_trailers, seen}, buf: buf}}
+        end
+
+      {pos, 2} ->
+        new_seen = seen + pos + 2
+
+        if new_seen > @max_header_bytes do
+          {:error, :invalid_chunked_body, %{inj | mode: :failed, buf: <<>>}}
+        else
+          if pos == 0 do
+            <<"\r\n", rest::binary>> = buf
+            chain_feed(acc <> "\r\n", %{inj | mode: :headers, buf: <<>>}, rest)
+          else
+            <<line::binary-size(pos), "\r\n", rest::binary>> = buf
+
+            next_acc =
+              if String.starts_with?(String.downcase(line), @ztlp_header_prefix) do
+                acc
+              else
+                acc <> line <> "\r\n"
+              end
+
+            drain_chunk_trailers(inj, new_seen, rest, next_acc)
+          end
+        end
+    end
+  end
+
   defp inject_headers(data, identity) do
+    case inject_headers_with_framing(data, identity) do
+      {:ok, rewritten, _framing} -> {:ok, rewritten}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp inject_headers_with_framing(data, identity) do
     case split_http_request(data) do
-      {:ok, request_line, headers, body} ->
-        # Strip existing X-ZTLP-* headers (anti-forgery)
-        filtered = Enum.reject(headers, fn {name, _} ->
-          String.starts_with?(String.downcase(name), @ztlp_header_prefix)
-        end)
+      {:ok, request_line, headers, body, framing} ->
+        # Strip existing X-ZTLP-* headers (anti-forgery) as well as
+        # hop-by-hop Connection / Keep-Alive / Upgrade headers so the
+        # backend closes after the request and cannot keep-alive bypass.
+        filtered =
+          Enum.reject(headers, fn {name, _} ->
+            lower = String.downcase(name)
+
+            String.starts_with?(lower, @ztlp_header_prefix) or
+              lower in ["connection", "keep-alive", "upgrade"]
+          end)
 
         # Add identity headers
         identity_headers = build_headers(identity)
-        
-        # When bridging to Rails/Bootstrap: Include X-Forwarded-* to bypass CSRF loops
+
+        # Force Connection: close and include X-Forwarded-* for Rails/Bootstrap
         forward_headers = [
+          {"Connection", "close"},
           {"X-Forwarded-Proto", "https"},
           {"X-Forwarded-Ssl", "on"}
         ]
-        
+
         all_headers = filtered ++ identity_headers ++ forward_headers
 
-        rebuild_http_request(request_line, all_headers, body)
-      _ -> data
+        {:ok, rebuild_http_request(request_line, all_headers, body), framing}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
-  defp split_http_request(data) do
-    case :binary.split(data, "\r\n") do
-      [request_line, rest] ->
-        case :binary.split(rest, "\r\n\r\n") do
-          [header_block, body] ->
-            headers = parse_headers(header_block)
-            {:ok, request_line, headers, body}
-          [header_block] ->
-            headers = parse_headers(header_block)
-            {:ok, request_line, headers, ""}
+  defp split_http_request(data) when is_binary(data) do
+    case :binary.split(data, "\r\n\r\n") do
+      [head, body] ->
+        if byte_size(head) + 4 > @max_header_bytes do
+          {:error, :header_too_large}
+        else
+          case String.split(head, "\r\n") do
+            [request_line | header_lines] ->
+              with :ok <- validate_request_line(request_line),
+                   {:ok, headers} <- parse_headers_strict(header_lines),
+                   {:ok, framing} <- parse_framing(headers) do
+                {:ok, request_line, headers, body, framing}
+              end
+
+            _ ->
+              {:error, :invalid_http}
+          end
         end
-      _ -> :error
+
+      _ ->
+        {:error, :invalid_http}
     end
   end
 
-  defp parse_headers(header_block) do
-    header_block
-    |> String.split("\r\n")
-    |> Enum.flat_map(fn line ->
-      case String.split(line, ": ", parts: 2) do
-        [name, value] -> [{name, value}]
-        _ -> []
+  defp validate_request_line(line) do
+    if Regex.match?(@request_line_regex, line) do
+      :ok
+    else
+      {:error, :invalid_http}
+    end
+  end
+
+  defp parse_headers_strict(header_lines) when length(header_lines) > @max_headers do
+    {:error, :too_many_headers}
+  end
+
+  defp parse_headers_strict(header_lines) do
+    Enum.reduce_while(header_lines, {:ok, []}, fn line, {:ok, acc} ->
+      case String.split(line, ":", parts: 2) do
+        [name, value] ->
+          if Regex.match?(@header_name_regex, name) do
+            {:cont, {:ok, [{name, String.trim(value)} | acc]}}
+          else
+            {:halt, {:error, :invalid_http}}
+          end
+
+        _ ->
+          {:halt, {:error, :invalid_http}}
       end
     end)
+    |> case do
+      {:ok, rev} -> {:ok, Enum.reverse(rev)}
+      err -> err
+    end
+  end
+
+  defp parse_framing(headers) do
+    init = %{has_te: false, te_tokens: [], content_length: nil}
+
+    Enum.reduce_while(headers, {:ok, init}, fn {name, value}, {:ok, acc} ->
+      case String.downcase(name) do
+        "transfer-encoding" ->
+          tokens =
+            value
+            |> String.split(",")
+            |> Enum.map(&String.trim/1)
+            |> Enum.reject(&(&1 == ""))
+            |> Enum.map(&String.downcase/1)
+
+          if tokens == [] do
+            {:halt, {:error, :ambiguous_framing}}
+          else
+            {:cont, {:ok, %{acc | has_te: true, te_tokens: acc.te_tokens ++ tokens}}}
+          end
+
+        "content-length" ->
+          parse_content_length_value(value, acc)
+
+        _ ->
+          {:cont, {:ok, acc}}
+      end
+    end)
+    |> case do
+      {:error, reason} ->
+        {:error, reason}
+
+      {:ok, %{has_te: true, content_length: cl}} when cl != nil ->
+        {:error, :ambiguous_framing}
+
+      {:ok, %{has_te: true, te_tokens: tokens}} ->
+        chunked_count = Enum.count(tokens, &(&1 == "chunked"))
+
+        if chunked_count == 1 and List.last(tokens) == "chunked" do
+          {:ok, :chunked}
+        else
+          {:error, :ambiguous_framing}
+        end
+
+      {:ok, %{has_te: false, content_length: cl}} ->
+        {:ok, {:content_length, cl || 0}}
+    end
+  end
+
+  defp parse_content_length_value(value, acc) do
+    parts =
+      value
+      |> String.split(",")
+      |> Enum.map(&String.trim/1)
+
+    Enum.reduce_while(parts, {:ok, acc}, fn part, {:ok, cur} ->
+      if Regex.match?(~r/^[0-9]+$/, part) do
+        parsed = String.to_integer(part)
+
+        case cur.content_length do
+          nil -> {:cont, {:ok, %{cur | content_length: parsed}}}
+          ^parsed -> {:cont, {:ok, cur}}
+          _other -> {:halt, {:error, :ambiguous_framing}}
+        end
+      else
+        {:halt, {:error, :ambiguous_framing}}
+      end
+    end)
+    |> case do
+      {:ok, updated} -> {:cont, {:ok, updated}}
+      {:error, reason} -> {:halt, {:error, reason}}
+    end
   end
 
   defp rebuild_http_request(request_line, headers, body) do

@@ -6156,13 +6156,40 @@ async fn cmd_listen(
                             // Each direction owns its half of the stream:
                             //   backend -> client:  t_read (ReadHalf)  -> q_send
                             //   client -> backend:  q_recv             -> t_write
+                            // Shared flag set by pump_backend_to_quic ONLY
+                            // when the backend's initial response line begins
+                            // with `HTTP/1.x 101 ` (Switching Protocols), so
+                            // fake `Upgrade:` headers cannot trick
+                            // RequestInjector into entering Passthrough.
+                            let upgraded_101 =
+                                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let upgraded_101_resp = std::sync::Arc::clone(&upgraded_101);
+
                             let pump_backend_to_quic = tokio::spawn(async move {
+                                use std::sync::atomic::Ordering;
                                 use tokio::io::AsyncReadExt;
                                 use ztlp_proto::quic_transport::noise_stream;
+                                let mut resp_prefix: Vec<u8> = Vec::with_capacity(16);
+                                let mut prefix_checked = false;
                                 loop {
                                     match t_read.read(&mut read_buf).await {
                                         Ok(0) => break, // backend EOF
                                         Ok(n) => {
+                                            if !prefix_checked {
+                                                let need =
+                                                    13usize.saturating_sub(resp_prefix.len());
+                                                let take = n.min(need);
+                                                resp_prefix.extend_from_slice(&read_buf[..take]);
+                                                if resp_prefix.len() >= 13 {
+                                                    if ztlp_proto::http_injector::is_switching_protocols_response(
+                                                        &resp_prefix,
+                                                    ) {
+                                                        upgraded_101_resp
+                                                            .store(true, Ordering::Release);
+                                                    }
+                                                    prefix_checked = true;
+                                                }
+                                            }
                                             if noise_stream::write_ztlp_frame(
                                                 &mut q_send,
                                                 &read_buf[..n],
@@ -6195,10 +6222,11 @@ async fn cmd_listen(
                                 // frame), so HTTP keep-alive works normally
                                 // instead of forcing a new tunnel per request.
                                 let mut injector = inject_enabled.then(|| {
-                                    ztlp_proto::http_injector::RequestInjector::new(
+                                    ztlp_proto::http_injector::RequestInjector::with_upgrade_flag(
                                         bundle,
                                         &aud,
                                         hmac.as_bytes(),
+                                        upgraded_101,
                                     )
                                 });
 
@@ -6211,7 +6239,15 @@ async fn cmd_listen(
                                                 )
                                                 .format("%Y-%m-%dT%H:%M:%SZ")
                                                 .to_string();
-                                                inj.feed(&frame, &ts)
+                                                match inj.feed(&frame, &ts) {
+                                                    Ok(bytes) => bytes,
+                                                    Err(e) => {
+                                                        eprintln!(
+                                                            "gateway HTTP header injection failed closed: {e}; closing pump"
+                                                        );
+                                                        break;
+                                                    }
+                                                }
                                             } else {
                                                 frame
                                             };

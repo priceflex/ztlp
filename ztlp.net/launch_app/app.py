@@ -716,6 +716,22 @@ class LaunchApp:
             )
 
         now = self.now().replace(microsecond=0).isoformat()
+        if _is_per_tenant_mode():
+            import sys
+            try:
+                self._provision_per_tenant_stack(row, pubkey_hex=pubkey_hex, environ=environ)
+            except Exception as e:
+                print(f"Error executing per-tenant provision: {e}", file=sys.stderr)
+            row = self.find_by_token(token)
+            if not row:
+                return self.invalid_token()
+            note = (
+                "Per-tenant NS, Relay, Admin Panel, and Whoami stack is provisioning. Passwordless admin sign-in is enabled for your device."
+                if pubkey_hex
+                else "Per-tenant NS, Relay, Admin Panel, and Whoami stack is provisioning. Run ztlp setup with your enrollment token, then bind your device pubkey via /api/admin-pubkey."
+            )
+            return (HTTPStatus.OK, "text/html; charset=utf-8", self.render_claim_page(row, token=token, note=note))
+
         service = row["bootstrap_service_name"] or f"bootstrap.{row['zone']}"
         with self.connect() as conn:
             conn.execute(
@@ -801,6 +817,140 @@ class LaunchApp:
             pass
         print(f"_emit_ns_admin_tenant: wrote {out_path} (tenant {env_slug}, glob {zone_glob})", file=sys.stderr)
         return out_path
+
+    def _provision_per_tenant_stack(
+        self,
+        row: sqlite3.Row,
+        pubkey_hex: str = "",
+        environ: Optional[dict] = None,
+    ) -> Optional[dict]:
+        """Provision an isolated per-tenant NS + Relay + Admin + Whoami Docker stack."""
+        import subprocess
+        import sys
+        from launch_app.tenant_stack import (
+            _parse_env_file,
+            write_tenant_stack,
+        )
+
+        slug = self._slug_for_row(row)
+        if not slug:
+            print("_provision_per_tenant_stack: empty slug, skipping", file=sys.stderr)
+            return None
+
+        zone = row["zone"] or ""
+        org_name = row["organization_name"] or ""
+        admin_email = row["admin_email"] or ""
+        admin_user = _admin_username_from_email(admin_email)
+        public_ip = _hosted_public_ip()
+        pool_start, pool_end = _udp_pool_bounds()
+        instance_dir = self._instance_dir_for_slug(slug)
+        instance_root = os.path.dirname(instance_dir)
+        os.makedirs(instance_dir, exist_ok=True)
+
+        admin_devices = _read_admin_devices(instance_dir)
+        if pubkey_hex:
+            mapping = f"{pubkey_hex.lower()}={admin_user}"
+            if mapping not in admin_devices:
+                admin_devices.append(mapping)
+            _write_admin_devices(instance_dir, admin_devices)
+
+        with self.connect() as conn:
+            stack = write_tenant_stack(
+                conn=conn,
+                instance_root=instance_root,
+                slug=slug,
+                zone=zone,
+                org_name=org_name,
+                admin_email=admin_email,
+                public_ip=public_ip,
+                pool_start=pool_start,
+                pool_end=pool_end,
+                admin_devices=admin_devices,
+            )
+
+        # Persist ZTLP_ADMIN_PUBKEY_HEX in instance.env for first-bind gate compatibility
+        if pubkey_hex:
+            with open(stack.env_path, "a", encoding="utf-8") as fh:
+                fh.write(f"ZTLP_ADMIN_PUBKEY_HEX={pubkey_hex.lower()}\n")
+
+        tenant_secrets = _parse_env_file(stack.secrets_path)
+        tenant_enroll_secret = tenant_secrets.get("ZTLP_ENROLLMENT_SECRET", "")
+
+        now = self.now().replace(microsecond=0)
+        expires = now + dt.timedelta(seconds=LAUNCH_ENROLLMENT_TTL_SECONDS)
+        ns_addr = f"{public_ip}:{stack.ports.ns_port}"
+        relay_addr = f"{public_ip}:{stack.ports.relay_port}"
+        service = f"admin.{zone}"
+        public_url = self._public_url(environ)
+        callback_url = f"{public_url}/api/enrollment/confirm" if public_url else ""
+
+        token_uri = generate_enrollment_token_uri(
+            zone=zone,
+            ns_server=ns_addr,
+            expires_at=expires,
+            secret_hex="",
+            enrollment_secret_hex=tenant_enroll_secret,
+            relay_addr=relay_addr,
+            callback_url=callback_url,
+        )
+
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE onboarding_requests
+                SET status = ?,
+                    claimed_at = COALESCE(claimed_at, ?),
+                    bootstrap_service_name = ?,
+                    ns_server = ?,
+                    bootstrap_listener_addr = ?,
+                    enrollment_token_uri = ?,
+                    enrollment_expires_at = ?,
+                    enrollment_status = COALESCE(enrollment_status, ?),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    "launch_requested",
+                    now.isoformat(),
+                    service,
+                    ns_addr,
+                    relay_addr,
+                    token_uri,
+                    expires.isoformat(),
+                    "ready",
+                    now.isoformat(),
+                    row["id"],
+                ),
+            )
+
+        cmd = ["docker", "compose"]
+        releases_env = os.environ.get("LAUNCH_RELEASES_ENV", "").strip()
+        if releases_env and os.path.exists(releases_env):
+            cmd.extend(["--env-file", releases_env])
+        cmd.extend(["up", "-d"])
+
+        result = subprocess.run(
+            cmd,
+            cwd=stack.instance_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        print(f"docker compose up stdout for {slug}: {result.stdout}", file=sys.stderr)
+        print(f"docker compose up stderr for {slug}: {result.stderr}", file=sys.stderr)
+        if result.returncode != 0:
+            print(
+                f"_provision_per_tenant_stack: docker compose up failed for {slug} (rc={result.returncode})",
+                file=sys.stderr,
+            )
+            return None
+
+        return {
+            "slug": slug,
+            "ns_port": stack.ports.ns_port,
+            "relay_port": stack.ports.relay_port,
+            "instance_dir": stack.instance_dir,
+        }
 
     def _provision_zone_dockers(self, row: sqlite3.Row, pubkey_hex: str = "") -> Optional[dict]:
         """Provision the docker compose scaffold for a zone's bootstrap container.
@@ -1242,6 +1392,13 @@ class LaunchApp:
             f"--service {gw_service} -L 18080:127.0.0.1:3000"
         )
         note_html = f"<p class='notice'>{esc(note)}</p>" if note else ""
+        whoami_row = ""
+        if _is_per_tenant_mode() or service.startswith("admin."):
+            relay_addr = row["bootstrap_listener_addr"] or ""
+            whoami_row = (
+                f"\n          <dt>Relay server</dt><dd><code>{esc(relay_addr)}</code></dd>"
+                f"\n          <dt>Whoami service</dt><dd><code>whoami.{esc(zone)}</code></dd>"
+            )
         body = f"""
         <p class="eyebrow">Claim status</p>
         <h1>{esc(row['organization_name'])}</h1>
@@ -1253,7 +1410,7 @@ class LaunchApp:
           <dt>NS server</dt><dd><code>{esc(ns_server)}</code></dd>
           <dt>Enrollment status</dt><dd>{esc(row['enrollment_status'] or 'pending')}</dd>
           <dt>Enrollment expires</dt><dd>{esc(row['enrollment_expires_at'] or '')}</dd>
-          <dt>ZTLP service</dt><dd><code>{esc(service)}</code></dd>
+          <dt>ZTLP service</dt><dd><code>{esc(service)}</code></dd>{whoami_row}
           <dt>Connect command</dt><dd><code>{esc(connect_command)}</code></dd>
         </dl>
         <form method="post" action="/claim/launch">
@@ -1812,13 +1969,59 @@ class LaunchApp:
         except OSError as exc:
             return (False, f"could not update instance.env: {exc}")
 
-        # Re-create the gateway container so the new env var is picked up.
+        # Per-tenant hosted stack: update admin-devices.txt, re-render compose,
+        # and recreate admin-gateway (not the legacy 'gateway' service).
+        is_per_tenant = _is_per_tenant_mode() or os.path.isdir(
+            os.path.join(instance_dir, "admin-gw-data")
+        )
+        if is_per_tenant:
+            from launch_app.tenant_stack import (
+                TenantPorts,
+                _parse_env_file,
+                render_tenant_compose,
+            )
+
+            env_map = _parse_env_file(instance_env_path)
+            slug = env_map.get("ZTLP_INSTANCE_SLUG") or os.path.basename(instance_dir)
+            zone = env_map.get("ZTLP_ZONE", "")
+            public_ip = env_map.get("ZTLP_PUBLIC_IP") or _hosted_public_ip()
+            ns_port = int(env_map.get("ZTLP_NS_PORT", "24000"))
+            relay_port = int(env_map.get("ZTLP_RELAY_PORT", "24001"))
+            admin_user = _admin_username_from_email(env_map.get("ZTLP_ADMIN_EMAIL", ""))
+            zauth = env_map.get("ZTLP_NS_ZONE_AUTHORITY", "")
+            if "=" in zauth:
+                zauth = zauth.split("=", 1)[1].strip()
+
+            admin_devices = _read_admin_devices(instance_dir)
+            mapping = f"{pubkey_hex.lower()}={admin_user}"
+            if mapping not in admin_devices:
+                admin_devices.append(mapping)
+            _write_admin_devices(instance_dir, admin_devices)
+
+            compose_yaml = render_tenant_compose(
+                slug=slug,
+                zone=zone,
+                public_ip=public_ip,
+                ports=TenantPorts(slug=slug, ns_port=ns_port, relay_port=relay_port),
+                zone_authority_pubkey=zauth,
+                admin_devices=admin_devices,
+            )
+            with open(os.path.join(instance_dir, "docker-compose.yml"), "w", encoding="utf-8") as fh:
+                fh.write(compose_yaml)
+
+            target_service = "admin-gateway"
+        else:
+            target_service = "gateway"
+
+        # Re-create the gateway container so the new env var / mapping is picked up.
         # --force-recreate is required: `up -d` alone is a no-op when the
         # image+config hash is unchanged and a new env_file value alone does
         # not bust that hash for already-running containers.
         try:
             result = subprocess.run(
-                ["docker", "compose", "up", "-d", "--force-recreate", "gateway"],
+                ["docker", "compose", "up", "-d", "--no-deps", "--force-recreate", target_service]
+                if is_per_tenant
+                else ["docker", "compose", "up", "-d", "--force-recreate", target_service],
                 cwd=instance_dir,
                 capture_output=True,
                 text=True,
@@ -2283,12 +2486,50 @@ def validate_start(values: dict) -> list[str]:
     return errors
 
 
+def _is_per_tenant_mode() -> bool:
+    return os.environ.get("LAUNCH_HOSTED_MODE", "").strip().lower() == "per_tenant"
+
+
+def _hosted_public_ip() -> str:
+    explicit = os.environ.get("LAUNCH_PUBLIC_IP", "").strip()
+    if explicit:
+        return explicit
+    return LAUNCH_NS_SERVER.split(":")[0]
+
+
+def _udp_pool_bounds() -> Tuple[int, int]:
+    start = int(os.environ.get("LAUNCH_UDP_POOL_START", "24000"))
+    end = int(os.environ.get("LAUNCH_UDP_POOL_END", "24999"))
+    return (start, end)
+
+
+def _admin_username_from_email(email: str) -> str:
+    local = (email or "").split("@", 1)[0].strip().lower()
+    cleaned = re.sub(r"[^a-z0-9._-]", "", local)
+    return cleaned or "admin"
+
+
+def _read_admin_devices(instance_dir: str) -> list[str]:
+    path = os.path.join(instance_dir, "admin-devices.txt")
+    if not os.path.exists(path):
+        return []
+    with open(path, "r", encoding="utf-8") as fh:
+        return [line.strip() for line in fh if line.strip() and not line.strip().startswith("#")]
+
+
+def _write_admin_devices(instance_dir: str, devices: list[str]) -> None:
+    path = os.path.join(instance_dir, "admin-devices.txt")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(devices) + ("\n" if devices else ""))
+
+
 def generate_enrollment_token_uri(
     *,
     zone: str,
     ns_server: str,
     expires_at: dt.datetime,
     secret_hex: str,
+    enrollment_secret_hex: str = "",
     relay_addr: str = "",
     gateway_addr: str = "",
     callback_url: str = "",
@@ -2343,9 +2584,9 @@ def generate_enrollment_token_uri(
     expires_unix = int(expires_at.timestamp())
     token_hex = secrets.token_hex(16)
 
-    # Resolve the shared signing secret. When set, the placeholder check
-    # below guards against accidentally shipping a publicly-known key.
-    raw_secret = os.environ.get("ZTLP_ENROLLMENT_SECRET", "").strip()
+    # Resolve the shared (or explicit per-tenant) signing secret. When set, the
+    # placeholder check below guards against accidentally shipping a publicly-known key.
+    raw_secret = (enrollment_secret_hex or os.environ.get("ZTLP_ENROLLMENT_SECRET", "")).strip()
     signing_key: bytes | None = None
     if raw_secret:
         # Reject the well-known byte-counting placeholder

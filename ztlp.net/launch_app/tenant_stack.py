@@ -161,7 +161,18 @@ def _parse_env_file(path: str) -> Dict[str, str]:
     return parsed
 
 
-def ensure_tenant_secrets(instance_dir: str, zone: str) -> Dict[str, str]:
+def _chown_recursive(path: str, uid: int, gid: int) -> None:
+    """Best-effort chown for Docker volume host dirs (no-op if already root or insufficient perms)."""
+    try:
+        import subprocess
+
+        subprocess.run(["chown", "-R", f"{uid}:{gid}", path], check=False, capture_output=True)
+    except (OSError, subprocess.SubprocessError):
+        # Non-fatal: container user may not exist yet or we lack perms; compose will fail with clear logs.
+        pass
+
+
+def ensure_tenant_secrets(instance_dir: str, zone: str) -> str:
     """Create or preserve per-tenant secrets in <instance_dir>/secrets.env (chmod 600).
 
     Never rotates existing secrets on re-provision; only back-fills missing keys.
@@ -493,7 +504,15 @@ def write_tenant_stack(
     os.makedirs(instance_dir, exist_ok=True)
 
     for sub in ("ns-data", "db", "admin-data", "admin-gw-data", "whoami-gw-data"):
-        os.makedirs(os.path.join(instance_dir, sub), exist_ok=True)
+        sub_path = os.path.join(instance_dir, sub)
+        os.makedirs(sub_path, exist_ok=True)
+        # NS runs as Erlang user 999, MariaDB as mysql 999, gateways as 1000
+        if sub == "ns-data":
+            _chown_recursive(sub_path, 999, 999)
+        elif sub == "db":
+            _chown_recursive(sub_path, 999, 999)
+        elif sub in ("admin-gw-data", "whoami-gw-data"):
+            _chown_recursive(sub_path, 1000, 1000)
 
     # Default fail-open-within-zone policy files for initial gateway boot until admin panel pushes updates
     for gw_sub, svc_name in (("admin-gw-data", "admin"), ("whoami-gw-data", "whoami")):

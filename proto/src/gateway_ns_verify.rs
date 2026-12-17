@@ -91,9 +91,17 @@ impl NsCache {
             .and_then(|(name, exp)| (*exp > now).then(|| name.clone()))
     }
 
-    fn put_pubkey(&mut self, ns: SocketAddr, pubkey_lower: String, name: String, exp: Instant, now: Instant) {
+    fn put_pubkey(
+        &mut self,
+        ns: SocketAddr,
+        pubkey_lower: String,
+        name: String,
+        exp: Instant,
+        now: Instant,
+    ) {
         let key = (ns, pubkey_lower);
-        if self.pubkey_names.len() >= NS_CACHE_MAX_ENTRIES && !self.pubkey_names.contains_key(&key) {
+        if self.pubkey_names.len() >= NS_CACHE_MAX_ENTRIES && !self.pubkey_names.contains_key(&key)
+        {
             self.pubkey_names.retain(|_, (_, e)| *e > now);
             if self.pubkey_names.len() >= NS_CACHE_MAX_ENTRIES {
                 if let Some(oldest) = self
@@ -289,8 +297,12 @@ impl VerifiedNsLookup {
             }
         }
 
-        let reply =
-            raw_query(ns, build_record_query(name, record_type), self.attempt_timeout).await?;
+        let reply = raw_query(
+            ns,
+            build_record_query(name, record_type),
+            self.attempt_timeout,
+        )
+        .await?;
         let rec = self.accept(&reply, Some(name), record_type)?;
         let data = VerifiedNsData { record: rec };
         if let Some(ttl) = self.effective_cache_ttl(&data.record) {
@@ -398,11 +410,7 @@ pub fn encode_signed_reply_for_tests(
     out
 }
 
-async fn raw_query(
-    ns: SocketAddr,
-    query: Vec<u8>,
-    attempt_timeout: Duration,
-) -> Option<Vec<u8>> {
+async fn raw_query(ns: SocketAddr, query: Vec<u8>, attempt_timeout: Duration) -> Option<Vec<u8>> {
     let bind = if ns.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
     let mut buf = vec![0u8; 65535];
     for attempt in 0..NS_QUERY_MAX_ATTEMPTS {
@@ -831,7 +839,14 @@ mod tests {
     async fn pubkey_name_retries_after_two_dropped_udp_packets() {
         use std::sync::atomic::Ordering;
         let data = cbor(&[("public_key", text(PEER))]);
-        let reply = signed_reply(NS_SEED, "laptop.example.ztlp", RECORD_KEY, &data, now(), 3600);
+        let reply = signed_reply(
+            NS_SEED,
+            "laptop.example.ztlp",
+            RECORD_KEY,
+            &data,
+            now(),
+            3600,
+        );
         let (ns, count) = counting_ns(2, reply).await;
         let lookup = VerifiedNsLookup::with_timeouts(
             Some(key_of(NS_SEED)),
@@ -875,7 +890,14 @@ mod tests {
     async fn positive_results_cached_across_clones_and_refreshed_after_ttl() {
         use std::sync::atomic::Ordering;
         let data = cbor(&[("public_key", text(PEER))]);
-        let reply = signed_reply(NS_SEED, "laptop.example.ztlp", RECORD_KEY, &data, now(), 3600);
+        let reply = signed_reply(
+            NS_SEED,
+            "laptop.example.ztlp",
+            RECORD_KEY,
+            &data,
+            now(),
+            3600,
+        );
         let (ns, count) = counting_ns(0, reply).await;
 
         let lookup = VerifiedNsLookup::with_timeouts(
@@ -891,7 +913,10 @@ mod tests {
             Some("laptop.example.ztlp")
         );
         assert_eq!(
-            lookup_clone.pubkey_name(ns, &PEER.to_uppercase()).await.as_deref(),
+            lookup_clone
+                .pubkey_name(ns, &PEER.to_uppercase())
+                .await
+                .as_deref(),
             Some("laptop.example.ztlp")
         );
         assert_eq!(count.load(Ordering::SeqCst), 1);

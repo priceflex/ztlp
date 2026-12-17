@@ -67,11 +67,13 @@ const NS_QUERY_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(800);
 /// Explicit replies (including `0x03` NOT_FOUND) are never retried.
 const NS_QUERY_MAX_ATTEMPTS: usize = 3;
 
-/// Default TTL for positive gateway NS cache entries.
-/// Cuts per-connection gateway->NS UDP traffic by >95% (and deduplicates
-/// `authorize_peer` + `resolve_identity_bundle`) while still picking up
-/// group/device changes within 30 seconds.
-pub const NS_CACHE_DEFAULT_TTL: Duration = Duration::from_secs(30);
+/// Default TTL for positive gateway NS cache entries (15 seconds).
+///
+/// Cuts per-connection gateway->NS UDP traffic (including deduplicating
+/// `authorize_peer` and `resolve_identity_bundle` on the same handshake) while
+/// bounding revocation, key-rebind, and group/role-removal staleness to at
+/// most 15 seconds (including for permanent `ttl == 0` NS records).
+pub const NS_CACHE_DEFAULT_TTL: Duration = Duration::from_secs(15);
 
 /// Upper bound per cache map so a peer-flood cannot grow gateway memory
 /// unboundedly.
@@ -314,6 +316,15 @@ impl VerifiedNsLookup {
         Some(data)
     }
 
+    /// Compute how long a verified positive record may remain cached.
+    ///
+    /// Accepted revocation tradeoff (CWE-613): cached pubkey-to-name, DEVICE,
+    /// USER, and GROUP entries are not actively invalidated when the NS changes,
+    /// so a revoked/rebound device or removed group member may be served from
+    /// cache for up to `self.cache_ttl` (default 15 s). For permanent NS records
+    /// (`rec.ttl == 0`), `self.cache_ttl` bounds the cache entry directly; for
+    /// finite-TTL records (`rec.ttl > 0`), the entry is additionally capped by
+    /// the record's remaining lifetime (`created_at + ttl - now`).
     fn effective_cache_ttl(&self, rec: &VerifiedRecord) -> Option<Duration> {
         if self.cache_ttl.is_zero() {
             return None;

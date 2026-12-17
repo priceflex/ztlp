@@ -269,6 +269,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--releases-env", default="/opt/ztlp-net/releases.env")
     parser.add_argument("--backup-root", default="/opt/ztlp-net/backups")
     parser.add_argument("--set", dest="sets", action="append", default=[], help="KEY=IMAGE (repeatable)")
+    parser.add_argument("--tenant", help="Update one tenant by slug (default: all)")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
@@ -279,13 +280,33 @@ def main(argv: Optional[List[str]] = None) -> int:
         k, v = item.split("=", 1)
         updates[k.strip()] = v.strip()
 
-    summary = roll_fleet_update(
-        instance_root=args.instance_root,
-        releases_env_path=args.releases_env,
-        backup_root=args.backup_root,
-        updates=updates,
-        dry_run=args.dry_run,
-    )
+    # Filter tenants if --tenant specified
+    instance_root = args.instance_root
+    if args.tenant:
+        tenant_dir = os.path.join(instance_root, args.tenant)
+        if not os.path.isdir(tenant_dir):
+            print(json.dumps({"ok": False, "error": f"Tenant {args.tenant!r} not found"}))
+            return 1
+        # Create a temp directory with just this tenant
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.symlink(tenant_dir, os.path.join(tmpdir, args.tenant))
+            summary = roll_fleet_update(
+                instance_root=tmpdir,
+                releases_env_path=args.releases_env,
+                backup_root=args.backup_root,
+                updates=updates,
+                dry_run=args.dry_run,
+            )
+    else:
+        summary = roll_fleet_update(
+            instance_root=instance_root,
+            releases_env_path=args.releases_env,
+            backup_root=args.backup_root,
+            updates=updates,
+            dry_run=args.dry_run,
+        )
+
     print(json.dumps(summary, indent=2))
     return 0 if summary["ok"] else 1
 

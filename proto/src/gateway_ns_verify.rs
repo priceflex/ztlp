@@ -273,10 +273,9 @@ impl VerifiedNsLookup {
             return None;
         }
         let name = rec.name.clone();
-        if let Some(ttl) = self.effective_cache_ttl(&rec) {
-            let now = Instant::now();
+        if let Some((now, exp)) = self.effective_cache_deadline(&rec) {
             if let Ok(mut guard) = self.cache.write() {
-                guard.put_pubkey(ns, pubkey_lower, name.clone(), now + ttl, now);
+                guard.put_pubkey(ns, pubkey_lower, name.clone(), exp, now);
             }
         }
         Some(name)
@@ -310,16 +309,19 @@ impl VerifiedNsLookup {
         .await?;
         let rec = self.accept(&reply, Some(name), record_type)?;
         let data = VerifiedNsData { record: rec };
-        if let Some(ttl) = self.effective_cache_ttl(&data.record) {
-            let now = Instant::now();
+        if let Some((now, exp)) = self.effective_cache_deadline(&data.record) {
             if let Ok(mut guard) = self.cache.write() {
-                guard.put_record(ns, name_lower, record_type, data.clone(), now + ttl, now);
+                guard.put_record(ns, name_lower, record_type, data.clone(), exp, now);
             }
         }
         Some(data)
     }
 
-    /// Compute how long a verified positive record may remain cached.
+    /// Compute `(now, deadline)` for a verified positive cache entry.
+    ///
+    /// Samples `Instant::now()` BEFORE `SystemTime::now()` so any thread pause
+    /// between the two samples can only shorten (never extend) the cached
+    /// lifetime relative to a finite record's wall-clock expiry.
     ///
     /// Accepted revocation tradeoff (CWE-613): cached pubkey-to-name, DEVICE,
     /// USER, and GROUP entries are not actively invalidated when the NS changes,
@@ -328,12 +330,13 @@ impl VerifiedNsLookup {
     /// (`rec.ttl == 0`), `self.cache_ttl` bounds the cache entry directly; for
     /// finite-TTL records (`rec.ttl > 0`), the entry is additionally capped by
     /// the record's remaining lifetime (`created_at + ttl - now`).
-    fn effective_cache_ttl(&self, rec: &VerifiedRecord) -> Option<Duration> {
+    fn effective_cache_deadline(&self, rec: &VerifiedRecord) -> Option<(Instant, Instant)> {
         if self.cache_ttl.is_zero() {
             return None;
         }
+        let now = Instant::now();
         if rec.ttl == 0 {
-            return Some(self.cache_ttl);
+            return Some((now, now + self.cache_ttl));
         }
         let exp_unix = rec.created_at.saturating_add(u64::from(rec.ttl));
         let now_since_epoch = std::time::SystemTime::now()
@@ -343,7 +346,7 @@ impl VerifiedNsLookup {
         if remaining.is_zero() {
             return None;
         }
-        Some(self.cache_ttl.min(remaining))
+        Some((now, now + self.cache_ttl.min(remaining)))
     }
 
     /// Parse + check one reply: the expected type, the expected name (when

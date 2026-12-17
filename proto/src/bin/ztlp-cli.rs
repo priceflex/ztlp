@@ -2601,8 +2601,9 @@ use ztlp_proto::policy::NsResolver;
 /// path when that path is implemented.
 #[allow(dead_code)]
 /// The NS a gateway trusts for identity/authorization lookups, resolved once
-/// at startup (#128). `lookup` carries the pinned `--ns-key` (or legacy mode).
-#[derive(Clone, Copy)]
+/// at startup (#128). `lookup` carries the pinned `--ns-key` (or legacy mode)
+/// and a shared positive TTL cache across connections (#154).
+#[derive(Clone)]
 struct NsTrust {
     lookup: ztlp_proto::gateway_ns_verify::VerifiedNsLookup,
     addr: SocketAddr,
@@ -2675,7 +2676,7 @@ impl NsResolver for UdpNsResolver {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<String>> + Send + '_>> {
         let group = group_name.to_string();
         let ns = self.ns_server.clone();
-        let trust = self.trust;
+        let trust = self.trust.clone();
         Box::pin(async move {
             if let Some(t) = trust {
                 return t
@@ -2702,7 +2703,7 @@ impl NsResolver for UdpNsResolver {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>> {
         let user = user_name.to_string();
         let ns = self.ns_server.clone();
-        let trust = self.trust;
+        let trust = self.trust.clone();
         Box::pin(async move {
             if let Some(t) = trust {
                 return t
@@ -2725,7 +2726,7 @@ impl NsResolver for UdpNsResolver {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>> {
         let device = device_name.to_string();
         let ns = self.ns_server.clone();
-        let trust = self.trust;
+        let trust = self.trust.clone();
         Box::pin(async move {
             if let Some(t) = trust {
                 return t
@@ -5987,6 +5988,7 @@ async fn cmd_listen(
         // connection: they wait on the peer and on NS round-trips, and in the
         // accept loop one slow or hostile peer would delay every other tunnel.
         let ns_server_owned = ns_server_owned.clone();
+        let ns_trust = ns_trust.clone();
         let policy_engine = policy_engine.clone();
         tokio::spawn(async move {
             let (_session, service_hash_bytes, tunnel_peer_pubkey) =
@@ -6062,7 +6064,7 @@ async fn cmd_listen(
                 // through the trust (signature-checked when --ns-key is set).
                 let admission_resolver = ns_server_owned
                     .as_deref()
-                    .map(|ns| UdpNsResolver::with_trust(ns, ns_trust));
+                    .map(|ns| UdpNsResolver::with_trust(ns, ns_trust.clone()));
                 let admitted = policy_engine
                     .authorize_peer(
                         &peer_identity,

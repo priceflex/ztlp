@@ -29,8 +29,10 @@
 //! Without a pinned key (legacy mode) signatures are not checked, but the
 //! name / type / key-binding / expiry checks still apply.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
@@ -51,8 +53,101 @@ pub const RECORD_GROUP: u8 = 0x12;
 /// members needs the room. Same value the agent and CLI use.
 pub const NS_QUERY_PAD_BYTES: usize = 256;
 
-/// How long one NS query may take.
+/// Overall worst-case budget for one NS lookup across all retry attempts.
+#[cfg(test)]
 const NS_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Per-attempt UDP timeout for gateway NS lookups.
+/// Three attempts (800 ms each + 100 ms / 200 ms backoff) complete in ~2.7 s
+/// worst-case — well inside the 10 s QUIC admission timeout — while surviving
+/// single or double WAN UDP packet drops without causing false `POLICY DENIED`.
+const NS_QUERY_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(800);
+
+/// Maximum UDP attempts per NS lookup on timeout / transient I/O error.
+/// Explicit replies (including `0x03` NOT_FOUND) are never retried.
+const NS_QUERY_MAX_ATTEMPTS: usize = 3;
+
+/// Default TTL for positive gateway NS cache entries.
+/// Cuts per-connection gateway->NS UDP traffic by >95% (and deduplicates
+/// `authorize_peer` + `resolve_identity_bundle`) while still picking up
+/// group/device changes within 30 seconds.
+pub const NS_CACHE_DEFAULT_TTL: Duration = Duration::from_secs(30);
+
+/// Upper bound per cache map so a peer-flood cannot grow gateway memory
+/// unboundedly.
+const NS_CACHE_MAX_ENTRIES: usize = 4096;
+
+#[derive(Debug, Default)]
+struct NsCache {
+    pubkey_names: HashMap<(SocketAddr, String), (String, Instant)>,
+    records: HashMap<(SocketAddr, String, u8), (VerifiedNsData, Instant)>,
+}
+
+impl NsCache {
+    fn get_pubkey(&self, ns: SocketAddr, pubkey_lower: &str, now: Instant) -> Option<String> {
+        let key = (ns, pubkey_lower.to_string());
+        self.pubkey_names
+            .get(&key)
+            .and_then(|(name, exp)| (*exp > now).then(|| name.clone()))
+    }
+
+    fn put_pubkey(&mut self, ns: SocketAddr, pubkey_lower: String, name: String, exp: Instant, now: Instant) {
+        let key = (ns, pubkey_lower);
+        if self.pubkey_names.len() >= NS_CACHE_MAX_ENTRIES && !self.pubkey_names.contains_key(&key) {
+            self.pubkey_names.retain(|_, (_, e)| *e > now);
+            if self.pubkey_names.len() >= NS_CACHE_MAX_ENTRIES {
+                if let Some(oldest) = self
+                    .pubkey_names
+                    .iter()
+                    .min_by_key(|(_, (_, e))| *e)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.pubkey_names.remove(&oldest);
+                }
+            }
+        }
+        self.pubkey_names.insert(key, (name, exp));
+    }
+
+    fn get_record(
+        &self,
+        ns: SocketAddr,
+        name_lower: &str,
+        record_type: u8,
+        now: Instant,
+    ) -> Option<VerifiedNsData> {
+        let key = (ns, name_lower.to_string(), record_type);
+        self.records
+            .get(&key)
+            .and_then(|(data, exp)| (*exp > now).then(|| data.clone()))
+    }
+
+    fn put_record(
+        &mut self,
+        ns: SocketAddr,
+        name_lower: String,
+        record_type: u8,
+        data: VerifiedNsData,
+        exp: Instant,
+        now: Instant,
+    ) {
+        let key = (ns, name_lower, record_type);
+        if self.records.len() >= NS_CACHE_MAX_ENTRIES && !self.records.contains_key(&key) {
+            self.records.retain(|_, (_, e)| *e > now);
+            if self.records.len() >= NS_CACHE_MAX_ENTRIES {
+                if let Some(oldest) = self
+                    .records
+                    .iter()
+                    .min_by_key(|(_, (_, e))| *e)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.records.remove(&oldest);
+                }
+            }
+        }
+        self.records.insert(key, (data, exp));
+    }
+}
 
 /// One accepted record plus its CBOR data, ready for field extraction.
 #[derive(Debug, Clone)]
@@ -83,11 +178,21 @@ impl VerifiedNsData {
     }
 }
 
-/// The gateway's trust state for NS replies. Cheap to copy.
-#[derive(Debug, Clone, Copy, Default)]
+/// The gateway's trust + shared positive-cache state for NS replies.
+/// Cheap to clone (`Arc`-backed cache is shared across all connections).
+#[derive(Debug, Clone)]
 pub struct VerifiedNsLookup {
     /// `Some` = the operator pinned the NS key; `None` = legacy mode.
     key: Option<[u8; 32]>,
+    cache_ttl: Duration,
+    attempt_timeout: Duration,
+    cache: Arc<RwLock<NsCache>>,
+}
+
+impl Default for VerifiedNsLookup {
+    fn default() -> Self {
+        Self::from_key(None)
+    }
 }
 
 /// Parse `--ns-key`: 64 hex chars that decode to a valid Ed25519 public key.
@@ -107,7 +212,26 @@ pub fn parse_ns_key_hex(hex_key: &str) -> Result<[u8; 32], String> {
 impl VerifiedNsLookup {
     /// `None` = legacy mode (no signature check).
     pub fn from_key(key: Option<[u8; 32]>) -> Self {
-        Self { key }
+        Self {
+            key,
+            cache_ttl: NS_CACHE_DEFAULT_TTL,
+            attempt_timeout: NS_QUERY_ATTEMPT_TIMEOUT,
+            cache: Arc::new(RwLock::new(NsCache::default())),
+        }
+    }
+
+    /// Construct with a custom positive-cache TTL and per-attempt UDP timeout.
+    pub fn with_timeouts(
+        key: Option<[u8; 32]>,
+        cache_ttl: Duration,
+        attempt_timeout: Duration,
+    ) -> Self {
+        Self {
+            key,
+            cache_ttl,
+            attempt_timeout,
+            cache: Arc::new(RwLock::new(NsCache::default())),
+        }
     }
 
     /// Whether replies must verify under a pinned key.
@@ -119,15 +243,33 @@ impl VerifiedNsLookup {
     /// exactly that key. `None` when absent, unverifiable, or bound to a
     /// different key.
     pub async fn pubkey_name(&self, ns: SocketAddr, pubkey_hex: &str) -> Option<String> {
-        let reply = raw_query(ns, build_pubkey_query(pubkey_hex)).await?;
+        let pubkey_lower = pubkey_hex.trim().to_ascii_lowercase();
+        let now = Instant::now();
+        if !self.cache_ttl.is_zero() {
+            if let Ok(guard) = self.cache.read() {
+                if let Some(cached) = guard.get_pubkey(ns, &pubkey_lower, now) {
+                    return Some(cached);
+                }
+            }
+        }
+
+        let reply = raw_query(ns, build_pubkey_query(pubkey_hex), self.attempt_timeout).await?;
         let rec = self.accept(&reply, None, RECORD_KEY)?;
         // The record must bind THIS key: a validly signed KEY record for some
         // other device's key is a replay that would hand the peer that
         // device's name, owner and groups.
         let bound = rec.data_str("public_key")?;
-        bound
-            .eq_ignore_ascii_case(pubkey_hex.trim())
-            .then_some(rec.name)
+        if !bound.eq_ignore_ascii_case(pubkey_hex.trim()) {
+            return None;
+        }
+        let name = rec.name.clone();
+        if let Some(ttl) = self.effective_cache_ttl(&rec) {
+            let now = Instant::now();
+            if let Ok(mut guard) = self.cache.write() {
+                guard.put_pubkey(ns, pubkey_lower, name.clone(), now + ttl, now);
+            }
+        }
+        Some(name)
     }
 
     /// Record `record_type` for `name`, accepted only per the module rules.
@@ -137,9 +279,42 @@ impl VerifiedNsLookup {
         name: &str,
         record_type: u8,
     ) -> Option<VerifiedNsData> {
-        let reply = raw_query(ns, build_record_query(name, record_type)).await?;
-        self.accept(&reply, Some(name), record_type)
-            .map(|record| VerifiedNsData { record })
+        let name_lower = name.trim().to_ascii_lowercase();
+        let now = Instant::now();
+        if !self.cache_ttl.is_zero() {
+            if let Ok(guard) = self.cache.read() {
+                if let Some(cached) = guard.get_record(ns, &name_lower, record_type, now) {
+                    return Some(cached);
+                }
+            }
+        }
+
+        let reply =
+            raw_query(ns, build_record_query(name, record_type), self.attempt_timeout).await?;
+        let rec = self.accept(&reply, Some(name), record_type)?;
+        let data = VerifiedNsData { record: rec };
+        if let Some(ttl) = self.effective_cache_ttl(&data.record) {
+            let now = Instant::now();
+            if let Ok(mut guard) = self.cache.write() {
+                guard.put_record(ns, name_lower, record_type, data.clone(), now + ttl, now);
+            }
+        }
+        Some(data)
+    }
+
+    fn effective_cache_ttl(&self, rec: &VerifiedRecord) -> Option<Duration> {
+        if self.cache_ttl.is_zero() {
+            return None;
+        }
+        if rec.ttl == 0 {
+            return Some(self.cache_ttl);
+        }
+        let exp_unix = rec.created_at.saturating_add(u64::from(rec.ttl));
+        let remaining_secs = exp_unix.saturating_sub(unix_now());
+        if remaining_secs == 0 {
+            return None;
+        }
+        Some(self.cache_ttl.min(Duration::from_secs(remaining_secs)))
     }
 
     /// Parse + check one reply: the expected type, the expected name (when
@@ -223,17 +398,30 @@ pub fn encode_signed_reply_for_tests(
     out
 }
 
-async fn raw_query(ns: SocketAddr, query: Vec<u8>) -> Option<Vec<u8>> {
+async fn raw_query(
+    ns: SocketAddr,
+    query: Vec<u8>,
+    attempt_timeout: Duration,
+) -> Option<Vec<u8>> {
     let bind = if ns.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
-    let sock = UdpSocket::bind(bind).await.ok()?;
-    // Connected socket: the kernel drops datagrams from any other sender.
-    sock.connect(ns).await.ok()?;
-    sock.send(&query).await.ok()?;
     let mut buf = vec![0u8; 65535];
-    match timeout(NS_QUERY_TIMEOUT, sock.recv(&mut buf)).await {
-        Ok(Ok(len)) => Some(buf[..len].to_vec()),
-        _ => None,
+    for attempt in 0..NS_QUERY_MAX_ATTEMPTS {
+        // Fresh connected socket per attempt: the kernel drops datagrams from
+        // any other sender, and a late reply to an earlier attempt cannot be
+        // misread on a retry.
+        if let Ok(sock) = UdpSocket::bind(bind).await {
+            if sock.connect(ns).await.is_ok() && sock.send(&query).await.is_ok() {
+                if let Ok(Ok(len)) = timeout(attempt_timeout, sock.recv(&mut buf)).await {
+                    return Some(buf[..len].to_vec());
+                }
+            }
+        }
+        if attempt + 1 < NS_QUERY_MAX_ATTEMPTS {
+            let backoff_ms = 100u64.saturating_mul((attempt as u64) + 1);
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        }
     }
+    None
 }
 
 #[cfg(test)]
@@ -614,5 +802,172 @@ mod tests {
         assert!(parse_ns_key_hex("nothex").is_err());
         assert!(parse_ns_key_hex("abcd").is_err());
         assert!(parse_ns_key_hex(&"00".repeat(33)).is_err());
+    }
+
+    // ── GH #154: UDP retry + positive TTL cache ─────────────────────────
+
+    async fn counting_ns(
+        drop_first: usize,
+        reply: Vec<u8>,
+    ) -> (SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let c = count.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((_len, peer)) = sock.recv_from(&mut buf).await {
+                let n = c.fetch_add(1, Ordering::SeqCst);
+                if n >= drop_first {
+                    let _ = sock.send_to(&reply, peer).await;
+                }
+            }
+        });
+        (addr, count)
+    }
+
+    #[tokio::test]
+    async fn pubkey_name_retries_after_two_dropped_udp_packets() {
+        use std::sync::atomic::Ordering;
+        let data = cbor(&[("public_key", text(PEER))]);
+        let reply = signed_reply(NS_SEED, "laptop.example.ztlp", RECORD_KEY, &data, now(), 3600);
+        let (ns, count) = counting_ns(2, reply).await;
+        let lookup = VerifiedNsLookup::with_timeouts(
+            Some(key_of(NS_SEED)),
+            Duration::from_secs(30),
+            Duration::from_millis(80),
+        );
+        assert_eq!(
+            lookup.pubkey_name(ns, PEER).await.as_deref(),
+            Some("laptop.example.ztlp")
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn record_retries_after_dropped_udp_packet() {
+        use std::sync::atomic::Ordering;
+        let data = cbor(&[("owner", text("alice@example.ztlp"))]);
+        let reply = signed_reply(
+            NS_SEED,
+            "laptop.example.ztlp",
+            RECORD_DEVICE,
+            &data,
+            now(),
+            3600,
+        );
+        let (ns, count) = counting_ns(1, reply).await;
+        let lookup = VerifiedNsLookup::with_timeouts(
+            Some(key_of(NS_SEED)),
+            Duration::from_secs(30),
+            Duration::from_millis(80),
+        );
+        let rec = lookup
+            .record(ns, "laptop.example.ztlp", RECORD_DEVICE)
+            .await
+            .expect("should succeed on retry");
+        assert_eq!(rec.data_str("owner").as_deref(), Some("alice@example.ztlp"));
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn positive_results_cached_across_clones_and_refreshed_after_ttl() {
+        use std::sync::atomic::Ordering;
+        let data = cbor(&[("public_key", text(PEER))]);
+        let reply = signed_reply(NS_SEED, "laptop.example.ztlp", RECORD_KEY, &data, now(), 3600);
+        let (ns, count) = counting_ns(0, reply).await;
+
+        let lookup = VerifiedNsLookup::with_timeouts(
+            Some(key_of(NS_SEED)),
+            Duration::from_millis(120),
+            Duration::from_millis(80),
+        );
+        let lookup_clone = lookup.clone();
+
+        // First call hits NS; second call on a clone hits the shared cache.
+        assert_eq!(
+            lookup.pubkey_name(ns, PEER).await.as_deref(),
+            Some("laptop.example.ztlp")
+        );
+        assert_eq!(
+            lookup_clone.pubkey_name(ns, &PEER.to_uppercase()).await.as_deref(),
+            Some("laptop.example.ztlp")
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        // After TTL expires, next call re-queries NS.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            lookup.pubkey_name(ns, PEER).await.as_deref(),
+            Some("laptop.example.ztlp")
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn not_found_is_not_retried_and_not_cached() {
+        use std::sync::atomic::Ordering;
+        // 0x03 = explicit NOT_FOUND
+        let (ns, count) = counting_ns(0, vec![0x03]).await;
+        let lookup = VerifiedNsLookup::with_timeouts(
+            Some(key_of(NS_SEED)),
+            Duration::from_secs(30),
+            Duration::from_millis(80),
+        );
+        assert_eq!(lookup.pubkey_name(ns, PEER).await, None);
+        // Must NOT retry on an explicit NOT_FOUND reply.
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        // Must NOT cache negative results: second call queries NS again.
+        assert_eq!(lookup.pubkey_name(ns, PEER).await, None);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn bad_signature_is_not_retried_and_not_cached() {
+        use std::sync::atomic::Ordering;
+        let data = cbor(&[("public_key", text(PEER))]);
+        let forged = signed_reply(
+            OTHER_SEED,
+            "laptop.example.ztlp",
+            RECORD_KEY,
+            &data,
+            now(),
+            3600,
+        );
+        let (ns, count) = counting_ns(0, forged).await;
+        let lookup = VerifiedNsLookup::with_timeouts(
+            Some(key_of(NS_SEED)),
+            Duration::from_secs(30),
+            Duration::from_millis(80),
+        );
+        assert_eq!(lookup.pubkey_name(ns, PEER).await, None);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(lookup.pubkey_name(ns, PEER).await, None);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cache_caps_entry_lifetime_by_record_remaining_ttl() {
+        use std::sync::atomic::Ordering;
+        let data = cbor(&[("public_key", text(PEER))]);
+        // Record TTL is 1s, while lookup cache TTL is 30s.
+        let reply = signed_reply(NS_SEED, "laptop.example.ztlp", RECORD_KEY, &data, now(), 1);
+        let (ns, count) = counting_ns(0, reply).await;
+        let lookup = VerifiedNsLookup::with_timeouts(
+            Some(key_of(NS_SEED)),
+            Duration::from_secs(30),
+            Duration::from_millis(80),
+        );
+        assert_eq!(
+            lookup.pubkey_name(ns, PEER).await.as_deref(),
+            Some("laptop.example.ztlp")
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(1150)).await;
+        // Cached entry must have expired after 1s even though cache_ttl=30s;
+        // re-querying returns None because the record itself is now expired.
+        assert_eq!(lookup.pubkey_name(ns, PEER).await, None);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 }

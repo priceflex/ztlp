@@ -289,7 +289,10 @@ impl VerifiedNsLookup {
         name: &str,
         record_type: u8,
     ) -> Option<VerifiedNsData> {
-        let name_lower = name.trim().to_ascii_lowercase();
+        // Match `accept`'s exact ASCII case-insensitive comparison (no trim):
+        // the NS lowercases names without trimming, so a whitespace-padded name
+        // must never hit a cached entry for the unpadded name (CWE-863).
+        let name_lower = name.to_ascii_lowercase();
         let now = Instant::now();
         if !self.cache_ttl.is_zero() {
             if let Ok(guard) = self.cache.read() {
@@ -333,11 +336,14 @@ impl VerifiedNsLookup {
             return Some(self.cache_ttl);
         }
         let exp_unix = rec.created_at.saturating_add(u64::from(rec.ttl));
-        let remaining_secs = exp_unix.saturating_sub(unix_now());
-        if remaining_secs == 0 {
+        let now_since_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let remaining = Duration::from_secs(exp_unix).checked_sub(now_since_epoch)?;
+        if remaining.is_zero() {
             return None;
         }
-        Some(self.cache_ttl.min(Duration::from_secs(remaining_secs)))
+        Some(self.cache_ttl.min(remaining))
     }
 
     /// Parse + check one reply: the expected type, the expected name (when
@@ -1004,6 +1010,41 @@ mod tests {
         // Cached entry must have expired after 1s even though cache_ttl=30s;
         // re-querying returns None because the record itself is now expired.
         assert_eq!(lookup.pubkey_name(ns, PEER).await, None);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn padded_record_name_never_hits_unpadded_cache_entry() {
+        use std::sync::atomic::Ordering;
+        let data = cbor(&[(
+            "members",
+            ciborium::value::Value::Array(vec![text("alice@example.ztlp")]),
+        )]);
+        let reply = signed_reply(
+            NS_SEED,
+            "eng.example.ztlp",
+            RECORD_GROUP,
+            &data,
+            now(),
+            3600,
+        );
+        let (ns, count) = counting_ns(0, reply).await;
+        let lookup = VerifiedNsLookup::with_timeouts(
+            Some(key_of(NS_SEED)),
+            Duration::from_secs(30),
+            Duration::from_millis(80),
+        );
+        // Warm cache for the real unpadded group name.
+        assert!(lookup
+            .record(ns, "eng.example.ztlp", RECORD_GROUP)
+            .await
+            .is_some());
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        // A whitespace-padded name must miss cache, query NS, and fail accept().
+        assert!(lookup
+            .record(ns, " eng.example.ztlp ", RECORD_GROUP)
+            .await
+            .is_none());
         assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 }

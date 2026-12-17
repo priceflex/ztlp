@@ -558,6 +558,21 @@ def write_tenant_stack(
         zone_authority_pubkey=zone_authority_pubkey,
         admin_devices=admin_devices,
     )
+
+    # Resolve secrets.env variables inline into compose YAML to avoid docker compose interpolation warnings
+    # Pattern: ${{VAR}} in Python f-string -> ${VAR} in rendered YAML -> need to substitute before docker compose sees it
+    secrets_path = os.path.join(instance_dir, "secrets.env")
+    if os.path.exists(secrets_path):
+        secrets = _parse_env_file(secrets_path)
+        import re
+
+        def replace_var(match):
+            var_name = match.group(1)
+            return secrets.get(var_name, "")
+
+        # Docker compose uses ${VAR} syntax after Python .format() turns ${{ }} into ${}
+        compose_yaml = re.sub(r"\$\{(\w+)\}", replace_var, compose_yaml)
+
     with open(compose_path, "w", encoding="utf-8") as fh:
         fh.write(compose_yaml)
 

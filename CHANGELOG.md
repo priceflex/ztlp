@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.39.1 — 2026-12-15
+
+- **Security — fail-closed HTTP identity header injection (#151):** both the
+  Rust and Elixir gateways now enforce streaming fail-closed HTTP/1.1 framing
+  and header stripping across plaintext mux, TLS-terminated mux, and legacy
+  streams, reject ambiguous `Content-Length`/`Transfer-Encoding` and malformed
+  chunked framing, and scope async checkout/TLS callbacks to prevent stream-ID
+  reuse races.
+- **Security — Rust dependency updates & `cargo-audit` CI (#152):** upgraded
+  vulnerable Rust transitive dependencies, committed `proto/Cargo.lock`, and
+  added `cargo-audit` to CI.
+- **Security — Name Server enrollment persistence & `register_device` hardening
+  (#153):** persisted enrollment token usage counts across restarts in Mnesia
+  with per-node G-Counter CRDT reconciliation across cluster joins/leaves,
+  enforced enrollment pause gates during transitions, and hardened
+  `register_device` validation.
+- **macOS app 1.4.1 (build 39001):** bundles `ztlp` 0.39.1 with the H1/H2
+  security fixes.
+
 ## v0.39.0 — 2026-12-08
 
 - **Gateways reserve their own name (gateway install tokens).** The admin

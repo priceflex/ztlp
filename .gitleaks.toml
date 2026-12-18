@@ -99,9 +99,9 @@ regexes = [
 
   # ── PEM header-line templates (header text, not key material) ─────────
   # gateway/test/support/tls_test_helper.ex:465 — Elixir PEM string-join helper
-  '''-----BEGIN RSA PRIVATE KEY-----\\n" <>''',
+  '-----BEGIN RSA PRIVATE KEY-----\\n" <>',
   # proto/src/agent/local_tls.rs:1002 — Rust test PEM fixture (hardcoded test key)
-  '''-----BEGIN PRIVATE KEY-----\\n",\s+"MIGHAgEA''',
+  '-----BEGIN PRIVATE KEY-----\\n",',
   # proto/src/bin/ztlp-cli.rs:11960,11972 — ZTLP ED25519 PEM template/log format strings
-  '''-----BEGIN ZTLP ED25519 PRIVATE KEY-----''',
+  '-----BEGIN ZTLP ED25519 PRIVATE KEY-----',
 ]

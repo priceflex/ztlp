@@ -33,6 +33,7 @@ manager):
 
 ```bash
 cd demo
+umask 077   # create secret files owner-only (0600)
 
 # 1. Enrollment secret (zone) — NS ZTLP_ENROLLMENT_SECRET
 openssl rand -hex 32 > .env.enrollment        # 64 hex chars
@@ -319,6 +320,7 @@ ZTLP_HEADER_HMAC_SECRET=<64-hex from your demo/.env>
 ENVEOF
 chmod 600 ~/ztlp/demo/.env'
 ssh -i $KEY $BOX '
+  set -e
   cd ~/ztlp/demo && chmod 644 *.yml *.yaml
   sudo mkdir -p /var/lib/ztlp/ca /var/lib/ztlp/gateway && sudo chmod 777 /var/lib/ztlp/ca /var/lib/ztlp/gateway
   sudo docker load -i /tmp/ztlp-demo-images.tar && rm /tmp/ztlp-demo-images.tar

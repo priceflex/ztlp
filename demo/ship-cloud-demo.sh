@@ -133,15 +133,19 @@ ok "shipped ${#SHIP_FILES[@]} files + images"
 # before the WIPE rm -rf — a failed validation must never leave the box
 # without its CA/gateway state.
 step "Remote: provision .env + validate compose config (pre-flight)"
-"${SSH[@]}" "set -e
-cd $REMOTE_DIR
-umask 077
-cat > .env <<ENVEOF
+# SEC-4: Send secrets via stdin to avoid exposing them in process arguments
+{
+  cat <<ENVEOF
 ZTLP_ENROLLMENT_SECRET=$ZTLP_ENROLLMENT_SECRET
 ZTLP_RELAY_REGISTRATION_SECRET=$ZTLP_RELAY_REGISTRATION_SECRET
 ZTLP_HEADER_HMAC_SECRET=$ZTLP_HEADER_HMAC_SECRET
 ENVEOF
-chmod 600 .env
+} | "${SSH[@]}" "set -e
+cd $REMOTE_DIR
+umask 077
+cat > .env.tmp
+chmod 600 .env.tmp
+mv .env.tmp .env
 sudo docker compose -f defcon-cloud-compose.yml config >/dev/null
 " || { fail "remote compose config validation failed (secrets missing/invalid?) — box state untouched"; exit 1; }
 ok "remote .env written (0600) + compose config validates"

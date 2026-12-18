@@ -348,9 +348,9 @@ defmodule ZtlpNs.AdminApiHttpTest do
       # so operators can see a global-secret caller is operating from
       # outside the tenant CIDR union.
       env = %{
-        "ZTLP_NS_ADMIN_API_TENANT_TRS_SECRET" => @trs_secret_hex,
-        "ZTLP_NS_ADMIN_API_TENANT_TRS_ZONE_GLOB" => "*.trs.ztlp",
-        "ZTLP_NS_ADMIN_API_TENANT_TRS_CIDRS" => "10.99.0.0/16"
+        "ZTLP_NS_ADMIN_API_TENANT_ACME_SECRET" => @trs_secret_hex,
+        "ZTLP_NS_ADMIN_API_TENANT_ACME_ZONE_GLOB" => "*.acme.example.ztlp",
+        "ZTLP_NS_ADMIN_API_TENANT_ACME_CIDRS" => "10.99.0.0/16"
       }
       registry = ZtlpNs.AdminApi.TenantRegistry.load_from_env(env)
       :persistent_term.put({ZtlpNs.AdminApi.TenantRegistry, :tenants}, registry)
@@ -389,9 +389,9 @@ defmodule ZtlpNs.AdminApiHttpTest do
     test "SEC-9: :legacy request from allowed CIDR still succeeds 200", %{port: port} do
       # Configure tenant with CIDR that INCLUDES 127.0.0.1
       env = %{
-        "ZTLP_NS_ADMIN_API_TENANT_TRS_SECRET" => @trs_secret_hex,
-        "ZTLP_NS_ADMIN_API_TENANT_TRS_ZONE_GLOB" => "*.trs.ztlp",
-        "ZTLP_NS_ADMIN_API_TENANT_TRS_CIDRS" => "127.0.0.0/8"
+        "ZTLP_NS_ADMIN_API_TENANT_ACME_SECRET" => @trs_secret_hex,
+        "ZTLP_NS_ADMIN_API_TENANT_ACME_ZONE_GLOB" => "*.acme.example.ztlp",
+        "ZTLP_NS_ADMIN_API_TENANT_ACME_CIDRS" => "127.0.0.0/8"
       }
       registry = ZtlpNs.AdminApi.TenantRegistry.load_from_env(env)
       :persistent_term.put({ZtlpNs.AdminApi.TenantRegistry, :tenants}, registry)

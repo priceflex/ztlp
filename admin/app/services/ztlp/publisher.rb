@@ -159,6 +159,22 @@ module Ztlp
       end
     end
 
+    # Serialize a device publication with concurrent owner changes (assign_owner). Reload the device
+    # inside the lock before building the NS payload, so a delayed minute-retry (DevicePickup) never
+    # publishes a stale cached owner over a newly committed owner. The block receives the locked device
+    # instance; callers should rebuild the payload from it if the owner may have changed.
+    def self.serialized_device!(device)
+      generation = device.has_attribute?(:enrolled_at) ? { enrolled_at: device.enrolled_at } : {}
+      return yield(device) if generation.empty? || device.id.nil?
+
+      device.class.transaction do
+        locked_id = device.class.lock.where(id: device.id).pick(:id)
+        # Reload to get the current owner (assign_owner may have committed while we waited for the lock).
+        current = device.class.find(locked_id)
+        yield(current)
+      end
+    end
+
     def self.call_register(ns_client, ns_addr, name:, type:, data:, seed:, **kw)
       args = { name: name, type: type, data: data, seed: seed }.merge(kw)
       ns_client.respond_to?(:register) ? ns_client.register(ns_addr, NS_TIMEOUT, **args)

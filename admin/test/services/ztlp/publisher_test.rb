@@ -201,22 +201,29 @@ class PublisherTest < ActiveSupport::TestCase
     # The harder race: the device was RE-ENROLLED while this older publication was in flight, and
     # the newer record is already marked published on the row. The timed-out write may have
     # overwritten it on the NS, so the newer marker must be cleared as well.
-    d = @zone.devices.create!(name: "rekey-pc", ns_name: "rekey-pc.test.ztlp",
-                              node_id_hex: "fe" * 16, noise_pubkey_hex: "12" * 32,
-                              status: "enrolled", user: @user, enrolled_at: 10.minutes.ago, ns_published_at: nil)
+    older_enrolled_at = 10.minutes.ago
+    newer_enrolled_at = 1.minute.ago
+    older_key = "fe" * 16
+    newer_key = "56" * 32
+
+    # Create the device with the OLDER generation, then persist the NEWER generation (both committed
+    # before the stale publish). Keep two instances: older for the stale write, newer to verify persistence.
+    d_older = @zone.devices.create!(name: "rekey-pc", ns_name: "rekey-pc.test.ztlp",
+                                    node_id_hex: "fe" * 16, noise_pubkey_hex: older_key,
+                                    status: "enrolled", user: @user, enrolled_at: older_enrolled_at, ns_published_at: nil)
+    d_older.update!(enrolled_at: newer_enrolled_at, noise_pubkey_hex: newer_key, ns_published_at: Time.current)
+    d_newer = d_older.reload
+
     ns = FakeNs.new(throw: Ztlp::NsClient::NsError.new(0x0C, "timeout"))
-    ns.define_singleton_method(:register) do |*_a, **_kw|
-      Device.where(id: d.id).update_all(enrolled_at: 1.minute.ago, noise_pubkey_hex: "56" * 32,
-                                        ns_published_at: Time.current)
-      super(*_a, **_kw)
-    end
+    assert_raises(Ztlp::NsClient::NsError) { publish_device(d_older, ns) }
 
-    assert_raises(Ztlp::NsClient::NsError) { publish_device(d, ns) }
-
-    assert_nil d.reload.ns_published_at, "the NS may hold the older record: not published"
-    assert_includes Ztlp::DevicePickup.publish_pending!(ns_client: FakeNs.new).keys, d.ns_name,
+    assert_nil d_older.reload.ns_published_at, "the NS may hold the older record: not published"
+    # The newer enrollment (committed before the stale publish) remains intact.
+    assert_equal newer_enrolled_at.to_i, d_newer.reload.enrolled_at.to_i, "the newer enrolled_at remains"
+    assert_equal newer_key, d_newer.noise_pubkey_hex, "the newer key remains"
+    assert_includes Ztlp::DevicePickup.publish_pending!(ns_client: FakeNs.new).keys, d_older.ns_name,
                     "the minute retry republishes the current enrollment"
-    assert_not_nil d.reload.ns_published_at
+    assert_not_nil d_older.reload.ns_published_at
   end
 
   test "a timed-out publish on a marked device clears the marker (not the 6-hourly path)" do

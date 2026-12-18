@@ -117,10 +117,32 @@ defmodule ZtlpRelay.GatewayForwarder do
   Prefers dynamic gateways registered for this service; falls back to
   static gateways if no dynamic match. Returns :error if none available.
   """
-  @spec pick_gateway_for_service(String.t()) ::
+  @spec pick_gateway_for_service(String.t() | <<_::128>>) ::
           {:ok, {:inet.ip_address(), non_neg_integer()}} | :error
   def pick_gateway_for_service(service_name) do
     GenServer.call(__MODULE__, {:pick_gateway_for_service, service_name})
+  end
+
+  @doc """
+  Like `pick_gateway_for_service/1`, but additionally returns the
+  SELECTED registration's own `{address, service_name}` tuple.
+
+  SECURITY (CWE-863): callers that feed a zone pre-check MUST use this
+  instead of resolving the service name from the picked address with
+  `lookup_service_name/1`. When two registrations share the same
+  `{ip, port}` (e.g. two gateways behind one NAT address registering
+  different zones), `lookup_service_name/1` returns the FIRST live
+  registration at that address, which may not be the registration the
+  round-robin actually selected — the pre-check would then evaluate the
+  WRONG zone. Returning the registration's own `service_name` makes the
+  pre-check input authoritative.
+
+  Returns `{:ok, {address, service_name}}` or `:error`.
+  """
+  @spec pick_gateway_with_service(String.t() | <<_::128>>) ::
+          {:ok, {{:inet.ip_address(), non_neg_integer()}, String.t()}} | :error
+  def pick_gateway_with_service(service_name) do
+    GenServer.call(__MODULE__, {:pick_gateway_with_service, service_name})
   end
 
   @doc """
@@ -128,10 +150,12 @@ defmodule ZtlpRelay.GatewayForwarder do
   address. Returns `{:ok, service_name}` when a live (non-expired)
   dynamic registration exists for the address, else `:error`.
 
-  Used by the SEC-7 / M3 zone pre-check in `ZtlpRelay.UdpListener` to
-  decide whether a resolved gateway candidate is registered under the
-  V2 zone-keyed `gw:<zone>` convention (and in which zone), before a
-  CLIENT_ROUTE is allowed to install a route toward it.
+  NOTE: when multiple live registrations share the same address this
+  returns the FIRST match, which is not necessarily the registration a
+  gateway selection round-robin picked. Callers that zone-pre-check a
+  selected gateway must use `pick_gateway_with_service/1` instead,
+  which returns the selected registration's own `{address,
+  service_name}` tuple (CWE-863).
   """
   @spec lookup_service_name({:inet.ip_address(), non_neg_integer()}) ::
           {:ok, String.t()} | :error
@@ -554,6 +578,119 @@ defmodule ZtlpRelay.GatewayForwarder do
         index = rem(state.gateway_index, length(service_gateways))
         gateway = Enum.at(service_gateways, index)
         {:reply, {:ok, gateway}, %{state | gateway_index: index + 1}}
+    end
+  end
+
+  def handle_call({:pick_gateway_with_service, service_name}, _from, state) do
+    now = System.monotonic_time(:second)
+
+    # Same match tiers as `pick_gateway_for_service/1` (NodeID first, then
+    # service-hash, then name), but this clause returns the SELECTED
+    # registration's own `{address, service_name}` instead of a bare
+    # address.
+    #
+    # SECURITY (CWE-863): the SEC-7 zone pre-check in `ZtlpRelay.UdpListener`
+    # must evaluate the zone of the registration that was actually SELECTED.
+    # When several live registrations share one `{ip, port}` (two gateways
+    # behind one NAT address, or a V2 `gw:<zone>` registration plus a legacy
+    # alias at the same endpoint), resolving the service name back from the
+    # address via `lookup_service_name/1` returns whichever registration
+    # sorts first — not the selected one. The pre-check would then check the
+    # WRONG zone: either admitting a cross-zone route (alias masks a
+    # different-zone registration) or denying a legitimate same-zone one
+    # (a more-recently-refreshed sibling registration wins the lookup).
+    #
+    # Candidate selection mirrors `pick_gateway_for_service/1` exactly:
+    # priority-ordered tiers, round-robin within the winning tier. The
+    # registration attached to the picked address is the pre-check input.
+    #
+    # Tier semantics (identical to pick_gateway_for_service/1):
+    #   * 16-byte input → NodeID tier first (authoritative NS pin), then
+    #     service-hash tier. A 16-byte string that is a legal service name
+    #     is intentionally NOT name-matched here — same disambiguation as
+    #     pick_gateway_for_service/1.
+    #   * other strings → exact service_name match (name tier only).
+    {nodeid_match_fn, hash_match_fn, name_match_fn} =
+      case service_name do
+        <<bin::binary-size(16)>> when bit_size(bin) == 128 ->
+          {
+            fn gw -> gw.node_id == bin end,
+            fn gw -> service_hash(gw.service_name) == bin end,
+            fn _gw -> false end
+          }
+
+        name when is_binary(name) ->
+          {
+            fn _gw -> false end,
+            fn _gw -> false end,
+            fn gw -> gw.service_name == name end
+          }
+
+        _ ->
+          {fn _gw -> false end, fn _gw -> false end, fn _gw -> false end}
+      end
+
+    live_gateways =
+      state.dynamic_gateways
+      |> Enum.filter(fn gw -> gw.expires_at > now end)
+
+    # Carry the whole registration (not just the address) so the picked
+    # entry's OWN service_name can be returned.
+    candidates =
+      case Enum.filter(live_gateways, nodeid_match_fn) do
+        [_ | _] = nodeid_hits ->
+          nodeid_hits
+
+        [] ->
+          case Enum.filter(live_gateways, hash_match_fn) do
+            [_ | _] = hash_hits ->
+              hash_hits
+
+            [] ->
+              Enum.filter(live_gateways, name_match_fn)
+          end
+      end
+
+    case candidates do
+      [] ->
+        # No match for an explicit intent → strict :error (mirrors
+        # pick_gateway_for_service/1). The all-zero sentinel never reaches
+        # this function: callers that mean "any gateway" use pick_gateway/0.
+        {:reply, :error, state}
+
+      _ ->
+        # Round-robin over distinct addresses, identical to
+        # pick_gateway_for_service/1 so both functions pick the same
+        # endpoint.
+        #
+        # When several registrations share the picked address (two zones
+        # behind one NAT endpoint), return the MOST RECENTLY registered one
+        # (`dynamic_gateways` is newest-first: `handle_cast(:register_dynamic)`
+        # prepends, and `Enum.max_by/2` returns the first maximal element).
+        # That is the registration the relay would forward toward — the same
+        # one `lookup_service_name/1` would resolve for that address — so the
+        # returned `{address, service_name}` pair is internally consistent
+        # AND authoritative for the zone pre-check.
+        #
+        # NOTE: when the winning tier is the NodeID tier, the candidates are
+        # exactly the registrations whose `node_id` matched the pin, so the
+        # returned service_name is the NodeID-matched registration's OWN
+        # name — never a sibling registration at the same address that did
+        # NOT match the pin (CWE-863: the pre-check must see the SELECTED
+        # registration's zone, not whichever registration happens to sort
+        # first at that address).
+        addresses = candidates |> Enum.map(& &1.address) |> Enum.uniq()
+
+        index = rem(state.gateway_index, length(addresses))
+        address = Enum.at(addresses, index)
+
+        registration =
+          candidates
+          |> Enum.filter(fn gw -> gw.address == address end)
+          |> Enum.max_by(& &1.expires_at)
+
+        {:reply, {:ok, {registration.address, registration.service_name}},
+         %{state | gateway_index: index + 1}}
     end
   end
 

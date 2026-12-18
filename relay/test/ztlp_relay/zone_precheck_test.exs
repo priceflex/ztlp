@@ -334,16 +334,29 @@ defmodule ZtlpRelay.ZonePrecheckTest do
       :gen_udp.close(gw_b.sock)
     end
 
-    test "unscoped client HELLO with no route is not zone-restricted (legacy)", %{
-      secret_a: _secret_a,
-      secret_b: _secret_b
+    test "unscoped client HELLO with no route is forwarded to the registered gateway (legacy delivery)", %{
+      secret_b: secret_b
     } do
       # A client with NO CLIENT_ROUTE (no zone claim, no client_map) sends a
-      # HELLO. There is no zone binding to enforce, so the relay applies the
-      # pre-existing behaviour: forward to a resolved gateway. This test only
-      # asserts the relay does not crash / drop the legacy path — the point
-      # is that zone enforcement is opt-in via zone-scoped admission.
-      gw_b = register_zone_gateway(@zone_b, :crypto.strong_rand_bytes(32))
+      # HELLO with an all-zero dst_svc_id (no service preference). There is
+      # no zone binding to enforce, so the relay applies the pre-existing
+      # behaviour: round-robin over the gateway-prefixed registration pool.
+      #
+      # This test proves the legacy delivery path actually WORKS: the
+      # registered gateway socket receives the forwarded HELLO datagram,
+      # not just that the listener stays alive.
+      #
+      # Register with the real zone-B secret so the registration is accepted
+      # under the V2 zone-keyed routing key `gw:zone-b.example.ztlp`, and
+      # confirm the registration succeeded before sending the HELLO.
+      gw_b = register_zone_gateway(@zone_b, secret_b)
+
+      # Confirm the registration succeeded: the relay must hold a live V2
+      # registration for the gateway's {addr, port}.
+      assert {:ok, "gw:" <> registered_zone} =
+               GatewayForwarder.lookup_service_name({gw_b.addr, gw_b.port})
+
+      assert registered_zone == @zone_b
 
       {:ok, client} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
       session_id = :crypto.strong_rand_bytes(12)
@@ -354,13 +367,236 @@ defmodule ZtlpRelay.ZonePrecheckTest do
 
       :gen_udp.send(client, {127, 0, 0, 1}, UdpListener.get_port(), hello)
 
-      # Legacy round-robin may or may not pick gw_b; we only require the
-      # listener stays alive and the packet is processed (no crash).
-      Process.sleep(100)
-      assert is_pid(GenServer.whereis(ZtlpRelay.UdpListener))
+      # The registered gateway socket must ACTUALLY receive the forwarded
+      # legacy HELLO datagram. The suite's setup clears the registration
+      # table, so gw_b is the only gateway-prefixed registration and the
+      # round-robin must pick it.
+      #
+      # NB: :gen_udp.recv/4 on this OTP returns `{:ok, {src_ip, src_port,
+      # data}}` — the embedded tuple is the datagram SENDER (the relay's
+      # listen address), so match the sender loosely and assert the payload.
+      assert {:ok, {_relay_ip, _relay_port, received}} =
+               :gen_udp.recv(gw_b.sock, 0, 2_000),
+             "legacy unscoped HELLO must be forwarded to the registered gateway"
+
+      assert received == hello
 
       :gen_udp.close(client)
       :gen_udp.close(gw_b.sock)
+    end
+  end
+
+  # --------------------------------------------------------------------------
+  # (d) CWE-863: two registrations sharing one {ip, port} — zone pre-check
+  #     must evaluate the SELECTED registration's zone, not whichever
+  #     registration `lookup_service_name/1` happens to return first.
+  # --------------------------------------------------------------------------
+
+  describe "shared-address multi-zone registration (CWE-863)" do
+    test "zone pre-check uses the SELECTED registration's zone, not the first registration at that address", %{
+      secret_a: secret_a,
+      secret_b: secret_b
+    } do
+      # Two registrations share one {ip, port} but carry different zones.
+      # This simulates two gateway processes behind one NAT address or a
+      # single gateway that registers under both a V1 slug and a V2 zone key.
+      #
+      # Before the CWE-863 fix, `service_name_for_addr/1` called
+      # `GatewayForwarder.lookup_service_name/1`, which returns the FIRST
+      # live registration at that address. If the zone-A client's zone-keyed
+      # lookup missed (or the NodeID fallback resolved to this address), the
+      # pre-check would evaluate whichever registration sorted first — not
+      # the one actually selected for routing.
+      #
+      # After the fix, `pick_gateway_with_service/1` returns the SELECTED
+      # registration's OWN `{address, service_name}` tuple, so the pre-check
+      # input is authoritative.
+
+      # One socket, two registrations from the same source → same {ip, port}.
+      {:ok, shared_sock} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, shared_port} = :inet.port(shared_sock)
+      shared_addr = {127, 0, 0, 1}
+
+      ttl = 60
+
+      # Register zone B FIRST, then zone A. `dynamic_gateways` is
+      # newest-first (handle_cast prepends), so the reverse lookup
+      # `lookup_service_name/1` at the shared address resolves to zone A —
+      # while the zone-keyed pick for `gw:<zone_b>` selects the zone-B
+      # registration. That inversion (lookup says A, selection says B) is
+      # exactly the CWE-863 trap: a reverse-lookup pre-check would compare
+      # the sender's zone against the WRONG registration's zone.
+      node_id_b = :crypto.strong_rand_bytes(16)
+      service_raw_b = pad16("gw-#{@zone_b}")
+      ts_b = System.system_time(:second)
+      hmac_b = sign_gateway_register_v2(@zone_b, node_id_b, service_raw_b, ttl, ts_b, secret_b)
+      packet_b = build_gateway_register_v2(@zone_b, node_id_b, service_raw_b, ttl, ts_b, hmac_b)
+
+      :gen_udp.send(shared_sock, {127, 0, 0, 1}, UdpListener.get_port(), packet_b)
+      Process.sleep(60)
+
+      # Second registration: an UNSCOPED legacy service from the SAME socket
+      # → same {ip, port}. Because registrations are stored newest-first,
+      # `lookup_service_name({shared_addr, shared_port})` resolves to
+      # "legacy-shared" (which ZonePrecheck would ALLOW for any zone), whereas
+      # `pick_gateway_with_service(node_id_b)` selects the zone-B registration.
+      # Under the old reverse-lookup bug, a zone-A client pinning `node_id_b`
+      # would have been WRONGLY ADMITTED via "legacy-shared".
+      node_id_legacy = :crypto.strong_rand_bytes(16)
+      GatewayForwarder.register_dynamic_gateway(node_id_legacy, "legacy-shared", {shared_addr, shared_port}, 60)
+      Process.sleep(40)
+
+      # Sanity: BOTH registrations are live at {shared_addr, shared_port}.
+      dynamic = GatewayForwarder.dynamic_gateways()
+
+      at_shared =
+        Enum.filter(dynamic, fn gw -> gw.address == {shared_addr, shared_port} end)
+
+      assert Enum.map(at_shared, & &1.service_name) |> Enum.sort() ==
+               Enum.sort(["gw:#{@zone_b}", "legacy-shared"])
+
+      # Precondition: the reverse lookup at the shared address resolves to
+      # the NEWEST registration ("legacy-shared") — the opposite of the zone-B
+      # registration a `gw:<zone_b>` or `node_id_b` pick selects.
+      assert {:ok, first_service} =
+               GatewayForwarder.lookup_service_name({shared_addr, shared_port})
+
+      assert first_service == "legacy-shared",
+             "test precondition: reverse lookup at the shared address must resolve " <>
+               "to the newest registration (legacy-shared); got #{inspect(first_service)}"
+
+      # The zone-keyed pick for zone B must return the zone-B registration
+      # itself (CWE-863: not the first registration at the shared address).
+      assert {:ok, {{^shared_addr, ^shared_port}, selected_b}} =
+               GatewayForwarder.pick_gateway_with_service("gw:#{@zone_b}")
+
+      assert selected_b == "gw:#{@zone_b}",
+             "zone-keyed pick must return the SELECTED registration's service_name, " <>
+               "got #{inspect(selected_b)} (first-at-address is #{inspect(first_service)})"
+
+      # Cross-zone admission must be DENIED on the shared address. The
+      # zone-A client pins the zone-B registration's NodeID and asks for
+      # a service string (`ssh`) that matches NO registration, so the
+      # service-tier pick misses and the NodeID fallback resolves through
+      # the zone-B registration's NodeID at the shared address. The
+      # NodeID tier selects the zone-B registration; the pre-check must
+      # evaluate the SELECTED registration's zone (B) and deny. Under the
+      # old reverse-lookup bug, the fallback's address→service lookup
+      # would have resolved to the zone-A registration at that address
+      # (newest-first) and this cross-zone route would have been WRONGLY
+      # ADMITTED.
+      {:ok, client} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+      {:ok, client_port} = :inet.port(client)
+      sender = {{127, 0, 0, 1}, client_port}
+
+      ts_client = System.system_time(:second)
+
+      hmac_client = sign_client_route_v2(@zone_a, node_id_b, "ssh", ts_client, secret_a)
+
+      packet_client = build_client_route_v2(@zone_a, node_id_b, "ssh", ts_client, hmac_client)
+
+      :gen_udp.send(client, {127, 0, 0, 1}, UdpListener.get_port(), packet_client)
+      Process.sleep(80)
+
+      # No client_map route was installed for the cross-zone sender — the
+      # zone-B registration was selected, and the pre-check denied it even
+      # though both registrations share one address.
+      assert :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender}) == [],
+             "cross-zone CLIENT_ROUTE must NOT install a route even when multiple " <>
+               "registrations share one {ip, port}"
+
+      # The denial was counted.
+      assert Stats.get_stats().zone_precheck_denials >= 1
+
+      # Same-zone admission must still WORK on the shared address: a zone-B
+      # client asking for `gw:<zone_b>` is admitted to the zone-B
+      # registration at the shared address. (Under the old reverse-lookup
+      # bug, the lookup would have resolved to the zone-A registration and
+      # this legitimate same-zone route would have been denied.)
+      {:ok, client_same} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+      {:ok, client_same_port} = :inet.port(client_same)
+      sender_same = {{127, 0, 0, 1}, client_same_port}
+
+      ts_same = System.system_time(:second)
+      hmac_same = sign_client_route_v2(@zone_b, node_id_b, "gw-#{@zone_b}", ts_same, secret_b)
+
+      packet_same =
+        build_client_route_v2(@zone_b, node_id_b, "gw-#{@zone_b}", ts_same, hmac_same)
+
+      :gen_udp.send(client_same, {127, 0, 0, 1}, UdpListener.get_port(), packet_same)
+      Process.sleep(80)
+
+      assert [{{:client_map, ^sender_same}, {routed_addr, _}}] =
+               :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender_same}),
+             "same-zone CLIENT_ROUTE must be admitted even when another zone's " <>
+               "registration shares the gateway address"
+
+      assert routed_addr == {shared_addr, shared_port}
+
+      :gen_udp.close(client)
+      :gen_udp.close(client_same)
+      :gen_udp.close(shared_sock)
+    end
+
+    test "pick_gateway_with_service/1 returns the selected registration's service_name, not a reverse lookup",
+         %{secret_a: secret_a, secret_b: secret_b} do
+      # Unit test for the new API: when two registrations share one address,
+      # `pick_gateway_with_service/1` returns the selected registration's
+      # OWN service_name, proving the pre-check input is authoritative.
+
+      {:ok, sock} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(sock)
+      addr = {127, 0, 0, 1}
+
+      node_id_a = :crypto.strong_rand_bytes(16)
+      node_id_b = :crypto.strong_rand_bytes(16)
+      service_a = "gw:zone-a.example.ztlp"
+      service_b = "gw:zone-b.example.ztlp"
+      ttl = 60
+
+      # Register zone B FIRST so the reverse lookup at the shared address
+      # resolves to zone A (newest-first list) — the opposite of what the
+      # zone-B NodeID pick selects.
+      ts_b = System.system_time(:second)
+      service_raw_b = pad16(service_b)
+      hmac_b = sign_gateway_register_v2(@zone_b, node_id_b, service_raw_b, ttl, ts_b, secret_b)
+      packet_b = build_gateway_register_v2(@zone_b, node_id_b, service_raw_b, ttl, ts_b, hmac_b)
+
+      :gen_udp.send(sock, {127, 0, 0, 1}, UdpListener.get_port(), packet_b)
+      Process.sleep(60)
+
+      # Register zone A second, from the same socket.
+      ts_a = System.system_time(:second)
+      service_raw_a = pad16(service_a)
+      hmac_a = sign_gateway_register_v2(@zone_a, node_id_a, service_raw_a, ttl, ts_a, secret_a)
+      packet_a = build_gateway_register_v2(@zone_a, node_id_a, service_raw_a, ttl, ts_a, hmac_a)
+
+      :gen_udp.send(sock, {127, 0, 0, 1}, UdpListener.get_port(), packet_a)
+      Process.sleep(60)
+
+      # Precondition: the reverse lookup at the shared address resolves to
+      # the newest registration (zone A).
+      assert {:ok, ^service_a} = GatewayForwarder.lookup_service_name({addr, port})
+
+      # Pick by zone-B NodeID → must return zone B's service_name.
+      # (This is the critical assertion: the pre-check must see zone B, not
+      # zone A, when the selection lands on the zone-B registration.)
+      assert {:ok, {{^addr, _port_b}, selected_service_b}} =
+               GatewayForwarder.pick_gateway_with_service(node_id_b)
+
+      assert selected_service_b == service_b,
+             "pick_gateway_with_service/1 must return the SELECTED registration's " <>
+               "service_name, not a reverse lookup of the first registration at that address"
+
+      # Pick by zone-A NodeID → must return zone A's service_name.
+      assert {:ok, {{^addr, _port_a}, selected_service_a}} =
+               GatewayForwarder.pick_gateway_with_service(node_id_a)
+
+      assert selected_service_a == service_a,
+             "pick_gateway_with_service/1 must return the NodeID-matched registration's " <>
+               "service_name when picking by NodeID"
+
+      :gen_udp.close(sock)
     end
   end
 

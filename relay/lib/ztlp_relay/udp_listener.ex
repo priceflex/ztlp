@@ -886,10 +886,21 @@ defmodule ZtlpRelay.UdpListener do
   # zone is a cross-tenant routing target: the route is rejected instead
   # of silently installed toward it. `sender_zone` is nil for legacy
   # unscoped V1 clients, which keeps the pre-V2 behaviour byte-for-byte.
+  #
+  # CWE-863: the zone pre-check is fed the SELECTED registration's OWN
+  # `service_name` (returned directly by
+  # `GatewayForwarder.pick_gateway_with_service/1`), NOT a name
+  # reverse-looked-up from the picked address. When two live
+  # registrations share one `{ip, port}`, a reverse lookup returns the
+  # first registration at that address, which may not be the selected
+  # one — the pre-check would then evaluate the wrong zone.
+  #
+  # Returns `{:ok, gateway_addr}` / `:error` (the selected service name
+  # is consumed here by the pre-check and not needed by the caller).
   defp pick_fallback_gateway(service_name, node_id, sender_zone) do
     case do_pick_fallback_gateway(service_name, node_id) do
-      {:ok, gateway_addr} ->
-        case ZonePrecheck.check(sender_zone, service_name_for_addr(gateway_addr)) do
+      {:ok, gateway_addr, selected_service_name} ->
+        case ZonePrecheck.check(sender_zone, selected_service_name) do
           :allow ->
             {:ok, gateway_addr}
 
@@ -905,28 +916,27 @@ defmodule ZtlpRelay.UdpListener do
   end
 
   defp do_pick_fallback_gateway(service_name, node_id) do
-    case GatewayForwarder.pick_gateway_for_service(service_name) do
-      {:ok, _} = ok ->
-        ok
+    case GatewayForwarder.pick_gateway_with_service(service_name) do
+      {:ok, {gateway_addr, selected_service_name}} ->
+        {:ok, gateway_addr, selected_service_name}
 
       :error ->
         case node_id do
-          <<0::128>> -> :error
-          <<nid::binary-size(16)>> -> GatewayForwarder.pick_gateway_for_service(nid)
-          _ -> :error
-        end
-    end
-  end
+          <<0::128>> ->
+            :error
 
-  # Registered service name behind a resolved gateway address. Used by
-  # the SEC-7 zone pre-check to decide whether the resolved gateway is
-  # registered under the V2 zone-keyed `gw:<zone>` convention (and in
-  # which zone). Returns nil when the address has no live registration
-  # (treated as unscoped → allow).
-  defp service_name_for_addr(gateway_addr) do
-    case GatewayForwarder.lookup_service_name(gateway_addr) do
-      {:ok, name} -> name
-      :error -> nil
+          <<nid::binary-size(16)>> ->
+            case GatewayForwarder.pick_gateway_with_service(nid) do
+              {:ok, {gateway_addr, selected_service_name}} ->
+                {:ok, gateway_addr, selected_service_name}
+
+              :error ->
+                :error
+            end
+
+          _ ->
+            :error
+        end
     end
   end
 
@@ -985,15 +995,19 @@ defmodule ZtlpRelay.UdpListener do
             is_binary(zone_id) and byte_size(zone_id) > 0 ->
               v2_key = "gw:" <> zone_id
 
-              case GatewayForwarder.pick_gateway_for_service(v2_key) do
+              case GatewayForwarder.pick_gateway_with_service(v2_key) do
                 # Even the zone-keyed lookup resolves through
-                # `pick_gateway_for_service/1`, whose NodeID / service-hash
+                # `pick_gateway_with_service/1`, whose NodeID / service-hash
                 # tiers can match a registration under a DIFFERENT service
-                # name. Run the zone pre-check on the resolved candidate so
-                # a zone-A sender can never land on a zone-B `gw:<zone>`
-                # registration regardless of which tier matched.
-                {:ok, gw_addr} ->
-                  case ZonePrecheck.check(zone_id, service_name_for_addr(gw_addr)) do
+                # name. Run the zone pre-check on the SELECTED registration's
+                # OWN service name (returned by the pick, CWE-863) so a
+                # zone-A sender can never land on a zone-B `gw:<zone>`
+                # registration regardless of which tier matched. The
+                # selected registration is authoritative: when several
+                # registrations share one {ip, port}, a reverse
+                # address→service lookup could return the wrong zone.
+                {:ok, {gw_addr, selected_service_name}} ->
+                  case ZonePrecheck.check(zone_id, selected_service_name) do
                     :allow ->
                       {:ok, gw_addr}
 

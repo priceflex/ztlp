@@ -1,7 +1,7 @@
 defmodule ZtlpGateway.ConfigTest do
   use ExUnit.Case, async: false
 
-  alias ZtlpGateway.Config
+  alias ZtlpGateway.{Config, PolicyEngine}
 
   describe "get(:backends) with env var" do
     test "parses ZTLP_GATEWAY_BACKENDS env var" do
@@ -143,6 +143,68 @@ defmodule ZtlpGateway.ConfigTest do
       System.delete_env("ZTLP_GATEWAY_POLICIES")
       policies = Config.get(:policies)
       assert is_list(policies)
+    end
+  end
+
+  describe "SEC-8 fail-closed defaults" do
+    # The compiled-in default policy set must never grant :all (any
+    # authenticated node) access, and must never contain a bare "*"
+    # identity. An unconfigured gateway denies every peer until an
+    # operator writes explicit zone-scoped rules.
+
+    test "compiled default config contains no allow: :all" do
+      policies = Application.get_env(:ztlp_gateway, :policies)
+      assert is_list(policies)
+
+      refute Enum.any?(policies, fn %{allow: allow} -> allow == :all end),
+             "default gateway config must not contain allow: :all (SEC-8)"
+
+      refute Enum.any?(policies, fn
+               %{allow: allow} when is_list(allow) -> "*" in allow
+               _ -> false
+             end),
+             "default gateway config must not contain a bare \"*\" identity (SEC-8)"
+    end
+
+    test "every default rule allowlist is non-empty and explicit" do
+      policies = Application.get_env(:ztlp_gateway, :policies)
+
+      for %{service: svc, allow: allow} <- policies do
+        assert is_list(allow), "default rule for #{svc} must be an explicit allowlist"
+        refute Enum.empty?(allow), "default rule for #{svc} must not be an empty allowlist"
+      end
+    end
+
+    test "unknown/cross-zone peers are denied by the default config" do
+      # Load the compiled-in defaults into the running policy engine (the
+      # app supervisor already started it) and verify fail-closed behavior.
+      default_policies = Application.get_env(:ztlp_gateway, :policies)
+      System.delete_env("ZTLP_GATEWAY_POLICIES")
+
+      # Simulate what PolicyEngine.init/1 does with the compiled defaults
+      for {svc, _} <- PolicyEngine.rules() do
+        PolicyEngine.delete_rule(svc)
+      end
+
+      for %{service: svc, allow: allow} <- default_policies do
+        PolicyEngine.put_rule(svc, allow)
+      end
+
+      # A peer in an unrelated zone is denied for every configured service
+      for svc <- ["web", "ssh"] do
+        refute PolicyEngine.authorize?("attacker.evil-zone.ztlp", svc),
+               "cross-zone peer must be denied for #{svc}"
+
+        refute PolicyEngine.authorize?("unknown-host", svc),
+               "unauthenticated peer must be denied for #{svc}"
+      end
+
+      # Unknown services deny everything (no rule, no "default" catch-all)
+      refute PolicyEngine.authorize?("node1.example.ztlp", "never-configured")
+
+      # The explicit allowlist still admits its intended members
+      assert PolicyEngine.authorize?("node1.example.ztlp", "web")
+      assert PolicyEngine.authorize?("admin.example.ztlp", "ssh")
     end
   end
 

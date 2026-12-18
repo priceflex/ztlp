@@ -10,11 +10,17 @@ config :ztlp_gateway, :backends, [
   %{name: "ssh", host: {127, 0, 0, 1}, port: 22}
 ]
 
-# Access control policies.
+# Access control policies — FAIL CLOSED by default (SEC-8/M4).
 # :allow can be :all (any authenticated node) or a list of zone/node names.
 # Wildcard "*.zone.ztlp" matches all names ending in ".zone.ztlp".
+#
+# The default must NEVER be :all: an unconfigured gateway should deny every
+# peer until an operator writes explicit zone-scoped rules (via this file,
+# YAML config, or ZTLP_GATEWAY_POLICIES). The onboarding-period wildcard
+# "*:auth" was replaced by an explicit allowlist in the tenant compose
+# (see tenants/test-ztlp/docker-compose.yml).
 config :ztlp_gateway, :policies, [
-  %{service: "web", allow: :all},
+  %{service: "web", allow: ["*.example.ztlp"]},
   %{service: "ssh", allow: ["admin.example.ztlp"]}
 ]
 

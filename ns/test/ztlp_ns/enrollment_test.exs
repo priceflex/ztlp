@@ -566,12 +566,15 @@ defmodule ZtlpNs.EnrollmentTest do
       assert gw_rec.data["registered_by"] == "gateway-token"
 
       # Now: device ENROLL with the same public key tries to claim the name
-      # (this should be REFUSED, not downgrade to a finite-TTL device record)
+      # (this should be REFUSED, not downgrade to a finite-TTL device record).
+      # The gateway record stores its SIGNING key as the record's public_key,
+      # so the copied-key attempt must present gw_signing (same-key check is
+      # against the record's public_key), not the discarded gw_pub.
       dev_token = create_token(s, max_uses: 1)
       dev_node_id = :crypto.strong_rand_bytes(16)
 
       assert <<0x08, 0x05>> =
-               Enrollment.process_enroll(enroll_req(dev_token, gw_pub, dev_node_id, gw_name))
+               Enrollment.process_enroll(enroll_req(dev_token, gw_signing, dev_node_id, gw_name))
 
       # Verify the record is UNCHANGED: still TTL-0, still gateway-token
       {:ok, rec} = Store.lookup(gw_name, :key)

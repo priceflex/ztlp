@@ -419,6 +419,9 @@ defmodule ZtlpGateway.CertProvisioner do
       {:ok, {_, _, <<0x14, 0x02, 0x01>>}} ->
         {:error, :ca_not_initialized}
 
+      {:ok, {_, _, data}} ->
+        {:error, {:unexpected_response, byte_size(data)}}
+
       {:error, reason} ->
         {:error, reason}
     end

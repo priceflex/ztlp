@@ -344,7 +344,7 @@ defmodule ZtlpGateway.CertProvisionerTest do
       assert CertProvisioner.status() == :error
       # No cert/credential rows exist in the table at all.
       refute Enum.any?(:ets.tab2list(@table), fn
-            {{{:cert, _}, _}} -> true
+            {{:cert, _}, _} -> true
             _ -> false
           end)
 

@@ -42,10 +42,12 @@ defmodule ZtlpNs.Enrollment do
   Enrollments without it still get the one-year TTL but cannot be refreshed.
 
   The request proves nothing about who owns an existing record (the tunnel
-  `pubkey` is public). An ENROLL for a name already holding a KEY record with
-  the same `pubkey` therefore refreshes the record but keeps its
-  `signing_public_key` and `enrollment_ref` exactly as they were (including
-  their absence); only an ENROLL for an unclaimed name sets them.
+  `pubkey` is public). An ENROLL for a name already holding a KEY record is
+  therefore refused (0x05, name already taken), even when the `pubkey`
+  matches: a token holder who copied a public key must not be able to
+  rewrite the record's `node_id`/SVC or downgrade a TTL-0 gateway
+  reservation to a finite-TTL device record. Only an ENROLL for an
+  unclaimed name writes a record.
 
   ### ENROLL response (0x08): NS → client
 
@@ -958,21 +960,12 @@ defmodule ZtlpNs.Enrollment do
         pubkey_hex = Base.encode16(pubkey, case: :lower)
 
         if existing_pubkey == pubkey_hex do
-          # Same tunnel key re-enrolling — refresh the record. The tunnel
-          # key is public and ENROLL carries no proof of the existing
-          # owner's keys, so the owner fields (enrollment_ref, signing key)
-          # stay as they are: a token holder who copied the key must not
-          # move the device to their token or take over its check-ins.
-          case reserve_usage(token) do
-            :ok ->
-              do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, existing_record)
-
-            {:error, :expired} ->
-              <<0x08, 0x01>>
-
-            {:error, :exhausted} ->
-              <<0x08, 0x02>>
-          end
+          # T-2 fix: Same tunnel key re-enrolling — REFUSE. The tunnel key
+          # is public and ENROLL carries no proof of the existing owner's keys,
+          # so a token holder who copied the key must not be able to rewrite
+          # node_id/SVC or downgrade a TTL-0 gateway reservation to a finite-TTL
+          # device record. Refuse without spending a token use.
+          <<0x08, 0x05>>
         else
           # Different device — name taken (do not spend a token use)
           <<0x08, 0x05>>

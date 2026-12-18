@@ -221,6 +221,8 @@ enum Commands {
         gateway: Option<String>,
 
         /// NS server address for name resolution (host:port)
+        ///
+        /// **Note:** setting `--ns-server` auto-enables multi-candidate mode, which forces the QUIC path even when `--transport udp` is passed. To use the legacy raw-UDP path with `--ns-server`, add `--no-multi-candidate`.
         #[arg(long)]
         ns_server: Option<String>,
         /// Transport to use: `quic` (default, recommended) or `udp`
@@ -233,6 +235,14 @@ enum Commands {
         /// and emits a deprecation warning at connect time.
         #[arg(long, default_value = "quic")]
         transport: String,
+
+        /// Deprecated, migration only: accept a peer that only speaks the
+        /// legacy v1 data-packet format on the raw-UDP path (`--relay`,
+        /// `--punch`, `--nat-assist`, `--relay-pool`, `--transport udp`).
+        /// By default such peers are refused. Equivalent to setting
+        /// ZTLP_ALLOW_LEGACY_DATA_FORMAT=1. Has no effect on the QUIC path.
+        #[arg(long)]
+        allow_legacy_data_format: bool,
 
         /// Shared HMAC secret for signing the relay CLIENT_ROUTE frame.
         /// Must match the relay's ZTLP_RELAY_REGISTRATION_SECRET (or
@@ -3347,6 +3357,36 @@ Only enable for legacy NAT-traversal compatibility."
                 None
             };
 
+        // Attempt-scoped guard for the relay probe. The legacy path has many
+        // error returns (NAT/punch failures, handshake refusals such as the
+        // legacy data-format refusal). Without stopping the probe on those
+        // paths the spawned task keeps running — and keeps its reference to
+        // `node.socket` alive — so a supervisor retry with a fixed `--bind`
+        // address cannot rebind the port. `stop()` aborts the task and
+        // awaits its cancellation, so the socket is released before the
+        // error propagates and the retry re-binds cleanly. Dropping the
+        // guard without calling `stop()` (the remaining early returns)
+        // still aborts the task as the function unwinds.
+        struct RelayProbeGuard(Option<tokio::task::JoinHandle<()>>);
+        impl RelayProbeGuard {
+            /// Abort the probe task and wait for it to finish releasing the
+            /// socket. Safe to call more than once.
+            async fn stop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    h.abort();
+                    let _ = h.await;
+                }
+            }
+        }
+        impl Drop for RelayProbeGuard {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    h.abort();
+                }
+            }
+        }
+        let mut probe_guard = RelayProbeGuard(probe_handle);
+
         // NAT traversal (if --nat-assist)
         if nat_assist {
             eprintln!(
@@ -3856,7 +3896,7 @@ Only enable for legacy NAT-traversal compatibility."
 
         // Message 1: HELLO (with retransmit on timeout)
         eprintln!("\n{}", c_dim("→ Sending HELLO (message 1/3)..."));
-        let msg1 = ctx.write_message(&[])?;
+        let msg1 = ctx.write_message(&ztlp_proto::transport_keys::initiator_offer())?;
         let mut hello_hdr = HandshakeHeader::new(MsgType::Hello);
         hello_hdr.session_id = session_id;
         hello_hdr.src_node_id = *identity.node_id.as_bytes();
@@ -3896,6 +3936,9 @@ Only enable for legacy NAT-traversal compatibility."
                         let mut pool_guard = orchestrator.lock().await;
                         pool_guard.pool_mut().report_handshake_failure(attempt_addr);
                     }
+                    // Release the probe (and its socket reference) before
+                    // propagating so a supervisor retry can rebind.
+                    probe_guard.stop().await;
                     return Err(e.into());
                 }
                 Err(_) => {
@@ -3909,6 +3952,11 @@ Only enable for legacy NAT-traversal compatibility."
                             let mut pool_guard = orchestrator.lock().await;
                             pool_guard.pool_mut().report_handshake_failure(attempt_addr);
                         }
+                        // Stop the relay probe BEFORE returning so the
+                        // supervisor's retry (which may rebind the same fixed
+                        // --bind address) is not blocked by the probe task
+                        // still holding the UDP socket.
+                        probe_guard.stop().await;
                         return Err("handshake failed: no HELLO_ACK after retransmits".into());
                     }
                     debug!(
@@ -3936,7 +3984,20 @@ Only enable for legacy NAT-traversal compatibility."
         }
 
         let noise_payload2 = &recv2[HANDSHAKE_HEADER_SIZE..];
-        ctx.read_message(noise_payload2)?;
+        let payload2 = ctx.read_message(noise_payload2)?;
+        let data_format = match ztlp_proto::transport_keys::initiator_confirm(
+            ztlp_proto::transport_keys::FormatPolicy::process_default(),
+            &payload2,
+        ) {
+            Ok(f) => f,
+            Err(e) => {
+                // Legacy-format refusal (or malformed field): stop the relay
+                // probe before returning so a supervisor retry with a fixed
+                // --bind address can rebind the UDP socket the probe holds.
+                probe_guard.stop().await;
+                return Err(format!("handshake refused: {}", e).into());
+            }
+        };
 
         // Message 3: final confirmation with ClientProfile (for CC selection)
         eprintln!("{}", c_dim("→ Sending final confirmation (message 3/3)..."));
@@ -3975,7 +4036,8 @@ Only enable for legacy NAT-traversal compatibility."
                 .report_handshake_success(attempt_addr, handshake_time);
         }
         let peer_node_id = NodeId::from_bytes(recv2_header.src_node_id);
-        let (_transport, session) = ctx.finalize(peer_node_id, session_id)?;
+        let (_transport, session) =
+            ctx.finalize_with_format(peer_node_id, session_id, data_format)?;
 
         // Register session
         let session_id = session.session_id;
@@ -4090,9 +4152,10 @@ Only enable for legacy NAT-traversal compatibility."
         }
 
         // ── R2: stop the relay probe task before returning ──────────────
-        if let Some(h) = probe_handle.as_ref() {
-            h.abort();
-        }
+        // The guard aborts the probe on any return path; explicitly stop it
+        // here (abort + await cancellation) so the socket is released before
+        // `node` goes out of scope.
+        probe_guard.stop().await;
         // Touch relay_pool so the binding lives until the end of the legacy
         // path (R3 will replace this with real usage of pool().primary()).
         let _ = relay_pool.as_ref();
@@ -4757,6 +4820,49 @@ async fn run_parallel_session(
     udp_send_socket: std::sync::Arc<tokio::net::UdpSocket>,
     pipeline: std::sync::Arc<tokio::sync::Mutex<ztlp_proto::pipeline::Pipeline>>,
     session_id: ztlp_proto::packet::SessionId,
+    rx: tokio::sync::mpsc::Receiver<(Vec<u8>, std::net::SocketAddr)>,
+    send_addr: std::net::SocketAddr,
+    tcp_stream: tokio::net::TcpStream,
+    _tcp_addr: std::net::SocketAddr,
+) -> Result<(), String> {
+    // The accept loop registered a slot in the session manager before calling
+    // this function. The session manager has a hard cap, so every exit path
+    // must release that slot — a legacy peer whose handshake is refused
+    // (e.g. the v1 data-format refusal) would otherwise leak one slot per
+    // TCP connection until the manager stops accepting new connections.
+    // `SessionManager::remove` is idempotent, so the post-bridge remove in
+    // the inner function stays correct.
+    let result = run_parallel_session_inner(
+        identity,
+        service,
+        dst_routing_override,
+        session_mgr.clone(),
+        udp_send_socket,
+        pipeline,
+        session_id,
+        rx,
+        send_addr,
+        tcp_stream,
+        _tcp_addr,
+    )
+    .await;
+
+    // Release the slot on any failure before the bridge's own remove ran.
+    if result.is_err() {
+        session_mgr.remove(&session_id).await;
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_parallel_session_inner(
+    identity: ztlp_proto::identity::NodeIdentity,
+    service: Option<String>,
+    dst_routing_override: Option<[u8; 16]>,
+    session_mgr: std::sync::Arc<ztlp_proto::session_manager::SessionManager>,
+    udp_send_socket: std::sync::Arc<tokio::net::UdpSocket>,
+    pipeline: std::sync::Arc<tokio::sync::Mutex<ztlp_proto::pipeline::Pipeline>>,
+    session_id: ztlp_proto::packet::SessionId,
     mut rx: tokio::sync::mpsc::Receiver<(Vec<u8>, std::net::SocketAddr)>,
     send_addr: std::net::SocketAddr,
     tcp_stream: tokio::net::TcpStream,
@@ -4772,9 +4878,10 @@ async fn run_parallel_session(
 
     let mut ctx = HandshakeContext::new_initiator(&identity)
         .map_err(|e| format!("new_initiator error: {}", e))?;
+    let format_offer = ztlp_proto::transport_keys::initiator_offer();
 
     let msg1 = ctx
-        .write_message(&[])
+        .write_message(&format_offer)
         .map_err(|e| format!("write_message error: {}", e))?;
     let mut hello_hdr = HandshakeHeader::new(MsgType::Hello);
     hello_hdr.session_id = session_id;
@@ -4846,8 +4953,14 @@ async fn run_parallel_session(
         ));
     }
     let noise_payload2 = &recv2[HANDSHAKE_HEADER_SIZE..];
-    ctx.read_message(noise_payload2)
+    let payload2 = ctx
+        .read_message(noise_payload2)
         .map_err(|e| e.to_string())?;
+    let data_format = ztlp_proto::transport_keys::initiator_confirm(
+        ztlp_proto::transport_keys::FormatPolicy::process_default(),
+        &payload2,
+    )
+    .map_err(|e| format!("handshake refused: {}", e))?;
 
     // Msg3
     let profile = ztlp_proto::client_profile::ClientProfile::desktop(format!(
@@ -4875,7 +4988,7 @@ async fn run_parallel_session(
 
     let peer_node_id = NodeId::from_bytes(recv2_header.src_node_id);
     let (_transport, session) = ctx
-        .finalize(peer_node_id, session_id)
+        .finalize_with_format(peer_node_id, session_id, data_format)
         .map_err(|e| e.to_string())?;
 
     {
@@ -6489,10 +6602,15 @@ async fn complete_handshake_for_reject(
     let noise_payload1 = &hello_data[HANDSHAKE_HEADER_SIZE..];
 
     let mut ctx = HandshakeContext::new_responder(identity)?;
-    ctx.read_message(noise_payload1)?;
+    let payload1 = ctx.read_message(noise_payload1)?;
+    let (data_format, msg2_payload) = ztlp_proto::transport_keys::responder_select(
+        ztlp_proto::transport_keys::FormatPolicy::process_default(),
+        &payload1,
+    )
+    .map_err(|e| format!("handshake refused: {}", e))?;
 
     // Send HELLO_ACK
-    let msg2 = ctx.write_message(&[])?;
+    let msg2 = ctx.write_message(&msg2_payload)?;
     let mut ack_hdr = HandshakeHeader::new(MsgType::HelloAck);
     ack_hdr.session_id = session_id;
     ack_hdr.src_node_id = *identity.node_id.as_bytes();
@@ -6517,7 +6635,7 @@ async fn complete_handshake_for_reject(
     }
 
     let peer_node_id = NodeId::from_bytes(recv1_header.src_node_id);
-    let (_transport, session) = ctx.finalize(peer_node_id, session_id)?;
+    let (_transport, session) = ctx.finalize_with_format(peer_node_id, session_id, data_format)?;
 
     let session_id = session.session_id;
     {
@@ -6549,10 +6667,15 @@ async fn handle_new_session(
 
     // Start Noise_XX handshake (responder)
     let mut ctx = HandshakeContext::new_responder(identity)?;
-    ctx.read_message(noise_payload1)?;
+    let payload1 = ctx.read_message(noise_payload1)?;
+    let (data_format, msg2_payload) = ztlp_proto::transport_keys::responder_select(
+        ztlp_proto::transport_keys::FormatPolicy::process_default(),
+        &payload1,
+    )
+    .map_err(|e| format!("handshake refused: {}", e))?;
 
     // Send HELLO_ACK and cache for retransmit
-    let msg2 = ctx.write_message(&[])?;
+    let msg2 = ctx.write_message(&msg2_payload)?;
     let mut ack_hdr = HandshakeHeader::new(MsgType::HelloAck);
     ack_hdr.session_id = session_id;
     ack_hdr.src_node_id = *identity.node_id.as_bytes();
@@ -6653,7 +6776,7 @@ async fn handle_new_session(
 
     let peer_node_id = NodeId::from_bytes(recv1_header.src_node_id);
     let peer_pubkey_hex = ctx.remote_static_hex();
-    let (_transport, session) = ctx.finalize(peer_node_id, session_id)?;
+    let (_transport, session) = ctx.finalize_with_format(peer_node_id, session_id, data_format)?;
 
     let session_id = session.session_id;
     {
@@ -14829,7 +14952,18 @@ async fn main() {
             transport,
             relay_secret,
             relay_secret_file,
+            allow_legacy_data_format,
         } => {
+            if *allow_legacy_data_format {
+                eprintln!(
+                    "{}",
+                    c_yellow(
+                        "WARNING: --allow-legacy-data-format accepts the deprecated v1 raw-UDP data \
+format. Use only while upgrading peers."
+                    )
+                );
+                ztlp_proto::transport_keys::allow_legacy_for_process();
+            }
             // H10 (v0.30.12): when --ns-server is set, both --punch and
             // --relay-pool auto-flip to ON unless the user explicitly opted
             // out with --no-punch / --no-relay-pool (clap's `conflicts_with`

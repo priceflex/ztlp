@@ -94,6 +94,7 @@ pub mod session_health;
 pub mod state_home;
 pub mod stats;
 pub mod svc_candidates;
+pub mod transport_keys;
 pub mod updater;
 
 #[cfg(feature = "quic-transport")]

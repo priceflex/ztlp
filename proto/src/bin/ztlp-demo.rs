@@ -14,6 +14,7 @@ use ztlp_proto::identity::NodeIdentity;
 use ztlp_proto::packet::{DataHeader, HandshakeHeader, MsgType, SessionId, HANDSHAKE_HEADER_SIZE};
 use ztlp_proto::session::SessionState;
 use ztlp_proto::transport::TransportNode;
+use ztlp_proto::transport_keys::{self, FormatPolicy};
 
 #[tokio::main]
 async fn main() {
@@ -62,7 +63,9 @@ async fn main() {
 
     // Message 1: A → B (HELLO with ephemeral key)
     println!("  → Message 1: Node A sends HELLO (ephemeral key)");
-    let msg1 = init_ctx.write_message(&[]).expect("write msg1");
+    let msg1 = init_ctx
+        .write_message(&transport_keys::initiator_offer())
+        .expect("write msg1");
     let mut hello_header = HandshakeHeader::new(MsgType::Hello);
     hello_header.src_node_id = *node_a_identity.node_id.as_bytes();
     hello_header.payload_len = msg1.len() as u16;
@@ -73,12 +76,17 @@ async fn main() {
     // B receives message 1
     let (recv1, _) = node_b.recv_raw().await.expect("recv msg1");
     let noise_payload1 = &recv1[HANDSHAKE_HEADER_SIZE..];
-    let _p1 = resp_ctx.read_message(noise_payload1).expect("read msg1");
+    let payload1 = resp_ctx.read_message(noise_payload1).expect("read msg1");
+    // Negotiate the data format (v2 by default; legacy v1 requires the
+    // explicit process opt-in).
+    let (data_format, msg2_payload) =
+        transport_keys::responder_select(FormatPolicy::process_default(), &payload1)
+            .expect("responder format selection");
     println!("  ✓ Node B received HELLO ({} bytes)", recv1.len());
 
     // Message 2: B → A (HELLO_ACK with ephemeral + static + identity)
     println!("  ← Message 2: Node B sends HELLO_ACK (encrypted identity)");
-    let msg2 = resp_ctx.write_message(&[]).expect("write msg2");
+    let msg2 = resp_ctx.write_message(&msg2_payload).expect("write msg2");
     let mut ack_header = HandshakeHeader::new(MsgType::HelloAck);
     ack_header.src_node_id = *node_b_identity.node_id.as_bytes();
     ack_header.payload_len = msg2.len() as u16;
@@ -89,7 +97,14 @@ async fn main() {
     // A receives message 2
     let (recv2, _) = node_a.recv_raw().await.expect("recv msg2");
     let noise_payload2 = &recv2[HANDSHAKE_HEADER_SIZE..];
-    let _p2 = init_ctx.read_message(noise_payload2).expect("read msg2");
+    let payload2 = init_ctx.read_message(noise_payload2).expect("read msg2");
+    let confirmed_format =
+        transport_keys::initiator_confirm(FormatPolicy::process_default(), &payload2)
+            .expect("initiator format confirmation");
+    assert_eq!(
+        confirmed_format, data_format,
+        "data format negotiation mismatch"
+    );
     println!("  ✓ Node A received HELLO_ACK ({} bytes)", recv2.len());
 
     // Message 3: A → B (final auth)
@@ -131,25 +146,29 @@ async fn main() {
     println!("  Session ID: {}", shared_session_id);
 
     let (_init_transport, init_session) = init_ctx
-        .finalize(node_b_identity.node_id, shared_session_id)
+        .finalize_with_format(node_b_identity.node_id, shared_session_id, data_format)
         .expect("finalize initiator");
     let (_resp_transport, resp_session) = resp_ctx
-        .finalize(node_a_identity.node_id, shared_session_id)
+        .finalize_with_format(node_a_identity.node_id, shared_session_id, data_format)
         .expect("finalize responder");
 
-    // Create sessions with matching keys and shared SessionID
-    let a_session = SessionState::new(
+    // Create sessions with matching keys and shared SessionID. Use
+    // `with_keys` so the negotiated format and per-purpose keys from
+    // `finalize_with_format` are preserved (the raw send_key/recv_key
+    // fields only carry the payload keys; `SessionState::new` would
+    // hardcode the legacy v1 format).
+    let a_session = SessionState::with_keys(
         shared_session_id,
         node_b_identity.node_id,
-        init_session.send_key,
-        init_session.recv_key,
+        init_session.tx_keys(),
+        init_session.rx_keys(),
         false,
     );
-    let b_session = SessionState::new(
+    let b_session = SessionState::with_keys(
         shared_session_id,
         node_a_identity.node_id,
-        resp_session.send_key,
-        resp_session.recv_key,
+        resp_session.tx_keys(),
+        resp_session.rx_keys(),
         false,
     );
 

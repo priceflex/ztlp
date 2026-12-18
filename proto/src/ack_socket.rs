@@ -22,13 +22,8 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use chacha20poly1305::{
-    aead::{Aead, KeyInit},
-    ChaCha20Poly1305, Nonce,
-};
-
-use crate::packet::{DataHeader, SessionId, ZtlpPacket};
-use crate::pipeline::compute_header_auth_tag;
+use crate::packet::SessionId;
+use crate::transport_keys::TxKeys;
 
 /// Get the raw file descriptor from a tokio UDP socket for direct sendto().
 ///
@@ -130,33 +125,18 @@ fn raw_sendto(_fd: i32, _data: &[u8], _dest: &SocketAddr) -> Result<usize, std::
 
 /// Serializes and encrypts a ZTLP data packet synchronously.
 ///
-/// Replicates the exact wire format of `TransportNode::send_data()` but
-/// without any async or pipeline lock dependencies.
+/// Produces the exact wire format of `TransportNode::send_data()` for the
+/// session's negotiated data format, without any async or pipeline lock
+/// dependencies.
 pub fn build_encrypted_packet(
     session_id: SessionId,
-    send_key: &[u8; 32],
+    tx_keys: &TxKeys,
     seq: u64,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let cipher = ChaCha20Poly1305::new(send_key.into());
-    let mut nonce_bytes = [0u8; 12];
-    nonce_bytes[4..12].copy_from_slice(&seq.to_le_bytes());
-    let nonce = Nonce::from_slice(&nonce_bytes);
-
-    let encrypted = cipher
-        .encrypt(nonce, plaintext)
-        .map_err(|e| format!("encryption failed: {}", e))?;
-
-    let mut header = DataHeader::new(session_id, seq);
-    header.payload_len = encrypted.len() as u16;
-    let aad = header.aad_bytes();
-    header.header_auth_tag = compute_header_auth_tag(send_key, &aad, seq);
-
-    let packet = ZtlpPacket::Data {
-        header,
-        payload: encrypted,
-    };
-    Ok(packet.serialize())
+    tx_keys
+        .seal(session_id, seq, plaintext)
+        .map_err(|e| format!("encryption failed: {}", e))
 }
 
 /// Configuration for spawning the ACK sender OS thread.
@@ -166,7 +146,7 @@ pub struct AckSenderConfig {
     /// UDP sendto() is thread-safe — concurrent recv (tokio) and send (OS thread) are safe.
     pub socket_fd: i32,
     pub session_id: SessionId,
-    pub send_key: [u8; 32],
+    pub tx_keys: TxKeys,
     pub peer_addr: SocketAddr,
     pub stop_flag: Arc<AtomicBool>,
     /// Shared seq counter with the main transport.
@@ -194,7 +174,7 @@ pub fn spawn_ack_sender(config: AckSenderConfig) -> std::sync::mpsc::Sender<Vec<
             let AckSenderConfig {
                 socket_fd,
                 session_id,
-                send_key,
+                tx_keys,
                 peer_addr,
                 stop_flag,
                 seq_counter,
@@ -222,8 +202,8 @@ pub fn spawn_ack_sender(config: AckSenderConfig) -> std::sync::mpsc::Sender<Vec<
                 while let Ok(f) = rx.try_recv() {
                     if !f.is_empty() && f[0] == FRAME_NACK {
                         // NACK — send immediately
-                        let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
-                        match build_encrypted_packet(session_id, &send_key, seq, &f) {
+                        let seq = crate::transport_keys::reserve_seqs(&seq_counter, 1);
+                        match build_encrypted_packet(session_id, &tx_keys, seq, &f) {
                             Ok(pkt) => {
                                 if let Err(e) = raw_sendto(socket_fd, &pkt, &peer_addr) {
                                     error_count += 1;
@@ -252,8 +232,8 @@ pub fn spawn_ack_sender(config: AckSenderConfig) -> std::sync::mpsc::Sender<Vec<
                 // deduplicates by packet seq, so redundant sends are harmless.
                 const REDUNDANT_SENDS: usize = 5;
                 const REDUNDANT_DELAY_US: u64 = 1000; // 1ms between sends
-                let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
-                match build_encrypted_packet(session_id, &send_key, seq, &latest_frame) {
+                let seq = crate::transport_keys::reserve_seqs(&seq_counter, 1);
+                match build_encrypted_packet(session_id, &tx_keys, seq, &latest_frame) {
                     Ok(pkt) => {
                         for attempt in 0..REDUNDANT_SENDS {
                             if let Err(e) = raw_sendto(socket_fd, &pkt, &peer_addr) {

@@ -1,0 +1,90 @@
+# ─────────────────────────────────────────────────────────────────────────
+# gitleaks configuration for the ZTLP repo (SEC-4 / H3).
+#
+# Purpose: let the `gitleaks` CI job (`.github/workflows/ci.yml`) scan the
+# full working tree and pass with 0 findings, while still catching any NEW
+# real secret that gets committed.
+#
+# Policy (SEC-4):
+#   * Real secrets MUST live in the deployment environment / secret manager,
+#     never in the repo. demo/ and ztlp.net/ are kept 100% clean — no
+#     allowlist entries point at them.
+#   * The allowlist below covers ONLY pre-existing, intentional dummy test
+#     fixtures and generated artifacts that trip the generic high-entropy
+#     `generic-api-key` / `private-key` rules. Every entry is path-scoped and
+#     documented. Do NOT add new entries without a comment explaining why the
+#     matched string is not a real secret.
+# ─────────────────────────────────────────────────────────────────────────
+
+title = "ztlp gitleaks config (SEC-4)"
+
+[extend]
+# Start from the default gitleaks ruleset so we keep ALL default detection
+# (AWS/GCP/GitHub tokens, private keys, etc.) and only suppress the specific
+# documented false positives below.
+useDefault = true
+
+[allowlist]
+description = "SEC-4: pre-existing intentional dummy fixtures / generated artifacts (documented per entry)"
+
+# ── In-scope (SEC-4 owns these paths; kept clean, listed for completeness) ─
+# (none — demo/ and ztlp.net/ production/config files contain no secrets)
+
+# ── Out-of-scope dummy test fixtures (cannot be fixed within SEC-4 scope) ──
+
+# admin/test/services/ztlp/ns_client_test.rb:194
+#   secret_hex = "00112233445566778899aabbcc..." — repeated-pattern dummy hex
+#   in a unit test; not a real credential.
+# bootstrap/docs/*.md + bootstrap/test/** — enrollment-token examples use
+# obviously-fake token ids ("abc123def456", "ab12cd34ef567890") and Rails
+# time expressions ("23.hours.from_now") that look like tokens to the
+# generic rule.
+# config/examples/relay.yaml:71 — example config with placeholder
+# secret: "0123456789abcdef..." (documented placeholder, not a real key).
+# docker-compose-full-stack.yml:62,165 — root-level compose example with a
+# placeholder API_SECRET. Out of SEC-4 scope (root file); placeholder value.
+# examples/gateway-auth-poc/verify_direct.py:12 — PoC script with a hardcoded
+# demo SECRET constant. Out of SEC-4 scope; intentionally-public PoC value.
+# gateway/test/fixtures/quic_handshake_vector.json — committed QUIC test
+# vector with fixed key_hex values (deterministic test fixture).
+# gateway/test/support/tls_test_helper.ex:465 — builds an RSA private key
+# PEM *string template* in a test helper (the "-----BEGIN RSA PRIVATE
+# KEY-----" literal is a header, not key material).
+# macos/ZTLP/ZTLPTests/ZTLPTests.swift:377 — repeated-pattern dummy hex
+# ("0123456789abcdef" * 4) in a Swift unit test.
+# proto/src/agent/config.rs:1475, proto/src/bin/ztlp-cli.rs:16497 — Rust unit
+# tests with hardcoded dummy relay/secret strings. proto/ is out of SEC-4
+# scope; these are test-only constants.
+# proto/src/agent/local_tls.rs:1002 — embedded EC PRIVATE KEY PEM *template*
+# string inside a Rust test (header line, not real key material).
+# relay/test/fixtures/client_route_signed_vector.json — committed HMAC test
+# vector with a fixed secret_hex (deterministic cross-language test fixture).
+# stress/results-baseline-20260314/logs/**/server.log — committed stress-test
+# baseline logs. The "key": "..." fields are per-run generated ephemeral
+# session keys captured in logs, not standing credentials.
+# tenants/test-ztlp/docker-compose.yml:12 — test tenant compose with a
+# placeholder KEY_PUB ("pub_e8d3..."). Out of SEC-4 scope; test fixture.
+# ztlp.net/tests/test_launch_app.py:793 — pubkey = "0123456789abcdef" * 4,
+# an obviously-fake repeated-hex pubkey in a Python unit test.
+
+paths = [
+  '''admin/test/services/ztlp/ns_client_test\.rb''',
+  '''bootstrap/docs/enrollment_token_lifecycle\.md''',
+  '''bootstrap/docs/z2ls_enrollment_runbook\.md''',
+  '''bootstrap/test/fixtures/enrollment_tokens\.yml''',
+  '''bootstrap/test/models/enrollment_token_test\.rb''',
+  '''bootstrap/test/services/token_generator_test\.rb''',
+  '''config/examples/relay\.yaml''',
+  '''docker-compose-full-stack\.yml''',
+  '''examples/gateway-auth-poc/verify_direct\.py''',
+  '''gateway/test/fixtures/quic_handshake_vector\.json''',
+  '''gateway/test/support/tls_test_helper\.ex''',
+  '''macos/ZTLP/ZTLPTests/ZTLPTests\.swift''',
+  '''proto/src/agent/config\.rs''',
+  '''proto/src/bin/ztlp-cli\.rs''',
+  '''proto/src/agent/local_tls\.rs''',
+  '''relay/test/fixtures/client_route_signed_vector\.json''',
+  '''stress/results-baseline-20260314/logs/''',
+  '''tenants/test-ztlp/docker-compose\.yml''',
+  '''ztlp\.net/tests/test_launch_app\.py''',
+]

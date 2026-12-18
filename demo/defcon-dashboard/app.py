@@ -12,7 +12,16 @@ from flask import Flask, jsonify, request
 
 app = Flask(__name__)
 
-HMAC_KEY = os.environ.get("ZTLP_DEMO_HMAC_KEY", "supersecretkey").encode()
+# SEC-4: no committed fallback secret. The compose file requires
+# ZTLP_DEMO_HMAC_KEY from the environment; fail closed if it's missing
+# rather than silently defaulting to a weak published value.
+_hmac_key = os.environ.get("ZTLP_DEMO_HMAC_KEY")
+if not _hmac_key:
+    raise SystemExit(
+        "ZTLP_DEMO_HMAC_KEY is required (set it in the environment / .env; "
+        "it must equal the gateway's ZTLP_HEADER_HMAC_SECRET)"
+    )
+HMAC_KEY = _hmac_key.encode()
 START_TIME = time.time()
 
 

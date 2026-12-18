@@ -287,11 +287,55 @@ jobs:
             bench/latest-perf-gate.json
           retention-days: 90
 
+  # ── Security: secret scanning (gitleaks) ─────────────────────────────
+  # SEC-4 (H3): scan the CURRENT working tree for committed secrets.
+  #
+  # We deliberately do NOT use gitleaks-action@v2 here: it requires a
+  # GITLEAKS_LICENSE for organizations and, by default, scans the full git
+  # history — which would re-trip on the pre-SEC-4 secrets that already
+  # live in old commits (they were rotated per Q-1, but history is
+  # immutable). Instead we pin the gitleaks CLI and scan the checked-out
+  # tree with --no-git, so the gate is "the tree we are about to merge is
+  # clean", which is exactly what we control. History rewriting / secret
+  # rotation is tracked separately.
+  gitleaks:
+    name: Gitleaks (Secret Scan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install gitleaks (pinned)
+        run: |
+          GITLEAKS_VERSION=8.21.2
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | tar -xz -C /usr/local/bin gitleaks
+          gitleaks version
+
+      - name: Scan working tree for secrets
+        # --no-git: scan the file tree, not git history (see job comment).
+        # .gitleaks.toml allowlists documented false-positive test fixtures.
+        run: |
+          gitleaks detect --no-git --source . --redact -v \
+            --report-format sarif --report-path gitleaks-report.sarif || {
+              echo "::error::gitleaks found secrets in the working tree"
+              cat gitleaks-report.sarif 2>/dev/null || true
+              exit 1
+            }
+
+      - name: Upload gitleaks report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gitleaks-report-${{ github.sha }}
+          path: gitleaks-report.sarif
+          retention-days: 30
+          if-no-files-found: ignore
+
   # ── Summary gate ──────────────────────────────────────────────
   ci-pass:
     name: CI ✅
     if: always()
-    needs: [rust, cargo-audit, relay, ns, gateway, interop, perf-gate]
+    needs: [rust, cargo-audit, relay, ns, gateway, interop, perf-gate, gitleaks]
     runs-on: ubuntu-latest
     steps:
       - name: Check all jobs passed

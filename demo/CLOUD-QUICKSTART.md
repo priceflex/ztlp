@@ -24,6 +24,60 @@ Open UDP **23095** (relay1), **23096** (NS), **23097** (gateway) and TCP 22 in
 the cloud firewall. `/var/lib/ztlp` must be a real ext4/xfs path (NOT tmpfs,
 NOT FUSE) — the CA and QUIC certs persist there. The ship script creates it.
 
+## 0b. Secrets & keys (SEC-4: generated per deployment, never committed)
+
+The demo stack needs four secret values and two key files. As of SEC-4 none
+of them live in the repo — generate them once per deployment and keep them
+only in the deployment environment (`.env` on the box, or your secret
+manager):
+
+```bash
+cd demo
+
+# 1. Enrollment secret (zone) — NS ZTLP_ENROLLMENT_SECRET
+openssl rand -hex 32 > .env.enrollment        # 64 hex chars
+
+# 2. Relay registration secret — relay1/relay2/gateway ZTLP_RELAY_REGISTRATION_SECRET
+openssl rand -hex 32 > .env.relay             # 64 hex chars
+
+# 3. Header-HMAC key — gateway ZTLP_HEADER_HMAC_SECRET == dashboard ZTLP_DEMO_HMAC_KEY
+openssl rand -hex 32 > .env.hmac              # 64 hex chars
+
+# 4. NS registration-signing key (record signer; its pubkey is the
+#    gateway's ZTLP_GATEWAY_TRUST_ANCHORS) and the gateway's fixed
+#    component-auth identity. Both are 32-byte hex Ed25519 seeds.
+openssl rand -hex 32 > ns-registration.key
+openssl rand -hex 32 > gateway-identity.key
+```
+
+Then compose them into one `.env` next to `defcon-cloud-compose.yml` (the
+compose file reads these via `${VAR:?...}` and refuses to start without
+them):
+
+```bash
+cat > .env <<EOF
+ZTLP_ENROLLMENT_SECRET=$(cat .env.enrollment)
+ZTLP_RELAY_REGISTRATION_SECRET=$(cat .env.relay)
+ZTLP_HEADER_HMAC_SECRET=$(cat .env.hmac)
+EOF
+chmod 600 .env .env.* && rm .env.enrollment .env.relay .env.hmac
+```
+
+The gateway identity key's Ed25519 **public** key must be allowlisted in
+`demo/ns-config.yaml` under `component_auth.allowed_keys` (public keys are
+not secrets — that file stays committed). Derive it from the seed with the
+`ztlp` CLI built from `proto/`:
+
+```bash
+cargo build --release --bin ztlp            # in proto/
+./proto/target/release/ztlp keygen --help   # (seed->pubkey derivation)
+# or directly: python3 -c "..." using ed25519 on the hex seed
+```
+
+If you rotate any key, update `ZTLP_GATEWAY_TRUST_ANCHORS` in
+`defcon-cloud-compose.yml` and `component_auth.allowed_keys` in
+`ns-config.yaml` to the new public keys, then restart the stack.
+
 ## 1. Server: one command from your workstation
 
 Never build on the 2 vCPU cloud box (the gateway image compiles msquic).
@@ -72,17 +126,21 @@ rebuild, and `install` copies the binary).
 ## 3. Client: enroll — three commands, no config editing
 
 ```bash
-echo -n 06984504bf07f1cd8462fd9909dcd39cd3e04beb96100a3bbe45eb6113025103 > /tmp/defcon-zone-secret.hex
+# Zone + relay secrets were generated on the cloud box at deploy time
+# (see "Secrets & keys" above). Pull them from the deployment's
+# .env / operator notes — they are NOT in the repo (SEC-4).
+echo -n "$ZTLP_ENROLLMENT_SECRET" > /tmp/defcon-zone-secret.hex
 ztlp admin enroll --zone defcon.ztlp --secret /tmp/defcon-zone-secret.hex \
    --ns-server 44.240.16.59:23096 --relay 44.240.16.59:23095 \
    --gateway 44.240.16.59:23097 --expires 24h
 ztlp setup --token 'ztlp://enroll/...' --name my-laptop-01 --yes \
-   --relay-secret 03949c364265e5e2cf0eb0f90a27cf51b97e85c2564a9ece899d6daab2a70d7c
+   --relay-secret "$ZTLP_RELAY_REGISTRATION_SECRET"
 ```
 
 - Zone secret = `ZTLP_ENROLLMENT_SECRET`, relay secret =
-  `ZTLP_RELAY_REGISTRATION_SECRET`, both in `defcon-cloud-compose.yml`
-  (demo-only, published on purpose). `--secret` wants a FILE path.
+  `ZTLP_RELAY_REGISTRATION_SECRET`, both read from the deployment
+  environment (SEC-4: no longer committed to the repo). `--secret`
+  wants a FILE path.
 - **Pick a device name nobody has used before** (`--name`). Tokens are
   single-use and NS rejects a taken name (`0x08 0x05`).
 - `ztlp setup` writes `~/.ztlp/identity.json`, `config.toml` AND
@@ -100,7 +158,7 @@ ztlp setup --token 'ztlp://enroll/...' --name my-laptop-01 --yes \
 
   ```toml
   [tunnel]
-  relay_secret = "03949c364265e5e2cf0eb0f90a27cf51b97e85c2564a9ece899d6daab2a70d7c"
+  relay_secret = "<value of ZTLP_RELAY_REGISTRATION_SECRET from your deployment env>"
   ```
 
 ## 4. Client: run the agent and hit the dashboard
@@ -230,10 +288,10 @@ or `--relay-secret-file <path>` and falls back to `agent.toml`. It picks up
 docker compose -f demo/defcon-cloud-compose.yml build
 docker save demo-ns demo-relay1 demo-relay2 demo-gateway demo-dashboard -o /tmp/ztlp-demo-images.tar
 scp -i $KEY /tmp/ztlp-demo-images.tar $BOX:/tmp/
-scp -i $KEY demo/defcon-cloud-compose.yml demo/gateway-config.yaml demo/gateway-identity.key \
-    demo/ns-config.yaml demo/ns-registration.key $BOX:~/ztlp/demo/
+scp -i $KEY demo/defcon-cloud-compose.yml demo/gateway-config.yaml \
+    demo/ns-config.yaml $BOX:~/ztlp/demo/
 ssh -i $KEY $BOX '
-  cd ~/ztlp/demo && chmod 644 *.yml *.yaml gateway-identity.key ns-registration.key
+  cd ~/ztlp/demo && chmod 644 *.yml *.yaml
   sudo mkdir -p /var/lib/ztlp/ca /var/lib/ztlp/gateway && sudo chmod 777 /var/lib/ztlp/ca /var/lib/ztlp/gateway
   sudo docker load -i /tmp/ztlp-demo-images.tar && rm /tmp/ztlp-demo-images.tar
   sudo docker compose -f defcon-cloud-compose.yml down -v --remove-orphans

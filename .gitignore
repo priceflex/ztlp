@@ -79,3 +79,15 @@ tenants/*/root_key.json
 /captures/
 /ns/*.log
 /fullstack/last-run.log
+/ztlp.net/out.log
+
+# Demo/demo-stack secrets & generated keys (SEC-4 / H3). These are generated
+# per-deployment (openssl rand -hex 32 / ztlp keygen) and MUST NOT be committed.
+# Regenerate locally; see demo/CLOUD-QUICKSTART.md "Secrets & keys" section.
+demo/*.key
+ztlp.net/*.key
+!demo/*.key.example
+
+# Python bytecode / test caches
+__pycache__/
+*.pyc

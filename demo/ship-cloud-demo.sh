@@ -41,7 +41,10 @@ TAR=/tmp/ztlp-demo-images.tar
 IMAGES=(demo-ns demo-relay1 demo-relay2 demo-gateway demo-dashboard)
 # Everything the compose file mounts. scp preserves 0600; ns/gateway run as
 # uid 999 and need world-readable, so EVERY file here gets chmod 644 remotely.
-SHIP_FILES=(defcon-cloud-compose.yml gateway-config.yaml gateway-identity.key ns-config.yaml ns-registration.key)
+# SEC-4: the signing/identity keys (ns-registration.key, gateway-identity.key)
+# are generated locally per deployment (see CLOUD-QUICKSTART.md "Secrets &
+# keys"), so they are no longer in SHIP_FILES — generate them before shipping.
+SHIP_FILES=(defcon-cloud-compose.yml gateway-config.yaml ns-config.yaml)
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; CYAN='\033[0;36m'; BOLD='\033[1m'; RESET='\033[0m'
 step()    { echo -e "${GREEN}▶${RESET} ${BOLD}$1${RESET}"; }

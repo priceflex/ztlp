@@ -2067,33 +2067,60 @@ const NS_REJECT_STORAGE_ERROR: &str =
 ///   rejection, and unknown future codes;
 /// - zone mismatch (name outside `--zone`), which `ns_publish_self` detects
 ///   before any socket I/O;
-/// - an `--ns-server` argument that cannot even resolve (`resolve_ns_address`
-///   errors: missing port, non-numeric port, DNS failure).
+/// - an `--ns-server` argument with invalid syntax (missing port, non-numeric
+///   port, unparseable address) — these are configuration errors that
+///   retries cannot fix.
 ///
 /// Transient — the NS was not there, or did not answer in time; a retry may
 /// succeed:
 /// - the `timeout waiting for NS server response` publish timeout;
 /// - `network error during KEY registration` (ICMP port-unreachable, etc.);
 /// - UDP send/receive transport failures;
-/// - a bare reason code 0x0B (NS storage error, "retry may succeed").
+/// - a bare reason code 0x0B (NS storage error, "retry may succeed");
+/// - DNS resolution failures (transient network/DNS issues).
 ///
 /// Fail-closed rule: any error text that is not recognised as transient IS
 /// fatal. An unrecognized error is treated as a real rejection rather than a
 /// flaky network, so a future error variant cannot silently keep a listener
 /// serving with a stale registration.
 fn is_transient_ns_publish_error(error: &str) -> bool {
+    // Check for invalid --ns-server configuration (syntax/port errors) FIRST.
+    // These are permanent misconfigurations, not transient network issues.
+    if error.contains("invalid --ns-server port") {
+        return false; // non-numeric port (e.g. "127.0.0.1:notaport")
+    }
+    if error.contains("invalid --ns-server") && error.contains("expected HOST:PORT") {
+        return false; // missing port separator
+    }
+
+    // Check for transient transport-level errors BEFORE checking for "rejected".
+    // This prevents hostname substring collisions (e.g. "rejected-ns.internal"
+    // in timeout or DNS error messages).
+    if error.contains("timeout waiting for NS server response") {
+        return true; // publish timeout is always transient
+    }
+    if error.contains("network error during KEY registration") {
+        return true; // network errors (ICMP, connection refused) are transient
+    }
+    if error.contains("DNS resolution failed") || error.contains("DNS returned no addresses") {
+        return true; // DNS failures are transient network issues
+    }
+
+    // Check for transient storage error (0x0B)
     if error.contains(NS_REJECT_STORAGE_ERROR) {
         return true; // 0x0B: transient server-side storage error
     }
+
+    // All other `rejected:` verdicts are permanent server decisions.
     if error.contains("rejected") {
-        // Every other `rejected:` verdict is the server's considered answer.
         return false;
     }
+
     if error.contains("is not within zone") {
         return false; // local zone mismatch (checked before any socket I/O)
     }
-    // Everything else is transport-level: publish timeout, socket errors,
-    // or `resolve_ns_address` failures. None is a server verdict.
+
+    // Remaining transport-level errors (socket errors, UDP failures) are transient.
     true
 }
 
@@ -17991,6 +18018,71 @@ mod tests {
         assert_eq!(
             classify_heartbeat_publish(&network),
             HeartbeatPublish::Transient
+        );
+    }
+
+    /// Regression test for GH-140 CodeRabbit findings:
+    /// 1. Timeout errors with hostnames containing "rejected" must be transient
+    /// 2. Invalid --ns-server syntax errors must be permanent (fail-fast)
+    #[test]
+    fn ns_publish_error_classification_edge_cases() {
+        // Finding 1 (ztlp-cli.rs:2088): Timeout with hostname containing "rejected"
+        // must be classified as transient, not permanent.
+        let timeout_with_rejected_hostname =
+            Err("timeout waiting for NS server response at rejected-ns.internal:23096".to_string());
+        assert_eq!(
+            classify_heartbeat_publish(&timeout_with_rejected_hostname),
+            HeartbeatPublish::Transient,
+            "timeout to hostname with 'rejected' must be transient"
+        );
+
+        // Also test DNS resolution failure with "rejected" in hostname
+        let dns_with_rejected_hostname = Err(
+            "DNS resolution failed for --ns-server 'rejected-ns.internal:23096': temporary failure"
+                .to_string(),
+        );
+        assert_eq!(
+            classify_heartbeat_publish(&dns_with_rejected_hostname),
+            HeartbeatPublish::Transient,
+            "DNS failure to hostname with 'rejected' must be transient"
+        );
+
+        // Finding 2 (ztlp-cli.rs:2097): Invalid --ns-server port syntax must be permanent
+        let invalid_port =
+            Err("invalid --ns-server port 'notaport' in '127.0.0.1:notaport'".to_string());
+        assert_eq!(
+            classify_heartbeat_publish(&invalid_port),
+            HeartbeatPublish::Failed,
+            "invalid --ns-server port must be permanent (fail-fast)"
+        );
+
+        // Invalid --ns-server syntax (missing port) must be permanent
+        let missing_port =
+            Err("invalid --ns-server 'hostname': expected HOST:PORT or IP:PORT".to_string());
+        assert_eq!(
+            classify_heartbeat_publish(&missing_port),
+            HeartbeatPublish::Failed,
+            "invalid --ns-server syntax must be permanent (fail-fast)"
+        );
+
+        // DNS resolution failure (transient) should be transient
+        let dns_failure = Err(
+            "DNS resolution failed for --ns-server 'ns.example.com:23096': name not found"
+                .to_string(),
+        );
+        assert_eq!(
+            classify_heartbeat_publish(&dns_failure),
+            HeartbeatPublish::Transient,
+            "DNS resolution failure must be transient"
+        );
+
+        // DNS returned no addresses (transient)
+        let dns_no_addresses =
+            Err("DNS returned no addresses for --ns-server 'ns.example.com:23096'".to_string());
+        assert_eq!(
+            classify_heartbeat_publish(&dns_no_addresses),
+            HeartbeatPublish::Transient,
+            "DNS returned no addresses must be transient"
         );
     }
 

@@ -110,7 +110,7 @@ defmodule ZtlpNs.DemoComposeConsistencyTest do
     end
   end
 
-  test "relays run prod HMAC mode and share one registration secret with the gateway" do
+  test "relays run prod HMAC mode and share one env-injected registration secret with the gateway" do
     base = parse(@base)
 
     for relay <- ["relay1", "relay2"] do
@@ -122,23 +122,32 @@ defmodule ZtlpNs.DemoComposeConsistencyTest do
       for svc <- ["relay1", "relay2", "gateway"] do
         s = base[svc]["environment"]["ZTLP_RELAY_REGISTRATION_SECRET"]
         assert is_binary(s) and s != "", "#{svc}: ZTLP_RELAY_REGISTRATION_SECRET missing"
-        assert Regex.match?(~r/^[0-9a-f]{64}$/, s), "#{svc}: secret should be 64 lowercase hex (openssl rand -hex 32)"
+
+        assert Regex.match?(~r/^\$\{ZTLP_RELAY_REGISTRATION_SECRET:\?[^}]+\}$/, s),
+               "#{svc}: secret must use a required env placeholder (${ZTLP_RELAY_REGISTRATION_SECRET:?...}), not a committed literal; got #{inspect(s)}"
+
         s
       end
 
-    assert length(Enum.uniq(secrets)) == 1, "relay1/relay2/gateway must share ONE secret, got #{inspect(secrets)}"
+    assert length(Enum.uniq(secrets)) == 1, "relay1/relay2/gateway must share ONE env placeholder, got #{inspect(secrets)}"
 
-    # It must NOT be the zone enrollment secret (different trust domain).
-    refute hd(secrets) == base["ns"]["environment"]["ZTLP_ENROLLMENT_SECRET"],
+    # Enrollment secret must also be an env placeholder and distinct from relay secret.
+    enroll_secret = base["ns"]["environment"]["ZTLP_ENROLLMENT_SECRET"]
+
+    assert Regex.match?(~r/^\$\{ZTLP_ENROLLMENT_SECRET:\?[^}]+\}$/, enroll_secret),
+           "ns: ZTLP_ENROLLMENT_SECRET must use a required env placeholder, got #{inspect(enroll_secret)}"
+
+    refute hd(secrets) == enroll_secret,
            "relay secret must differ from ZTLP_ENROLLMENT_SECRET"
   end
 
-  test "CLOUD-QUICKSTART publishes the same relay secret for clients" do
-    base = parse(@base)
-    secret = base["relay1"]["environment"]["ZTLP_RELAY_REGISTRATION_SECRET"]
+  test "CLOUD-QUICKSTART documents env-based relay_secret without committing a literal 64-hex secret" do
     body = File.read!(@quickstart)
 
-    assert body =~ ~r/relay_secret\s*=\s*"#{secret}"/,
-           "CLOUD-QUICKSTART.md agent.toml example must set [tunnel] relay_secret = \"#{secret}\""
+    refute Regex.match?(~r/relay_secret\s*=\s*"[0-9a-f]{64}"/, body),
+           "CLOUD-QUICKSTART.md must not commit a literal 64-hex relay_secret"
+
+    assert body =~ "ZTLP_RELAY_REGISTRATION_SECRET",
+           "CLOUD-QUICKSTART.md must document ZTLP_RELAY_REGISTRATION_SECRET generation/setup"
   end
 end

@@ -8,10 +8,13 @@ The dashboard must recompute exactly that.
 """
 import hashlib
 import hmac
+import os
+
+os.environ.setdefault("ZTLP_DEMO_HMAC_KEY", "test-key-not-for-production")
 
 import app as dashboard
 
-KEY = b"supersecretkey"
+KEY = os.environ["ZTLP_DEMO_HMAC_KEY"].encode()
 
 
 def _sign(headers, key=KEY):

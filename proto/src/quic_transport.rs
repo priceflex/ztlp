@@ -420,6 +420,19 @@ fn tofu_fallback_reason(write_pin: bool, write_ok: bool) -> &'static str {
     }
 }
 
+/// The `pin_written` field of the SEC-9 TOFU fallback warning: `true` ONLY
+/// when a pin file was actually WRITTEN on this accept.
+///
+/// * `!write_pin` — the stored pin already matched the certificate; no write
+///   was attempted, so `false` (CodeRabbit PR #165 review: an existing-pin
+///   match performs no write and must not report `pin_written=true`).
+/// * `write_pin && write_ok` — first use, and the pin is now on disk.
+/// * `write_pin && !write_ok` — persistence was attempted and FAILED; no pin
+///   was stored, so `false`.
+fn tofu_pin_written(write_pin: bool, write_ok: bool) -> bool {
+    write_pin && write_ok
+}
+
 /// The `reason` field of the SEC-9 TOFU fallback warning on the
 /// `trusted_fp` accept path (`connect_with_socket_trusting`): the caller
 /// pre-trusted this exact fingerprint, but there is still no NS-anchored
@@ -432,6 +445,15 @@ fn trusted_fp_fallback_reason(already_pinned: bool, write_ok: bool) -> &'static 
     } else {
         "trusted_fp_pin_write_failed"
     }
+}
+
+/// The `pin_written` field of the SEC-9 TOFU fallback warning on the
+/// `trusted_fp` accept path: `true` only when `persist_tofu_pin` actually
+/// wrote the pin file. A `trusted_fp_matched` accept performs no write
+/// (`already_pinned` skips `persist_tofu_pin`), so `pin_written` is `false`
+/// there (CodeRabbit PR #165 review).
+fn trusted_fp_pin_written(already_pinned: bool, write_ok: bool) -> bool {
+    !already_pinned && write_ok
 }
 
 /// Best-effort persist of an accepted fingerprint into the TOFU pin store.
@@ -651,6 +673,32 @@ mod decide_cert_tests {
         );
     }
 
+    // ── SEC-9 CodeRabbit PR #165 (line 1207): pin_written accuracy ────────
+    //
+    // `pin_written` must be true ONLY when a pin file was actually written on
+    // this accept. An existing-pin match performs no write, so it must report
+    // `pin_written=false` even though the accept succeeded.
+
+    #[test]
+    fn tofu_pin_written_is_true_only_when_a_pin_was_actually_written() {
+        // Existing pin matched: no write was attempted → false.
+        assert!(!tofu_pin_written(false, true));
+        // First use + write succeeded: the pin file is on disk → true.
+        assert!(tofu_pin_written(true, true));
+        // First use + write FAILED: no pin was stored → false.
+        assert!(!tofu_pin_written(true, false));
+    }
+
+    #[test]
+    fn trusted_fp_pin_written_is_true_only_when_a_pin_was_actually_written() {
+        // trusted_fp already pinned (matched): no write attempted → false.
+        assert!(!trusted_fp_pin_written(true, true));
+        // trusted_fp accepted and persisted for the first time → true.
+        assert!(trusted_fp_pin_written(false, true));
+        // trusted_fp accepted but persistence failed → false.
+        assert!(!trusted_fp_pin_written(false, false));
+    }
+
     #[test]
     fn persist_tofu_pin_reports_failure_when_the_dir_is_unwritable() {
         // A path under a regular FILE cannot be created as a directory, so the
@@ -781,38 +829,6 @@ pub mod tokio_endpoint {
         tc
     }
 
-    /// The gateway / SNI a persistent client is CURRENTLY dialing, published by
-    /// [`QuicClientEndpoint::connect_peer`] and read by the shared TOFU
-    /// verifier purely to name the remote in a fallback warning (SEC-9, M5).
-    ///
-    /// A persistent client installs ONE verifier (keyed by a generated
-    /// per-endpoint pin name) for the life of the endpoint, so the verifier
-    /// cannot be handed a per-connection gateway directly. This shared cell is
-    /// the bridge: `connect_peer` writes the real remote here before each
-    /// connect and the verifier reads it when it warns. It is warning metadata
-    /// only — it never participates in the pin key, the pin file name, or
-    /// certificate acceptance, so existing pins keep matching.
-    #[derive(Debug, Clone)]
-    pub(super) struct DialIdentity {
-        pub(super) gateway: String,
-        pub(super) sni: String,
-    }
-
-    /// Shared, lock-protected [`DialIdentity`] slot handed to a persistent
-    /// client's TOFU verifier so it can name the gateway it is currently
-    /// dialing in a fallback warning. `None` until the first `connect_peer`.
-    #[derive(Debug, Default)]
-    pub(super) struct DialIdentityCell(std::sync::Mutex<Option<DialIdentity>>);
-
-    impl DialIdentityCell {
-        fn set(&self, identity: DialIdentity) {
-            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(identity);
-        }
-        fn get(&self) -> Option<DialIdentity> {
-            self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
-        }
-    }
-
     /// [SAST fix: lqq-wjuo] TOFU (Trust On First Use) certificate
     /// verifier for the QUIC transport layer. Replaces the previous
     /// NoCertVerifier, which unconditionally accepted ANY certificate
@@ -848,6 +864,11 @@ pub mod tokio_endpoint {
     /// silent, repeatable MITM into a hard connection failure.
     #[derive(Debug)]
     struct TofuCertVerifier {
+        /// The PIN KEY this verifier pins under (`pin_key_for` /
+        /// `pin_key_for_service`, or a generated per-endpoint key for a
+        /// persistent client). It names the pin FILE — it is NOT the gateway
+        /// identity; the warning names the dialed remote via `dial_gateway` /
+        /// `dial_sni` below.
         server_name: String,
         /// Directory pins are stored in. Defaults to
         /// `~/.ztlp/quic_pins` via `new()`; overridable via
@@ -861,19 +882,13 @@ pub mod tokio_endpoint {
         /// `server_name` is a generated per-endpoint pin key, not a gateway
         /// identity, so logging it would name the generated key instead of the
         /// gateway. This field does NOT participate in the pin key / pin file
-        /// name, so carrying it never churns existing pins. `None` = fall back
-        /// to `server_name` (the two are equal on every non-persistent path).
+        /// name, so carrying it never churns existing pins. Set on every
+        /// production dial path; `None` only for test verifiers.
         dial_gateway: Option<String>,
-        /// The SNI the dial presented, for the same warning purpose. `None` =
-        /// fall back to `server_name`. Never affects the pin file name.
+        /// The SNI the dial presented, for the same warning purpose. Set on
+        /// every production dial path; `None` only for test verifiers. Never
+        /// affects the pin file name.
         dial_sni: Option<String>,
-        /// Shared cell a persistent client publishes its CURRENTLY-dialed
-        /// gateway / SNI into (see [`DialIdentityCell`]). When set, it wins
-        /// over the static `dial_gateway` / `dial_sni` fields for the warning,
-        /// because a persistent endpoint reuses ONE verifier across many
-        /// `connect_peer` calls to different gateways. Warning metadata only —
-        /// never affects the pin key, pin file name, or acceptance.
-        dial_identity: Option<Arc<DialIdentityCell>>,
         /// NS-anchored trust: what the name server said about this gateway.
         /// Default = legacy TOFU behavior.
         expect: super::CertExpectation,
@@ -1018,85 +1033,73 @@ pub mod tokio_endpoint {
     }
 
     impl TofuCertVerifier {
-        fn new(server_name: &str) -> Self {
+        fn new(pin_key: &str) -> Self {
             Self {
-                server_name: server_name.to_string(),
+                server_name: pin_key.to_string(),
                 pin_dir: Self::default_pin_dir(),
                 dial_gateway: None,
                 dial_sni: None,
-                dial_identity: None,
                 expect: super::CertExpectation::default(),
                 trusted_fp: None,
             }
         }
 
-        fn with_expectation(server_name: &str, expect: super::CertExpectation) -> Self {
+        /// A verifier for a NON-PERSISTENT dial, carrying the caller-supplied
+        /// gateway / SNI so the TOFU fallback warning names the REAL remote
+        /// instead of the pin key (SEC-9 CodeRabbit review, PR #165 line
+        /// 1026: the static dial identity must be populated on every
+        /// non-persistent path — ordinary socket, service-scoped, and
+        /// trusted-fingerprint dials). Warning metadata only: it never
+        /// participates in the pin key / pin file name, so existing pins keep
+        /// matching.
+        fn for_dial(
+            pin_key: &str,
+            gateway: String,
+            sni: String,
+            expect: super::CertExpectation,
+        ) -> Self {
             Self {
+                dial_gateway: Some(gateway),
+                dial_sni: Some(sni),
                 expect,
-                ..Self::new(server_name)
+                ..Self::new(pin_key)
             }
         }
 
-        /// Attach a shared [`DialIdentityCell`] so a persistent client's single
-        /// verifier can name the gateway it is CURRENTLY dialing in a fallback
-        /// warning (SEC-9, M5). The cell is written by `connect_peer` before
-        /// each connect; the verifier reads it at warn time. Warning metadata
-        /// only: it never touches `server_name`, the pin key, or the pin file
-        /// name, so existing pins keep matching.
-        fn with_dial_identity_cell(mut self, cell: Arc<DialIdentityCell>) -> Self {
-            self.dial_identity = Some(cell);
-            self
-        }
-
-        /// The gateway to name in a warning: the persistent client's currently
-        /// dialed gateway when a shared cell is present and populated, else the
-        /// statically attached dial gateway, else the (sanitized) pin key in
-        /// `server_name`.
+        /// The gateway to name in a warning: the real dialed remote when the
+        /// dial carried its identity (every production path does), else the
+        /// (sanitized) pin key in `server_name` (test verifiers only).
         fn warn_gateway(&self) -> String {
-            if let Some(cell) = &self.dial_identity {
-                if let Some(id) = cell.get() {
-                    return id.gateway;
-                }
-            }
             self.dial_gateway
                 .clone()
                 .unwrap_or_else(|| self.server_name.clone())
         }
 
-        /// The SNI to name in a warning: the persistent client's currently
-        /// dialed SNI when a shared cell is present and populated, else the
-        /// statically attached dial SNI, else `"-"` (the per-connection paths
-        /// that set `dial_sni` always know it; the fallback only hits verifiers
-        /// built without identity, where there is nothing useful to log).
+        /// The SNI to name in a warning: the SNI the dial presented when it
+        /// carried its identity, else `"-"` (test verifiers built without one;
+        /// production dials always know it).
         fn warn_sni(&self) -> String {
-            if let Some(cell) = &self.dial_identity {
-                if let Some(id) = cell.get() {
-                    return id.sni;
-                }
-            }
             self.dial_sni.clone().unwrap_or_else(|| "-".to_string())
         }
 
-        fn with_pin_dir_pub(server_name: &str, pin_dir: std::path::PathBuf) -> Self {
+        fn with_pin_dir_pub(pin_key: &str, pin_dir: std::path::PathBuf) -> Self {
             Self {
-                server_name: server_name.to_string(),
+                server_name: pin_key.to_string(),
                 pin_dir,
                 dial_gateway: None,
                 dial_sni: None,
-                dial_identity: None,
                 expect: super::CertExpectation::default(),
                 trusted_fp: None,
             }
         }
 
         #[cfg(test)]
-        fn with_pin_dir(server_name: &str, pin_dir: std::path::PathBuf) -> Self {
+        fn with_pin_dir(pin_key: &str, pin_dir: std::path::PathBuf) -> Self {
             Self {
-                server_name: server_name.to_string(),
+                server_name: pin_key.to_string(),
                 pin_dir,
                 dial_gateway: None,
                 dial_sni: None,
-                dial_identity: None,
                 expect: super::CertExpectation::default(),
                 trusted_fp: None,
             }
@@ -1104,16 +1107,15 @@ pub mod tokio_endpoint {
 
         #[cfg(test)]
         fn with_pin_dir_and_expectation(
-            server_name: &str,
+            pin_key: &str,
             pin_dir: std::path::PathBuf,
             expect: super::CertExpectation,
         ) -> Self {
             Self {
-                server_name: server_name.to_string(),
+                server_name: pin_key.to_string(),
                 pin_dir,
                 dial_gateway: None,
                 dial_sni: None,
-                dial_identity: None,
                 expect,
                 trusted_fp: None,
             }
@@ -1181,22 +1183,24 @@ pub mod tokio_endpoint {
         /// (the connection must be rejected).
         fn verify_or_pin(&self, cert: &CertificateDer<'_>) -> Result<(), String> {
             use super::{
-                decide_cert, persist_tofu_pin, tofu_fallback_reason, trusted_fp_fallback_reason,
-                CertDecision, CertReject,
+                decide_cert, persist_tofu_pin, tofu_fallback_reason, tofu_pin_written,
+                trusted_fp_fallback_reason, trusted_fp_pin_written, CertDecision, CertReject,
             };
             let fingerprint = Self::fingerprint(cert);
             let path = self.pin_path();
             let pinned = std::fs::read_to_string(&path).ok();
 
             // SEC-9 (M5): the warning emitted on every non-NS-backed accept.
-            // `reason` describes the trust state; `write_ok` distinguishes a
-            // pin that is now stored from one whose write failed, so a first-use
-            // accept is never reported as pinned before the write succeeds.
+            // `reason` describes the trust state; `pin_written` is true ONLY
+            // when a pin file was actually written on this accept (an
+            // existing-pin match writes nothing; a failed write stores
+            // nothing), so a first-use accept is never reported as pinned
+            // before the write succeeds.
             // The message names the missing CERTIFICATE BINDING, not a missing
             // verified record: a gateway with a verified record but no published
             // fingerprint still lands here (see `decide_cert`), and telling the
             // operator to go enroll it would send them the wrong way.
-            let warn_tofu_fallback = |reason: &str, write_ok: bool| {
+            let warn_tofu_fallback = |reason: &str, pin_written: bool| {
                 tracing::warn!(
                     target: "ztlp::quic_transport::tofu_fallback",
                     gateway = %self.warn_gateway(),
@@ -1204,7 +1208,7 @@ pub mod tokio_endpoint {
                     fingerprint = %fingerprint,
                     pin_file = %path.display(),
                     reason = reason,
-                    pin_written = write_ok,
+                    pin_written = pin_written,
                     "TOFU fallback: accepting a QUIC certificate WITHOUT NS-anchored \
                      certificate binding — the certificate is not bound to a verified \
                      name-server record (unenrolled name, raw ip:port target, an \
@@ -1239,13 +1243,14 @@ pub mod tokio_endpoint {
                 // lives in `decide_cert`, never reached here) are unchanged.
                 let already_pinned = pinned.as_deref().map(str::trim) == Some(fingerprint.as_str());
                 let write_ok = if already_pinned {
+                    // An existing matching pin: no write is attempted at all.
                     true
                 } else {
                     persist_tofu_pin(&path, &fingerprint).is_ok()
                 };
                 warn_tofu_fallback(
                     trusted_fp_fallback_reason(already_pinned, write_ok),
-                    write_ok,
+                    trusted_fp_pin_written(already_pinned, write_ok),
                 );
                 return Ok(());
             }
@@ -1270,7 +1275,13 @@ pub mod tokio_endpoint {
                         true
                     };
                     if !ns_backed {
-                        warn_tofu_fallback(tofu_fallback_reason(write_pin, write_ok), write_ok);
+                        warn_tofu_fallback(
+                            tofu_fallback_reason(write_pin, write_ok),
+                            // `pin_written` is true ONLY when the pin file was
+                            // actually written (an existing-pin match writes
+                            // nothing — CodeRabbit PR #165 line 1207).
+                            tofu_pin_written(write_pin, write_ok),
+                        );
                     }
                     Ok(())
                 }
@@ -1754,8 +1765,10 @@ pub mod tokio_endpoint {
             expect: super::CertExpectation,
             pin_dir: Option<std::path::PathBuf>,
         ) -> Result<QuicConnection, QuicTransportError> {
-            let verifier = TofuCertVerifier::with_expectation(
+            let verifier = TofuCertVerifier::for_dial(
                 &pin_key_for_service(remote, server_name, relayed_service),
+                remote.to_string(),
+                server_name.to_string(),
                 expect,
             );
             Self::connect_with_verifier(cfg, remote, server_name, std_socket, verifier, pin_dir)
@@ -1783,7 +1796,12 @@ pub mod tokio_endpoint {
             trusted_fp: &str,
             pin_dir: Option<std::path::PathBuf>,
         ) -> Result<QuicConnection, QuicTransportError> {
-            let mut verifier = TofuCertVerifier::new(&pin_key_for(remote, server_name));
+            let mut verifier = TofuCertVerifier::for_dial(
+                &pin_key_for(remote, server_name),
+                remote.to_string(),
+                server_name.to_string(),
+                super::CertExpectation::default(),
+            );
             verifier.trusted_fp = Some(trusted_fp.trim().to_ascii_lowercase());
             Self::connect_with_verifier(cfg, remote, server_name, std_socket, verifier, pin_dir)
                 .await
@@ -1846,10 +1864,17 @@ pub mod tokio_endpoint {
             cleanup_legacy_pins_once(server_name);
             let mut client_crypto = rustls::ClientConfig::builder()
                 .dangerous()
-                .with_custom_certificate_verifier(Arc::new(TofuCertVerifier::new(&pin_key_for(
-                    remote,
-                    server_name,
-                ))))
+                .with_custom_certificate_verifier(Arc::new(
+                    // SEC-9 (CodeRabbit PR #165 line 1026): carry the
+                    // caller-supplied gateway / SNI so a TOFU fallback warning
+                    // names the REAL remote, not the pin key.
+                    TofuCertVerifier::for_dial(
+                        &pin_key_for(remote, server_name),
+                        remote.to_string(),
+                        server_name.to_string(),
+                        super::CertExpectation::default(),
+                    ),
+                ))
                 .with_no_client_auth();
 
             client_crypto.alpn_protocols = cfg.alpn.clone();
@@ -1919,12 +1944,10 @@ pub mod tokio_endpoint {
         cfg: QuicEndpointConfig,
         inner: quinn::Endpoint,
         bind_addr: SocketAddr,
-        /// Shared cell the TOFU verifier reads to name the gateway currently
-        /// being dialed in a fallback warning (SEC-9, M5). Written by
-        /// [`connect_peer`](Self::connect_peer) before each connect. Shallow
-        /// `Clone` shares the same `Arc`, so a cloned endpoint handle reports
-        /// the same live dial identity as the one it came from.
-        dial_identity: Arc<DialIdentityCell>,
+        /// The endpoint's stable TOFU pin key (generated once, pid + clock).
+        /// Every per-connection verifier built by [`connect_peer`](Self::connect_peer)
+        /// pins under this key, so the pin file is stable across reconnects.
+        pin_key: String,
     }
 
     impl QuicClientEndpoint {
@@ -1967,25 +1990,26 @@ pub mod tokio_endpoint {
             Self::from_endpoint(cfg, endpoint, bind_addr).await
         }
 
-        /// Shared setup: install the default client config (TOFU verifier +
-        /// ZTLP transport tuning) on the given endpoint.
+        /// Shared setup: build the per-connection client-config factory
+        /// (TOFU verifier + ZTLP transport tuning) for the given endpoint.
         async fn from_endpoint(
             cfg: QuicEndpointConfig,
-            mut endpoint: quinn::Endpoint,
+            endpoint: quinn::Endpoint,
             bind_addr: SocketAddr,
         ) -> Result<Self, QuicTransportError> {
-            // A fresh TOFU verifier per *endpoint* (not per connection) is
-            // correct: the verifier pins the first server cert it sees for a
-            // given server_name and enforces it thereafter. A persistent
-            // endpoint keeps the pin across its connections, which is the
-            // desired behavior (a MITM swapping the server cert mid-session
-            // is rejected on the *next* connection on the same endpoint).
-            //
             // The pin is keyed by a per-endpoint unique name (pid + clock) so
             // it never collides across runs / multiple persistent endpoints
             // (e.g. in tests, where a fresh server generates a fresh ephemeral
             // cert each run). The pin *value* is still enforced consistently
             // for the endpoint's lifetime.
+            //
+            // SEC-9 (M5 + CodeRabbit PR #165 line 2056): the key is NOT a
+            // gateway identity, so a TOFU fallback warning must not name it.
+            // [`connect_peer`](Self::connect_peer) therefore builds a
+            // PER-CONNECTION verifier (and per-connection `ClientConfig`)
+            // carrying the real remote address + SNI, and connects with it —
+            // overlapping dials on one endpoint can never race on a shared
+            // identity slot, and the pin key (and pin file) stays the same.
             let pin_key = format!(
                 "ztlp-persistent-client-{}-{}",
                 std::process::id(),
@@ -1994,39 +2018,47 @@ pub mod tokio_endpoint {
                     .map(|d| d.as_nanos())
                     .unwrap_or(0)
             );
-            // SEC-9 (M5): the verifier is keyed by the generated `pin_key`
-            // above (which must stay stable so existing pin files keep
-            // matching), so a TOFU fallback warning would name that generated
-            // key instead of the gateway actually dialed. Hand the verifier a
-            // shared [`DialIdentityCell`] that `connect_peer` populates with
-            // the real remote before each connect; the verifier reads it only
-            // to name the gateway in the warning. Warning metadata only — the
-            // pin key and acceptance behavior are untouched.
-            let dial_identity = Arc::new(DialIdentityCell::default());
-            let verifier =
-                TofuCertVerifier::new(&pin_key).with_dial_identity_cell(Arc::clone(&dial_identity));
+            // No default client config is installed: every connection supplies
+            // its own via `connect_with` (see `connect_peer`).
+            Ok(Self {
+                cfg,
+                inner: endpoint,
+                bind_addr,
+                pin_key,
+            })
+        }
+
+        /// Build a per-connection `ClientConfig` for `remote` / `server_name`:
+        /// a fresh TOFU verifier pinned under the endpoint's stable pin key,
+        /// carrying the REAL dialed gateway + SNI for the warning, plus the
+        /// ZTLP transport tuning.
+        fn per_connection_client_config(
+            &self,
+            remote: SocketAddr,
+            server_name: &str,
+        ) -> quinn::ClientConfig {
+            let verifier = TofuCertVerifier::for_dial(
+                &self.pin_key,
+                remote.to_string(),
+                server_name.to_string(),
+                super::CertExpectation::default(),
+            );
             let mut client_crypto = rustls::ClientConfig::builder()
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(verifier))
                 .with_no_client_auth();
-            client_crypto.alpn_protocols = cfg.alpn.clone();
+            client_crypto.alpn_protocols = self.cfg.alpn.clone();
             let mut client_config = quinn::ClientConfig::new(Arc::new(
                 quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto).unwrap(),
             ));
             let transport_config = apply_ztlp_transport_tuning(
                 quinn::TransportConfig::default(),
-                cfg.max_idle_timeout_ms,
-                cfg.keep_alive_interval_ms,
-                cfg.windows,
+                self.cfg.max_idle_timeout_ms,
+                self.cfg.keep_alive_interval_ms,
+                self.cfg.windows,
             );
             client_config.transport_config(Arc::new(transport_config));
-            endpoint.set_default_client_config(client_config);
-            Ok(Self {
-                cfg,
-                inner: endpoint,
-                bind_addr,
-                dial_identity,
-            })
+            client_config
         }
 
         /// Open a NEW connection to `remote` on this persistent endpoint.
@@ -2037,24 +2069,24 @@ pub mod tokio_endpoint {
         /// handshake; the real peer identity is established by the
         /// Noise_XX prologue over stream 0, not by this TLS layer).
         ///
-        /// SEC-9 (M5): the endpoint's verifier is keyed by a generated
-        /// per-endpoint pin name, so a TOFU fallback warning would otherwise
-        /// name that generated key instead of the gateway actually dialed. We
-        /// publish the REAL remote address (as `gateway`) and SNI (as `sni`)
-        /// into the endpoint's shared [`DialIdentity`] cell before connecting;
-        /// the verifier reads it when it warns. This is warning metadata only —
-        /// it never touches the pin key or pin file name, so existing pins keep
-        /// matching and certificate acceptance is unchanged.
+        /// SEC-9 (CodeRabbit PR #165 line 2056): the connection's TOFU
+        /// verifier is built PER CONNECTION and carries the real remote
+        /// address (`gateway`) and SNI, so a TOFU fallback warning names the
+        /// gateway actually dialed instead of the generated pin key. Because
+        /// each dial has its own verifier + `ClientConfig`, overlapping
+        /// `connect_peer` calls on one endpoint can never mix dial identities
+        /// in a warning. The pin key is unchanged, so existing pin files keep
+        /// matching and certificate acceptance is untouched.
         pub async fn connect_peer(
             &self,
             remote: SocketAddr,
             server_name: &str,
         ) -> Result<QuicConnection, QuicTransportError> {
-            self.dial_identity.set(DialIdentity {
-                gateway: remote.to_string(),
-                sni: server_name.to_string(),
-            });
-            let conn = self.inner.connect(remote, server_name)?.await?;
+            let client_config = self.per_connection_client_config(remote, server_name);
+            let conn = self
+                .inner
+                .connect_with(client_config, remote, server_name)?
+                .await?;
             Ok(QuicConnection::from_connection(conn))
         }
 
@@ -2977,18 +3009,21 @@ pub mod tokio_endpoint {
             let _ = std::fs::remove_dir_all(&tmp);
         }
 
-        /// The dialed-gateway identity is warning metadata only: attaching a
-        /// shared [`DialIdentityCell`] (as the persistent client does) must NOT
-        /// change the pin file name or the pin key, so existing pins keep
-        /// matching (CodeRabbit line 993: keep the pin key unchanged).
+        /// The dialed-gateway identity is warning metadata only: a verifier
+        /// built for a dial (with the real remote + SNI) must NOT change the
+        /// pin file name or the pin key, so existing pins keep matching
+        /// (CodeRabbit PR #165 line 2056: the pin key stays unchanged).
         #[test]
         fn dial_identity_does_not_change_the_pin_file_name() {
             let tmp = tempfile_dir();
             let plain = TofuCertVerifier::with_pin_dir("ztlp-persistent-client-1-2", tmp.clone());
-            let cell = Arc::new(DialIdentityCell::default());
-            let with_identity =
-                TofuCertVerifier::with_pin_dir("ztlp-persistent-client-1-2", tmp.clone())
-                    .with_dial_identity_cell(Arc::clone(&cell));
+            let mut with_identity = TofuCertVerifier::for_dial(
+                "ztlp-persistent-client-1-2",
+                "203.0.113.7:23097".to_string(),
+                "localhost".to_string(),
+                super::super::CertExpectation::default(),
+            );
+            with_identity.pin_dir = tmp.clone();
 
             assert_eq!(
                 plain.pin_path(),
@@ -2996,34 +3031,31 @@ pub mod tokio_endpoint {
                 "the pin file name must be identical with or without dial identity"
             );
 
-            // The cell is empty until connect_peer publishes an identity, so the
-            // warning gateway falls back to the pin key (server_name).
-            assert_eq!(with_identity.warn_gateway(), "ztlp-persistent-client-1-2");
-            assert_eq!(with_identity.warn_sni(), "-");
+            // Without a dial identity the warning falls back to the pin key.
+            assert_eq!(plain.warn_gateway(), "ztlp-persistent-client-1-2");
+            assert_eq!(plain.warn_sni(), "-");
 
             let _ = std::fs::remove_dir_all(&tmp);
         }
 
-        /// Once the persistent client publishes the remote it is dialing, the
-        /// warning names the REAL gateway / SNI instead of the generated pin
-        /// key (CodeRabbit line 993), while the pin file name stays fixed.
+        /// A per-connection verifier built for a dial names the REAL gateway /
+        /// SNI in the warning instead of the generated pin key (CodeRabbit PR
+        /// #165 line 2056), while the pin file name stays fixed.
         #[test]
         fn dial_identity_names_the_real_gateway_in_warnings() {
             let tmp = tempfile_dir();
-            let cell = Arc::new(DialIdentityCell::default());
-            let verifier =
-                TofuCertVerifier::with_pin_dir("ztlp-persistent-client-9-9", tmp.clone())
-                    .with_dial_identity_cell(Arc::clone(&cell));
+            let mut verifier = TofuCertVerifier::for_dial(
+                "ztlp-persistent-client-9-9",
+                "203.0.113.7:23097".to_string(),
+                "localhost".to_string(),
+                super::super::CertExpectation::default(),
+            );
+            verifier.pin_dir = tmp.clone();
             let pin_before = verifier.pin_path();
-
-            cell.set(DialIdentity {
-                gateway: "203.0.113.7:23097".to_string(),
-                sni: "localhost".to_string(),
-            });
 
             assert_eq!(verifier.warn_gateway(), "203.0.113.7:23097");
             assert_eq!(verifier.warn_sni(), "localhost");
-            // Pin identity untouched by the published dial identity.
+            // Pin identity untouched by the dial identity.
             assert_eq!(verifier.pin_path(), pin_before);
 
             let _ = std::fs::remove_dir_all(&tmp);

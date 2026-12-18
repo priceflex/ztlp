@@ -7777,6 +7777,13 @@ async fn ns_publish_self(
                         ns_server
                     )));
                 }
+                // Reject any residual brackets after stripping (e.g. "[broken:23096").
+                if host_clean.contains('[') || host_clean.contains(']') {
+                    return Err(NsPublishError::permanent(format!(
+                        "invalid --ns-server '{}': malformed bracketed IPv6 host",
+                        ns_server
+                    )));
+                }
                 let _port: u16 = port_str.parse().map_err(|_| {
                     NsPublishError::permanent(format!(
                         "invalid --ns-server port '{}' in '{}'",
@@ -7793,18 +7800,13 @@ async fn ns_publish_self(
         }
     }
 
-    let ns_addr = resolve_ns_address(ns_server)
-        .await
-        .map_err(|e| classify_resolve_ns_error(&e))?;
-
+    // Validate/build the KEY registration packet BEFORE resolving the NS
+    // address so that an overlong registration name (> 65535 bytes) or other
+    // invalid packet input fails permanently even when DNS would fail.
     let node_id_hex = hex::encode(identity.node_id.0);
     // [CWE-284 irt-rwzo] KEY record must carry the Ed25519 signing pubkey
     // (matches the key that signs PEER_ENDPOINTS/PUNCH_REPORT), not X25519.
     let pubkey_hex = identity.signing_public_key_hex();
-
-    let sock = UdpSocket::bind("0.0.0.0:0")
-        .await
-        .map_err(|e| NsPublishError::transient(format!("UDP bind failed: {}", e)))?;
 
     // ── KEY record ──────────────────────────────────────────────────
     // Include address in KEY record for backward compat with older NS servers
@@ -7828,6 +7830,14 @@ async fn ns_publish_self(
     // self-registration (data.public_key == this identity's signing pubkey).
     let key_pkt = build_signed_registration_packet(name, 1, &key_data_bin, identity)
         .map_err(|e| NsPublishError::permanent(format!("packet build failed: {}", e)))?; // type 1 = KEY
+
+    let ns_addr = resolve_ns_address(ns_server)
+        .await
+        .map_err(|e| classify_resolve_ns_error(&e))?;
+
+    let sock = UdpSocket::bind("0.0.0.0:0")
+        .await
+        .map_err(|e| NsPublishError::transient(format!("UDP bind failed: {}", e)))?;
     sock.send_to(&key_pkt, ns_addr)
         .await
         .map_err(|e| NsPublishError::transient(format!("UDP send failed: {}", e)))?;
@@ -8010,14 +8020,23 @@ const NS_BOOT_RETRY_CAP: Duration = Duration::from_secs(60);
 /// then the capped repeat (`60 s + jitter`) until the first publish succeeds.
 ///
 /// This function is used only while `!published_once`. Once the listener has
-/// published successfully, it returns to the normal `interval + interval_jitter`
-/// cadence (see `ns_heartbeat_delay`).
-fn ns_boot_retry_delay(attempt: usize, interval: Duration, interval_jitter: Duration) -> Duration {
+/// published successfully (`published_once == true`), it returns to the normal
+/// `interval + interval_jitter` cadence (see `ns_heartbeat_delay`).
+fn ns_boot_retry_delay(
+    attempt: usize,
+    interval: Duration,
+    interval_jitter: Duration,
+    published_once: bool,
+) -> Duration {
     let schedule_len = NS_BOOT_RETRY_SCHEDULE.len();
     let base = if attempt < schedule_len {
         NS_BOOT_RETRY_SCHEDULE[attempt]
-    } else {
+    } else if !published_once {
+        // While !published_once, cap at 60s repeating (5s->10s->30s->60s->60s...)
         NS_BOOT_RETRY_SCHEDULE[schedule_len - 1].max(NS_BOOT_RETRY_CAP)
+    } else {
+        // After first publish succeeds, fall back to interval + jitter.
+        interval + interval_jitter
     };
     // The cap is never higher than the normal interval + jitter, so a
     // deployment with a short interval is not stretched beyond it.
@@ -8075,12 +8094,15 @@ fn ns_heartbeat_delay(
     interval: Duration,
     interval_jitter: Duration,
     retry_jitter: Duration,
+    published_once: bool,
 ) -> Duration {
     let normal = interval + interval_jitter;
     match outcome {
         HeartbeatPublish::Published | HeartbeatPublish::Failed => normal,
         HeartbeatPublish::RateLimited => (NS_RATE_LIMIT_RETRY + retry_jitter).min(normal),
-        HeartbeatPublish::Transient => ns_boot_retry_delay(attempt, interval, interval_jitter),
+        HeartbeatPublish::Transient => {
+            ns_boot_retry_delay(attempt, interval, interval_jitter, published_once)
+        }
     }
 }
 
@@ -8190,6 +8212,13 @@ async fn ns_heartbeat_loop<F, Fut>(
     // boot-retry ladder uses this to pick the delay (0 → 5s, 1 → 10s, 2 → 30s,
     // 3+ → normal interval).
     let mut transient_attempts: usize = 0;
+    // Track whether we have successfully published at least once. While
+    // false, the boot-retry ladder caps at 60s; once true, we fall back to
+    // interval + jitter after the fast retries.
+    let mut published_once: bool = matches!(
+        initial,
+        HeartbeatPublish::Published | HeartbeatPublish::RateLimited
+    );
 
     // First tick: the boot-retry ladder when the initial publish could not
     // reach the NS (attempt 0 = 5s), one interval after the caller's initial
@@ -8198,7 +8227,7 @@ async fn ns_heartbeat_loop<F, Fut>(
     let mut delay = match initial {
         HeartbeatPublish::Transient => {
             transient_attempts = 1; // the initial failure counts as attempt 0
-            ns_boot_retry_delay(0, interval, heartbeat_jitter(jitter_max))
+            ns_boot_retry_delay(0, interval, heartbeat_jitter(jitter_max), published_once)
         }
         _ => ns_heartbeat_delay(
             initial,
@@ -8206,6 +8235,7 @@ async fn ns_heartbeat_loop<F, Fut>(
             interval,
             heartbeat_jitter(jitter_max),
             heartbeat_jitter(NS_RATE_LIMIT_RETRY_JITTER),
+            published_once,
         ),
     };
     loop {
@@ -8226,12 +8256,14 @@ async fn ns_heartbeat_loop<F, Fut>(
                 }
                 // Success ends the boot-retry ladder: back to normal cadence.
                 transient_attempts = 0;
+                published_once = true;
                 delay = ns_heartbeat_delay(
                     HeartbeatPublish::Published,
                     0,
                     interval,
                     heartbeat_jitter(jitter_max),
                     heartbeat_jitter(NS_RATE_LIMIT_RETRY_JITTER),
+                    published_once,
                 );
                 eprintln!(
                     "{} [ns_heartbeat] published {} to {}",
@@ -8250,6 +8282,7 @@ async fn ns_heartbeat_loop<F, Fut>(
                     interval,
                     heartbeat_jitter(jitter_max),
                     heartbeat_jitter(NS_RATE_LIMIT_RETRY_JITTER),
+                    published_once,
                 );
                 eprintln!(
                     "{} [ns_heartbeat] {} was registered less than a minute ago \
@@ -8269,6 +8302,7 @@ async fn ns_heartbeat_loop<F, Fut>(
                     interval,
                     heartbeat_jitter(jitter_max),
                     heartbeat_jitter(NS_RATE_LIMIT_RETRY_JITTER),
+                    published_once,
                 );
                 transient_attempts += 1;
                 eprintln!(
@@ -8294,6 +8328,7 @@ async fn ns_heartbeat_loop<F, Fut>(
                     interval,
                     heartbeat_jitter(jitter_max),
                     heartbeat_jitter(NS_RATE_LIMIT_RETRY_JITTER),
+                    published_once,
                 );
                 eprintln!(
                     "{} [ns_heartbeat] publish failed ({}): {} — will retry in {:?}",
@@ -18040,7 +18075,8 @@ mod tests {
                 0, // no transient attempts
                 HB_INTERVAL,
                 jitter,
-                Duration::from_secs(7)
+                Duration::from_secs(7),
+                true // published_once
             ),
             HB_INTERVAL + jitter,
             "retry jitter must not leak into the normal schedule"
@@ -18056,7 +18092,8 @@ mod tests {
                 0,
                 HB_INTERVAL,
                 Duration::from_secs(300),
-                Duration::ZERO
+                Duration::ZERO,
+                true // published_once
             ),
             NS_RATE_LIMIT_RETRY
         );
@@ -18067,6 +18104,7 @@ mod tests {
             HB_INTERVAL,
             Duration::from_secs(300),
             Duration::from_secs(20),
+            true,
         );
         assert_eq!(d, Duration::from_secs(110));
         // The retry must clear the name server's 60 s window.
@@ -18084,7 +18122,8 @@ mod tests {
                 0,
                 interval,
                 Duration::from_secs(2),
-                Duration::from_secs(10)
+                Duration::from_secs(10),
+                true // published_once
             ),
             Duration::from_secs(32)
         );
@@ -18098,7 +18137,8 @@ mod tests {
                 0,
                 HB_INTERVAL,
                 Duration::from_secs(5),
-                Duration::from_secs(20)
+                Duration::from_secs(20),
+                true // published_once
             ),
             HB_INTERVAL + Duration::from_secs(5)
         );
@@ -18180,32 +18220,33 @@ mod tests {
         );
     }
 
-    /// CodeRabbit remark #2 (PR #159): while the listener has NOT yet succeeded
-    /// its initial publish, the boot retry ladder must stay bounded at 60 s and
+    /// CodeRabbit remark #3 (PR #159): while the listener has NOT yet succeeded
+    /// its initial publish (`!published_once`), the boot retry ladder must stay bounded at 60 s and
     /// must NOT fall through to the 8 h interval. Attempts 3, 4, 10 are all
-    /// <= 60 s (+ jitter).
+    /// <= 60 s (+ jitter). Once `published_once == true`, we fall back to
+    /// `interval + jitter` after the fast retries.
     #[test]
     fn ns_boot_retry_delay_stays_bounded_until_first_publish() {
         let interval = Duration::from_secs(8 * 3600); // production 8 h
         let jitter = Duration::from_secs(600); // 10 min jitter
 
-        // Attempts 0, 1, 2 are the explicit ladder steps.
+        // While !published_once: attempts 0, 1, 2 are the explicit ladder steps.
         assert_eq!(
-            ns_boot_retry_delay(0, interval, jitter),
+            ns_boot_retry_delay(0, interval, jitter, false),
             Duration::from_secs(5)
         );
         assert_eq!(
-            ns_boot_retry_delay(1, interval, jitter),
+            ns_boot_retry_delay(1, interval, jitter, false),
             Duration::from_secs(10)
         );
         assert_eq!(
-            ns_boot_retry_delay(2, interval, jitter),
+            ns_boot_retry_delay(2, interval, jitter, false),
             Duration::from_secs(30)
         );
 
-        // Attempts 3, 4, 10 must stay <= 60 s, NOT jump to the 8 h interval.
+        // While !published_once: attempts 3, 4, 10 must stay <= 60 s, NOT jump to the 8 h interval.
         for attempt in [3, 4, 5, 10, 100] {
-            let delay = ns_boot_retry_delay(attempt, interval, jitter);
+            let delay = ns_boot_retry_delay(attempt, interval, jitter, false);
             assert!(
                 delay <= Duration::from_secs(60),
                 "attempt {attempt} boot retry delay {delay:?} exceeds 60 s cap \
@@ -18220,12 +18261,37 @@ mod tests {
         // A short interval still caps the ladder (never stretched beyond it).
         let short = Duration::from_secs(30);
         for attempt in [0, 1, 2, 3, 10] {
-            let delay = ns_boot_retry_delay(attempt, short, Duration::ZERO);
+            let delay = ns_boot_retry_delay(attempt, short, Duration::ZERO, false);
             assert!(
                 delay <= short,
                 "short-interval attempt {attempt} delay {delay:?} exceeds interval {short:?}"
             );
         }
+    }
+
+    /// CodeRabbit remark #3 (PR #159): once `published_once == true`, the boot
+    /// retry ladder falls back to `interval + jitter` after the fast retries
+    /// (5s->10s->30s->interval+jitter). This test asserts attempt 4 returns
+    /// interval + jitter, NOT capped at 60s.
+    #[test]
+    fn ns_boot_retry_delay_uses_interval_after_first_publish() {
+        let interval = Duration::from_secs(8 * 3600);
+        let jitter = Duration::from_secs(600);
+
+        // While !published_once: attempt 4 is capped at 60s.
+        let capped = ns_boot_retry_delay(4, interval, jitter, false);
+        assert!(
+            capped <= Duration::from_secs(60),
+            "!published_once attempt 4 should be <= 60s, got {capped:?}"
+        );
+
+        // Once published_once == true: attempt 4 returns interval + jitter.
+        let normal = ns_boot_retry_delay(4, interval, jitter, true);
+        assert_eq!(
+            normal,
+            interval + jitter,
+            "published_once attempt 4 should return interval + jitter, got {normal:?}"
+        );
     }
 
     /// CodeRabbit remark #3 (PR #159): `ns_publish_self` validates the
@@ -18299,6 +18365,84 @@ mod tests {
         assert!(
             matches!(huge_port, NsPublishError::Permanent(_)),
             "port > u16::MAX must be Permanent, got {huge_port:?}"
+        );
+    }
+
+    /// CodeRabbit remark #1 (PR #159): reject malformed bracketed IPv6 hosts
+    /// BEFORE DNS resolution. A host like "[broken:23096" (unclosed bracket)
+    /// must return Permanent, not attempt DNS lookup.
+    #[tokio::test]
+    async fn ns_publish_self_rejects_malformed_bracketed_host() {
+        let identity = NodeIdentity::generate().unwrap();
+
+        // Unclosed bracket: "[broken:23096" → Permanent (malformed bracketed host).
+        let unclosed = ns_publish_self(
+            "node.example.ztlp",
+            "example.ztlp",
+            &identity,
+            "[broken:23096",
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(unclosed, NsPublishError::Permanent(_)),
+            "unclosed bracket must be Permanent, got {unclosed:?}"
+        );
+        assert!(unclosed.to_string().contains("malformed bracketed"));
+
+        // Stray closing bracket: "host]:23096" → Permanent.
+        let stray_close = ns_publish_self(
+            "node.example.ztlp",
+            "example.ztlp",
+            &identity,
+            "host]:23096",
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(stray_close, NsPublishError::Permanent(_)),
+            "stray closing bracket must be Permanent, got {stray_close:?}"
+        );
+        assert!(stray_close.to_string().contains("malformed bracketed"));
+    }
+
+    /// CodeRabbit remark #2 (PR #159): validate/build the NS registration
+    /// packet BEFORE calling resolve_ns_address so an overlong registration
+    /// name (> 65535 bytes) fails permanently even when DNS would fail.
+    #[tokio::test]
+    async fn ns_publish_self_validates_packet_before_dns() {
+        let identity = NodeIdentity::generate().unwrap();
+
+        // Create a name that is too long for u16::MAX (65535 bytes).
+        // We use a valid zone suffix so the zone check passes, but the total
+        // name length exceeds 65535.
+        let long_suffix = "a".repeat(70000);
+        let overlong_name = format!("{}.{}", long_suffix, "example.ztlp");
+
+        // Use an unresolvable host so DNS would fail with Transient if we got
+        // there. But the packet build should fail FIRST with Permanent.
+        let err = ns_publish_self(
+            &overlong_name,
+            "example.ztlp",
+            &identity,
+            "nonexistent.invalid.host:23096",
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(err, NsPublishError::Permanent(_)),
+            "overlong name must fail as Permanent (packet build), got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("packet build failed"),
+            "error should mention packet build failure, got: {err}"
         );
     }
 

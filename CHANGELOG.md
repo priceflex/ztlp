@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.39.3 — 2026-12-18
+
+- **Security — NS `:legacy` CIDR audit attribution and structured QUIC TOFU
+  fallback warnings (#165):**
+  - Hardened NS admin `:legacy` CIDR handling with explicit multi-tenant vs
+    single-tenant arms and `legacy_secret_configured: true` on rejected
+    union-gate 403 audit entries.
+  - Emitted structured `ztlp::quic_transport::tofu_fallback` warnings on every
+    non-NS-backed TOFU certificate accept (including persistent-client dials
+    with per-connection remote/SNI identity and accurate post-write
+    `pin_written` reporting) so TOFU fallback is never silent.
+- **macOS app 1.4.3 (build 39003):** bundles `ztlp` 0.39.3.
+
 ## v0.39.2 — 2026-12-18
 
 - **Security — per-purpose session keys & versioned data header (#163):**

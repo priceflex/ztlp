@@ -2965,7 +2965,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "ztlp-proto"
-version = "0.39.1"
+version = "0.39.2"
 dependencies = [
  "async-trait",
  "base64",

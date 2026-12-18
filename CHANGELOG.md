@@ -1,5 +1,43 @@
 # Changelog
 
+## v0.39.2 — 2026-12-18
+
+- **Security — per-purpose session keys & versioned data header (#163):**
+  derived distinct per-purpose keys and introduced versioned data headers (v2
+  default; explicit opt-in required for v1) on the legacy UDP path to eliminate
+  Poly1305 one-time-key reuse, added RESET replay deduplication, and disabled
+  legacy raw-UDP handshakes in the Elixir gateway by default.
+- **Security — disable NS opcode `0x14 0x03` plaintext private-key issuance
+  (#161):** the name server unconditionally refuses `0x14 0x03` and the Elixir
+  gateway no longer sends or accepts plaintext TLS private keys over UDP.
+- **Security — scrub committed demo keys/secrets & add `gitleaks` CI (#162):**
+  removed committed demo key/log files, switched demo and full-stack compose
+  files to fail-closed required environment variable placeholders, and added a
+  pinned `gitleaks` secret-scanning job to CI.
+- **Security — relay sender/zone pre-check on `CLIENT_ROUTE` admission (#160):**
+  enforced zone isolation on V2 and per-zone-authenticated V1 admission
+  (including dual-registered legacy aliases and shared-address registrations)
+  with multi-zone denial tests.
+- **Security — replace wildcard onboarding gateway policies (#156):** removed
+  wildcard `*:auth` / `allow: :all` defaults in onboarding/test configs in
+  favor of fail-closed zone-scoped defaults.
+- **Security — refuse device `ENROLL` on claimed names & gateway reservations
+  (#157):** prevented `0x07` device `ENROLL` with a copied public key from
+  overwriting an already-claimed name or downgrading a TTL-0 gateway
+  reservation.
+- **Reliability — gateway NS lookup UDP retry & bounded positive TTL cache
+  (#155, #154):** added 3-attempt UDP retry and a shared bounded 15s positive
+  TTL cache (capped to remaining record lifetime) to eliminate false
+  `POLICY DENIED` failures under transient WAN loss or NS rate limiting.
+- **Reliability — listener startup on transient initial NS publish timeout
+  (#159, #140):** `ztlp listen` now starts serving on transient boot NS publish
+  errors and retries with bounded backoff in the background while failing fast
+  on permanent config/auth rejections.
+- **Reliability — Admin stale publish timeout recovery (#158):** clears
+  `ns_published_at` on timed-out/unacknowledged device publishes and serializes
+  minute retries with owner changes under row locks.
+- **macOS app 1.4.2 (build 39002):** bundles `ztlp` 0.39.2.
+
 ## v0.39.1 — 2026-12-15
 
 - **Security — fail-closed HTTP identity header injection (#151):** both the

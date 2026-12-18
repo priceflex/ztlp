@@ -118,6 +118,17 @@ module Ztlp
         end
         :ok
       rescue NsClient::NsError => e
+        # T-3: a generation-bearing write that ends without an ACK (timeout, transport error) may
+        # still have committed on the NS and overwritten a newer record. Clear the marker so the
+        # minute retry (DevicePickup.publish_pending!) republishes the current generation instead of
+        # skipping it for the 6-hourly republish. Inside an outer transaction (the redeem path) the
+        # clear rides that transaction and rolls back with it — there the device row is not
+        # committed either way, so nothing is left needing repair.
+        if generation.any?
+          entity.class.where(id: entity.id).update_all(ns_published_at: nil)
+          entity.ns_published_at = nil
+          entity.clear_attribute_changes([ :ns_published_at ])
+        end
         audit(zone, "ns.publish", entity, "failed",
               { "name" => name, "type" => type, "result" => format("0x%02X %s", e.code, e.reason) },
               admin)

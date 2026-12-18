@@ -64,9 +64,6 @@ regexes = [
   '''^30\.minutes\.from_now$''',
 
   # ── Committed deterministic test vectors (fixed cross-language values) ─
-  # docker-compose-full-stack.yml:62,165 — root-level compose example with
-  # the same placeholder API_SECRET in both services (documented example).
-  '''^ac6670c8c1f90fc942309c47b7dbc381e663183800705af049d9294b371d6d77$''',
   # examples/gateway-auth-poc/verify_direct.py:12 — PoC script with a
   # hardcoded, intentionally-public demo SECRET constant.
   '''^995908ad45fb48ea7f30da7ef7f34a81c55a19612e0373f8f398b8c89cab4b6f$''',
@@ -102,6 +99,9 @@ regexes = [
   '-----BEGIN RSA PRIVATE KEY-----\\n" <>',
   # proto/src/agent/local_tls.rs:1002 — Rust test PEM fixture (hardcoded test key)
   '-----BEGIN PRIVATE KEY-----\\n",',
-  # proto/src/bin/ztlp-cli.rs:11960,11972 — ZTLP ED25519 PEM template/log format strings
-  '-----BEGIN ZTLP ED25519 PRIVATE KEY-----',
+  # proto/src/bin/ztlp-cli.rs:11960,11972 — ZTLP ED25519 PEM format-string
+  # templates containing literal "{}" / eprintln! placeholders (never matches
+  # a real base64-encoded key body).
+  '''^-----BEGIN ZTLP ED25519 PRIVATE KEY-----\\\\n\{\}\\\\n-----END ZTLP ED25519 PRIVATE KEY-----$''',
+  '''^-----BEGIN ZTLP ED25519 PRIVATE KEY-----"\);\s*eprintln!\("\{\}", secret_b64\);\s*eprintln!\("-----END ZTLP ED25519 PRIVATE KEY-----$''',
 ]

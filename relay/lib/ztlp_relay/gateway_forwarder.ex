@@ -38,7 +38,8 @@ defmodule ZtlpRelay.GatewayForwarder do
           address: {:inet.ip_address(), non_neg_integer()},
           node_id: binary(),
           service_name: String.t(),
-          expires_at: integer()
+          expires_at: integer(),
+          registered_at: integer()
         }
 
   @type state :: %{
@@ -161,6 +162,18 @@ defmodule ZtlpRelay.GatewayForwarder do
           {:ok, String.t()} | :error
   def lookup_service_name(address) do
     GenServer.call(__MODULE__, {:lookup_service_name, address})
+  end
+
+  @doc """
+  Check if an address or NodeID has an active V2 registration (`gw:<zone>` prefix).
+  Returns `{:ok, zone_id}` when found, `:error` otherwise.
+
+  Used by zone pre-check to enforce zone policy for dual-registered V1+V2 gateways.
+  """
+  @spec has_v2_registration({:inet.ip_address(), non_neg_integer()} | binary()) ::
+          {:ok, String.t()} | :error
+  def has_v2_registration(addr_or_node_id) do
+    GenServer.call(__MODULE__, {:has_v2_registration, addr_or_node_id})
   end
 
   @doc """
@@ -317,7 +330,8 @@ defmodule ZtlpRelay.GatewayForwarder do
         address: address,
         node_id: node_id,
         service_name: service_name,
-        expires_at: expires_at
+        expires_at: expires_at,
+        registered_at: System.monotonic_time(:millisecond)
       }
 
       # Setup NAT 5-tuple table for transparent 0.0.0.0 bypass via the Elixir relay.
@@ -687,7 +701,7 @@ defmodule ZtlpRelay.GatewayForwarder do
         registration =
           candidates
           |> Enum.filter(fn gw -> gw.address == address end)
-          |> Enum.max_by(& &1.expires_at)
+          |> Enum.max_by(& &1.registered_at)
 
         {:reply, {:ok, {registration.address, registration.service_name}},
          %{state | gateway_index: index + 1}}
@@ -710,6 +724,30 @@ defmodule ZtlpRelay.GatewayForwarder do
 
   def handle_call(:dynamic_gateways, _from, state) do
     {:reply, state.dynamic_gateways, state}
+  end
+
+  def handle_call({:has_v2_registration, key}, _from, state) do
+    now = System.monotonic_time(:second)
+
+    hit =
+      Enum.find(state.dynamic_gateways, fn gw ->
+        gw.expires_at > now and
+          if match?({_ip, _port}, key) do
+            gw.address == key
+          else
+            gw.node_id == key
+          end and
+          String.starts_with?(gw.service_name, "gw:")
+      end)
+
+    case hit do
+      nil ->
+        {:reply, :error, state}
+
+      gw ->
+        zone_id = String.replace_prefix(gw.service_name, "gw:", "")
+        {:reply, {:ok, zone_id}, state}
+    end
   end
 
   def handle_call(:enabled?, _from, state) do

@@ -155,9 +155,32 @@ defmodule ZtlpRelay.ZonePrecheckTest do
     packet = build_gateway_register_v2(zone, node_id, service_raw, ttl, ts, hmac)
 
     :gen_udp.send(sock, {127, 0, 0, 1}, UdpListener.get_port(), packet)
-    Process.sleep(60)
+    
+    # SEC-7 Finding #4: poll for registration instead of fixed sleep
+    wait_for_registration({addr, port}, node_id)
 
     %{sock: sock, addr: addr, port: port, node_id: node_id}
+  end
+
+  # SEC-7 Finding #4: poll for gateway registration with timeout
+  defp wait_for_registration(addr, node_id, timeout_ms \\ 2000) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_for_registration(addr, node_id, deadline)
+  end
+
+  defp do_wait_for_registration(_addr, _node_id, deadline) do
+    if System.monotonic_time(:millisecond) > deadline do
+      :timeout
+    else
+      gateways = GatewayForwarder.dynamic_gateways()
+      
+      if Enum.any?(gateways, fn gw -> gw.address == _addr and gw.node_id == _node_id end) do
+        :ok
+      else
+        Process.sleep(10)
+        do_wait_for_registration(_addr, _node_id, deadline)
+      end
+    end
   end
 
   # --------------------------------------------------------------------------
@@ -657,6 +680,148 @@ defmodule ZtlpRelay.ZonePrecheckTest do
 
       :gen_udp.close(client)
       :gen_udp.close(gw_sock)
+    end
+  end
+
+  # --------------------------------------------------------------------------
+  # SEC-7 Finding #1: V1 CLIENT_ROUTE with per-zone HMAC verification
+  #     must pass the VERIFIED zone to the fallback zone pre-check.
+  # --------------------------------------------------------------------------
+
+  describe "SEC-7 Finding #1: V1 per-zone key verification" do
+    test "V1 CLIENT_ROUTE with zone-A key cannot fall back via NodeID to zone-B gateway", %{
+      secret_a: secret_a,
+      secret_b: secret_b
+    } do
+      # Register ONLY a zone-B gateway. A zone-A client sends a V1 CLIENT_ROUTE
+      # (legacy `gw-zone-a.example.ztlp` service name) signed with zone-A's key.
+      # The zone-keyed lookup for gw:zone-a misses, so the fallback tries
+      # service/NodeID matching. If the client pins the zone-B gateway's NodeID,
+      # the pre-check MUST evaluate zone A (the verified zone from the V1 key)
+      # against zone B (the gateway's zone) and DENY.
+      gw_b = register_zone_gateway(@zone_b, secret_b)
+
+      {:ok, client} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+      {:ok, client_port} = :inet.port(client)
+      sender = {{127, 0, 0, 1}, client_port}
+
+      ts = System.system_time(:second)
+
+      # V1 CLIENT_ROUTE: no explicit zone_id field, service name encodes zone.
+      # The HMAC is computed over zone-a's key (derive_zone_from_service sees
+      # gw-zone-a and extracts zone-a.example.ztlp).
+      service_name = "gw-#{@zone_a}"
+      svc_len = byte_size(service_name)
+      
+      signed = <<0x0B, gw_b.node_id::binary, svc_len::8, service_name::binary, ts::64-signed>>
+      hmac = :crypto.mac(:hmac, :sha256, secret_a, signed)
+      
+      packet = <<0x5A, 0x37, 0x0B, gw_b.node_id::binary, svc_len::8, service_name::binary, ts::64-signed, hmac::binary>>
+
+      :gen_udp.send(client, {127, 0, 0, 1}, UdpListener.get_port(), packet)
+      Process.sleep(80)
+
+      # No client_map route toward the zone-B gateway was installed.
+      assert :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender}) == [],
+             "V1 CLIENT_ROUTE with zone-A key must NOT fall back to zone-B gateway via NodeID"
+
+      # The denial was counted (pre-check enforced zone-A verified).
+      assert Stats.get_stats().zone_precheck_denials >= 1
+
+      :gen_udp.close(client)
+      :gen_udp.close(gw_b.sock)
+    end
+  end
+
+  # --------------------------------------------------------------------------
+  # SEC-7 Finding #2: when fallback selects an unscoped/legacy alias,
+  #     check whether that same node_id OR {ip, port} has an active V2
+  #     gw:<zone> registration and enforce that zone's policy.
+  # --------------------------------------------------------------------------
+
+  describe "SEC-7 Finding #2: dual-registered V1+V2 gateway zone enforcement" do
+    test "dual-registered gateway with legacy alias cannot be reached cross-zone", %{
+      secret_a: secret_a,
+      secret_b: secret_b
+    } do
+      # One socket, two registrations from the same source → same {ip, port}.
+      # First registration: V2 zone-B (`gw:<zone_b>`).
+      # Second registration: unscoped legacy alias (`legacy-shared`) from the SAME socket.
+      #
+      # A zone-A client sends a V1 CLIENT_ROUTE pinning the gateway's NodeID and
+      # asking for a service that doesn't match either registration. The fallback
+      # lands on the legacy alias, but the pre-check must detect the co-resident
+      # V2 registration at the same address and enforce zone-B's policy → DENY.
+      {:ok, shared_sock} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, shared_port} = :inet.port(shared_sock)
+      shared_addr = {127, 0, 0, 1}
+
+      node_id_shared = :crypto.strong_rand_bytes(16)
+
+      # Register V2 zone-B first.
+      ttl = 60
+      ts_b = System.system_time(:second)
+      service_raw_b = pad16("gw-#{@zone_b}")
+      hmac_b = sign_gateway_register_v2(@zone_b, node_id_shared, service_raw_b, ttl, ts_b, secret_b)
+      packet_b = build_gateway_register_v2(@zone_b, node_id_shared, service_raw_b, ttl, ts_b, hmac_b)
+
+      :gen_udp.send(shared_sock, {127, 0, 0, 1}, UdpListener.get_port(), packet_b)
+      wait_for_registration({shared_addr, shared_port}, node_id_shared)
+
+      # Register legacy alias second (same socket → same {ip, port}).
+      GatewayForwarder.register_dynamic_gateway(
+        {shared_addr, shared_port},
+        node_id_shared,
+        "legacy-shared",
+        60
+      )
+
+      wait_for_registration({shared_addr, shared_port}, node_id_shared)
+
+      # Sanity: BOTH registrations are live at {shared_addr, shared_port}.
+      dynamic = GatewayForwarder.dynamic_gateways()
+      at_shared = Enum.filter(dynamic, fn gw -> gw.address == {shared_addr, shared_port} end)
+
+      assert Enum.map(at_shared, & &1.service_name) |> Enum.sort() ==
+               Enum.sort(["gw:#{@zone_b}", "legacy-shared"])
+
+      # Zone-A client pins node_id_shared and asks for a service that derives
+      # to zone_a (so the HMAC verification succeeds with zone_a's key).
+      # The NodeID fallback resolves through the co-resident registration at the
+      # shared address. The pre-check must detect the V2 registration (gw:<zone_b>)
+      # and deny cross-zone routing.
+      {:ok, client} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+      {:ok, client_port} = :inet.port(client)
+      sender = {{127, 0, 0, 1}, client_port}
+
+      ts_client = System.system_time(:second)
+
+      # V1 CLIENT_ROUTE with service "gw-zone-a" → derives zone_a → HMAC with secret_a.
+      # Service doesn't match any registration, so the NodeID fallback is used.
+      service_name = "gw-#{@zone_a}"
+      svc_len = byte_size(service_name)
+      
+      signed = <<0x0B, node_id_shared::binary, svc_len::8, service_name::binary, ts_client::64-signed>>
+      hmac_client = :crypto.mac(:hmac, :sha256, secret_a, signed)
+
+      packet_client =
+        <<0x5A, 0x37, 0x0B, node_id_shared::binary, svc_len::8, service_name::binary,
+          ts_client::64-signed, hmac_client::binary>>
+
+      :gen_udp.send(client, {127, 0, 0, 1}, UdpListener.get_port(), packet_client)
+      Process.sleep(80)
+
+      # No client_map route was installed — the co-resident V2 registration's
+      # zone-B policy was enforced even though the fallback selected the
+      # unscoped legacy alias.
+      assert :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender}) == [],
+             "dual-registered gateway with legacy alias must NOT be reachable cross-zone"
+
+      # The denial was counted.
+      assert Stats.get_stats().zone_precheck_denials >= 1
+
+      :gen_udp.close(client)
+      :gen_udp.close(shared_sock)
     end
   end
 end

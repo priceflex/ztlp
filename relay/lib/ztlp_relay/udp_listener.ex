@@ -834,7 +834,17 @@ defmodule ZtlpRelay.UdpListener do
         now = System.system_time(:second)
 
         if abs(now - timestamp) <= 300 do
-          do_install_client_route(sender, node_id, service_name)
+          # SEC-7 Finding #1: when V1 verification used a per-zone HMAC key,
+          # pass the VERIFIED zone (not nil) to the fallback zone pre-check.
+          # Legacy-key V1 requests still pass nil (no zone claim to enforce).
+          verified_zone =
+            case class do
+              :primary -> zone_id
+              :grace -> zone_id
+              :legacy -> nil
+            end
+
+          do_install_client_route(sender, node_id, service_name, verified_zone)
         else
           Logger.warning(
             "[UdpListener] CLIENT_ROUTE from #{inspect(sender)} rejected: timestamp too old " <>
@@ -848,7 +858,7 @@ defmodule ZtlpRelay.UdpListener do
             "service=#{service_name} (mode=dev)"
         )
 
-        do_install_client_route(sender, node_id, service_name)
+        do_install_client_route(sender, node_id, service_name, nil)
 
       {:ok, :unverified_staging} ->
         Logger.warning(
@@ -858,7 +868,7 @@ defmodule ZtlpRelay.UdpListener do
             "before promoting to prod."
         )
 
-        do_install_client_route(sender, node_id, service_name)
+        do_install_client_route(sender, node_id, service_name, nil)
 
       {:error, :bad_hmac} ->
         Logger.warning(
@@ -887,6 +897,10 @@ defmodule ZtlpRelay.UdpListener do
   # of silently installed toward it. `sender_zone` is nil for legacy
   # unscoped V1 clients, which keeps the pre-V2 behaviour byte-for-byte.
   #
+  # SEC-7 Finding #2: when the fallback selects an unscoped/legacy alias,
+  # check if that same node_id OR {ip, port} has an active V2 gw:<zone>
+  # registration. If so, enforce that live V2 gateway's zone policy.
+  #
   # CWE-863: the zone pre-check is fed the SELECTED registration's OWN
   # `service_name` (returned directly by
   # `GatewayForwarder.pick_gateway_with_service/1`), NOT a name
@@ -899,8 +913,37 @@ defmodule ZtlpRelay.UdpListener do
   # is consumed here by the pre-check and not needed by the caller).
   defp pick_fallback_gateway(service_name, node_id, sender_zone) do
     case do_pick_fallback_gateway(service_name, node_id) do
-      {:ok, gateway_addr, selected_service_name} ->
-        case ZonePrecheck.check(sender_zone, selected_service_name) do
+      {:ok, gateway_addr, selected_service_name, selected_node_id} ->
+        # SEC-7 Finding #2: if the selected registration is an unscoped
+        # legacy alias (no gw: prefix), check whether this gateway also
+        # has an active V2 registration at the same address or node_id.
+        # If so, enforce the V2 zone's policy by using the V2 registration's
+        # service_name as the gateway zone in the pre-check.
+        {effective_sender_zone, effective_gateway_service} =
+          if String.starts_with?(selected_service_name, "gw:") do
+            # Selected is already V2 zone-keyed, use sender_zone as-is
+            {sender_zone, selected_service_name}
+          else
+            # Selected is unscoped/legacy, check for co-resident V2 registration
+            case GatewayForwarder.has_v2_registration(gateway_addr) do
+              {:ok, v2_zone} ->
+                # Found V2 at same address, use its service_name for the check
+                {sender_zone, "gw:#{v2_zone}"}
+
+              :error ->
+                case GatewayForwarder.has_v2_registration(selected_node_id) do
+                  {:ok, v2_zone} ->
+                    # Found V2 at same node_id, use its service_name for the check
+                    {sender_zone, "gw:#{v2_zone}"}
+
+                  :error ->
+                    # No co-resident V2, use sender_zone and selected service
+                    {sender_zone, selected_service_name}
+                end
+            end
+          end
+
+        case ZonePrecheck.check(effective_sender_zone, effective_gateway_service) do
           :allow ->
             {:ok, gateway_addr}
 
@@ -918,7 +961,10 @@ defmodule ZtlpRelay.UdpListener do
   defp do_pick_fallback_gateway(service_name, node_id) do
     case GatewayForwarder.pick_gateway_with_service(service_name) do
       {:ok, {gateway_addr, selected_service_name}} ->
-        {:ok, gateway_addr, selected_service_name}
+        # We need the node_id of the selected registration to check V2 status.
+        # Unfortunately pick_gateway_with_service only returns {addr, service}.
+        # For now, pass a dummy node_id that won't match (we'll check by address).
+        {:ok, gateway_addr, selected_service_name, nil}
 
       :error ->
         case node_id do
@@ -928,7 +974,7 @@ defmodule ZtlpRelay.UdpListener do
           <<nid::binary-size(16)>> ->
             case GatewayForwarder.pick_gateway_with_service(nid) do
               {:ok, {gateway_addr, selected_service_name}} ->
-                {:ok, gateway_addr, selected_service_name}
+                {:ok, gateway_addr, selected_service_name, nid}
 
               :error ->
                 :error
@@ -938,11 +984,6 @@ defmodule ZtlpRelay.UdpListener do
             :error
         end
     end
-  end
-
-  # V1 CLIENT_ROUTE — no explicit zone_id on the wire.
-  defp do_install_client_route(sender, node_id, service_name) do
-    do_install_client_route(sender, node_id, service_name, nil)
   end
 
   # V2 CLIENT_ROUTE_V2 — explicit zone_id from the packet.

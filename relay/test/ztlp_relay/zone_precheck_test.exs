@@ -763,6 +763,16 @@ defmodule ZtlpRelay.ZonePrecheckTest do
       # per-zone key must NEVER re-key the V1 lookup. The V1 lookup order
       # is preserved: raw service_name first, then NodeID.
       #
+      # CodeRabbit re-review (test pinning): the request must pin N_y — the
+      # node holding BOTH the "gw:<zone_b>" AND the "gw:<zone_a>" trap
+      # registration at Y — while still carrying x_service ("gw-<zone_a>")
+      # in the signed service field. That combination is what proves the
+      # V1 order: a service-first lookup matches "gw-<zone_a>" by NAME at X
+      # and routes to X; a verified-zone-first (buggy) lookup would key on
+      # "gw:<zone_a>", hit the trap registration under the PINNED node at Y,
+      # and route to Y. Pinning N_x instead would make the NodeID tier miss
+      # Y entirely and the test would pass vacuously.
+      #
       # Fixture (X and Y are DISTINCT {ip, port}s):
       #   * X: gateway registered under the V1 slug "gw-<zone_a>" (node
       #     N_x). The service name carries the zone-a slug so the V1
@@ -774,12 +784,12 @@ defmodule ZtlpRelay.ZonePrecheckTest do
       #     verified-zone-as-lookup-key implementation would pick.
       #
       # The client sends a V1 CLIENT_ROUTE with service "gw-<zone_a>"
-      # signed with zone-a's key, pinning N_x. derive_zone_from_service
+      # signed with zone-a's key, pinning N_y. derive_zone_from_service
       # ("gw-<zone_a>") → zone_a, so the HMAC verifies as class :primary
       # with verified_zone = zone_a. Correct behaviour: the V1 lookup
-      # matches "gw-<zone_a>" by NAME and routes to X. The buggy behaviour
-      # would look up "gw:<zone_a>" first, hit N_y's zone-a-keyed
-      # registration, and route to Y.
+      # matches "gw-<zone_a>" by NAME at X and routes to X. The buggy
+      # behaviour would look up "gw:<zone_a>" first, hit N_y's zone-a-keyed
+      # registration at the pinned node, and route to Y.
       ip_x = {127, 0, 0, 1}
       ip_y = {127, 0, 0, 2}
       x_service = "gw-#{@zone_a}"
@@ -806,7 +816,8 @@ defmodule ZtlpRelay.ZonePrecheckTest do
 
       # Plant a live "gw:<zone_a>" registration under the SAME node N_y at
       # Y. This is the trap: a buggy implementation that used verified_zone
-      # as a lookup key would find this registration and route to Y.
+      # as a lookup key would find this registration (under the PINNED
+      # node N_y) and route to Y.
       GatewayForwarder.register_dynamic_gateway({ip_y, port_y}, node_y, "gw:#{@zone_a}", 60)
       wait_for_service_registration({ip_y, port_y}, "gw:#{@zone_a}")
 
@@ -826,7 +837,11 @@ defmodule ZtlpRelay.ZonePrecheckTest do
              end)
 
       # Zone-A client sends a V1 CLIENT_ROUTE with service "gw-<zone_a>"
-      # signed with zone-a's key, pinning N_x.
+      # (x_service) signed with zone-a's key, but PINS N_y — the node that
+      # holds the "gw:<zone_a>" trap registration at Y. The service-first
+      # V1 tier matches "gw-<zone_a>" by name at X and routes to X; only a
+      # verified-zone-first bug would key on "gw:<zone_a>" and land on the
+      # pinned node's trap registration at Y.
       {:ok, client} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
       {:ok, client_port} = :inet.port(client)
       sender = {{127, 0, 0, 1}, client_port}
@@ -835,11 +850,11 @@ defmodule ZtlpRelay.ZonePrecheckTest do
       service_name = x_service
       svc_len = byte_size(service_name)
 
-      signed = <<0x0B, node_x::binary, svc_len::8, service_name::binary, ts_client::64-signed>>
+      signed = <<0x0B, node_y::binary, svc_len::8, service_name::binary, ts_client::64-signed>>
       hmac_client = :crypto.mac(:hmac, :sha256, secret_a, signed)
 
       packet_client =
-        <<0x5A, 0x37, 0x0B, node_x::binary, svc_len::8, service_name::binary,
+        <<0x5A, 0x37, 0x0B, node_y::binary, svc_len::8, service_name::binary,
           ts_client::64-signed, hmac_client::binary>>
 
       :gen_udp.send(client, {127, 0, 0, 1}, UdpListener.get_port(), packet_client)
@@ -1061,35 +1076,33 @@ defmodule ZtlpRelay.ZonePrecheckTest do
                gw.address == {ip_2, port_2} and String.starts_with?(gw.service_name, "gw:")
              end)
 
-      # Make the client a ZONE-B sender whose V1 service name carries the
-      # zone-b slug, signed with zone-b's key → verifies as :primary with
-      # verified_zone = zone_b (a zone claim the pre-check MUST enforce).
+      # Make the client a ZONE-A sender whose V1 service name carries the
+      # zone-a slug, signed with zone-A's key → verifies as :primary with
+      # verified_zone = zone_a (a zone claim the pre-check MUST enforce).
       #
-      # The wire service name "gw-<zone_b>" matches NO registration (the
+      # The wire service name "gw-<zone_a>" matches NO registration (the
       # alias is registered as "legacy-alias"), so the service-tier pick
       # misses and the NodeID fallback resolves onto the alias at addr2.
       #
-      # The alias at addr2 has NO co-resident V2 registration, so the
-      # old code (which passed nil as the selected node_id) would skip
-      # the node_id check entirely and ADMIT the route to addr2 with no
-      # zone enforcement. With the fix, the SELECTED registration's OWN
-      # node_id is checked: N has a live "gw:<zone_b>" at addr1 → the
+      # The alias at addr2 has NO co-resident V2 registration AT addr2, so
+      # an address-only check finds nothing and (under the old nil-node_id
+      # code) would ADMIT the route to addr2 with no zone enforcement.
+      # With the fix, BOTH checks run: the selected registration's OWN
+      # node_id is checked and N has a live "gw:<zone_b>" at addr1 → the
       # pre-check evaluates the V2 zone (zone_b) against the sender's
-      # verified zone (zone_b) → same zone → the route is installed toward
-      # the V2 registration's address (addr1), NOT the alias at addr2.
-      # A zone-A sender would hit the same mechanism and be DENIED
-      # (cross-zone), proving the different-address V2 registration is
-      # found and enforced through the legacy alias.
+      # verified zone (zone_a) → CROSS-ZONE → the route is DENIED. This
+      # proves the different-address V2 registration is found and enforced
+      # through the legacy alias.
       {:ok, client} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
       {:ok, client_port} = :inet.port(client)
       sender = {{127, 0, 0, 1}, client_port}
 
       ts_client = System.system_time(:second)
-      service_name = "gw-#{@zone_b}"
+      service_name = "gw-#{@zone_a}"
       svc_len = byte_size(service_name)
 
       signed = <<0x0B, node_n::binary, svc_len::8, service_name::binary, ts_client::64-signed>>
-      hmac_client = :crypto.mac(:hmac, :sha256, secret_b, signed)
+      hmac_client = :crypto.mac(:hmac, :sha256, secret_a, signed)
 
       packet_client =
         <<0x5A, 0x37, 0x0B, node_n::binary, svc_len::8, service_name::binary,
@@ -1098,21 +1111,20 @@ defmodule ZtlpRelay.ZonePrecheckTest do
       :gen_udp.send(client, {127, 0, 0, 1}, UdpListener.get_port(), packet_client)
       Process.sleep(80)
 
-      # The route MUST be installed — and toward addr1, NOT the alias at
-      # addr2: the selected legacy alias at addr2 shares node N with the
-      # live "gw:<zone_b>" at addr1, so the pre-check enforces the V2
-      # registration's zone (zone_b) and the route resolves to the V2
-      # registration's address. Under the old nil-node_id code the alias's
-      # address (addr2) would have been selected with no zone enforcement
-      # at all.
-      assert [{{:client_map, ^sender}, {routed_addr, _}}] =
-               :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender}),
-             "zone-b sender via the legacy alias must be routed — the alias's node_id " <>
+      # NO route may be installed — neither toward the V2 registration at
+      # addr1 nor toward the legacy alias at addr2. The selected legacy
+      # alias at addr2 shares node N with the live "gw:<zone_b>" at addr1,
+      # so the pre-check enforces the V2 registration's zone (zone_b)
+      # against the zone-A sender's verified zone (zone_a) and DENIES the
+      # cross-zone route. Under the old nil-node_id / address-only code the
+      # alias's address (addr2) would have been selected with no zone
+      # enforcement at all.
+      assert :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender}) == [],
+             "zone-A sender via the legacy alias must be DENIED — the alias's node_id " <>
                "must feed has_v2_registration/1 and surface the live gw:<zone-b> at addr1"
 
-      assert routed_addr == {ip_1, port_1},
-             "route must land on the V2 registration at addr1 (zone enforcement via " <>
-               "the selected registration's node_id), not the legacy alias at addr2"
+      # The denial was counted (pre-check enforced, not a plain no-match).
+      assert Stats.get_stats().zone_precheck_denials >= 1
 
       :gen_udp.close(client)
       :gen_udp.close(sock_1)

@@ -508,13 +508,25 @@ defmodule ZtlpRelay.GatewayForwarder do
     # authoritative pin — a coincidental SHA-256 collision with another
     # tenant's service_name (cryptographically improbable but pinned
     # by a regression test) must not steal the route.
+    #
+    # SEC-7 CodeRabbit re-review (16-byte zone names): a service name
+    # that is EXACTLY 16 bytes long is indistinguishable from a raw
+    # NodeID/hash binary in the wire format — e.g. a V2 zone key like
+    # "gw:1234567890123" is 16 bytes, and legacy Z2LS names like
+    # "z2ls-bill-008247" are 16 bytes. Matching ONLY by NodeID and
+    # service-hash would silently miss those registrations (the hash of
+    # a 16-byte name is NOT the name itself). So the name tier is ALSO
+    # consulted for 16-byte inputs, strictly AFTER the NodeID and
+    # service-hash tiers — a real NodeID pin still wins over a
+    # coincidental name/hash match, and the exact-name match only fires
+    # when neither higher tier hit.
     {nodeid_match_fn, hash_match_fn, name_match_fn} =
       case service_name do
         <<bin::binary-size(16)>> when bit_size(bin) == 128 ->
           {
             fn gw -> gw.node_id == bin end,
             fn gw -> service_hash(gw.service_name) == bin end,
-            fn _gw -> false end
+            fn gw -> gw.service_name == bin end
           }
 
         name when is_binary(name) ->
@@ -536,7 +548,8 @@ defmodule ZtlpRelay.GatewayForwarder do
     # service-name hash, then exact name string. Each tier returns its
     # unique addresses; we drop to the next tier only if the prior tier
     # found nothing. This ensures a NodeID match wins over a coincidental
-    # service-name hash collision.
+    # service-name hash collision, and both win over a coincidental
+    # 16-byte exact-name match.
     service_gateways =
       case Enum.filter(live_gateways, nodeid_match_fn) do
         [_ | _] = nodeid_hits ->
@@ -629,9 +642,16 @@ defmodule ZtlpRelay.GatewayForwarder do
     #
     # Tier semantics (identical to pick_gateway_for_service/1):
     #   * 16-byte input → NodeID tier first (authoritative NS pin), then
-    #     service-hash tier. A 16-byte string that is a legal service name
-    #     is intentionally NOT name-matched here — same disambiguation as
-    #     pick_gateway_for_service/1.
+    #     service-hash tier, then exact service_name tier. A 16-byte
+    #     input is indistinguishable from a raw name/hash binary, so a
+    #     registration whose service_name is EXACTLY 16 bytes (e.g. a
+    #     "gw:<13-char-zone>" key like "gw:1234567890123", or a legacy
+    #     Z2LS name like "z2ls-bill-008247") must ALSO be name-matched —
+    #     otherwise the NodeID/hash tiers (which compare the name's
+    #     SHA-256, not the name) silently miss it and the zone-keyed
+    #     pick returns :error for a live, in-zone registration. The
+    #     exact-name tier stays LAST so a real NodeID pin or service-hash
+    #     still wins over a coincidental 16-byte name match.
     #   * other strings → exact service_name match (name tier only).
     {nodeid_match_fn, hash_match_fn, name_match_fn} =
       case service_name do
@@ -639,7 +659,7 @@ defmodule ZtlpRelay.GatewayForwarder do
           {
             fn gw -> gw.node_id == bin end,
             fn gw -> service_hash(gw.service_name) == bin end,
-            fn _gw -> false end
+            fn gw -> gw.service_name == bin end
           }
 
         name when is_binary(name) ->

@@ -908,6 +908,16 @@ defmodule ZtlpRelay.UdpListener do
   # check if that same node_id OR {ip, port} has an active V2 gw:<zone>
   # registration. If so, enforce that live V2 gateway's zone policy.
   #
+  # SEC-7 CodeRabbit re-review (udp_listener.ex:942): BOTH checks MUST
+  # run. Checking ONLY the address match and short-circuiting lets a
+  # different-address alias slip past the node_id check — the same
+  # NodeID can hold a live `gw:<zone>` registration at a DIFFERENT
+  # {ip, port} (reconnect, dual-homed gateway), and the legacy alias at
+  # the picked address must still be bound by that live V2 zone's policy.
+  # The pre-check is therefore run against EVERY distinct V2 zone found
+  # (by selected address AND by selected node_id), and the route is
+  # denied if ANY of them differs from the sender's zone.
+  #
   # CWE-863: the zone pre-check is fed the SELECTED registration's OWN
   # `service_name` AND `node_id` (both returned directly by
   # `GatewayForwarder.pick_gateway_with_service/1`), NOT names or NodeIDs
@@ -926,51 +936,64 @@ defmodule ZtlpRelay.UdpListener do
   defp pick_fallback_gateway(service_name, node_id, sender_zone) do
     case do_pick_fallback_gateway(service_name, node_id) do
       {:ok, gateway_addr, selected_service_name, selected_node_id} ->
-        # SEC-7 Finding #2: if the selected registration is an unscoped
-        # legacy alias (no gw: prefix), check whether this gateway also
-        # has an active V2 registration at the same address or under the
-        # selected registration's OWN node_id. If so, enforce the V2
-        # zone's policy by using the V2 registration's service_name as
-        # the gateway zone in the pre-check.
-        {effective_sender_zone, effective_gateway_service} =
+        # SEC-7 Finding #2 + CodeRabbit re-review: if the selected
+        # registration is an unscoped legacy alias (no gw: prefix), check
+        # BOTH for a co-resident V2 registration at the selected address
+        # AND for a live V2 registration under the selected registration's
+        # OWN node_id — which may live at a DIFFERENT {ip, port}
+        # (reconnect, dual-homed gateway). Do NOT short-circuit after the
+        # address match: run ZonePrecheck.check/2 against EVERY distinct
+        # V2 zone found and deny the route if ANY of them differs from
+        # the sender's zone.
+        candidates =
           if String.starts_with?(selected_service_name, "gw:") do
             # Selected is already V2 zone-keyed, use sender_zone as-is
-            {sender_zone, selected_service_name}
+            [{sender_zone, selected_service_name}]
           else
-            # Selected is unscoped/legacy, check for a co-resident V2
-            # registration at the same address first...
-            case GatewayForwarder.has_v2_registration(gateway_addr) do
-              {:ok, v2_zone} ->
-                # Found V2 at same address, use its service_name for the check
-                {sender_zone, "gw:#{v2_zone}"}
+            # Selected is unscoped/legacy. Collect the V2 zones from BOTH
+            # lookups (address co-residency AND the selected registration's
+            # own node_id). Never nil: a nil node_id would silently skip
+            # the different-address alias check and let the legacy alias
+            # slip past the V2 zone policy.
+            v2_zones_at_address =
+              case GatewayForwarder.has_v2_registration(gateway_addr) do
+                {:ok, v2_zone} -> [v2_zone]
+                :error -> []
+              end
 
-              :error ->
-                # ...then under the SELECTED registration's OWN node_id.
-                # Never nil: a nil node_id would silently skip the
-                # different-address alias check and let the legacy alias
-                # slip past the V2 zone policy.
-                case GatewayForwarder.has_v2_registration(selected_node_id) do
-                  {:ok, v2_zone} ->
-                    # Found V2 under the selected node_id (possibly at a
-                    # DIFFERENT {ip, port}), use its service_name for the check
-                    {sender_zone, "gw:#{v2_zone}"}
+            v2_zones_for_node =
+              case GatewayForwarder.has_v2_registration(selected_node_id) do
+                {:ok, v2_zone} -> [v2_zone]
+                :error -> []
+              end
 
-                  :error ->
-                    # No co-resident V2, use sender_zone and selected service
-                    {sender_zone, selected_service_name}
-                end
+            zones =
+              (v2_zones_at_address ++ v2_zones_for_node)
+              |> Enum.uniq()
+
+            # No co-resident V2 registration anywhere for this alias →
+            # use sender_zone and the selected service (pre-V2 behaviour).
+            if zones == [] do
+              [{sender_zone, selected_service_name}]
+            else
+              Enum.map(zones, fn zone -> {sender_zone, "gw:#{zone}"} end)
             end
           end
 
-        case ZonePrecheck.check(effective_sender_zone, effective_gateway_service) do
-          :allow ->
-            {:ok, gateway_addr}
+        # Pre-check EVERY candidate V2 zone. A single cross-zone
+        # candidate denies the route (and is counted/logged); the route
+        # is installed only when ALL candidates allow it.
+        Enum.reduce_while(candidates, {:ok, gateway_addr}, fn {sz, gz}, _acc ->
+          case ZonePrecheck.check(sz, gz) do
+            :allow ->
+              {:cont, {:ok, gateway_addr}}
 
-          {:deny, :cross_zone, sz, gz} ->
-            ZonePrecheck.log_denial("CLIENT_ROUTE fallback", sz, gz)
-            Stats.increment(:zone_precheck_denials)
-            :error
-        end
+            {:deny, :cross_zone, d_sz, d_gz} ->
+              ZonePrecheck.log_denial("CLIENT_ROUTE fallback", d_sz, d_gz)
+              Stats.increment(:zone_precheck_denials)
+              {:halt, :error}
+          end
+        end)
 
       :error ->
         :error

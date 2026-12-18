@@ -17,15 +17,33 @@ defmodule ZtlpNs.PlaintextKeyDisableTest do
   use ExUnit.Case, async: false
 
   setup do
-    # Fresh CA dir + clean app restart
+    # Fresh CA dir + clean app restart.
+    #
+    # IMPORTANT: the CA directory is resolved by CertAuthority.default_ca_dir/0,
+    # which prefers the ZTLP_CA_DIR env var and otherwise falls through to
+    # Config.ca_data_dir/0. Config.ca_data_dir/0 reads, in order:
+    #   ZTLP_CA_DIR env -> ZTLP_CA_DATA_DIR env -> Application env :ca_data_dir
+    #   -> default ~/.ztlp/ca
+    # There is NO reader for an Application env key named :ca_dir anywhere in
+    # ns/lib — setting :ztlp_ns, :ca_dir is a silent no-op, and the CA would
+    # fall through to the shared ~/.ztlp/ca, clobbering real CA state. So isolate
+    # via BOTH the ZTLP_CA_DIR env var (wins over everything) and the :ca_data_dir
+    # app env key (the real fallback), and assert we never touch the default dir.
     test_dir = Path.join(System.tmp_dir!(), "ztlp_ca_sec5_#{:rand.uniform(1_000_000)}")
     File.mkdir_p!(test_dir)
 
+    prev_ca_env = System.get_env("ZTLP_CA_DIR")
+    prev_ca_data_dir_env = Application.get_env(:ztlp_ns, :ca_data_dir)
     prev_enabled = Application.get_env(:ztlp_ns, :component_auth_enabled)
     prev_keys = Application.get_env(:ztlp_ns, :component_auth_allowed_keys)
 
+    # Isolate the CA dir BEFORE stopping/restarting so the CertAuthority child
+    # resolves to test_dir on its very first init/1 — it must never see (or
+    # write to) the default/shared CA directory.
+    System.put_env("ZTLP_CA_DIR", test_dir)
+    Application.put_env(:ztlp_ns, :ca_data_dir, test_dir)
+
     Application.stop(:ztlp_ns)
-    Application.put_env(:ztlp_ns, :ca_dir, test_dir)
     Application.put_env(:ztlp_ns, :component_auth_enabled, true)
     Application.put_env(:ztlp_ns, :component_auth_allowed_keys, [])
     Application.ensure_all_started(:ztlp_ns)
@@ -38,9 +56,23 @@ defmodule ZtlpNs.PlaintextKeyDisableTest do
       other -> flunk("CA init failed: #{inspect(other)}")
     end
 
+    # Guard against a regression that would let the CA fall back to the shared
+    # default dir (~/.ztlp/ca): fail loudly instead of silently touching real
+    # CA state.
+    refute ZtlpNs.Config.ca_data_dir() == Path.join(System.user_home!(), ".ztlp/ca"),
+           "CA dir must be isolated to #{test_dir}, not the shared default ~/.ztlp/ca"
+
     port = ZtlpNs.Server.port()
 
     on_exit(fn ->
+      # Restore the CA dir isolation (env + app env) to its prior values.
+      if prev_ca_env do
+        System.put_env("ZTLP_CA_DIR", prev_ca_env)
+      else
+        System.delete_env("ZTLP_CA_DIR")
+      end
+
+      Application.put_env(:ztlp_ns, :ca_data_dir, prev_ca_data_dir_env)
       Application.put_env(:ztlp_ns, :component_auth_enabled, prev_enabled)
       Application.put_env(:ztlp_ns, :component_auth_allowed_keys, prev_keys)
       Application.stop(:ztlp_ns)

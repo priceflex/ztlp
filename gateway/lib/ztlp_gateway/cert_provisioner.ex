@@ -20,7 +20,16 @@ defmodule ZtlpGateway.CertProvisioner do
 
   - `0x14 0x01` — Get CA root cert (DER)
   - `0x14 0x02` — Get CA chain (PEM)
-  - `0x14 0x03` — Issue server cert for hostname
+  - `0x14 0x03` — Issue server cert for hostname. **[DISABLED — SEC-5]**
+    The NS permanently refuses this opcode with `<<0x14, 0x03, 0x03>>`
+    (see `ns/lib/ztlp_ns/server.ex`). Plaintext RSA private-key issuance
+    over UDP is a fundamental design flaw — private keys would be exposed
+    on the wire to any authorized caller — so it is never re-enabled.
+    Modern ZTLP deployments provision TLS via short-lived, hardware-bound
+    enrollment flows in which the private key is generated on-endpoint and
+    never transmitted. A `0x14 0x03` request from this gateway therefore
+    always fails with `{:error, :unauthorized}`; service TLS must come from
+    those local/hardware-bound flows instead.
 
   ## Environment Variables
 
@@ -422,13 +431,14 @@ defmodule ZtlpGateway.CertProvisioner do
   end
 
   defp issue_service_cert(socket, host, port, hostname) do
-    # [SAST: oql-hvmv fix] NS now requires opcode 0x14 0x03 requests to be
-    # signed by an allowlisted component-auth identity key. Sign the
-    # hostname with the gateway's own ComponentAuth identity (the same
-    # key already used for gateway<->NS mutual auth elsewhere) and send
-    # it alongside the request. Operators must add this gateway's public
-    # key to the NS's component_auth.allowed_keys config for issuance to
-    # succeed — see ns/lib/ztlp_ns/component_auth.ex.
+    # [SEC-5] The NS permanently disables opcode 0x14 0x03 (plaintext RSA
+    # private-key issuance over UDP). Even a correctly-signed request from an
+    # allowlisted component-auth identity is refused with <<0x14, 0x03, 0x03>>
+    # — see ns/lib/ztlp_ns/server.ex. This client still sends the signed
+    # request below purely for wire-format/protocol compatibility, but it will
+    # ALWAYS be refused; service TLS must be provisioned via the short-lived,
+    # hardware-bound enrollment flows (private key generated on-endpoint, never
+    # transmitted) instead. Do NOT re-enable 0x14 0x03 on the NS.
     hostname_bin = hostname
     {_pubkey, private_key} = ZtlpGateway.ComponentAuth.load_or_generate_identity()
     {pubkey, _} = :crypto.generate_key(:eddsa, :ed25519, private_key)
@@ -455,6 +465,9 @@ defmodule ZtlpGateway.CertProvisioner do
       {:ok, {_, _, <<0x14, 0x03, 0x02>>}} ->
         {:error, :issuance_failed}
 
+      # [SEC-5] The NS's current, permanent response to 0x14 0x03: plaintext
+      # private-key issuance is disabled. This is the expected outcome for
+      # every request this gateway sends — not a transient auth misconfig.
       {:ok, {_, _, <<0x14, 0x03, 0x03>>}} ->
         {:error, :unauthorized}
 

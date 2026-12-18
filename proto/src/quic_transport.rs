@@ -508,6 +508,58 @@ mod decide_cert_tests {
     fn default_expectation_is_legacy() {
         assert_eq!(CertExpectation::default(), e(RecordState::None, false));
     }
+
+    #[test]
+    fn sec9_tofu_fallback_warning_classification() {
+        // SEC-9: when a non-strict device falls back to TOFU (no NS record
+        // or unverified record), the decision MUST carry a warning signal
+        // so unpinned cert acceptance is never silent. Verified records
+        // (ns_backed=true) never trigger the warning.
+        for rec in [RecordState::Unverified, RecordState::None] {
+            // No pin: write_pin=true, must warn
+            let d = decide_cert(&e(rec.clone(), false), FP, None);
+            assert!(
+                matches!(
+                    d,
+                    CertDecision::Accept {
+                        write_pin: true,
+                        ns_backed: false
+                    }
+                ),
+                "TOFU first-use must write_pin"
+            );
+            // Matching pin: write_pin=false, must warn
+            let d = decide_cert(&e(rec.clone(), false), FP, Some(FP));
+            assert!(
+                matches!(
+                    d,
+                    CertDecision::Accept {
+                        write_pin: false,
+                        ns_backed: false
+                    }
+                ),
+                "TOFU pin match must not write_pin but still warns"
+            );
+        }
+        // Strict device with unverified record: rejected, no warning path
+        let d = decide_cert(&e(RecordState::Unverified, true), FP, Some(FP));
+        assert!(matches!(
+            d,
+            CertDecision::Reject(CertReject::UnverifiedAnswer)
+        ));
+        // Verified record: ns_backed=true, never TOFU, never warns
+        let d = decide_cert(&e(verified(FP), false), FP, None);
+        assert!(
+            matches!(
+                d,
+                CertDecision::Accept {
+                    write_pin: false,
+                    ns_backed: true
+                }
+            ),
+            "NS-backed accept must not be TOFU"
+        );
+    }
 }
 
 pub mod tokio_endpoint {
@@ -923,6 +975,28 @@ pub mod tokio_endpoint {
                     write_pin,
                     ns_backed,
                 } => {
+                    // SEC-9 (M5): an accepted certificate that is NOT backed
+                    // by a verified name-server record means this dial fell
+                    // back to TOFU — the gateway is unenrolled, the NS answer
+                    // was unverified, or the target was a raw ip:port with no
+                    // record to consult. Unpinned certificate acceptance must
+                    // never be silent: emit a prominent, structured warning so
+                    // operators can see which connections ride on trust-on-
+                    // first-use instead of NS-anchored trust. `write_pin`
+                    // distinguishes first use (pin created now) from a pin
+                    // that already existed (cert matched the stored pin).
+                    if !ns_backed {
+                        tracing::warn!(
+                            target: "ztlp::quic_transport::tofu_fallback",
+                            gateway = %self.server_name,
+                            fingerprint = %fingerprint,
+                            pin_dir = %path.display(),
+                            reason = if write_pin { "first_use_pinned_now" } else { "existing_pin_matched" },
+                            "TOFU fallback: accepting QUIC certificate WITHOUT a verified \
+                             name-server record (unenrolled name or raw ip:port target). \
+                             Trust is trust-on-first-use only — no NS-anchored verification."
+                        );
+                    }
                     if ns_backed && pinned.is_some() {
                         // Task 5.5: the NS-signed fingerprint now covers this
                         // gateway; retire its TOFU pin.

@@ -339,6 +339,75 @@ defmodule ZtlpNs.AdminApiHttpTest do
       assert {:ok, {{_, 401, _}, _, _}} = :httpc.request(:get, {url, headers}, [], [])
     end
 
+    test "SEC-9: :legacy request from disallowed CIDR rejected 403 + attributable audit", %{port: port} do
+      # Configure tenant with CIDR that excludes 127.0.0.1. The CIDR union
+      # gate (stage 1) runs BEFORE HMAC identification, so a :legacy
+      # (global-secret) request from 127.0.0.1 is rejected there — it never
+      # reaches the per-tenant F4 re-check. SEC-9 makes that rejection
+      # attributable: the audit entry records legacy_secret_configured=true
+      # so operators can see a global-secret caller is operating from
+      # outside the tenant CIDR union.
+      env = %{
+        "ZTLP_NS_ADMIN_API_TENANT_TRS_SECRET" => @trs_secret_hex,
+        "ZTLP_NS_ADMIN_API_TENANT_TRS_ZONE_GLOB" => "*.trs.ztlp",
+        "ZTLP_NS_ADMIN_API_TENANT_TRS_CIDRS" => "10.99.0.0/16"
+      }
+      registry = ZtlpNs.AdminApi.TenantRegistry.load_from_env(env)
+      :persistent_term.put({ZtlpNs.AdminApi.TenantRegistry, :tenants}, registry)
+      on_exit(fn -> ZtlpNs.AdminApi.TenantRegistry.clear_cache() end)
+
+      ZtlpNs.AdminApiRateLimiter.reset()
+      before = System.system_time(:second)
+
+      # Sign with GLOBAL secret (legacy identity) from 127.0.0.1 (NOT in tenant CIDR)
+      path = "/admin/records"
+      headers = sign_headers("GET", path, "", @secret)
+      url = ~c"http://127.0.0.1:#{port}#{path}"
+
+      assert {:ok, {{_, 403, _}, _, _}} = :httpc.request(:get, {url, headers}, [], []),
+             "SEC-9: :legacy request from disallowed CIDR must be rejected with 403"
+
+      entries = ZtlpNs.Audit.since(before - 1)
+
+      matching =
+        Enum.filter(entries, fn {_ts, action, _name, _type, details} ->
+          action == :admin_api_ip_rejected and details[:legacy_secret_configured] == true
+        end)
+
+      assert length(matching) >= 1,
+             "SEC-9: expected an :admin_api_ip_rejected audit entry attributable to a legacy (global-secret) caller"
+
+      {_ts, _action, _name, _type, details} = List.last(matching)
+      assert details[:peer_ip] == "127.0.0.1"
+      assert details[:severity] == :medium
+
+      # The rejection must NOT be attributed to a specific tenant — the
+      # union gate cannot know which identity would have matched.
+      refute details[:tenant], "union-gate rejection must not name a tenant"
+    end
+
+    test "SEC-9: :legacy request from allowed CIDR still succeeds 200", %{port: port} do
+      # Configure tenant with CIDR that INCLUDES 127.0.0.1
+      env = %{
+        "ZTLP_NS_ADMIN_API_TENANT_TRS_SECRET" => @trs_secret_hex,
+        "ZTLP_NS_ADMIN_API_TENANT_TRS_ZONE_GLOB" => "*.trs.ztlp",
+        "ZTLP_NS_ADMIN_API_TENANT_TRS_CIDRS" => "127.0.0.0/8"
+      }
+      registry = ZtlpNs.AdminApi.TenantRegistry.load_from_env(env)
+      :persistent_term.put({ZtlpNs.AdminApi.TenantRegistry, :tenants}, registry)
+      on_exit(fn -> ZtlpNs.AdminApi.TenantRegistry.clear_cache() end)
+
+      ZtlpNs.AdminApiRateLimiter.reset()
+
+      # Sign with GLOBAL secret from 127.0.0.1 (allowed by tenant CIDR)
+      path = "/admin/records"
+      headers = sign_headers("GET", path, "", @secret)
+      url = ~c"http://127.0.0.1:#{port}#{path}"
+
+      assert {:ok, {{_, 200, _}, _, _}} = :httpc.request(:get, {url, headers}, [], []),
+             "SEC-9: :legacy request from allowed CIDR must succeed"
+    end
+
     test "200 + :admin_api_legacy_global_secret audit when using global with tenants configured",
          %{port: port} do
       # Tenants configured AND global also set (transition mode).

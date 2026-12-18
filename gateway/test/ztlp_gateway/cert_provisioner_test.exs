@@ -1,9 +1,10 @@
 defmodule ZtlpGateway.CertProvisionerTest do
   @moduledoc """
   Drives `CertProvisioner` against a fake NS UDP server that speaks the
-  0x14 0x01/0x02/0x03 wire protocol. Exercises the full provisioning path
-  (CA root, chain, per-service cert issuance, ETS storage, dual keys),
-  failure/backoff, renewal, expiry classification, and config parsing.
+  0x14 0x01/0x02/0x03 wire protocol. Exercises the CA root/chain fetch,
+  the SEC-5 refusal of plaintext private-key issuance (opcode 0x14 0x03
+  is never sent and no credential reply is ever accepted), ETS storage,
+  failure/backoff, expiry classification, and config parsing.
   """
   # async: false — module-named GenServer, named ETS table, env vars.
   use ExUnit.Case, async: false
@@ -90,8 +91,11 @@ defmodule ZtlpGateway.CertProvisionerTest do
               send(test, {:ns_request, data})
 
               case handler.(data) do
-                :drop -> :ok
-                reply when is_binary(reply) -> :gen_udp.send(sock, ip, p, reply)
+                :drop ->
+                  :ok
+
+                reply when is_binary(reply) ->
+                  :gen_udp.send(sock, ip, p, reply)
               end
 
               loop.(loop)
@@ -118,18 +122,15 @@ defmodule ZtlpGateway.CertProvisionerTest do
       <<0x14, 0x02>> ->
         <<0x14, 0x02, 0x00, byte_size(chain)::32, chain::binary>>
 
-      <<0x14, 0x03, hlen::16, host::binary-size(hlen), slen::16, sig::binary-size(slen), plen::16,
-        pub::binary-size(plen)>> ->
-        # Verify the request is really signed by the presented key.
-        true = :crypto.verify(:eddsa, :none, host, sig, [pub, :ed25519])
-        cert = "CERT-FOR-#{host}"
-        key = "KEY-FOR-#{host}"
-        <<0x14, 0x03, 0x00, byte_size(cert)::32, cert::binary, byte_size(key)::32, key::binary,
-          byte_size(chain)::32, chain::binary>>
+      # SEC-5: a real NS refuses every 0x14 0x03 request with 0x03.
+      # If the gateway ever sends one (a regression), the fake NS
+      # refuses it just like the real one.
+      <<0x14, 0x03, _::binary>> ->
+        <<0x14, 0x03, 0x03>>
     end
   end
 
-  defp start_provisioner(port, opts \\ []) do
+  defp start_provisioner(port, opts) do
     System.put_env("ZTLP_NS_SERVER", "127.0.0.1:#{port}")
     System.put_env("ZTLP_GATEWAY_SERVICE_NAMES", Keyword.get(opts, :services, "web,api"))
     if z = Keyword.get(opts, :zone), do: System.put_env("ZTLP_GATEWAY_SERVICE_ZONE", z)
@@ -249,92 +250,115 @@ defmodule ZtlpGateway.CertProvisionerTest do
     end
   end
 
-  # ── happy path ──────────────────────────────────────────────────────────
+  # ── CA fetch + SEC-5 issuance refusal ───────────────────────────────────
 
-  describe "full provisioning against a fake NS" do
-    test "fetches root + chain, issues a signed cert per service, stores under hostname and bare name" do
+  describe "provisioning against a fake NS (SEC-5)" do
+    test "fetches CA root + chain, never sends 0x14 0x03, stores no service creds, reports failure" do
       {port, _} = start_fake_ns(ok_ns_handler())
       pid = start_provisioner(port, zone: "lab.ztlp", days: "10")
 
       log = capture_log(fn -> provision_now(pid) end)
 
-      assert CertProvisioner.status() == :ok
-      assert CertProvisioner.tls_available?()
+      # CA data was fetched and stored (distribution data only).
       assert CertProvisioner.get_ca_root_der() == {:ok, "ROOT-DER"}
       assert CertProvisioner.get_ca_chain_pem() == {:ok, "-----CHAIN-----"}
+      assert CertProvisioner.tls_available?()
 
+      # No service TLS credentials exist: plaintext key issuance is
+      # disabled, so lookup/1 must not serve anything.
       for svc <- ["web", "api"] do
         host = "#{svc}.lab.ztlp"
-        expected = %{cert_pem: "CERT-FOR-#{host}", key_pem: "KEY-FOR-#{host}", chain_pem: "-----CHAIN-----"}
-        assert CertProvisioner.lookup(host) == {:ok, expected}
-        assert CertProvisioner.lookup(svc) == {:ok, expected}, "bare-name alias"
-        assert {:ok, :valid, days} = CertProvisioner.check_expiry(host)
-        assert_in_delta days, 10.0, 0.01
-        assert {:ok, :valid, _} = CertProvisioner.check_expiry(svc)
+        assert CertProvisioner.lookup(host) == :error
+        assert CertProvisioner.lookup(svc) == :error
+        assert CertProvisioner.check_expiry(host) == :error
       end
 
-      assert CertProvisioner.lookup("nope") == :error
-
-      # Wire protocol: exactly one root, one chain, two issue requests.
+      # Wire protocol: exactly one root and one chain request. The gateway
+      # must NEVER send a 0x14 0x03 request (SEC-5).
       assert_received {:ns_request, <<0x14, 0x01>>}
       assert_received {:ns_request, <<0x14, 0x02>>}
-      assert_received {:ns_request, <<0x14, 0x03, _::binary>>}
-      assert_received {:ns_request, <<0x14, 0x03, _::binary>>}
-      refute_received {:ns_request, _}
+      refute_received {:ns_request, <<0x14, 0x03, _::binary>>}
 
       assert log =~ "CA root cert fetched (8 bytes)"
-      assert log =~ "Cert issued for web.lab.ztlp"
-      assert log =~ "All certs provisioned (lifetime=10d), renewal in 5.0 days"
+      assert log =~ "Service cert issuance for web.lab.ztlp DISABLED (SEC-5)"
+      assert log =~ "Service cert issuance for api.lab.ztlp DISABLED (SEC-5)"
+      assert log =~ "Provisioning failed: {:plaintext_key_issuance_disabled, :sec5}. Retry 1 in 30s"
+      refute log =~ "All certs provisioned"
 
+      # The refusal is reported as a failure, not success.
+      assert CertProvisioner.status() == :error
       state = :sys.get_state(pid)
-      assert state.provisioned
-      assert state.retry_count == 0
+      refute state.provisioned
+      assert state.retry_count == 1
     end
 
-    test "refresh/0 re-provisions via cast and replaces certs atomically" do
-      counter = :counters.new(1, [])
+    test "no unsolicited credential is ever accepted: no request → no reply read → no ETS write" do
+      # Regression guard for the SEC-5 CodeRabbit finding: the old client
+      # sent 0x14 0x03 on an UNCONNECTED UDP socket and accepted any
+      # <<0x14, 0x03, 0x00, cert, key, chain>> reply as success — an
+      # off-path attacker who could reach the ephemeral port could inject
+      # attacker-supplied TLS credentials that the provisioning loop then
+      # served via lookup/1, and an on-path attacker could suppress the
+      # NS's refusal.
+      #
+      # The fixed client has no 0x14 0x03 code path at all: it never sends
+      # the request, never reads a reply for it, and therefore has nothing
+      # for a spoofed success packet to attach to. This test drives a full
+      # provisioning cycle against a fake NS that would happily return
+      # credentials (the pre-SEC-5 handler) and asserts that NONE are ever
+      # accepted or stored.
+      pre_sec5_handler = fn
+        <<0x14, 0x01>> ->
+          <<0x14, 0x01, 0x00, 4::32, "root">>
 
-      handler = fn
-        <<0x14, 0x01>> -> <<0x14, 0x01, 0x00, 4::32, "root">>
-        <<0x14, 0x02>> -> <<0x14, 0x02, 0x00, 5::32, "chain">>
-        <<0x14, 0x03, hlen::16, host::binary-size(hlen), _::binary>> ->
-          :counters.add(counter, 1, 1)
-          n = :counters.get(counter, 1)
-          cert = "CERT-v#{n}-#{host}"
-          <<0x14, 0x03, 0x00, byte_size(cert)::32, cert::binary, 1::32, "k", 5::32, "chain">>
+        <<0x14, 0x02>> ->
+          <<0x14, 0x02, 0x00, 1::32, "c">>
+
+        # If the gateway ever regresses and sends 0x14 0x03, this legacy
+        # handler would hand back a full credential set — exactly the
+        # injection the fix must prevent. The test asserts the request is
+        # never even sent.
+        <<0x14, 0x03, _::binary>> ->
+          <<0x14, 0x03, 0x00, 4::32, "CERT", 4::32, "KEY1", 1::32, "c">>
+
+        _ ->
+          <<0xFF>>
       end
 
-      {port, _} = start_fake_ns(handler)
+      {port, _pid} = start_fake_ns(pre_sec5_handler)
       pid = start_provisioner(port, services: "web")
-      provision_now(pid)
-      assert {:ok, %{cert_pem: "CERT-v1-web.techrockstars.ztlp"}} = CertProvisioner.lookup("web")
 
-      CertProvisioner.refresh()
-      :sys.get_state(pid)
-      assert {:ok, %{cert_pem: "CERT-v2-web.techrockstars.ztlp"}} = CertProvisioner.lookup("web")
-      assert CertProvisioner.status() == :ok
+      log = capture_log(fn -> provision_now(pid) end)
+
+      # The SEC-5 refusal is reported instead of success.
+      assert log =~ "Service cert issuance for web.techrockstars.ztlp DISABLED (SEC-5)"
+      assert log =~ "Provisioning failed: {:plaintext_key_issuance_disabled, :sec5}"
+
+      # CA distribution data was fetched (that path is unchanged)...
+      assert CertProvisioner.get_ca_root_der() == {:ok, "root"}
+      assert CertProvisioner.get_ca_chain_pem() == {:ok, "c"}
+
+      # ...but no credential was ever stored, from any source.
+      assert CertProvisioner.lookup("web") == :error
+      assert CertProvisioner.check_expiry("web") == :error
+      assert CertProvisioner.status() == :error
+      # No cert/credential rows exist in the table at all.
+      refute Enum.any?(:ets.tab2list(@table), fn
+            {{:cert, _}, _} -> true
+            _ -> false
+          end)
+
+      # Only the two CA queries hit the wire; 0x14 0x03 was never sent.
+      assert_received {:ns_request, <<0x14, 0x01>>}
+      assert_received {:ns_request, <<0x14, 0x02>>}
+      refute_received {:ns_request, <<0x14, 0x03, _::binary>>}
     end
 
-    test ":renew message re-provisions and status passes through :renewing back to :ok" do
-      {port, _} = start_fake_ns(ok_ns_handler())
-      pid = start_provisioner(port, services: "web")
-      provision_now(pid)
-
-      log = capture_log(fn ->
-        send(pid, :renew)
-        :sys.get_state(pid)
-      end)
-
-      assert log =~ "Renewal timer fired"
-      assert CertProvisioner.status() == :ok
-    end
-
-    test "chain fetch failure is non-fatal: root + certs still provisioned, status :ok" do
+    test "chain fetch failure is non-fatal: root still stored, issuance still refused" do
       handler = fn
         <<0x14, 0x01>> -> <<0x14, 0x01, 0x00, 4::32, "root">>
         <<0x14, 0x02>> -> <<0x14, 0x02, 0x01>>
-        <<0x14, 0x03, hlen::16, host::binary-size(hlen), _::binary>> ->
-          <<0x14, 0x03, 0x00, byte_size(host)::32, host::binary, 1::32, "k", 0::32>>
+        <<0x14, 0x03, _::binary>> -> <<0x14, 0x03, 0x03>>
       end
 
       {port, _} = start_fake_ns(handler)
@@ -344,38 +368,8 @@ defmodule ZtlpGateway.CertProvisionerTest do
       assert log =~ "Failed to fetch CA chain: :ca_not_initialized"
       assert CertProvisioner.get_ca_root_der() == {:ok, "root"}
       assert CertProvisioner.get_ca_chain_pem() == :error
-      assert {:ok, %{chain_pem: ""}} = CertProvisioner.lookup("web")
-      assert CertProvisioner.status() == :ok
-    end
-
-    test "per-service issuance failures are logged and skipped; other services still provisioned" do
-      handler = fn
-        <<0x14, 0x01>> -> <<0x14, 0x01, 0x00, 4::32, "root">>
-        <<0x14, 0x02>> -> <<0x14, 0x02, 0x00, 1::32, "c">>
-        <<0x14, 0x03, hlen::16, host::binary-size(hlen), _::binary>> ->
-          cond do
-            String.starts_with?(host, "unauth") -> <<0x14, 0x03, 0x03>>
-            String.starts_with?(host, "broken") -> <<0x14, 0x03, 0x02>>
-            String.starts_with?(host, "noca") -> <<0x14, 0x03, 0x01>>
-            String.starts_with?(host, "weird") -> <<0x99, 0x99>>
-            true -> <<0x14, 0x03, 0x00, 2::32, "ok", 1::32, "k", 1::32, "c">>
-          end
-      end
-
-      {port, _} = start_fake_ns(handler)
-      pid = start_provisioner(port, services: "good,unauth,broken,noca,weird")
-      log = capture_log(fn -> provision_now(pid) end)
-
-      assert {:ok, %{cert_pem: "ok"}} = CertProvisioner.lookup("good")
-      for bad <- ["unauth", "broken", "noca", "weird"] do
-        assert CertProvisioner.lookup(bad) == :error
-        assert CertProvisioner.check_expiry(bad) == :error
-      end
-      assert log =~ "Failed to issue cert for unauth.techrockstars.ztlp: :unauthorized"
-      assert log =~ "Failed to issue cert for broken.techrockstars.ztlp: :issuance_failed"
-      assert log =~ "Failed to issue cert for noca.techrockstars.ztlp: :ca_not_initialized"
-      assert log =~ "Failed to issue cert for weird.techrockstars.ztlp: {:unexpected_response, 2}"
-      assert CertProvisioner.status() == :ok
+      assert CertProvisioner.lookup("web") == :error
+      assert CertProvisioner.status() == :error
     end
   end
 
@@ -417,31 +411,22 @@ defmodule ZtlpGateway.CertProvisionerTest do
       end
     end
 
-    test "renewal failure after successful provisioning keeps existing certs, status :renewing" do
-      flag = :atomics.new(1, [])
-      :atomics.put(flag, 1, 0)
-
-      handler = fn
-        <<0x14, 0x01>> ->
-          if :atomics.get(flag, 1) == 0,
-            do: <<0x14, 0x01, 0x00, 4::32, "root">>,
-            else: <<0x14, 0x01, 0x01>>
-        <<0x14, 0x02>> -> <<0x14, 0x02, 0x00, 1::32, "c">>
-        <<0x14, 0x03, _::binary>> -> <<0x14, 0x03, 0x00, 2::32, "ok", 1::32, "k", 1::32, "c">>
-      end
-
-      {port, _} = start_fake_ns(handler)
+    test "SEC-5 refusal reports failure with backoff; retry re-fetches CA and re-refuses" do
+      {port, _} = start_fake_ns(ok_ns_handler())
       pid = start_provisioner(port, services: "web")
-      provision_now(pid)
-      assert CertProvisioner.status() == :ok
-      assert {:ok, %{cert_pem: "ok"}} = CertProvisioner.lookup("web")
 
-      :atomics.put(flag, 1, 1)
-      log = capture_log(fn -> send(pid, :renew); :sys.get_state(pid) end)
-      assert log =~ "Renewal failed: :ca_not_initialized. Keeping existing certs. Retry 1 in 30s"
-      assert CertProvisioner.status() == :renewing
-      assert {:ok, %{cert_pem: "ok"}} = CertProvisioner.lookup("web"), "old cert still served"
-      assert CertProvisioner.tls_available?()
+      log = capture_log(fn -> provision_now(pid) end)
+      assert log =~ "Service cert issuance for web.techrockstars.ztlp DISABLED (SEC-5)"
+      assert log =~ "Provisioning failed: {:plaintext_key_issuance_disabled, :sec5}. Retry 1 in 30s"
+      assert CertProvisioner.status() == :error
+      assert :sys.get_state(pid).retry_count == 1
+
+      # The retry loop only ever re-fetches CA data and re-refuses; it
+      # never issues credentials.
+      log2 = capture_log(fn -> provision_now(pid) end)
+      assert log2 =~ "Retry 2 in 1m"
+      assert CertProvisioner.lookup("web") == :error
+      assert :sys.get_state(pid).retry_count == 2
     end
 
     test "NS not answering -> recv timeout surfaces as {:error, :timeout} after 5s" do
@@ -498,12 +483,15 @@ defmodule ZtlpGateway.CertProvisionerTest do
     test "logs warning/critical/expired per service and forces :renew when anything expired" do
       {port, _} = start_fake_ns(ok_ns_handler())
       pid = start_provisioner(port, services: "fresh,warn,crit,dead")
+      # SEC-5: provisioning now refuses issuance, so seed the expiry rows
+      # the sweep inspects directly (as if certs had been provisioned by
+      # an out-of-band, hardware-bound flow).
       provision_now(pid)
       zone = "techrockstars.ztlp"
       lifetime = 7 * 86_400_000
       now = System.system_time(:millisecond)
 
-      for {svc, ratio} <- [{"warn", 0.8}, {"crit", 0.95}, {"dead", 1.5}] do
+      for {svc, ratio} <- [{"fresh", 0.0}, {"warn", 0.8}, {"crit", 0.95}, {"dead", 1.5}] do
         :ets.insert(@table, {{:expiry, "#{svc}.#{zone}"}, %{issued_at: now - round(ratio * lifetime), lifetime_ms: lifetime}})
       end
 
@@ -520,16 +508,18 @@ defmodule ZtlpGateway.CertProvisionerTest do
       assert log =~ "Cert for dead.#{zone} has EXPIRED"
       refute log =~ "Cert for fresh.#{zone}"
       assert log =~ "One or more certs have expired — forcing renewal"
-      # The forced :renew re-provisioned, so dead is fresh again.
-      assert {:ok, :valid, _} = CertProvisioner.check_expiry("dead.#{zone}")
-      assert CertProvisioner.status() == :ok
+      # The forced :renew re-provisioned: SEC-5 refusal again, no certs
+      # issued, but the manually-seeded expiry row for "dead" is untouched
+      # by provisioning (provisioning no longer writes expiry rows at all).
+      assert {:ok, :expired, _} = CertProvisioner.check_expiry("dead.#{zone}")
+      assert CertProvisioner.status() == :error
     end
 
     test "sweep with nothing expired does not renew" do
       {port, _} = start_fake_ns(ok_ns_handler())
       pid = start_provisioner(port, services: "web")
       provision_now(pid)
-      # drain requests from provisioning
+      # Drain requests from provisioning
       flush_requests()
       send(pid, :check_expiry)
       :sys.get_state(pid)

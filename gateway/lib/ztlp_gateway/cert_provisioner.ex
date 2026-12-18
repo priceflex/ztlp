@@ -9,7 +9,9 @@ defmodule ZtlpGateway.CertProvisioner do
   ## Certificate Lifecycle
 
   1. Gateway starts → CertProvisioner queries NS for CA root cert
-  2. For each service, requests a server cert from the NS CA
+  2. Service certificate issuance is DISABLED (see Wire Protocol below);
+     service TLS must come from short-lived, hardware-bound enrollment
+     flows in which the private key is generated on-endpoint
   3. Certs are stored in ETS for fast lookup by Session
   4. Renewal timer fires at cert_lifetime/2 (configurable, default 3.5 days for 7-day certs)
   5. On renewal, new cert is fetched and atomically replaced in ETS
@@ -20,7 +22,17 @@ defmodule ZtlpGateway.CertProvisioner do
 
   - `0x14 0x01` — Get CA root cert (DER)
   - `0x14 0x02` — Get CA chain (PEM)
-  - `0x14 0x03` — Issue server cert for hostname
+  - `0x14 0x03` — Issue server cert for hostname. **[DISABLED — SEC-5]**
+    Plaintext RSA private-key issuance over UDP is a fundamental design
+    flaw — private keys would be exposed on the wire to any authorized
+    caller — so this gateway NEVER sends `0x14 0x03` and never accepts a
+    `<<0x14, 0x03, 0x00, ...>>` reply. The NS permanently refuses the
+    opcode with `<<0x14, 0x03, 0x03>>` (see `ns/lib/ztlp_ns/server.ex`);
+    any other reply (including a spoofed success packet) is rejected as an
+    unexpected response and the credentials are discarded. Modern ZTLP
+    deployments provision TLS via short-lived, hardware-bound enrollment
+    flows in which the private key is generated on-endpoint and never
+    transmitted. Service TLS must come from those flows instead.
 
   ## Environment Variables
 
@@ -253,44 +265,35 @@ defmodule ZtlpGateway.CertProvisioner do
                   Logger.warning("[CertProvisioner] Failed to fetch CA chain: #{inspect(reason)}")
               end
 
-              # Step 3: Issue certs for each service
-              now_ms = System.system_time(:millisecond)
-              lifetime_ms = state.cert_lifetime_days * 24 * 60 * 60 * 1000
-
+              # Step 3: Service certificate issuance is DISABLED [SEC-5].
+              #
+              # Plaintext private-key issuance over UDP (opcode 0x14 0x03)
+              # is a fundamental design flaw: the NS permanently refuses it
+              # with <<0x14, 0x03, 0x03>> (see ns/lib/ztlp_ns/server.ex),
+              # and even a well-formed reply cannot be authenticated — the
+              # client socket is unconnected, so an off-path attacker racing
+              # the refusal could inject arbitrary TLS credentials that the
+              # provisioning loop would then serve via lookup/1. The gateway
+              # therefore NEVER sends 0x14 0x03 and NEVER accepts a
+              # <<0x14, 0x03, 0x00, ...>> success reply; service TLS must
+              # come from short-lived, hardware-bound enrollment flows in
+              # which the private key is generated on-endpoint and never
+              # transmitted. Report the failure rather than success.
               for svc <- state.services do
-                hostname = "#{svc}.#{state.zone}"
-                case issue_service_cert(socket, ns_host, ns_port, hostname) do
-                  {:ok, creds} ->
-                    :ets.insert(@table, {{:cert, hostname}, creds})
-                    # Also store by bare service name for easy lookup
-                    :ets.insert(@table, {{:cert, svc}, creds})
-                    # Track expiry for this cert
-                    :ets.insert(@table, {{:expiry, hostname}, %{
-                      issued_at: now_ms,
-                      lifetime_ms: lifetime_ms
-                    }})
-                    :ets.insert(@table, {{:expiry, svc}, %{
-                      issued_at: now_ms,
-                      lifetime_ms: lifetime_ms
-                    }})
-                    Logger.info("[CertProvisioner] Cert issued for #{hostname}")
-
-                  {:error, reason} ->
-                    Logger.warning("[CertProvisioner] Failed to issue cert for #{hostname}: #{inspect(reason)}")
-                end
+                Logger.warning(
+                  "[CertProvisioner] Service cert issuance for #{svc}.#{state.zone} " <>
+                    "DISABLED (SEC-5): plaintext TLS key issuance over UDP is refused. " <>
+                    "Provision service TLS via a hardware-bound enrollment flow."
+                )
               end
 
-              # Schedule renewal at cert_lifetime / 2
-              renewal_ms = div(lifetime_ms, 2)
-              Process.send_after(self(), :renew, renewal_ms)
-
-              renewal_days = Float.round(renewal_ms / (24 * 60 * 60 * 1000), 1)
-              Logger.info("[CertProvisioner] All certs provisioned (lifetime=#{state.cert_lifetime_days}d), renewal in #{renewal_days} days")
-
-              # Schedule periodic expiry checks (every hour)
-              Process.send_after(self(), :check_expiry, 3_600_000)
-
-              %{state | provisioned: true, status: :ok, retry_count: 0}
+              # Only CA root/chain data was fetched — no service TLS
+              # credentials exist, so report the (partial) failure instead
+              # of :ok and do not schedule cert renewal for certs that were
+              # never issued. The retry loop is harmless: it only ever
+              # re-fetches CA data (which may legitimately change) and
+              # re-logs the SEC-5 refusal.
+              handle_provision_failure(state, {:plaintext_key_issuance_disabled, :sec5})
 
             {:error, reason} ->
               handle_provision_failure(state, reason)
@@ -415,48 +418,6 @@ defmodule ZtlpGateway.CertProvisioner do
 
       {:ok, {_, _, <<0x14, 0x02, 0x01>>}} ->
         {:error, :ca_not_initialized}
-
-      {:error, reason} ->
-        {:error, reason}
-    end
-  end
-
-  defp issue_service_cert(socket, host, port, hostname) do
-    # [SAST: oql-hvmv fix] NS now requires opcode 0x14 0x03 requests to be
-    # signed by an allowlisted component-auth identity key. Sign the
-    # hostname with the gateway's own ComponentAuth identity (the same
-    # key already used for gateway<->NS mutual auth elsewhere) and send
-    # it alongside the request. Operators must add this gateway's public
-    # key to the NS's component_auth.allowed_keys config for issuance to
-    # succeed — see ns/lib/ztlp_ns/component_auth.ex.
-    hostname_bin = hostname
-    {_pubkey, private_key} = ZtlpGateway.ComponentAuth.load_or_generate_identity()
-    {pubkey, _} = :crypto.generate_key(:eddsa, :ed25519, private_key)
-    signature = :crypto.sign(:eddsa, :none, hostname_bin, [private_key, :ed25519])
-
-    query =
-      <<0x14, 0x03, byte_size(hostname_bin)::unsigned-big-16, hostname_bin::binary,
-        byte_size(signature)::unsigned-big-16, signature::binary,
-        byte_size(pubkey)::unsigned-big-16, pubkey::binary>>
-
-    :gen_udp.send(socket, host, port, query)
-
-    # Cert issuance may take longer (RSA key generation)
-    case :gen_udp.recv(socket, 0, 30_000) do
-      {:ok, {_, _, <<0x14, 0x03, 0x00,
-                     cert_len::unsigned-big-32, cert_pem::binary-size(cert_len),
-                     key_len::unsigned-big-32, key_pem::binary-size(key_len),
-                     chain_len::unsigned-big-32, chain_pem::binary-size(chain_len)>>}} ->
-        {:ok, %{cert_pem: cert_pem, key_pem: key_pem, chain_pem: chain_pem}}
-
-      {:ok, {_, _, <<0x14, 0x03, 0x01>>}} ->
-        {:error, :ca_not_initialized}
-
-      {:ok, {_, _, <<0x14, 0x03, 0x02>>}} ->
-        {:error, :issuance_failed}
-
-      {:ok, {_, _, <<0x14, 0x03, 0x03>>}} ->
-        {:error, :unauthorized}
 
       {:ok, {_, _, data}} ->
         {:error, {:unexpected_response, byte_size(data)}}

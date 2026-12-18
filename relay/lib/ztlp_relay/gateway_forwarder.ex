@@ -126,7 +126,7 @@ defmodule ZtlpRelay.GatewayForwarder do
 
   @doc """
   Like `pick_gateway_for_service/1`, but additionally returns the
-  SELECTED registration's own `{address, service_name}` tuple.
+  SELECTED registration's own `{address, service_name, node_id}` tuple.
 
   SECURITY (CWE-863): callers that feed a zone pre-check MUST use this
   instead of resolving the service name from the picked address with
@@ -138,10 +138,19 @@ defmodule ZtlpRelay.GatewayForwarder do
   WRONG zone. Returning the registration's own `service_name` makes the
   pre-check input authoritative.
 
-  Returns `{:ok, {address, service_name}}` or `:error`.
+  SECURITY (CWE-863, different-address aliases): the returned
+  `node_id` is the SELECTED registration's OWN NodeID. Callers must
+  feed THAT `node_id` (never a caller-supplied one, never `nil`) into
+  `has_v2_registration/1` when the selected registration is an
+  unscoped/legacy alias: the same NodeID may hold a live `gw:<zone>`
+  registration at a DIFFERENT `{ip, port}` (reconnects, dual-homed
+  gateways), and the legacy alias at the picked address would otherwise
+  slip past the V2 zone policy that the live V2 registration enforces.
+
+  Returns `{:ok, {address, service_name, node_id}}` or `:error`.
   """
   @spec pick_gateway_with_service(String.t() | <<_::128>>) ::
-          {:ok, {{:inet.ip_address(), non_neg_integer()}, String.t()}} | :error
+          {:ok, {{:inet.ip_address(), non_neg_integer()}, String.t(), binary()}} | :error
   def pick_gateway_with_service(service_name) do
     GenServer.call(__MODULE__, {:pick_gateway_with_service, service_name})
   end
@@ -683,8 +692,13 @@ defmodule ZtlpRelay.GatewayForwarder do
         # prepends, and `Enum.max_by/2` returns the first maximal element).
         # That is the registration the relay would forward toward — the same
         # one `lookup_service_name/1` would resolve for that address — so the
-        # returned `{address, service_name}` pair is internally consistent
-        # AND authoritative for the zone pre-check.
+        # returned `{address, service_name, node_id}` triple is internally
+        # consistent AND authoritative for the zone pre-check.
+        #
+        # The `node_id` is the SELECTED registration's OWN NodeID: callers
+        # feeding `has_v2_registration/1` from the selected registration
+        # (CWE-863 different-address aliases) must use it, not any
+        # caller-supplied NodeID.
         #
         # NOTE: when the winning tier is the NodeID tier, the candidates are
         # exactly the registrations whose `node_id` matched the pin, so the
@@ -703,7 +717,7 @@ defmodule ZtlpRelay.GatewayForwarder do
           |> Enum.filter(fn gw -> gw.address == address end)
           |> Enum.max_by(& &1.registered_at)
 
-        {:reply, {:ok, {registration.address, registration.service_name}},
+        {:reply, {:ok, {registration.address, registration.service_name, registration.node_id}},
          %{state | gateway_index: index + 1}}
     end
   end

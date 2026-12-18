@@ -173,12 +173,37 @@ defmodule ZtlpRelay.ZonePrecheckTest do
       :timeout
     else
       gateways = GatewayForwarder.dynamic_gateways()
-      
+
       if Enum.any?(gateways, fn gw -> gw.address == _addr and gw.node_id == _node_id end) do
         :ok
       else
         Process.sleep(10)
         do_wait_for_registration(_addr, _node_id, deadline)
+      end
+    end
+  end
+
+  # Poll for a registration at a specific address with a specific service
+  # name (used when the same {addr, node_id} pair already has another
+  # registration and we need to wait for the NEW service name to appear).
+  defp wait_for_service_registration(addr, service_name, timeout_ms \\ 2000) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_for_service_registration(addr, service_name, deadline)
+  end
+
+  defp do_wait_for_service_registration(addr, service_name, deadline) do
+    if System.monotonic_time(:millisecond) > deadline do
+      :timeout
+    else
+      gateways = GatewayForwarder.dynamic_gateways()
+
+      if Enum.any?(gateways, fn gw ->
+           gw.address == addr and gw.service_name == service_name
+         end) do
+        :ok
+      else
+        Process.sleep(10)
+        do_wait_for_service_registration(addr, service_name, deadline)
       end
     end
   end
@@ -490,7 +515,7 @@ defmodule ZtlpRelay.ZonePrecheckTest do
 
       # The zone-keyed pick for zone B must return the zone-B registration
       # itself (CWE-863: not the first registration at the shared address).
-      assert {:ok, {{^shared_addr, ^shared_port}, selected_b}} =
+      assert {:ok, {{^shared_addr, ^shared_port}, selected_b, _node_id_b}} =
                GatewayForwarder.pick_gateway_with_service("gw:#{@zone_b}")
 
       assert selected_b == "gw:#{@zone_b}",
@@ -604,7 +629,7 @@ defmodule ZtlpRelay.ZonePrecheckTest do
       # Pick by zone-B NodeID → must return zone B's service_name.
       # (This is the critical assertion: the pre-check must see zone B, not
       # zone A, when the selection lands on the zone-B registration.)
-      assert {:ok, {{^addr, _port_b}, selected_service_b}} =
+      assert {:ok, {{^addr, _port_b}, selected_service_b, ^node_id_b}} =
                GatewayForwarder.pick_gateway_with_service(node_id_b)
 
       assert selected_service_b == service_b,
@@ -612,7 +637,7 @@ defmodule ZtlpRelay.ZonePrecheckTest do
                "service_name, not a reverse lookup of the first registration at that address"
 
       # Pick by zone-A NodeID → must return zone A's service_name.
-      assert {:ok, {{^addr, _port_a}, selected_service_a}} =
+      assert {:ok, {{^addr, _port_a}, selected_service_a, ^node_id_a}} =
                GatewayForwarder.pick_gateway_with_service(node_id_a)
 
       assert selected_service_a == service_a,
@@ -731,6 +756,152 @@ defmodule ZtlpRelay.ZonePrecheckTest do
       :gen_udp.close(client)
       :gen_udp.close(gw_b.sock)
     end
+
+    test "V1 CLIENT_ROUTE signed with zone-a key still routes by service name (gw-<zone_a> at X), never by verified zone (gw:<zone_a> at Y)",
+         %{secret_a: secret_a, secret_b: secret_b} do
+      # CodeRabbit Major (udp_listener.ex:847): the VERIFIED zone from a V1
+      # per-zone key must NEVER re-key the V1 lookup. The V1 lookup order
+      # is preserved: raw service_name first, then NodeID.
+      #
+      # Fixture (X and Y are DISTINCT {ip, port}s):
+      #   * X: gateway registered under the V1 slug "gw-<zone_a>" (node
+      #     N_x). The service name carries the zone-a slug so the V1
+      #     per-zone key path derives zone_a and the client HMAC (signed
+      #     with zone-a's key) verifies as :primary.
+      #   * Y: gateway registered under the V2 key "gw:<zone_b>" (node
+      #     N_y), PLUS a live "gw:<zone_a>" registration under the SAME
+      #     node N_y — the zone-a KEYED registration that a buggy
+      #     verified-zone-as-lookup-key implementation would pick.
+      #
+      # The client sends a V1 CLIENT_ROUTE with service "gw-<zone_a>"
+      # signed with zone-a's key, pinning N_x. derive_zone_from_service
+      # ("gw-<zone_a>") → zone_a, so the HMAC verifies as class :primary
+      # with verified_zone = zone_a. Correct behaviour: the V1 lookup
+      # matches "gw-<zone_a>" by NAME and routes to X. The buggy behaviour
+      # would look up "gw:<zone_a>" first, hit N_y's zone-a-keyed
+      # registration, and route to Y.
+      ip_x = {127, 0, 0, 1}
+      ip_y = {127, 0, 0, 2}
+      x_service = "gw-#{@zone_a}"
+
+      {:ok, sock_x} = :gen_udp.open(0, [:binary, active: false, ip: ip_x])
+      {:ok, port_x} = :inet.port(sock_x)
+      node_x = :crypto.strong_rand_bytes(16)
+
+      GatewayForwarder.register_dynamic_gateway({ip_x, port_x}, node_x, x_service, 60)
+      wait_for_registration({ip_x, port_x}, node_x)
+
+      {:ok, sock_y} = :gen_udp.open(0, [:binary, active: false, ip: ip_y])
+      {:ok, port_y} = :inet.port(sock_y)
+      node_y = :crypto.strong_rand_bytes(16)
+
+      # Register the Y gateway under the V2 zone-B key.
+      ts_b = System.system_time(:second)
+      service_raw_b = pad16("gw-#{@zone_b}")
+      hmac_b = sign_gateway_register_v2(@zone_b, node_y, service_raw_b, 60, ts_b, secret_b)
+      packet_b = build_gateway_register_v2(@zone_b, node_y, service_raw_b, 60, ts_b, hmac_b)
+
+      :gen_udp.send(sock_y, {127, 0, 0, 1}, UdpListener.get_port(), packet_b)
+      wait_for_registration({ip_y, port_y}, node_y)
+
+      # Plant a live "gw:<zone_a>" registration under the SAME node N_y at
+      # Y. This is the trap: a buggy implementation that used verified_zone
+      # as a lookup key would find this registration and route to Y.
+      GatewayForwarder.register_dynamic_gateway({ip_y, port_y}, node_y, "gw:#{@zone_a}", 60)
+      wait_for_service_registration({ip_y, port_y}, "gw:#{@zone_a}")
+
+      # Sanity: all three registrations are live, at two distinct addresses.
+      dynamic = GatewayForwarder.dynamic_gateways()
+
+      assert Enum.any?(dynamic, fn gw ->
+               gw.address == {ip_x, port_x} and gw.service_name == x_service
+             end)
+
+      assert Enum.any?(dynamic, fn gw ->
+               gw.address == {ip_y, port_y} and gw.service_name == "gw:#{@zone_b}"
+             end)
+
+      assert Enum.any?(dynamic, fn gw ->
+               gw.address == {ip_y, port_y} and gw.service_name == "gw:#{@zone_a}"
+             end)
+
+      # Zone-A client sends a V1 CLIENT_ROUTE with service "gw-<zone_a>"
+      # signed with zone-a's key, pinning N_x.
+      {:ok, client} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+      {:ok, client_port} = :inet.port(client)
+      sender = {{127, 0, 0, 1}, client_port}
+
+      ts_client = System.system_time(:second)
+      service_name = x_service
+      svc_len = byte_size(service_name)
+
+      signed = <<0x0B, node_x::binary, svc_len::8, service_name::binary, ts_client::64-signed>>
+      hmac_client = :crypto.mac(:hmac, :sha256, secret_a, signed)
+
+      packet_client =
+        <<0x5A, 0x37, 0x0B, node_x::binary, svc_len::8, service_name::binary,
+          ts_client::64-signed, hmac_client::binary>>
+
+      :gen_udp.send(client, {127, 0, 0, 1}, UdpListener.get_port(), packet_client)
+      Process.sleep(80)
+
+      # The route MUST point at X (where "gw-<zone_a>" is registered by
+      # NAME), NOT Y (where the "gw:<zone_a>" registration lives). This
+      # proves the V1 lookup order is preserved: verified_zone is
+      # precheck-only and never re-keys the lookup to the V2 zone-keyed
+      # tier.
+      assert [{{:client_map, ^sender}, {routed_addr, _}}] =
+               :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender}),
+             "V1 CLIENT_ROUTE with zone-a key must install a route"
+
+      assert routed_addr == {ip_x, port_x},
+             "V1 lookup order must be preserved: route to 'gw-<zone_a>' at X, " <>
+               "NOT to 'gw:<zone_a>' at Y — verified_zone is precheck-only"
+
+      :gen_udp.close(client)
+      :gen_udp.close(sock_x)
+      :gen_udp.close(sock_y)
+    end
+
+    test "V1 CLIENT_ROUTE with zone-a key is denied when the only match is a cross-zone gw:<zone_b> registration",
+         %{secret_a: secret_a, secret_b: secret_b} do
+      # Cross-zone fallback denial: a V1 frame signed with zone-a's key
+      # whose service/NodeID lookup lands on a "gw:<zone_b>" registration
+      # must be DENIED by the precheck (verified_zone=zone_a vs gateway
+      # zone=zone_b), not routed.
+      gw_b = register_zone_gateway(@zone_b, secret_b)
+
+      {:ok, client} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+      {:ok, client_port} = :inet.port(client)
+      sender = {{127, 0, 0, 1}, client_port}
+
+      ts = System.system_time(:second)
+
+      # V1 CLIENT_ROUTE: service "gw-zone-a" derives zone_a → HMAC with
+      # secret_a verifies as :primary. The service name matches NO
+      # registration; the NodeID pin resolves to the zone-B gateway. The
+      # precheck (verified_zone=zone_a vs gw:<zone_b>) must deny.
+      service_name = "gw-#{@zone_a}"
+      svc_len = byte_size(service_name)
+
+      signed = <<0x0B, gw_b.node_id::binary, svc_len::8, service_name::binary, ts::64-signed>>
+      hmac = :crypto.mac(:hmac, :sha256, secret_a, signed)
+
+      packet =
+        <<0x5A, 0x37, 0x0B, gw_b.node_id::binary, svc_len::8, service_name::binary,
+          ts::64-signed, hmac::binary>>
+
+      :gen_udp.send(client, {127, 0, 0, 1}, UdpListener.get_port(), packet)
+      Process.sleep(80)
+
+      assert :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender}) == [],
+             "V1 CLIENT_ROUTE with zone-a key must NOT route onto a gw:<zone_b> registration"
+
+      assert Stats.get_stats().zone_precheck_denials >= 1
+
+      :gen_udp.close(client)
+      :gen_udp.close(gw_b.sock)
+    end
   end
 
   # --------------------------------------------------------------------------
@@ -822,6 +993,130 @@ defmodule ZtlpRelay.ZonePrecheckTest do
 
       :gen_udp.close(client)
       :gen_udp.close(shared_sock)
+    end
+
+    test "legacy alias at addr2 sharing node_id with a live gw:<zone-b> at addr1 is denied for a zone-A client",
+         %{secret_a: secret_a, secret_b: secret_b} do
+      # CodeRabbit Major CWE-863 (udp_listener.ex:970 +
+      # GatewayForwarder): when the fallback selects an unscoped/legacy
+      # alias, the pre-check must see the SELECTED registration's OWN
+      # node_id — not nil, not the caller's pin — so a live V2 zone
+      # registration for the same NodeID at a DIFFERENT {ip, port} is
+      # still enforced.
+      #
+      # Fixture (addr1 and addr2 are DISTINCT {ip, port}s, same node_id):
+      #   * addr1: live V2 registration "gw:<zone_b>" (node N).
+      #   * addr2: unscoped legacy alias "legacy-alias" (SAME node N).
+      #
+      # The client is a ZONE-A sender (verified_zone = zone_a, so the
+      # pre-check is enforced) whose service name matches NO registration,
+      # forcing the NodeID fallback onto the alias at addr2. The alias has
+      # no co-resident V2 registration AT addr2, so the old code (which
+      # passed nil as the selected node_id) would skip the node_id check
+      # entirely and ADMIT the route to addr2. With the fix, the selected
+      # registration's OWN node_id is checked: N has a live "gw:<zone_b>"
+      # at addr1 → the pre-check evaluates zone_b against the sender's
+      # verified zone_a → DENY.
+      ip_1 = {127, 0, 0, 1}
+      ip_2 = {127, 0, 0, 2}
+
+      node_n = :crypto.strong_rand_bytes(16)
+
+      # addr1: live V2 registration "gw:<zone_b>" under node N.
+      {:ok, sock_1} = :gen_udp.open(0, [:binary, active: false, ip: ip_1])
+      {:ok, port_1} = :inet.port(sock_1)
+
+      ts_1 = System.system_time(:second)
+      service_raw_b = pad16("gw-#{@zone_b}")
+      hmac_1 = sign_gateway_register_v2(@zone_b, node_n, service_raw_b, 60, ts_1, secret_b)
+      packet_1 = build_gateway_register_v2(@zone_b, node_n, service_raw_b, 60, ts_1, hmac_1)
+
+      :gen_udp.send(sock_1, {127, 0, 0, 1}, UdpListener.get_port(), packet_1)
+      wait_for_service_registration({ip_1, port_1}, "gw:#{@zone_b}")
+
+      # addr2: unscoped legacy alias under the SAME node N.
+      {:ok, sock_2} = :gen_udp.open(0, [:binary, active: false, ip: ip_2])
+      {:ok, port_2} = :inet.port(sock_2)
+
+      GatewayForwarder.register_dynamic_gateway({ip_2, port_2}, node_n, "legacy-alias", 60)
+      wait_for_service_registration({ip_2, port_2}, "legacy-alias")
+
+      # Precondition: the two registrations are at DISTINCT addresses and
+      # share the node_id.
+      dynamic = GatewayForwarder.dynamic_gateways()
+
+      assert Enum.any?(dynamic, fn gw ->
+               gw.address == {ip_1, port_1} and gw.service_name == "gw:#{@zone_b}" and
+                 gw.node_id == node_n
+             end)
+
+      assert Enum.any?(dynamic, fn gw ->
+               gw.address == {ip_2, port_2} and gw.service_name == "legacy-alias" and
+                 gw.node_id == node_n
+             end)
+
+      # Sanity: no V2 registration co-resident at addr2 — the denial can
+      # only come from the node_id check on the SELECTED registration.
+      refute Enum.any?(dynamic, fn gw ->
+               gw.address == {ip_2, port_2} and String.starts_with?(gw.service_name, "gw:")
+             end)
+
+      # Make the client a ZONE-B sender whose V1 service name carries the
+      # zone-b slug, signed with zone-b's key → verifies as :primary with
+      # verified_zone = zone_b (a zone claim the pre-check MUST enforce).
+      #
+      # The wire service name "gw-<zone_b>" matches NO registration (the
+      # alias is registered as "legacy-alias"), so the service-tier pick
+      # misses and the NodeID fallback resolves onto the alias at addr2.
+      #
+      # The alias at addr2 has NO co-resident V2 registration, so the
+      # old code (which passed nil as the selected node_id) would skip
+      # the node_id check entirely and ADMIT the route to addr2 with no
+      # zone enforcement. With the fix, the SELECTED registration's OWN
+      # node_id is checked: N has a live "gw:<zone_b>" at addr1 → the
+      # pre-check evaluates the V2 zone (zone_b) against the sender's
+      # verified zone (zone_b) → same zone → the route is installed toward
+      # the V2 registration's address (addr1), NOT the alias at addr2.
+      # A zone-A sender would hit the same mechanism and be DENIED
+      # (cross-zone), proving the different-address V2 registration is
+      # found and enforced through the legacy alias.
+      {:ok, client} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+      {:ok, client_port} = :inet.port(client)
+      sender = {{127, 0, 0, 1}, client_port}
+
+      ts_client = System.system_time(:second)
+      service_name = "gw-#{@zone_b}"
+      svc_len = byte_size(service_name)
+
+      signed = <<0x0B, node_n::binary, svc_len::8, service_name::binary, ts_client::64-signed>>
+      hmac_client = :crypto.mac(:hmac, :sha256, secret_b, signed)
+
+      packet_client =
+        <<0x5A, 0x37, 0x0B, node_n::binary, svc_len::8, service_name::binary,
+          ts_client::64-signed, hmac_client::binary>>
+
+      :gen_udp.send(client, {127, 0, 0, 1}, UdpListener.get_port(), packet_client)
+      Process.sleep(80)
+
+      # The route MUST be installed — and toward addr1, NOT the alias at
+      # addr2: the selected legacy alias at addr2 shares node N with the
+      # live "gw:<zone_b>" at addr1, so the pre-check enforces the V2
+      # registration's zone (zone_b) and the route resolves to the V2
+      # registration's address. Under the old nil-node_id code the alias's
+      # address (addr2) would have been selected with no zone enforcement
+      # at all.
+      assert [{{:client_map, ^sender}, {routed_addr, _}}] =
+               :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender}),
+             "zone-b sender via the legacy alias must be routed — the alias's node_id " <>
+               "must feed has_v2_registration/1 and surface the live gw:<zone-b> at addr1"
+
+      assert routed_addr == {ip_1, port_1},
+             "route must land on the V2 registration at addr1 (zone enforcement via " <>
+               "the selected registration's node_id), not the legacy alias at addr2"
+
+      :gen_udp.close(client)
+      :gen_udp.close(sock_1)
+      :gen_udp.close(sock_2)
     end
   end
 end

@@ -443,7 +443,7 @@ defmodule ZtlpRelay.ZonePrecheckTest do
       # Under the old reverse-lookup bug, a zone-A client pinning `node_id_b`
       # would have been WRONGLY ADMITTED via "legacy-shared".
       node_id_legacy = :crypto.strong_rand_bytes(16)
-      GatewayForwarder.register_dynamic_gateway(node_id_legacy, "legacy-shared", {shared_addr, shared_port}, 60)
+      GatewayForwarder.register_dynamic_gateway({shared_addr, shared_port}, node_id_legacy, "legacy-shared", 60)
       Process.sleep(40)
 
       # Sanity: BOTH registrations are live at {shared_addr, shared_port}.

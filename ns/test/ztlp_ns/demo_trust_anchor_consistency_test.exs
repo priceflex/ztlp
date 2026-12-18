@@ -10,17 +10,41 @@ defmodule ZtlpNs.DemoTrustAnchorConsistencyTest do
   use ExUnit.Case, async: true
 
   @repo Path.expand("../../..", __DIR__)
-  @key_file Path.join(@repo, "demo/ns-registration.key")
-  @gw_key_file Path.join(@repo, "demo/gateway-identity.key")
+  @key_file "demo/ns-registration.key"
+  @gw_key_file "demo/gateway-identity.key"
   @compose_files [
     "demo/defcon-cloud-compose.yml",
     "demo/defcon-laptop-compose.yml",
     "demo/defcon-demo-compose.yml"
   ]
 
+  # Returns true when `git ls-files --error-unmatch <path>` succeeds, i.e.
+  # the path is TRACKED in the repository index. We check tracked-ness, not
+  # local existence: operators following demo/CLOUD-QUICKSTART.md generate
+  # these key files in their working tree, and `mix test` must not fail just
+  # because a (correctly gitignored) local key is present.
+  defp tracked?(repo, path) do
+    {output, code} =
+      System.cmd("git", ["ls-files", "--error-unmatch", path],
+        cd: repo,
+        stderr_to_stdout: true
+      )
+
+    {tracked?, _} =
+      case code do
+        0 -> {true, output}
+        _ -> {false, output}
+      end
+
+    tracked?
+  end
+
   test "demo private identity keys are not committed to the repository" do
-    refute File.exists?(@key_file), "#{@key_file} must not be committed (generate at deploy time)"
-    refute File.exists?(@gw_key_file), "#{@gw_key_file} must not be committed (generate at deploy time)"
+    refute tracked?(@repo, @key_file),
+           "#{@key_file} must not be tracked by git (generate at deploy time; see demo/CLOUD-QUICKSTART.md)"
+
+    refute tracked?(@repo, @gw_key_file),
+           "#{@gw_key_file} must not be tracked by git (generate at deploy time; see demo/CLOUD-QUICKSTART.md)"
   end
 
   for compose <- @compose_files do

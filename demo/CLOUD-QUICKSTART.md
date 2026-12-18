@@ -52,7 +52,8 @@ openssl rand -hex 32 > gateway-identity.key
 
 Then compose them into one `.env` next to `defcon-cloud-compose.yml` (the
 compose file reads these via `${VAR:?...}` and refuses to start without
-them):
+them). `demo/ship-cloud-demo.sh` reads this same file from the workstation
+and provisions it on the target box (0600) before `docker compose up`:
 
 ```bash
 cat > .env <<EOF
@@ -65,18 +66,36 @@ chmod 600 .env .env.* && rm .env.enrollment .env.relay .env.hmac
 
 The gateway identity key's Ed25519 **public** key must be allowlisted in
 `demo/ns-config.yaml` under `component_auth.allowed_keys` (public keys are
-not secrets — that file stays committed). Derive it from the seed with the
-`ztlp` CLI built from `proto/`:
+not secrets — that file stays committed), and the NS registration key's
+public key must be set as the gateway's `ZTLP_GATEWAY_TRUST_ANCHORS` in
+`defcon-cloud-compose.yml`. Both files are 32-byte hex Ed25519 **seeds**;
+derive the public keys from them (openssl only — `ztlp keygen` generates a
+NEW random seed and cannot derive from an existing file):
 
 ```bash
-cargo build --release --bin ztlp            # in proto/
-./proto/target/release/ztlp keygen --help   # (seed->pubkey derivation)
-# or directly: python3 -c "..." using ed25519 on the hex seed
+# Derive the Ed25519 public key (hex) from a 32-byte hex seed file.
+# Works on any box with openssl >= 1.1.1 (no python/cargo needed).
+ed25519_pubkey() {  # ed25519_pubkey <seed-file>
+  { printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20'; \
+    xxd -r -p < "$1"; } \
+  | openssl pkey -inform DER -pubout \
+  | grep -v -- '-----' | tr -d '\n' | base64 -d | tail -c 32 | xxd -p -c 64
+}
+
+ed25519_pubkey ns-registration.key    # -> ZTLP_GATEWAY_TRUST_ANCHORS value
+ed25519_pubkey gateway-identity.key   # -> demo/ns-config.yaml allowed_keys value
 ```
 
-If you rotate any key, update `ZTLP_GATEWAY_TRUST_ANCHORS` in
-`defcon-cloud-compose.yml` and `component_auth.allowed_keys` in
-`ns-config.yaml` to the new public keys, then restart the stack.
+(Alternative, if python3 + `cryptography` are available:
+`python3 -c "from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey; import sys; print(Ed25519PrivateKey.from_private_bytes(bytes.fromhex(open(sys.argv[1]).read().strip())).public_key().public_bytes_raw().hex())" ns-registration.key`)
+
+**Initial setup AND rotation:** after generating (or rotating) either seed,
+update BOTH consumers before `docker compose up` —
+`component_auth.allowed_keys` in `demo/ns-config.yaml` (gateway pubkey) and
+`ZTLP_GATEWAY_TRUST_ANCHORS` in `defcon-cloud-compose.yml` (NS record-signing
+pubkey) — then restart the stack. Without matching values, authenticated
+certificate issuance (`:unauthorized`) or NS identity lookup
+(`:untrusted_signer`) fails.
 
 ## 1. Server: one command from your workstation
 
@@ -290,10 +309,20 @@ docker save demo-ns demo-relay1 demo-relay2 demo-gateway demo-dashboard -o /tmp/
 scp -i $KEY /tmp/ztlp-demo-images.tar $BOX:/tmp/
 scp -i $KEY demo/defcon-cloud-compose.yml demo/gateway-config.yaml \
     demo/ns-config.yaml $BOX:~/ztlp/demo/
+# SEC-4: provision the three deployment secrets on the box BEFORE up —
+# the compose file refuses to start without them (${VAR:?...}). The ship
+# script does this automatically from the workstation's demo/.env.
+ssh -i $KEY $BOX 'umask 077 && cat > ~/ztlp/demo/.env <<ENVEOF
+ZTLP_ENROLLMENT_SECRET=<64-hex from your demo/.env>
+ZTLP_RELAY_REGISTRATION_SECRET=<64-hex from your demo/.env>
+ZTLP_HEADER_HMAC_SECRET=<64-hex from your demo/.env>
+ENVEOF
+chmod 600 ~/ztlp/demo/.env'
 ssh -i $KEY $BOX '
   cd ~/ztlp/demo && chmod 644 *.yml *.yaml
   sudo mkdir -p /var/lib/ztlp/ca /var/lib/ztlp/gateway && sudo chmod 777 /var/lib/ztlp/ca /var/lib/ztlp/gateway
   sudo docker load -i /tmp/ztlp-demo-images.tar && rm /tmp/ztlp-demo-images.tar
+  sudo docker compose -f defcon-cloud-compose.yml config >/dev/null   # pre-flight: fail BEFORE wiping state
   sudo docker compose -f defcon-cloud-compose.yml down -v --remove-orphans
   sudo rm -rf /var/lib/ztlp/ca/* /var/lib/ztlp/gateway/*          # clean slate (omit to keep the QUIC cert)
   sudo docker compose -f defcon-cloud-compose.yml up -d'          # no --build

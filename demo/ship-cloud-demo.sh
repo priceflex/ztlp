@@ -45,6 +45,12 @@ IMAGES=(demo-ns demo-relay1 demo-relay2 demo-gateway demo-dashboard)
 # are generated locally per deployment (see CLOUD-QUICKSTART.md "Secrets &
 # keys"), so they are no longer in SHIP_FILES — generate them before shipping.
 SHIP_FILES=(defcon-cloud-compose.yml gateway-config.yaml ns-config.yaml)
+# SEC-4: the three deployment secrets the compose file requires via
+# ${VAR:?...}. Sourced from the workstation's demo/.env (or the ambient
+# environment), validated here, shipped to a protected remote .env, and
+# validated AGAIN on the box before `docker compose up` — a workstation-only
+# .env satisfies the local build but remote startup would still fail.
+REQUIRED_SECRETS=(ZTLP_ENROLLMENT_SECRET ZTLP_RELAY_REGISTRATION_SECRET ZTLP_HEADER_HMAC_SECRET)
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; CYAN='\033[0;36m'; BOLD='\033[1m'; RESET='\033[0m'
 step()    { echo -e "${GREEN}▶${RESET} ${BOLD}$1${RESET}"; }
@@ -58,6 +64,44 @@ SCP=(scp -q -i "$KEY")
 [[ -f "$COMPOSE" ]] || { fail "compose file missing: $COMPOSE"; exit 1; }
 [[ -r "$KEY" ]]     || { fail "ssh key not readable: $KEY"; exit 1; }
 for f in "${SHIP_FILES[@]}"; do [[ -f "$HERE/$f" ]] || { fail "missing $HERE/$f"; exit 1; }; done
+
+# ── SEC-4: collect + validate the three deployment secrets ──────────────
+# Priority: demo/.env next to this script (the file CLOUD-QUICKSTART.md
+# tells operators to create), else the ambient environment. Values must be
+# 64-char hex (openssl rand -hex 32 output); the NS enrollment loader
+# silently ignores anything that is not exactly 64 hex chars.
+LOCAL_ENV="$HERE/.env"
+if [[ -f "$LOCAL_ENV" ]]; then
+    # shellcheck disable=SC1090  (trusted local file, operator-generated)
+    set -a; source "$LOCAL_ENV"; set +a
+    info "loaded secrets from $LOCAL_ENV"
+fi
+MISSING=()
+for v in "${REQUIRED_SECRETS[@]}"; do
+    val="${!v:-}"
+    if [[ -z "$val" ]]; then
+        MISSING+=("$v (not set)")
+    elif [[ ! "$val" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        MISSING+=("$v (not 64 hex chars — run: openssl rand -hex 32)")
+    fi
+done
+if (( ${#MISSING[@]} )); then
+    fail "missing/invalid deployment secrets:"
+    for m in "${MISSING[@]}"; do echo "      - $m"; done
+    echo "      Create $LOCAL_ENV (see demo/CLOUD-QUICKSTART.md \"Secrets & keys\"):"
+    echo "        ZTLP_ENROLLMENT_SECRET=\$(openssl rand -hex 32)"
+    echo "        ZTLP_RELAY_REGISTRATION_SECRET=\$(openssl rand -hex 32)"
+    echo "        ZTLP_HEADER_HMAC_SECRET=\$(openssl rand -hex 32)"
+    exit 1
+fi
+# Distinctness: the NS enrollment secret and the relay registration secret
+# guard different trust domains; reusing one value across both is a
+# configuration smell the quickstart explicitly avoids.
+if [[ "${ZTLP_ENROLLMENT_SECRET,,}" == "${ZTLP_RELAY_REGISTRATION_SECRET,,}" ]]; then
+    fail "ZTLP_ENROLLMENT_SECRET and ZTLP_RELAY_REGISTRATION_SECRET must differ (generate separately)"
+    exit 1
+fi
+ok "3 deployment secrets present + valid (64 hex, distinct)"
 
 step "Target: $BOX  (key $KEY, remote dir $REMOTE_DIR, wipe=$WIPE, build=$BUILD)"
 "${SSH[@]}" 'echo ok' >/dev/null || { fail "cannot ssh to $BOX"; exit 1; }
@@ -80,6 +124,27 @@ step "Shipping tar + config files"
 "${SCP[@]}" "$TAR" "$BOX:/tmp/"
 ( cd "$HERE" && "${SCP[@]}" "${SHIP_FILES[@]}" "$BOX:$REMOTE_DIR/" )
 ok "shipped ${#SHIP_FILES[@]} files + images"
+
+# ── SEC-4: provision the remote .env BEFORE anything destructive ─────────
+# Write the three secrets to a 0600 .env in the remote dir (compose picks
+# it up automatically next to the compose file), then validate the remote
+# compose config. `docker compose config` resolves the ${VAR:?...}
+# placeholders: a missing/invalid secret fails HERE, before `down -v` and
+# before the WIPE rm -rf — a failed validation must never leave the box
+# without its CA/gateway state.
+step "Remote: provision .env + validate compose config (pre-flight)"
+"${SSH[@]}" "set -e
+cd $REMOTE_DIR
+umask 077
+cat > .env <<ENVEOF
+ZTLP_ENROLLMENT_SECRET=$ZTLP_ENROLLMENT_SECRET
+ZTLP_RELAY_REGISTRATION_SECRET=$ZTLP_RELAY_REGISTRATION_SECRET
+ZTLP_HEADER_HMAC_SECRET=$ZTLP_HEADER_HMAC_SECRET
+ENVEOF
+chmod 600 .env
+sudo docker compose -f defcon-cloud-compose.yml config >/dev/null
+" || { fail "remote compose config validation failed (secrets missing/invalid?) — box state untouched"; exit 1; }
+ok "remote .env written (0600) + compose config validates"
 
 step "Remote: chmod 644, load, $( ((WIPE)) && echo 'clean-slate' || echo 'restart (no wipe)' ), up -d"
 "${SSH[@]}" "set -e

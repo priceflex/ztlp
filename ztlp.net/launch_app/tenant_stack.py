@@ -506,10 +506,10 @@ def write_tenant_stack(
     for sub in ("ns-data", "db", "admin-data", "admin-gw-data", "whoami-gw-data"):
         sub_path = os.path.join(instance_dir, sub)
         os.makedirs(sub_path, exist_ok=True)
-        # NS runs as Erlang user 999, MariaDB as mysql 999, gateways as 1000
-        if sub == "ns-data":
-            _chown_recursive(sub_path, 999, 999)
-        elif sub == "db":
+        # Host-side chown is best-effort; Docker will bind-mount these dirs into containers
+        # running as UID 999 (NS/Erlang, MariaDB) or 1000 (gateways). If chown fails (non-root),
+        # containers will log clear permission errors and ops will fix on-host.
+        if sub in ("ns-data", "db"):
             _chown_recursive(sub_path, 999, 999)
         elif sub in ("admin-gw-data", "whoami-gw-data"):
             _chown_recursive(sub_path, 1000, 1000)
@@ -520,8 +520,8 @@ def write_tenant_stack(
         if not os.path.exists(policy_path):
             with open(policy_path, "w", encoding="utf-8") as fh:
                 fh.write(
-                    f'# Managed by ztlp-admin for {zone}\n'
-                    f'[[service]]\n'
+                    f'default = "allow"\n\n'
+                    f'[[services]]\n'
                     f'name = "{svc_name}"\n'
                     f'allow = ["*"]\n'
                 )

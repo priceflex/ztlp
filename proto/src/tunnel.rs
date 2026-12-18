@@ -1813,11 +1813,20 @@ where
 
         // Reassembly buffer: reorders packets for in-order TCP delivery.
         // Initial expected_seq = 0 (first data packet the sender will send).
-        // Note: the sender may have consumed some sequence numbers during the
-        // handshake, but the tunnel protocol's data seq tracking starts at
-        // whatever the ZTLP session's current send_seq is. The receiver
+        // Note: the sender may have consumed some sequence numbers during
+        // the handshake, but the tunnel protocol's data seq tracking starts
+        // at whatever the ZTLP session's current send_seq is. The receiver
         // auto-detects the first data seq from the first packet it receives.
         let mut reassembly: Option<ReassemblyBuffer> = None;
+
+        // Anti-replay record for one-shot control frames (RESET). DATA,
+        // ACK, NACK, SACK and PTO retransmissions legitimately reuse their
+        // original packet_seq, so they must NOT be checked here — only
+        // frames that are sent exactly once per TCP stream. A captured
+        // RESET would otherwise be re-admitted by the pipeline (which does
+        // not track sequence numbers) and tear down the bridge again.
+        // Keyed separately from the DATA retransmission path.
+        let mut seen_reset_seqs: std::collections::HashSet<u64> = std::collections::HashSet::new();
 
         // ── Process pre-fetched packets from the inter-bridge gap ─────
         // These were captured by wait_for_reset_buffered and must be
@@ -1891,6 +1900,17 @@ where
                         }
                     }
                     FRAME_RESET => {
+                        // Anti-replay: RESET frames are sent once per TCP
+                        // stream, so a captured one replayed here must be
+                        // dropped (CWE-294). Keyed by packet_seq, kept
+                        // separate from the DATA retransmission path.
+                        if !seen_reset_seqs.insert(header.packet_seq) {
+                            debug!(
+                                "dropping replayed RESET frame (packet_seq {})",
+                                header.packet_seq
+                            );
+                            continue;
+                        }
                         info!("received RESET in prefetched packets — unexpected, ignoring");
                     }
                     FRAME_REJECT => {
@@ -2354,6 +2374,22 @@ where
                             }
 
                             FRAME_RESET => {
+                                // Anti-replay: RESET frames are sent once per
+                                // TCP stream and are never retransmitted, so
+                                // a captured RESET that passes pipeline
+                                // admission again must be dropped before it
+                                // can tear down the bridge (CWE-294). Only
+                                // control frames sent once are checked here —
+                                // DATA/ACK/NACK/SACK/PTO retransmissions
+                                // legitimately reuse their original
+                                // packet_seq and are handled elsewhere.
+                                if !seen_reset_seqs.insert(header.packet_seq) {
+                                    warn!(
+                                        "dropping replayed RESET frame (packet_seq {}) — ignoring",
+                                        header.packet_seq
+                                    );
+                                    continue;
+                                }
                                 // RESET frame: the remote side is starting a new
                                 // TCP stream on the same ZTLP session. Shut down
                                 // the current TCP write half and signal the caller

@@ -17,6 +17,7 @@ use ztlp_proto::packet::{HandshakeHeader, MsgType, SessionId, HANDSHAKE_HEADER_S
 use ztlp_proto::relay::SimulatedRelay;
 use ztlp_proto::session::SessionState;
 use ztlp_proto::transport::TransportNode;
+use ztlp_proto::transport_keys::{self, FormatPolicy};
 
 #[tokio::main]
 async fn main() {
@@ -90,7 +91,9 @@ async fn main() {
 
     // Message 1: A → Relay → B (HELLO with ephemeral key)
     println!("  → Message 1: Node A sends HELLO through relay");
-    let msg1 = init_ctx.write_message(&[]).expect("write msg1");
+    let msg1 = init_ctx
+        .write_message(&transport_keys::initiator_offer())
+        .expect("write msg1");
     let mut hello_header = HandshakeHeader::new(MsgType::Hello);
     hello_header.session_id = shared_session_id;
     hello_header.src_node_id = *node_a_identity.node_id.as_bytes();
@@ -170,10 +173,13 @@ async fn main() {
         recv1.len()
     );
     let noise_payload1 = &recv1[HANDSHAKE_HEADER_SIZE..];
-    let _p1 = resp_ctx.read_message(noise_payload1).expect("read msg1");
+    let payload1 = resp_ctx.read_message(noise_payload1).expect("read msg1");
+    let (data_format, msg2_payload) =
+        transport_keys::responder_select(FormatPolicy::process_default(), &payload1)
+            .expect("responder format selection");
 
     // B sends HELLO_ACK to relay
-    let msg2 = resp_ctx.write_message(&[]).expect("write msg2");
+    let msg2 = resp_ctx.write_message(&msg2_payload).expect("write msg2");
     let mut ack_header = HandshakeHeader::new(MsgType::HelloAck);
     ack_header.session_id = shared_session_id;
     ack_header.src_node_id = *node_b_identity.node_id.as_bytes();
@@ -194,7 +200,14 @@ async fn main() {
         recv2.len()
     );
     let noise_payload2 = &recv2[HANDSHAKE_HEADER_SIZE..];
-    let _p2 = init_ctx.read_message(noise_payload2).expect("read msg2");
+    let payload2 = init_ctx.read_message(noise_payload2).expect("read msg2");
+    let confirmed_format =
+        transport_keys::initiator_confirm(FormatPolicy::process_default(), &payload2)
+            .expect("initiator format confirmation");
+    assert_eq!(
+        confirmed_format, data_format,
+        "data format negotiation mismatch"
+    );
 
     // Message 3: A → Relay → B (final auth)
     println!("  → Message 3: Node A sends final confirmation through relay");
@@ -226,24 +239,26 @@ async fn main() {
     println!("  Session ID: {}", shared_session_id);
 
     let (_init_transport, init_session) = init_ctx
-        .finalize(node_b_identity.node_id, shared_session_id)
+        .finalize_with_format(node_b_identity.node_id, shared_session_id, data_format)
         .expect("finalize initiator");
     let (_resp_transport, resp_session) = resp_ctx
-        .finalize(node_a_identity.node_id, shared_session_id)
+        .finalize_with_format(node_a_identity.node_id, shared_session_id, data_format)
         .expect("finalize responder");
 
-    let a_session = SessionState::new(
+    // Preserve the negotiated format and per-purpose keys (SessionState::new
+    // would hardcode the legacy v1 format from raw payload keys).
+    let a_session = SessionState::with_keys(
         shared_session_id,
         node_b_identity.node_id,
-        init_session.send_key,
-        init_session.recv_key,
+        init_session.tx_keys(),
+        init_session.rx_keys(),
         false,
     );
-    let b_session = SessionState::new(
+    let b_session = SessionState::with_keys(
         shared_session_id,
         node_a_identity.node_id,
-        resp_session.send_key,
-        resp_session.recv_key,
+        resp_session.tx_keys(),
+        resp_session.rx_keys(),
         false,
     );
 

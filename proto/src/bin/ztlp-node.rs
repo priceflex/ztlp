@@ -44,6 +44,7 @@ use ztlp_proto::identity::NodeIdentity;
 use ztlp_proto::packet::{HandshakeHeader, MsgType, SessionId, HANDSHAKE_HEADER_SIZE};
 use ztlp_proto::session::SessionState;
 use ztlp_proto::transport::TransportNode;
+use ztlp_proto::transport_keys::{self, FormatPolicy};
 
 /// ZTLP Node — Zero Trust Layer Protocol node daemon.
 ///
@@ -142,8 +143,11 @@ async fn run_initiator(
     // ── Message 1: HELLO (ephemeral key) ─────────────────────────
     // The initiator sends its ephemeral public key. No static key yet —
     // this is the "XX" pattern where identities are exchanged encrypted.
+    // The payload also carries the data-format offer: v2 is the default;
+    // a legacy v1 peer is only accepted when this process explicitly
+    // opted in (ZTLP_ALLOW_LEGACY_DATA_FORMAT / allow_legacy_for_process).
     info!("sending HELLO (message 1 of 3)");
-    let msg1 = ctx.write_message(&[])?;
+    let msg1 = ctx.write_message(&transport_keys::initiator_offer())?;
     let mut hello_header = HandshakeHeader::new(MsgType::Hello);
     hello_header.session_id = session_id;
     hello_header.src_node_id = *identity.node_id.as_bytes();
@@ -172,7 +176,9 @@ async fn run_initiator(
     }
 
     let noise_payload2 = &recv2[HANDSHAKE_HEADER_SIZE..];
-    ctx.read_message(noise_payload2)?;
+    let payload2 = ctx.read_message(noise_payload2)?;
+    let data_format = transport_keys::initiator_confirm(FormatPolicy::process_default(), &payload2)
+        .map_err(|e| format!("handshake refused: {e}"))?;
     info!("received HELLO_ACK from {} ({} bytes)", from2, recv2.len());
 
     // ── Message 3: Final confirmation ────────────────────────────
@@ -195,7 +201,7 @@ async fn run_initiator(
 
     // Extract the peer's NodeID from the HELLO_ACK header
     let peer_node_id = ztlp_proto::identity::NodeId::from_bytes(recv2_header.src_node_id);
-    let (_transport, session) = ctx.finalize(peer_node_id, session_id)?;
+    let (_transport, session) = ctx.finalize_with_format(peer_node_id, session_id, data_format)?;
 
     info!("handshake complete — peer node ID: {}", peer_node_id);
     info!("session established: {}", session_id);
@@ -238,13 +244,19 @@ async fn run_responder(
     let recv1_header = HandshakeHeader::deserialize(&recv1)?;
     let session_id = recv1_header.session_id;
     let noise_payload1 = &recv1[HANDSHAKE_HEADER_SIZE..];
-    ctx.read_message(noise_payload1)?;
+    let payload1 = ctx.read_message(noise_payload1)?;
+    // Negotiate the data format from the initiator's offer. A v2 offer is
+    // confirmed; an empty payload (legacy v1 peer) is only accepted when
+    // this process explicitly opted in via the process policy.
+    let (data_format, msg2_payload) =
+        transport_keys::responder_select(FormatPolicy::process_default(), &payload1)
+            .map_err(|e| format!("handshake refused: {e}"))?;
     info!("received HELLO from {} — session ID: {}", from1, session_id);
 
     // ── Message 2: HELLO_ACK ─────────────────────────────────────
     // Responder sends: ephemeral key + encrypted(static key + identity).
     info!("sending HELLO_ACK (message 2 of 3)");
-    let msg2 = ctx.write_message(&[])?;
+    let msg2 = ctx.write_message(&msg2_payload)?;
     let mut ack_header = HandshakeHeader::new(MsgType::HelloAck);
     ack_header.session_id = session_id;
     ack_header.src_node_id = *identity.node_id.as_bytes();
@@ -276,7 +288,7 @@ async fn run_responder(
     }
 
     let peer_node_id = ztlp_proto::identity::NodeId::from_bytes(recv1_header.src_node_id);
-    let (_transport, session) = ctx.finalize(peer_node_id, session_id)?;
+    let (_transport, session) = ctx.finalize_with_format(peer_node_id, session_id, data_format)?;
 
     info!("handshake complete — peer node ID: {}", peer_node_id);
     info!("session established: {}", session_id);

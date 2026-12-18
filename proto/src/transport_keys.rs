@@ -36,6 +36,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 use crate::packet::{DataHeader, SessionId, DATA_HEADER_SIZE};
+use std::io::Write as _;
 
 /// Wire value of the legacy data format.
 pub const DATA_FORMAT_V1: u8 = 1;
@@ -225,7 +226,12 @@ fn legacy_or_refuse(policy: FormatPolicy) -> Result<DataFormat, FormatError> {
                  ({ALLOW_LEGACY_ENV}/--allow-legacy-data-format); v1 is deprecated and must \
                  not be used beyond migration"
             );
-            eprintln!(
+            // Non-panicking stderr write: `eprintln!` panics on a failed
+            // write (e.g. EPIPE/ENOSPC), which would abort the handshake in
+            // the opted-in legacy path. The tracing line above already
+            // carries the same warning, so dropping the result is safe.
+            let _ = writeln!(
+                std::io::stderr(),
                 "WARNING: session uses the LEGACY v1 data format (explicitly allowed). \
                  Upgrade the peer and remove the legacy opt-in."
             );
@@ -509,6 +515,14 @@ impl RxKeys {
             return Err(DataPacketError::TooShort);
         }
         let header = DataHeader::deserialize(packet).map_err(|_| DataPacketError::Malformed)?;
+        // The v1 payload AEAD uses empty AAD, so the HeaderAuthTag is the
+        // only thing authenticating the header fields. Verify it here so
+        // this public API honours its "verify and decrypt" contract even
+        // when the caller skipped [`RxKeys::verify_header`]. v2 packets
+        // re-check the tag inside `open_payload`.
+        if self.format == DataFormat::V1 && !self.verify_header(packet) {
+            return Err(DataPacketError::AuthFailed);
+        }
         let pt = self.open_payload(packet, &header)?;
         Ok((header, pt))
     }

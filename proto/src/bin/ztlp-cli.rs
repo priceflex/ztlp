@@ -221,6 +221,8 @@ enum Commands {
         gateway: Option<String>,
 
         /// NS server address for name resolution (host:port)
+        ///
+        /// **Note:** setting `--ns-server` auto-enables multi-candidate mode, which forces the QUIC path even when `--transport udp` is passed. To use the legacy raw-UDP path with `--ns-server`, add `--no-multi-candidate`.
         #[arg(long)]
         ns_server: Option<String>,
         /// Transport to use: `quic` (default, recommended) or `udp`
@@ -3242,6 +3244,36 @@ Only enable for legacy NAT-traversal compatibility."
                 None
             };
 
+        // Attempt-scoped guard for the relay probe. The legacy path has many
+        // error returns (NAT/punch failures, handshake refusals such as the
+        // legacy data-format refusal). Without stopping the probe on those
+        // paths the spawned task keeps running — and keeps its reference to
+        // `node.socket` alive — so a supervisor retry with a fixed `--bind`
+        // address cannot rebind the port. `stop()` aborts the task and
+        // awaits its cancellation, so the socket is released before the
+        // error propagates and the retry re-binds cleanly. Dropping the
+        // guard without calling `stop()` (the remaining early returns)
+        // still aborts the task as the function unwinds.
+        struct RelayProbeGuard(Option<tokio::task::JoinHandle<()>>);
+        impl RelayProbeGuard {
+            /// Abort the probe task and wait for it to finish releasing the
+            /// socket. Safe to call more than once.
+            async fn stop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    h.abort();
+                    let _ = h.await;
+                }
+            }
+        }
+        impl Drop for RelayProbeGuard {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    h.abort();
+                }
+            }
+        }
+        let mut probe_guard = RelayProbeGuard(probe_handle);
+
         // NAT traversal (if --nat-assist)
         if nat_assist {
             eprintln!(
@@ -3791,6 +3823,9 @@ Only enable for legacy NAT-traversal compatibility."
                         let mut pool_guard = orchestrator.lock().await;
                         pool_guard.pool_mut().report_handshake_failure(attempt_addr);
                     }
+                    // Release the probe (and its socket reference) before
+                    // propagating so a supervisor retry can rebind.
+                    probe_guard.stop().await;
                     return Err(e.into());
                 }
                 Err(_) => {
@@ -3804,6 +3839,11 @@ Only enable for legacy NAT-traversal compatibility."
                             let mut pool_guard = orchestrator.lock().await;
                             pool_guard.pool_mut().report_handshake_failure(attempt_addr);
                         }
+                        // Stop the relay probe BEFORE returning so the
+                        // supervisor's retry (which may rebind the same fixed
+                        // --bind address) is not blocked by the probe task
+                        // still holding the UDP socket.
+                        probe_guard.stop().await;
                         return Err("handshake failed: no HELLO_ACK after retransmits".into());
                     }
                     debug!(
@@ -3832,11 +3872,19 @@ Only enable for legacy NAT-traversal compatibility."
 
         let noise_payload2 = &recv2[HANDSHAKE_HEADER_SIZE..];
         let payload2 = ctx.read_message(noise_payload2)?;
-        let data_format = ztlp_proto::transport_keys::initiator_confirm(
+        let data_format = match ztlp_proto::transport_keys::initiator_confirm(
             ztlp_proto::transport_keys::FormatPolicy::process_default(),
             &payload2,
-        )
-        .map_err(|e| format!("handshake refused: {}", e))?;
+        ) {
+            Ok(f) => f,
+            Err(e) => {
+                // Legacy-format refusal (or malformed field): stop the relay
+                // probe before returning so a supervisor retry with a fixed
+                // --bind address can rebind the UDP socket the probe holds.
+                probe_guard.stop().await;
+                return Err(format!("handshake refused: {}", e).into());
+            }
+        };
 
         // Message 3: final confirmation with ClientProfile (for CC selection)
         eprintln!("{}", c_dim("→ Sending final confirmation (message 3/3)..."));
@@ -3991,9 +4039,10 @@ Only enable for legacy NAT-traversal compatibility."
         }
 
         // ── R2: stop the relay probe task before returning ──────────────
-        if let Some(h) = probe_handle.as_ref() {
-            h.abort();
-        }
+        // The guard aborts the probe on any return path; explicitly stop it
+        // here (abort + await cancellation) so the socket is released before
+        // `node` goes out of scope.
+        probe_guard.stop().await;
         // Touch relay_pool so the binding lives until the end of the legacy
         // path (R3 will replace this with real usage of pool().primary()).
         let _ = relay_pool.as_ref();
@@ -4651,6 +4700,49 @@ Only enable for legacy NAT-traversal compatibility."
 /// loopback UDP pair, receiving incoming packets from the shared dispatcher via `rx`.
 #[allow(clippy::too_many_arguments)]
 async fn run_parallel_session(
+    identity: ztlp_proto::identity::NodeIdentity,
+    service: Option<String>,
+    dst_routing_override: Option<[u8; 16]>,
+    session_mgr: std::sync::Arc<ztlp_proto::session_manager::SessionManager>,
+    udp_send_socket: std::sync::Arc<tokio::net::UdpSocket>,
+    pipeline: std::sync::Arc<tokio::sync::Mutex<ztlp_proto::pipeline::Pipeline>>,
+    session_id: ztlp_proto::packet::SessionId,
+    rx: tokio::sync::mpsc::Receiver<(Vec<u8>, std::net::SocketAddr)>,
+    send_addr: std::net::SocketAddr,
+    tcp_stream: tokio::net::TcpStream,
+    _tcp_addr: std::net::SocketAddr,
+) -> Result<(), String> {
+    // The accept loop registered a slot in the session manager before calling
+    // this function. The session manager has a hard cap, so every exit path
+    // must release that slot — a legacy peer whose handshake is refused
+    // (e.g. the v1 data-format refusal) would otherwise leak one slot per
+    // TCP connection until the manager stops accepting new connections.
+    // `SessionManager::remove` is idempotent, so the post-bridge remove in
+    // the inner function stays correct.
+    let result = run_parallel_session_inner(
+        identity,
+        service,
+        dst_routing_override,
+        session_mgr.clone(),
+        udp_send_socket,
+        pipeline,
+        session_id,
+        rx,
+        send_addr,
+        tcp_stream,
+        _tcp_addr,
+    )
+    .await;
+
+    // Release the slot on any failure before the bridge's own remove ran.
+    if result.is_err() {
+        session_mgr.remove(&session_id).await;
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_parallel_session_inner(
     identity: ztlp_proto::identity::NodeIdentity,
     service: Option<String>,
     dst_routing_override: Option<[u8; 16]>,

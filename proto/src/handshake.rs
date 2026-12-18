@@ -451,7 +451,11 @@ impl HandshakeContext {
     /// * [`DataFormat::V1`]: legacy keys, identical to [`Self::finalize`].
     ///
     /// [`Self::finalize`] remains for callers that never use the session
-    /// keys for UDP data packets (the QUIC handshake discards them).
+    /// keys for UDP data packets (the QUIC handshake discards them). Every
+    /// raw-UDP caller must negotiate a format (offer in message 1, confirm
+    /// in message 2 via [`crate::transport_keys`]) and call this function
+    /// instead — raw-UDP sessions default to v2, and v1 requires an
+    /// explicit process-level opt-in.
     pub fn finalize_with_format(
         mut self,
         peer_node_id: NodeId,

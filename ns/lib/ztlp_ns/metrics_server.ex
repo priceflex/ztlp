@@ -400,9 +400,19 @@ defmodule ZtlpNs.MetricsServer do
   # a specific tenant, re-check that the peer IP is inside THAT tenant's
   # CIDRs. The earlier union check (maybe_gate_by_cidr/4) only proves
   # the IP belongs to SOME tenant — it cannot prevent cross-tenant CIDR
-  # escape (request signed as A from B's CIDR). Legacy identities skip
-  # this — they use the global secret, predate per-tenant CIDRs, and
-  # are gated only by the union (T3 + production-readiness item #5).
+  # escape (request signed as A from B's CIDR). Legacy identities use the
+  # global secret, predate per-tenant CIDRs, and are gated only by the
+  # union (T3 + production-readiness item #5).
+  #
+  # SEC-9 (M5): the legacy path is now explicit about the configured state
+  # it relies on. When tenants ARE configured, the union gate upstream has
+  # already proved the peer IP is inside SOME tenant's CIDRs (otherwise the
+  # request was 403'd there), so a :legacy request reaching this stage is
+  # CIDR-allowed and proceeds; when the registry is EMPTY (pure legacy
+  # mode, no per-tenant CIDRs configured), there is no allow-list to check
+  # and the request proceeds unchanged — preserving the legitimate
+  # single-tenant admin-panel flow (e.g. 127.0.0.1 with only the global
+  # secret set).
   defp enforce_identified_tenant_cidr(socket, kind, resource_path, identity, registry, query_str, peer_ip) do
     case identity do
       {:tenant, tenant} ->
@@ -423,7 +433,17 @@ defmodule ZtlpNs.MetricsServer do
           send_response(socket, 403, "")
         end
 
+      :legacy when map_size(registry) > 0 ->
+        # SEC-9: tenants configured AND legacy identity — the union gate
+        # already proved the IP is in SOME tenant's CIDRs (else it 403'd
+        # earlier), so any_tenant_allows_ip? is true here by construction.
+        # The legacy-global-secret audit signal is emitted downstream in
+        # handle_authenticated_admin; the request proceeds.
+        handle_authenticated_admin(socket, kind, resource_path, identity, query_str, peer_ip, registry)
+
       :legacy ->
+        # Pure legacy mode (no tenants configured): no CIDR allow-list
+        # exists, so there is nothing to re-check. Backwards-compat.
         handle_authenticated_admin(socket, kind, resource_path, identity, query_str, peer_ip, registry)
     end
   end
@@ -679,6 +699,13 @@ defmodule ZtlpNs.MetricsServer do
   # IP allow-list gate: only enforced when the tenant registry is non-empty.
   # When empty (legacy mode = only the global ZTLP_NS_ADMIN_API_SECRET is set),
   # this returns :ok unconditionally — pure backwards-compat.
+  #
+  # SEC-9 (M5): this gate runs BEFORE HMAC identification, so the rejecting
+  # audit entry cannot name the caller's identity. When a legacy
+  # (global-secret) request is the one being rejected, operators need to see
+  # that a global-secret caller is operating from outside the tenant CIDR
+  # union — record `legacy_secret_configured: true` so the rejection is
+  # attributable without leaking which identity would have matched.
   defp maybe_gate_by_cidr(socket, resource_path, peer_ip, path_with_query) do
     if ZtlpNs.AdminApi.TenantRegistry.any_tenant_allows_ip?(peer_ip) do
       :ok
@@ -687,10 +714,20 @@ defmodule ZtlpNs.MetricsServer do
         "[admin_api] 403 ip not in any tenant CIDR peer=#{:inet.ntoa(peer_ip)} path=#{path_with_query}"
       )
 
-      ZtlpNs.Audit.log(:admin_api_ip_rejected, resource_path, :admin_api, %{
-        peer_ip: peer_ip |> :inet.ntoa() |> to_string(),
-        severity: :medium
-      })
+      details =
+        %{
+          peer_ip: peer_ip |> :inet.ntoa() |> to_string(),
+          severity: :medium
+        }
+
+      details =
+        if Application.get_env(:ztlp_ns, :admin_api_secret) do
+          Map.put(details, :legacy_secret_configured, true)
+        else
+          details
+        end
+
+      ZtlpNs.Audit.log(:admin_api_ip_rejected, resource_path, :admin_api, details)
 
       send_response(socket, 403, "")
       :rejected

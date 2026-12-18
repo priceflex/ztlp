@@ -34,7 +34,8 @@ defmodule ZtlpRelay.UdpListener do
     MeshManager,
     GatewayForwarder,
     Packet,
-    VipTcpTerminator
+    VipTcpTerminator,
+    ZonePrecheck
   }
 
   # v0.29.3: how often the GenServer sweeps stale `{:client_map, ...}` entries
@@ -878,7 +879,32 @@ defmodule ZtlpRelay.UdpListener do
   # Fallback gateway lookup: try service_name first, then node_id.
   # Shared by both V1 and V2 paths — V2 reaches this only when the
   # zone-keyed lookup ("gw:<zone>") missed.
-  defp pick_fallback_gateway(service_name, node_id) do
+  #
+  # SEC-7 / M3: this fallback MUST NOT cross zone boundaries. When the
+  # sender carries an authenticated zone claim (`sender_zone`), a
+  # candidate gateway whose registration is zone-scoped in a DIFFERENT
+  # zone is a cross-tenant routing target: the route is rejected instead
+  # of silently installed toward it. `sender_zone` is nil for legacy
+  # unscoped V1 clients, which keeps the pre-V2 behaviour byte-for-byte.
+  defp pick_fallback_gateway(service_name, node_id, sender_zone) do
+    case do_pick_fallback_gateway(service_name, node_id) do
+      {:ok, gateway_addr} ->
+        case ZonePrecheck.check(sender_zone, service_name_for_addr(gateway_addr)) do
+          :allow ->
+            {:ok, gateway_addr}
+
+          {:deny, :cross_zone, sz, gz} ->
+            ZonePrecheck.log_denial("CLIENT_ROUTE fallback", sz, gz)
+            Stats.increment(:zone_precheck_denials)
+            :error
+        end
+
+      :error ->
+        :error
+    end
+  end
+
+  defp do_pick_fallback_gateway(service_name, node_id) do
     case GatewayForwarder.pick_gateway_for_service(service_name) do
       {:ok, _} = ok ->
         ok
@@ -889,6 +915,18 @@ defmodule ZtlpRelay.UdpListener do
           <<nid::binary-size(16)>> -> GatewayForwarder.pick_gateway_for_service(nid)
           _ -> :error
         end
+    end
+  end
+
+  # Registered service name behind a resolved gateway address. Used by
+  # the SEC-7 zone pre-check to decide whether the resolved gateway is
+  # registered under the V2 zone-keyed `gw:<zone>` convention (and in
+  # which zone). Returns nil when the address has no live registration
+  # (treated as unscoped → allow).
+  defp service_name_for_addr(gateway_addr) do
+    case GatewayForwarder.lookup_service_name(gateway_addr) do
+      {:ok, name} -> name
+      :error -> nil
     end
   end
 
@@ -908,6 +946,13 @@ defmodule ZtlpRelay.UdpListener do
   # a cross-tenant routing leak. GATEWAY_REGISTER_V2 already routes by
   # zone via `v2_routing_key = "gw:" <> zone_id`; the client side must
   # do the same.
+  #
+  # SEC-7 / M3: the zone_id is an AUTHENTICATED sender zone claim (it is
+  # covered by the per-zone HMAC). Every gateway candidate the route
+  # could land on — the zone-keyed pick AND the service/NodeID fallback —
+  # is passed through `ZonePrecheck.check/2` before the `{:client_map, ...}`
+  # entry is installed, so a zone-A sender can never be routed onto a
+  # zone-B registration even when the zone-keyed lookup misses.
   defp do_install_client_route(sender, node_id, service_name, zone_id) do
     case GenServer.whereis(GatewayForwarder) do
       nil ->
@@ -941,13 +986,37 @@ defmodule ZtlpRelay.UdpListener do
               v2_key = "gw:" <> zone_id
 
               case GatewayForwarder.pick_gateway_for_service(v2_key) do
-                {:ok, _} = ok -> ok
-                :error -> pick_fallback_gateway(service_name, node_id)
+                # Even the zone-keyed lookup resolves through
+                # `pick_gateway_for_service/1`, whose NodeID / service-hash
+                # tiers can match a registration under a DIFFERENT service
+                # name. Run the zone pre-check on the resolved candidate so
+                # a zone-A sender can never land on a zone-B `gw:<zone>`
+                # registration regardless of which tier matched.
+                {:ok, gw_addr} ->
+                  case ZonePrecheck.check(zone_id, service_name_for_addr(gw_addr)) do
+                    :allow ->
+                      {:ok, gw_addr}
+
+                    {:deny, :cross_zone, sz, gz} ->
+                      ZonePrecheck.log_denial("CLIENT_ROUTE_V2 zone-keyed pick", sz, gz)
+                      Stats.increment(:zone_precheck_denials)
+                      :error
+                  end
+
+                :error ->
+                  pick_fallback_gateway(service_name, node_id, zone_id)
               end
 
-            # V1 path: no zone_id, use service_name directly
+            # V1 path: no explicit zone_id, use service_name directly.
+            #
+            # SEC-7 / M3: V1 frames carry no authenticated zone claim —
+            # the V1 `gw-<slug>` service name is a legacy slug, NOT a V2
+            # zone key, so there is nothing zone-comparable here. Pass
+            # nil (unscoped) and let the pre-check be a no-op for this
+            # path; cross-tenant isolation for V1 senders is enforced at
+            # the HMAC boundary (per-zone secret lookup) instead.
             true ->
-              pick_fallback_gateway(service_name, node_id)
+              pick_fallback_gateway(service_name, node_id, nil)
           end
 
         case pick_result do
@@ -1800,41 +1869,57 @@ defmodule ZtlpRelay.UdpListener do
 
     case pick_result do
       {:ok, gateway_addr} ->
-        Logger.info(
-          "[GatewayFwd] Forwarding HELLO for session #{Base.encode16(session_id)} " <>
-            "from #{inspect(client_addr)} to gateway #{inspect(gateway_addr)}"
-        )
-
-        # Register with GatewayForwarder for response routing
-        GatewayForwarder.register_forwarded_session(session_id, client_addr, gateway_addr)
-
-        # Create a normal session with client=peer_a, gateway=peer_b
-        SessionRegistry.register_session(session_id, client_addr, gateway_addr)
-
-        case Session.start_link(
-               session_id: session_id,
-               peer_a: client_addr,
-               peer_b: gateway_addr,
-               timeout_ms: Config.session_timeout_ms(),
-               half_open_timeout_ms: 30_000
-             ) do
-          {:ok, pid} ->
-            SessionRegistry.update_session_pid(session_id, pid)
-            Session.set_peer_b(pid, gateway_addr)
-
-          {:error, reason} ->
-            Logger.error("[GatewayFwd] Failed to start session: #{inspect(reason)}")
-        end
-
-        # Forward the HELLO to the gateway
-        {dest_ip, dest_port} = gateway_addr
-        :gen_udp.send(state.socket, dest_ip, dest_port, data)
-        Stats.increment(:forwarded)
+        do_forward_hello(session_id, data, client_addr, gateway_addr, parsed, state)
 
       :error ->
         # No gateways available, fall back to half-open session
         create_half_open_session(session_id, client_addr)
     end
+  end
+
+  # Actually forward a HELLO to the gateway and set up the relay-side
+  # session bookkeeping.
+  #
+  # SEC-7 / M3 note: a *fresh* HELLO carries no authenticated zone claim, so
+  # there is nothing zone-comparable here — cross-tenant isolation for
+  # zone-scoped clients is enforced at CLIENT_ROUTE admission
+  # (`do_install_client_route/4` + `ZtlpRelay.ZonePrecheck`), which installs
+  # the `{:client_map, sender}` route that confines that client's subsequent
+  # packets (HELLO included) to its own zone's gateway. A zone-A client's
+  # HELLO therefore rides its zone-checked client_map and can never be
+  # fast-forwarded onto a zone-B gateway. Unscoped legacy HELLOs (no
+  # CLIENT_ROUTE, no zone) keep the pre-existing round-robin behaviour.
+  defp do_forward_hello(session_id, data, client_addr, gateway_addr, _parsed, state) do
+    Logger.info(
+      "[GatewayFwd] Forwarding HELLO for session #{Base.encode16(session_id)} " <>
+        "from #{inspect(client_addr)} to gateway #{inspect(gateway_addr)}"
+    )
+
+    # Register with GatewayForwarder for response routing
+    GatewayForwarder.register_forwarded_session(session_id, client_addr, gateway_addr)
+
+    # Create a normal session with client=peer_a, gateway=peer_b
+    SessionRegistry.register_session(session_id, client_addr, gateway_addr)
+
+    case Session.start_link(
+           session_id: session_id,
+           peer_a: client_addr,
+           peer_b: gateway_addr,
+           timeout_ms: Config.session_timeout_ms(),
+           half_open_timeout_ms: 30_000
+         ) do
+      {:ok, pid} ->
+        SessionRegistry.update_session_pid(session_id, pid)
+        Session.set_peer_b(pid, gateway_addr)
+
+      {:error, reason} ->
+        Logger.error("[GatewayFwd] Failed to start session: #{inspect(reason)}")
+    end
+
+    # Forward the HELLO to the gateway
+    {dest_ip, dest_port} = gateway_addr
+    :gen_udp.send(state.socket, dest_ip, dest_port, data)
+    Stats.increment(:forwarded)
   end
 
   # Create a standard half-open relay session (peer-to-peer, no gateway).

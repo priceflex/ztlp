@@ -124,6 +124,22 @@ defmodule ZtlpRelay.GatewayForwarder do
   end
 
   @doc """
+  Look up the registered service name (routing key) for a gateway
+  address. Returns `{:ok, service_name}` when a live (non-expired)
+  dynamic registration exists for the address, else `:error`.
+
+  Used by the SEC-7 / M3 zone pre-check in `ZtlpRelay.UdpListener` to
+  decide whether a resolved gateway candidate is registered under the
+  V2 zone-keyed `gw:<zone>` convention (and in which zone), before a
+  CLIENT_ROUTE is allowed to install a route toward it.
+  """
+  @spec lookup_service_name({:inet.ip_address(), non_neg_integer()}) ::
+          {:ok, String.t()} | :error
+  def lookup_service_name(address) do
+    GenServer.call(__MODULE__, {:lookup_service_name, address})
+  end
+
+  @doc """
   Register a dynamically-discovered gateway.
   Called when the relay receives a GATEWAY_REGISTER packet.
   The address is the source address of the UDP packet (works behind NAT).
@@ -538,6 +554,20 @@ defmodule ZtlpRelay.GatewayForwarder do
         index = rem(state.gateway_index, length(service_gateways))
         gateway = Enum.at(service_gateways, index)
         {:reply, {:ok, gateway}, %{state | gateway_index: index + 1}}
+    end
+  end
+
+  def handle_call({:lookup_service_name, address}, _from, state) do
+    now = System.monotonic_time(:second)
+
+    hit =
+      Enum.find(state.dynamic_gateways, fn gw ->
+        gw.address == address and gw.expires_at > now
+      end)
+
+    case hit do
+      nil -> {:reply, :error, state}
+      gw -> {:reply, {:ok, gw.service_name}, state}
     end
   end
 

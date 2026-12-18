@@ -7835,7 +7835,12 @@ async fn ns_publish_self(
         .await
         .map_err(|e| classify_resolve_ns_error(&e))?;
 
-    let sock = UdpSocket::bind("0.0.0.0:0")
+    let bind_addr = if ns_addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let sock = UdpSocket::bind(bind_addr)
         .await
         .map_err(|e| NsPublishError::transient(format!("UDP bind failed: {}", e)))?;
     sock.send_to(&key_pkt, ns_addr)

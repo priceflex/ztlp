@@ -174,6 +174,26 @@ defmodule ZtlpRelay.GatewayForwarder do
   end
 
   @doc """
+  Exact service-name lookup (V2 zone-keyed path).
+
+  Matches ONLY by exact `service_name` equality — no NodeID tier, no
+  service-hash tier, regardless of the input's byte length. This is the
+  correct lookup for `"gw:" <> zone` keys: a 13-byte zone produces a
+  16-byte key that would otherwise be indistinguishable from a raw
+  NodeID/hash binary in `pick_gateway_with_service/1`'s 16-byte branch,
+  where an unrelated NodeID pin could match first. By restricting the
+  match to exact service_name only, a V2 zone key NEVER collides with
+  an unrelated registration.
+
+  Returns `{:ok, {address, service_name, node_id}}` or `:error`.
+  """
+  @spec pick_gateway_by_service_name(String.t()) ::
+          {:ok, {{:inet.ip_address(), non_neg_integer()}, String.t(), binary()}} | :error
+  def pick_gateway_by_service_name(service_name) do
+    GenServer.call(__MODULE__, {:pick_gateway_by_service_name, service_name})
+  end
+
+  @doc """
   Check if an address or NodeID has an active V2 registration (`gw:<zone>` prefix).
   Returns `{:ok, zone_id}` when found, `:error` otherwise.
 
@@ -183,6 +203,24 @@ defmodule ZtlpRelay.GatewayForwarder do
           {:ok, String.t()} | :error
   def has_v2_registration(addr_or_node_id) do
     GenServer.call(__MODULE__, {:has_v2_registration, addr_or_node_id})
+  end
+
+  @doc """
+  Return ALL live V2 (`"gw:" <> _`) service names matching the given
+  address or NodeID. Returns a list (possibly empty) of distinct zone
+  ids.
+
+  Unlike `has_v2_registration/1` (which returns only the FIRST match),
+  this returns EVERY live V2 registration — necessary for the CWE-863
+  different-address alias check where the same NodeID may hold multiple
+  `gw:<zone>` registrations at different `{ip, port}`s (reconnects,
+  dual-homed gateways). The caller MUST run `ZonePrecheck.check/2`
+  against EVERY returned zone and deny if ANY conflicts with the
+  sender's zone.
+  """
+  @spec v2_service_names_for({:inet.ip_address(), non_neg_integer()} | binary()) :: [String.t()]
+  def v2_service_names_for(addr_or_node_id) do
+    GenServer.call(__MODULE__, {:v2_service_names_for, addr_or_node_id})
   end
 
   @doc """
@@ -520,13 +558,21 @@ defmodule ZtlpRelay.GatewayForwarder do
     # service-hash tiers — a real NodeID pin still wins over a
     # coincidental name/hash match, and the exact-name match only fires
     # when neither higher tier hit.
+    #
+    # REMOVED: the exact-service-name fallback from the 16-byte branch.
+    # A 16-byte NodeID pin must NEVER match an unrelated service by name.
+    # For V2 zone-keyed lookups (caller passes `"gw:" <> zone`), use
+    # `pick_gateway_by_service_name/1` which does exact service-name
+    # match ONLY (no NodeID/hash tiers). This function handles arbitrary
+    # 16-byte inputs (raw NodeID binaries, hash bytes) with the original
+    # NodeID + service-hash tiers.
     {nodeid_match_fn, hash_match_fn, name_match_fn} =
       case service_name do
         <<bin::binary-size(16)>> when bit_size(bin) == 128 ->
           {
             fn gw -> gw.node_id == bin end,
             fn gw -> service_hash(gw.service_name) == bin end,
-            fn gw -> gw.service_name == bin end
+            fn _gw -> false end
           }
 
         name when is_binary(name) ->
@@ -567,6 +613,11 @@ defmodule ZtlpRelay.GatewayForwarder do
               |> Enum.uniq()
           end
       end
+
+    # V2 zone-keyed lookups (`"gw:" <> zone`) MUST use
+    # `pick_gateway_by_service_name/1` instead — it does an exact
+    # service-name match ONLY, so a 13-byte zone (16-byte `"gw:" <> zone`
+    # key) can never collide with an unrelated NodeID pin or service-hash.
 
     case service_gateways do
       [] ->
@@ -621,9 +672,8 @@ defmodule ZtlpRelay.GatewayForwarder do
     now = System.monotonic_time(:second)
 
     # Same match tiers as `pick_gateway_for_service/1` (NodeID first, then
-    # service-hash, then name), but this clause returns the SELECTED
-    # registration's own `{address, service_name}` instead of a bare
-    # address.
+    # service-hash), but this clause returns the SELECTED registration's
+    # own `{address, service_name, node_id}` instead of a bare address.
     #
     # SECURITY (CWE-863): the SEC-7 zone pre-check in `ZtlpRelay.UdpListener`
     # must evaluate the zone of the registration that was actually SELECTED.
@@ -642,24 +692,27 @@ defmodule ZtlpRelay.GatewayForwarder do
     #
     # Tier semantics (identical to pick_gateway_for_service/1):
     #   * 16-byte input → NodeID tier first (authoritative NS pin), then
-    #     service-hash tier, then exact service_name tier. A 16-byte
-    #     input is indistinguishable from a raw name/hash binary, so a
-    #     registration whose service_name is EXACTLY 16 bytes (e.g. a
-    #     "gw:<13-char-zone>" key like "gw:1234567890123", or a legacy
-    #     Z2LS name like "z2ls-bill-008247") must ALSO be name-matched —
-    #     otherwise the NodeID/hash tiers (which compare the name's
-    #     SHA-256, not the name) silently miss it and the zone-keyed
-    #     pick returns :error for a live, in-zone registration. The
-    #     exact-name tier stays LAST so a real NodeID pin or service-hash
-    #     still wins over a coincidental 16-byte name match.
+    #     service-hash tier. The exact service_name tier is DISABLED for
+    #     16-byte inputs: a 16-byte NodeID pin must NEVER match an
+    #     unrelated service by name. For V2 zone-keyed lookups (caller
+    #     passes `"gw:" <> zone`), use `pick_gateway_by_service_name/1`
+    #     which does exact service-name match ONLY (no NodeID/hash tiers).
     #   * other strings → exact service_name match (name tier only).
+    #
+    # REMOVED: the exact-service-name fallback from the 16-byte branch.
+    # A 16-byte NodeID pin must NEVER match an unrelated service by name.
+    # For V2 zone-keyed lookups (caller passes `"gw:" <> zone`), use
+    # `pick_gateway_by_service_name/1` which does exact service-name
+    # match ONLY (no NodeID/hash tiers). This function handles arbitrary
+    # 16-byte inputs (raw NodeID binaries, hash bytes) with the original
+    # NodeID + service-hash tiers.
     {nodeid_match_fn, hash_match_fn, name_match_fn} =
       case service_name do
         <<bin::binary-size(16)>> when bit_size(bin) == 128 ->
           {
             fn gw -> gw.node_id == bin end,
             fn gw -> service_hash(gw.service_name) == bin end,
-            fn gw -> gw.service_name == bin end
+            fn _gw -> false end
           }
 
         name when is_binary(name) ->
@@ -742,6 +795,47 @@ defmodule ZtlpRelay.GatewayForwarder do
     end
   end
 
+  def handle_call({:pick_gateway_by_service_name, service_name}, _from, state) do
+    now = System.monotonic_time(:second)
+
+    # Exact service-name match ONLY — no NodeID tier, no service-hash tier.
+    #
+    # This is the correct lookup for V2 zone-keyed paths (`"gw:" <> zone`).
+    # A 13-byte zone produces a 16-byte key that `pick_gateway_with_service/1`
+    # would treat as a raw NodeID/hash binary (16-byte branch), where an
+    # unrelated NodeID pin could match first. By matching ONLY on exact
+    # service_name, a V2 zone key NEVER collides with an unrelated
+    # registration.
+    #
+    # Returns the SELECTED registration's own `{address, service_name,
+    # node_id}` tuple (same contract as `pick_gateway_with_service/1`).
+    candidates =
+      state.dynamic_gateways
+      |> Enum.filter(fn gw ->
+        gw.expires_at > now and gw.service_name == service_name
+      end)
+
+    case candidates do
+      [] ->
+        {:reply, :error, state}
+
+      _ ->
+        # Round-robin over distinct addresses, identical to
+        # pick_gateway_with_service/1.
+        addresses = candidates |> Enum.map(& &1.address) |> Enum.uniq()
+        index = rem(state.gateway_index, length(addresses))
+        address = Enum.at(addresses, index)
+
+        registration =
+          candidates
+          |> Enum.filter(fn gw -> gw.address == address end)
+          |> Enum.max_by(& &1.registered_at)
+
+        {:reply, {:ok, {registration.address, registration.service_name, registration.node_id}},
+         %{state | gateway_index: index + 1}}
+    end
+  end
+
   def handle_call({:lookup_service_name, address}, _from, state) do
     now = System.monotonic_time(:second)
 
@@ -782,6 +876,26 @@ defmodule ZtlpRelay.GatewayForwarder do
         zone_id = String.replace_prefix(gw.service_name, "gw:", "")
         {:reply, {:ok, zone_id}, state}
     end
+  end
+
+  def handle_call({:v2_service_names_for, key}, _from, state) do
+    now = System.monotonic_time(:second)
+
+    zones =
+      state.dynamic_gateways
+      |> Enum.filter(fn gw ->
+        gw.expires_at > now and
+          if match?({_ip, _port}, key) do
+            gw.address == key
+          else
+            gw.node_id == key
+          end and
+          String.starts_with?(gw.service_name, "gw:")
+      end)
+      |> Enum.map(fn gw -> String.replace_prefix(gw.service_name, "gw:", "") end)
+      |> Enum.uniq()
+
+    {:reply, zones, state}
   end
 
   def handle_call(:enabled?, _from, state) do

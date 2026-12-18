@@ -955,20 +955,18 @@ defmodule ZtlpRelay.UdpListener do
             # own node_id). Never nil: a nil node_id would silently skip
             # the different-address alias check and let the legacy alias
             # slip past the V2 zone policy.
-            v2_zones_at_address =
-              case GatewayForwarder.has_v2_registration(gateway_addr) do
-                {:ok, v2_zone} -> [v2_zone]
-                :error -> []
-              end
+            #
+            # Use `v2_service_names_for/1` (returns ALL live V2 zones)
+            # instead of `has_v2_registration/1` (returns only the FIRST
+            # match). A NodeID may hold MULTIPLE `gw:<zone>` registrations
+            # at different `{ip, port}`s (reconnects, dual-homed gateways),
+            # and EVERY one must be pre-checked — deny if ANY conflicts.
+            v2_names_at_address = GatewayForwarder.v2_service_names_for(gateway_addr)
 
-            v2_zones_for_node =
-              case GatewayForwarder.has_v2_registration(selected_node_id) do
-                {:ok, v2_zone} -> [v2_zone]
-                :error -> []
-              end
+            v2_names_for_node = GatewayForwarder.v2_service_names_for(selected_node_id)
 
             zones =
-              (v2_zones_at_address ++ v2_zones_for_node)
+              (v2_names_at_address ++ v2_names_for_node)
               |> Enum.uniq()
 
             # No co-resident V2 registration anywhere for this alias →
@@ -1096,16 +1094,22 @@ defmodule ZtlpRelay.UdpListener do
             lookup_mode == :v2 and is_binary(precheck_zone) and byte_size(precheck_zone) > 0 ->
               v2_key = "gw:" <> precheck_zone
 
-              case GatewayForwarder.pick_gateway_with_service(v2_key) do
-                # Even the zone-keyed lookup resolves through
-                # `pick_gateway_with_service/1`, whose NodeID / service-hash
-                # tiers can match a registration under a DIFFERENT service
-                # name. Run the zone pre-check on the SELECTED registration's
-                # OWN service name (returned by the pick, CWE-863) so a
-                # zone-A sender can never land on a zone-B `gw:<zone>`
-                # registration regardless of which tier matched. The
-                # selected registration is authoritative: when several
-                # registrations share one {ip, port}, a reverse
+              # Use the dedicated exact-service-name lookup for V2 zone keys.
+              # A 13-byte zone produces a 16-byte `"gw:" <> zone` key that
+              # `pick_gateway_with_service/1` would treat as a raw NodeID/hash
+              # binary (16-byte branch), where an unrelated NodeID pin could
+              # match first. `pick_gateway_by_service_name/1` matches ONLY on
+              # exact service_name, so a V2 zone key NEVER collides with an
+              # unrelated registration.
+              case GatewayForwarder.pick_gateway_by_service_name(v2_key) do
+                # The zone-keyed lookup resolves through
+                # `pick_gateway_by_service_name/1`, which matches ONLY on
+                # exact service_name (no NodeID/hash tiers), so the selected
+                # registration's OWN service name is guaranteed to be the
+                # V2 zone key. Run the zone pre-check on it anyway (CWE-863)
+                # so a zone-A sender can never land on a zone-B `gw:<zone>`
+                # registration. The selected registration is authoritative:
+                # when several registrations share one {ip, port}, a reverse
                 # address→service lookup could return the wrong zone.
                 {:ok, {gw_addr, selected_service_name, _selected_node_id}} ->
                   case ZonePrecheck.check(precheck_zone, selected_service_name) do

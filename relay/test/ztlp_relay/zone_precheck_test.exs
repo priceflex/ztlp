@@ -67,8 +67,10 @@ defmodule ZtlpRelay.ZonePrecheckTest do
 
     secret_a = :crypto.strong_rand_bytes(32)
     secret_b = :crypto.strong_rand_bytes(32)
+    secret_legacy_alias = :crypto.strong_rand_bytes(32)
     System.put_env("ZTLP_HMAC_SECRET_ZONE_A_EXAMPLE_ZTLP", Base.encode16(secret_a))
     System.put_env("ZTLP_HMAC_SECRET_ZONE_B_EXAMPLE_ZTLP", Base.encode16(secret_b))
+    System.put_env("ZTLP_HMAC_SECRET_LEGACY_ALIAS", Base.encode16(secret_legacy_alias))
 
     ensure_forwarder()
     GatewayForwarder.clear_all()
@@ -1011,7 +1013,7 @@ defmodule ZtlpRelay.ZonePrecheckTest do
     end
 
     test "legacy alias at addr2 sharing node_id with a live gw:<zone-b> at addr1 is denied for a zone-A client",
-         %{secret_a: secret_a, secret_b: secret_b} do
+         %{secret_b: secret_b} do
       # CodeRabbit Major CWE-863 (udp_listener.ex:970 +
       # GatewayForwarder): when the fallback selects an unscoped/legacy
       # alias, the pre-check must see the SELECTED registration's OWN
@@ -1076,33 +1078,36 @@ defmodule ZtlpRelay.ZonePrecheckTest do
                gw.address == {ip_2, port_2} and String.starts_with?(gw.service_name, "gw:")
              end)
 
-      # Make the client a ZONE-A sender whose V1 service name carries the
-      # zone-a slug, signed with zone-A's key → verifies as :primary with
-      # verified_zone = zone_a (a zone claim the pre-check MUST enforce).
+      # Make the client a ZONE-A sender whose V1 service name is the
+      # LITERAL string "legacy-alias" (exact match on the registration at
+      # addr2), signed with zone-A's key → derives zone_id = "legacy-alias"
+      # (no gw:/gw- prefix), verifies against ZTLP_HMAC_SECRET_LEGACY_ALIAS.
       #
-      # The wire service name "gw-<zone_a>" matches NO registration (the
-      # alias is registered as "legacy-alias"), so the service-tier pick
-      # misses and the NodeID fallback resolves onto the alias at addr2.
-      #
-      # The alias at addr2 has NO co-resident V2 registration AT addr2, so
-      # an address-only check finds nothing and (under the old nil-node_id
-      # code) would ADMIT the route to addr2 with no zone enforcement.
-      # With the fix, BOTH checks run: the selected registration's OWN
-      # node_id is checked and N has a live "gw:<zone_b>" at addr1 → the
-      # pre-check evaluates the V2 zone (zone_b) against the sender's
-      # verified zone (zone_a) → CROSS-ZONE → the route is DENIED. This
-      # proves the different-address V2 registration is found and enforced
-      # through the legacy alias.
+      # The wire service name "legacy-alias" matches the registration at
+      # addr2 by exact name, so the service-tier pick resolves onto the
+      # alias at addr2 (deterministic — no round-robin, no NodeID
+      # fallback). The alias has NO co-resident V2 registration AT addr2,
+      # so an address-only check finds nothing and (under the old
+      # nil-node_id code) would ADMIT the route to addr2 with no zone
+      # enforcement. With the fix, BOTH checks run: the selected
+      # registration's OWN node_id is checked and N has a live
+      # "gw:<zone_b>" at addr1 → the pre-check evaluates the V2 zone
+      # (zone_b) against the sender's verified zone ("legacy-alias") →
+      # CROSS-ZONE → the route is DENIED. This proves the different-address
+      # V2 registration is found and enforced through the legacy alias.
       {:ok, client} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
       {:ok, client_port} = :inet.port(client)
       sender = {{127, 0, 0, 1}, client_port}
 
       ts_client = System.system_time(:second)
-      service_name = "gw-#{@zone_a}"
+      service_name = "legacy-alias"
       svc_len = byte_size(service_name)
 
+      # Sign with the legacy-alias zone secret (not secret_a) so verification
+      # succeeds and verified_zone = "legacy-alias" (the derived zone_id).
       signed = <<0x0B, node_n::binary, svc_len::8, service_name::binary, ts_client::64-signed>>
-      hmac_client = :crypto.mac(:hmac, :sha256, secret_a, signed)
+      legacy_alias_secret = System.get_env("ZTLP_HMAC_SECRET_LEGACY_ALIAS")
+      hmac_client = :crypto.mac(:hmac, :sha256, Base.decode16!(legacy_alias_secret), signed)
 
       packet_client =
         <<0x5A, 0x37, 0x0B, node_n::binary, svc_len::8, service_name::binary,

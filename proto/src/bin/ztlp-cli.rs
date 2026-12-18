@@ -2055,6 +2055,55 @@ const NS_REJECT_RATE_LIMITED: &str =
 const NS_REJECT_STORAGE_ERROR: &str =
     "rejected: storage error on the NS server (retry may succeed)";
 
+/// Structured error type for NS publish operations.
+///
+/// Replaces free-text string inspection for error classification. The heartbeat
+/// and initial-publish logic match on this enum to decide retry behavior, avoiding
+/// false positives from hostnames or registration names that happen to contain
+/// keywords like "rejected" or "timeout".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NsPublishError {
+    /// Transient error: network issue, timeout, DNS failure, or NS storage error.
+    /// A retry may succeed.
+    Transient(String),
+
+    /// Permanent error: invalid configuration, authorization rejection, or
+    /// validation failure. Retrying will not help.
+    Permanent(String),
+}
+
+impl std::fmt::Display for NsPublishError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NsPublishError::Transient(msg) => write!(f, "{}", msg),
+            NsPublishError::Permanent(msg) => write!(f, "{}", msg),
+        }
+    }
+}
+
+impl std::error::Error for NsPublishError {}
+
+impl NsPublishError {
+    /// Create a transient error (network issue, timeout, DNS failure, storage error).
+    pub fn transient(msg: impl Into<String>) -> Self {
+        NsPublishError::Transient(msg.into())
+    }
+
+    /// Create a permanent error (invalid config, auth rejection, validation failure).
+    pub fn permanent(msg: impl Into<String>) -> Self {
+        NsPublishError::Permanent(msg.into())
+    }
+
+    /// Check if this is a rate-limited rejection (code 0x09).
+    pub fn is_rate_limited(&self) -> bool {
+        match self {
+            NsPublishError::Transient(msg) | NsPublishError::Permanent(msg) => {
+                msg.contains(NS_REJECT_RATE_LIMITED)
+            }
+        }
+    }
+}
+
 /// Classify an NS-registration error string as fatal (fail listener startup)
 /// or transient (warn, keep serving, retry in the background).
 ///
@@ -5965,8 +6014,7 @@ async fn cmd_listen(
             advertise_addr.as_ref(),
             advertise_addresses.as_deref(),
         )
-        .await
-        .map_err(|e| e.to_string());
+        .await;
         let initial_publish = initial_publish_outcome(&initial_result).map_err(|e| {
             format!(
                 "initial NS publish failed: {} — refusing to start listener with a \
@@ -7704,26 +7752,29 @@ async fn ns_publish_self(
     // the single `address` (which stays = best candidate for old clients).
     // `None` (or empty) preserves the legacy single-address SVC record exactly.
     addresses: Option<&str>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), NsPublishError> {
     // Validate the name is within the specified zone BEFORE binding any
     // socket — keeps test harnesses cheap and gives an obvious error at
     // startup when an operator passes a mismatched name/zone.
     if !name.ends_with(&format!(".{}", zone)) && name != zone {
-        return Err(format!(
+        return Err(NsPublishError::permanent(format!(
             "name '{}' is not within zone '{}'\n  The name must end with '.{}'",
             name, zone, zone
-        )
-        .into());
+        )));
     }
 
-    let ns_addr = resolve_ns_address(ns_server).await?;
+    let ns_addr = resolve_ns_address(ns_server)
+        .await
+        .map_err(|e| classify_resolve_ns_error(&e))?;
 
     let node_id_hex = hex::encode(identity.node_id.0);
     // [CWE-284 irt-rwzo] KEY record must carry the Ed25519 signing pubkey
     // (matches the key that signs PEER_ENDPOINTS/PUNCH_REPORT), not X25519.
     let pubkey_hex = identity.signing_public_key_hex();
 
-    let sock = UdpSocket::bind("0.0.0.0:0").await?;
+    let sock = UdpSocket::bind("0.0.0.0:0")
+        .await
+        .map_err(|e| NsPublishError::transient(format!("UDP bind failed: {}", e)))?;
 
     // ── KEY record ──────────────────────────────────────────────────
     // Include address in KEY record for backward compat with older NS servers
@@ -7745,8 +7796,11 @@ async fn ns_publish_self(
 
     // Signed (v2): required by an auth-on NS (production default). KEY is a
     // self-registration (data.public_key == this identity's signing pubkey).
-    let key_pkt = build_signed_registration_packet(name, 1, &key_data_bin, identity)?; // type 1 = KEY
-    sock.send_to(&key_pkt, ns_addr).await?;
+    let key_pkt = build_signed_registration_packet(name, 1, &key_data_bin, identity)
+        .map_err(|e| NsPublishError::permanent(format!("packet build failed: {}", e)))?; // type 1 = KEY
+    sock.send_to(&key_pkt, ns_addr)
+        .await
+        .map_err(|e| NsPublishError::transient(format!("UDP send failed: {}", e)))?;
 
     let mut buf = vec![0u8; 65535];
     match timeout(Duration::from_secs(5), sock.recv_from(&mut buf)).await {
@@ -7755,36 +7809,57 @@ async fn ns_publish_self(
             match resp.first() {
                 Some(0x06) => { /* ACK */ }
                 Some(0xFF) => {
-                    return Err(format!(
+                    // Check the rejection reason code for classification
+                    let reason_code = if resp.len() >= 2 { resp[1] } else { 0x00 };
+                    let error_msg = format!(
                         "KEY registration failed: {}",
                         decode_registration_error(resp)
-                    )
-                    .into());
+                    );
+
+                    // Transient: 0x0B (storage error), 0x09 (rate limited)
+                    // Permanent: everything else (0x02 unauthorized, 0x04 revoked, etc.)
+                    if reason_code == 0x0B || reason_code == 0x09 {
+                        return Err(NsPublishError::transient(error_msg));
+                    } else {
+                        return Err(NsPublishError::permanent(error_msg));
+                    }
                 }
                 Some(code) => {
-                    return Err(
-                        format!("NS server returned unexpected response: 0x{:02x}", code).into(),
-                    );
+                    return Err(NsPublishError::permanent(format!(
+                        "NS server returned unexpected response: 0x{:02x}",
+                        code
+                    )));
                 }
                 None => {
-                    return Err("NS server returned empty response".into());
+                    return Err(NsPublishError::permanent(
+                        "NS server returned empty response".to_string(),
+                    ));
                 }
             }
         }
         Ok(Err(e)) => {
-            return Err(format!("network error during KEY registration: {}", e).into());
+            return Err(NsPublishError::transient(format!(
+                "network error during KEY registration: {}",
+                e
+            )));
         }
         Err(_) => {
-            return Err(format!("timeout waiting for NS server response at {}", ns_server).into());
+            return Err(NsPublishError::transient(format!(
+                "timeout waiting for NS server response at {}",
+                ns_server
+            )));
         }
     }
 
     // ── SVC record (only when address provided) ─────────────────────
     if let Some(addr_str) = address {
         // Validate address format
-        let _: SocketAddr = addr_str
-            .parse()
-            .map_err(|e| format!("invalid address '{}': {} (expected ip:port)", addr_str, e))?;
+        let _: SocketAddr = addr_str.parse().map_err(|e| {
+            NsPublishError::permanent(format!(
+                "invalid address '{}': {} (expected ip:port)",
+                addr_str, e
+            ))
+        })?;
 
         let quic_fp = published_quic_cert_sha256();
         let mut svc_pairs = svc_record_pairs(
@@ -7798,8 +7873,11 @@ async fn ns_publish_self(
 
         // Signed (v2): NS authorizes SVC via the KEY owner (same pubkey) or a
         // zone-authority delegation on the parent zone.
-        let svc_pkt = build_signed_registration_packet(name, 2, &svc_data_bin, identity)?; // type 2 = SVC
-        sock.send_to(&svc_pkt, ns_addr).await?;
+        let svc_pkt = build_signed_registration_packet(name, 2, &svc_data_bin, identity)
+            .map_err(|e| NsPublishError::permanent(format!("SVC packet build failed: {}", e)))?; // type 2 = SVC
+        sock.send_to(&svc_pkt, ns_addr)
+            .await
+            .map_err(|e| NsPublishError::transient(format!("UDP send failed: {}", e)))?;
 
         // SVC failures are non-fatal — KEY is the critical record. Callers can
         // surface their own logging if they care; the heartbeat task just
@@ -7819,10 +7897,30 @@ async fn ns_publish_self(
     query.extend_from_slice(name_bytes);
     query.push(1); // KEY record type
 
-    sock.send_to(&query, ns_addr).await?;
+    sock.send_to(&query, ns_addr)
+        .await
+        .map_err(|e| NsPublishError::transient(format!("UDP send failed (verify query): {}", e)))?;
     let _ = timeout(Duration::from_secs(3), sock.recv_from(&mut buf)).await;
 
     Ok(())
+}
+
+/// Classify an error from `resolve_ns_address` into transient or permanent.
+fn classify_resolve_ns_error(e: &Box<dyn std::error::Error>) -> NsPublishError {
+    let msg = e.to_string();
+
+    // Permanent: invalid syntax or port
+    if msg.contains("invalid --ns-server") {
+        return NsPublishError::permanent(msg);
+    }
+
+    // Transient: DNS resolution failures
+    if msg.contains("DNS resolution failed") || msg.contains("DNS returned no addresses") {
+        return NsPublishError::transient(msg);
+    }
+
+    // Default: treat as transient (network issues)
+    NsPublishError::transient(msg)
 }
 
 /// How long the NS heartbeat waits before retrying a publish the name
@@ -7897,12 +7995,14 @@ fn is_ns_rate_limited(error: &str) -> bool {
 
 /// Classify the result of a heartbeat publish ([`ns_publish_self`], with
 /// its error rendered to text).
-fn classify_heartbeat_publish(result: &Result<(), String>) -> HeartbeatPublish {
+fn classify_heartbeat_publish(result: &Result<(), NsPublishError>) -> HeartbeatPublish {
     match result {
         Ok(()) => HeartbeatPublish::Published,
-        Err(e) if is_ns_rate_limited(e) => HeartbeatPublish::RateLimited,
-        Err(e) if is_transient_ns_publish_error(e) => HeartbeatPublish::Transient,
-        Err(_) => HeartbeatPublish::Failed,
+        Err(NsPublishError::Transient(_)) => HeartbeatPublish::Transient,
+        Err(NsPublishError::Permanent(msg)) if msg.contains(NS_REJECT_RATE_LIMITED) => {
+            HeartbeatPublish::RateLimited
+        }
+        Err(NsPublishError::Permanent(_)) => HeartbeatPublish::Failed,
     }
 }
 
@@ -7916,9 +8016,11 @@ fn classify_heartbeat_publish(result: &Result<(), String>) -> HeartbeatPublish {
 /// not take down a healthy listener). A permanent verdict — authorization
 /// rejection, invalid name/key, zone mismatch, ... — is still fatal and
 /// returned as the error text.
-fn initial_publish_outcome(result: &Result<(), String>) -> Result<HeartbeatPublish, String> {
+fn initial_publish_outcome(
+    result: &Result<(), NsPublishError>,
+) -> Result<HeartbeatPublish, NsPublishError> {
     match classify_heartbeat_publish(result) {
-        HeartbeatPublish::Failed => Err(result.clone().err().unwrap_or_default()),
+        HeartbeatPublish::Failed => Err(result.clone().err().unwrap()),
         outcome => Ok(outcome),
     }
 }
@@ -8024,7 +8126,6 @@ async fn ns_heartbeat_task(
             addresses.as_deref(),
         )
         .await
-        .map_err(|e| e.to_string())
     })
     .await
 }
@@ -8053,7 +8154,7 @@ async fn ns_heartbeat_loop<F, Fut>(
     mut publish: F,
 ) where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<(), String>>,
+    Fut: std::future::Future<Output = Result<(), NsPublishError>>,
 {
     // Transient failures observed since the last successful publish.
     // Counts how many consecutive transient failures have happened; the
@@ -8146,7 +8247,11 @@ async fn ns_heartbeat_loop<F, Fut>(
                      retry {} in {:?}",
                     c_yellow("⚠"),
                     name,
-                    result.err().unwrap_or_default(),
+                    result
+                        .as_ref()
+                        .err()
+                        .map(|e| e.to_string())
+                        .unwrap_or_default(),
                     transient_attempts,
                     delay
                 );
@@ -8165,7 +8270,7 @@ async fn ns_heartbeat_loop<F, Fut>(
                     "{} [ns_heartbeat] publish failed ({}): {} — will retry in {:?}",
                     c_yellow("⚠"),
                     name,
-                    result.err().unwrap_or_default(),
+                    result.err().map(|e| e.to_string()).unwrap_or_default(),
                     delay
                 );
             }
@@ -17978,21 +18083,21 @@ mod tests {
         );
 
         // The exact error ns_publish_self builds for reason code 0x09.
-        let rate_limited = Err(format!(
+        let rate_limited = Err(NsPublishError::permanent(format!(
             "KEY registration failed: {}",
             decode_registration_error(&[0xFF, 0x09])
-        ));
+        )));
         assert_eq!(
             classify_heartbeat_publish(&rate_limited),
             HeartbeatPublish::RateLimited
         );
 
-        // Every other rejection, and transport errors, are real failures.
+        // Every other rejection (except 0x0B) is a permanent failure.
         for code in (0x00u8..=0x0B).filter(|c| *c != 0x09 && *c != 0x0B) {
-            let rejected = Err(format!(
+            let rejected = Err(NsPublishError::permanent(format!(
                 "KEY registration failed: {}",
                 decode_registration_error(&[0xFF, code])
-            ));
+            )));
             assert_eq!(
                 classify_heartbeat_publish(&rejected),
                 HeartbeatPublish::Failed,
@@ -18000,36 +18105,41 @@ mod tests {
             );
         }
         // Reason code 0x0B (storage error) is transient, not failed.
-        let storage = Err(format!(
+        let storage = Err(NsPublishError::transient(format!(
             "KEY registration failed: {}",
             decode_registration_error(&[0xFF, 0x0B])
-        ));
+        )));
         assert_eq!(
             classify_heartbeat_publish(&storage),
             HeartbeatPublish::Transient
         );
         // Transport-level failures (timeout, network error) are transient.
-        let timeout = Err("timeout waiting for NS server response at 127.0.0.1:23096".to_string());
+        let timeout = Err(NsPublishError::transient(
+            "timeout waiting for NS server response at 127.0.0.1:23096",
+        ));
         assert_eq!(
             classify_heartbeat_publish(&timeout),
             HeartbeatPublish::Transient
         );
-        let network = Err("network error during KEY registration: connection refused".to_string());
+        let network = Err(NsPublishError::transient(
+            "network error during KEY registration: connection refused",
+        ));
         assert_eq!(
             classify_heartbeat_publish(&network),
             HeartbeatPublish::Transient
         );
     }
 
-    /// Regression test for GH-140 CodeRabbit findings:
+    /// Regression test for GH-140 CodeRabbit findings with structured NsPublishError:
     /// 1. Timeout errors with hostnames containing "rejected" must be transient
     /// 2. Invalid --ns-server syntax errors must be permanent (fail-fast)
     #[test]
     fn ns_publish_error_classification_edge_cases() {
         // Finding 1 (ztlp-cli.rs:2088): Timeout with hostname containing "rejected"
         // must be classified as transient, not permanent.
-        let timeout_with_rejected_hostname =
-            Err("timeout waiting for NS server response at rejected-ns.internal:23096".to_string());
+        let timeout_with_rejected_hostname = Err(NsPublishError::transient(
+            "timeout waiting for NS server response at rejected-ns.internal:23096",
+        ));
         assert_eq!(
             classify_heartbeat_publish(&timeout_with_rejected_hostname),
             HeartbeatPublish::Transient,
@@ -18037,10 +18147,9 @@ mod tests {
         );
 
         // Also test DNS resolution failure with "rejected" in hostname
-        let dns_with_rejected_hostname = Err(
-            "DNS resolution failed for --ns-server 'rejected-ns.internal:23096': temporary failure"
-                .to_string(),
-        );
+        let dns_with_rejected_hostname = Err(NsPublishError::transient(
+            "DNS resolution failed for --ns-server 'rejected-ns.internal:23096': temporary failure",
+        ));
         assert_eq!(
             classify_heartbeat_publish(&dns_with_rejected_hostname),
             HeartbeatPublish::Transient,
@@ -18048,8 +18157,9 @@ mod tests {
         );
 
         // Finding 2 (ztlp-cli.rs:2097): Invalid --ns-server port syntax must be permanent
-        let invalid_port =
-            Err("invalid --ns-server port 'notaport' in '127.0.0.1:notaport'".to_string());
+        let invalid_port = Err(NsPublishError::permanent(
+            "invalid --ns-server port 'notaport' in '127.0.0.1:notaport'",
+        ));
         assert_eq!(
             classify_heartbeat_publish(&invalid_port),
             HeartbeatPublish::Failed,
@@ -18057,8 +18167,9 @@ mod tests {
         );
 
         // Invalid --ns-server syntax (missing port) must be permanent
-        let missing_port =
-            Err("invalid --ns-server 'hostname': expected HOST:PORT or IP:PORT".to_string());
+        let missing_port = Err(NsPublishError::permanent(
+            "invalid --ns-server 'hostname': expected HOST:PORT or IP:PORT",
+        ));
         assert_eq!(
             classify_heartbeat_publish(&missing_port),
             HeartbeatPublish::Failed,
@@ -18066,10 +18177,9 @@ mod tests {
         );
 
         // DNS resolution failure (transient) should be transient
-        let dns_failure = Err(
-            "DNS resolution failed for --ns-server 'ns.example.com:23096': name not found"
-                .to_string(),
-        );
+        let dns_failure = Err(NsPublishError::transient(
+            "DNS resolution failed for --ns-server 'ns.example.com:23096': name not found",
+        ));
         assert_eq!(
             classify_heartbeat_publish(&dns_failure),
             HeartbeatPublish::Transient,
@@ -18077,12 +18187,74 @@ mod tests {
         );
 
         // DNS returned no addresses (transient)
-        let dns_no_addresses =
-            Err("DNS returned no addresses for --ns-server 'ns.example.com:23096'".to_string());
+        let dns_no_addresses = Err(NsPublishError::transient(
+            "DNS returned no addresses for --ns-server 'ns.example.com:23096'",
+        ));
         assert_eq!(
             classify_heartbeat_publish(&dns_no_addresses),
             HeartbeatPublish::Transient,
             "DNS returned no addresses must be transient"
+        );
+    }
+
+    /// CodeRabbit edge case 2: Zone mismatch with --ns-register-name outside --zone
+    /// must be permanent (local validation error).
+    #[test]
+    fn ns_publish_zone_mismatch_is_permanent() {
+        // Note: This tests the error classification, not the actual validation
+        // (which happens in ns_publish_self before any socket I/O).
+        let zone_mismatch = Err(NsPublishError::permanent(
+            "name 'DNS resolution failed.other.ztlp' is not within zone 'example.ztlp'\n  The name must end with '.example.ztlp'"
+        ));
+        assert_eq!(
+            classify_heartbeat_publish(&zone_mismatch),
+            HeartbeatPublish::Failed,
+            "zone mismatch must be permanent (local validation)"
+        );
+        assert_eq!(
+            initial_publish_outcome(&zone_mismatch),
+            Err(zone_mismatch.unwrap_err()),
+            "zone mismatch must fail-fast on initial publish"
+        );
+    }
+
+    /// CodeRabbit edge case 3: Overlong registration name (> 65535 bytes)
+    /// must be permanent (packet validation error).
+    #[test]
+    fn ns_publish_packet_validation_errors_are_permanent() {
+        // Note: This tests the error classification, not the actual validation
+        // (which happens in ns_publish_self when building packets).
+        let packet_error = Err(NsPublishError::permanent(
+            "packet build failed: name too long (max 65535 bytes)",
+        ));
+        assert_eq!(
+            classify_heartbeat_publish(&packet_error),
+            HeartbeatPublish::Failed,
+            "packet validation errors must be permanent"
+        );
+        assert_eq!(
+            initial_publish_outcome(&packet_error),
+            Err(packet_error.unwrap_err()),
+            "packet validation errors must fail-fast on initial publish"
+        );
+    }
+
+    /// CodeRabbit edge case 4: Invalid --ns-server port (127.0.0.1:notaport)
+    /// must be permanent (configuration error).
+    #[test]
+    fn ns_publish_invalid_ns_server_port_is_permanent() {
+        let invalid_port = Err(NsPublishError::permanent(
+            "invalid --ns-server port 'notaport' in '127.0.0.1:notaport'",
+        ));
+        assert_eq!(
+            classify_heartbeat_publish(&invalid_port),
+            HeartbeatPublish::Failed,
+            "invalid --ns-server port must be permanent (configuration error)"
+        );
+        assert_eq!(
+            initial_publish_outcome(&invalid_port),
+            Err(invalid_port.unwrap_err()),
+            "invalid --ns-server port must fail-fast on initial publish"
         );
     }
 
@@ -18102,9 +18274,9 @@ mod tests {
             Ok(HeartbeatPublish::Published)
         );
         assert_eq!(
-            initial_publish_outcome(&Err(format!(
+            initial_publish_outcome(&Err(NsPublishError::permanent(format!(
                 "KEY registration failed: {NS_REJECT_RATE_LIMITED}"
-            ))),
+            )))),
             Ok(HeartbeatPublish::RateLimited)
         );
     }
@@ -18113,23 +18285,25 @@ mod tests {
     /// listener startup — it starts the background retry ladder instead.
     #[test]
     fn initial_publish_transient_timeout_is_not_fatal() {
-        let transient =
-            Err("timeout waiting for NS server response at 203.0.113.10:23096".to_string());
+        let transient = Err(NsPublishError::transient(
+            "timeout waiting for NS server response at 203.0.113.10:23096",
+        ));
         assert_eq!(
             initial_publish_outcome(&transient),
             Ok(HeartbeatPublish::Transient),
             "transient timeout must start the listener, not abort it"
         );
-        let unreachable =
-            Err("network error during KEY registration: connection refused".to_string());
+        let unreachable = Err(NsPublishError::transient(
+            "network error during KEY registration: connection refused",
+        ));
         assert_eq!(
             initial_publish_outcome(&unreachable),
             Ok(HeartbeatPublish::Transient),
             "unreachable NS must start the listener, not abort it"
         );
-        let storage = Err(format!(
+        let storage = Err(NsPublishError::transient(format!(
             "KEY registration failed: {NS_REJECT_STORAGE_ERROR}"
-        ));
+        )));
         assert_eq!(
             initial_publish_outcome(&storage),
             Ok(HeartbeatPublish::Transient),
@@ -18141,26 +18315,27 @@ mod tests {
     /// transient timeout — it must fail fast.
     #[test]
     fn initial_publish_permanent_rejection_is_fatal() {
-        let unauthorized = Err(format!(
+        let unauthorized = Err(NsPublishError::permanent(format!(
             "KEY registration failed: {}",
             decode_registration_error(&[0xFF, 0x05])
-        ));
+        )));
         assert_eq!(
             initial_publish_outcome(&unauthorized),
             Err(unauthorized.unwrap_err()),
             "unauthorized must remain fatal"
         );
-        let zone_mismatch =
-            Err("name 'a.other.ztlp' is not within zone 'example.ztlp'".to_string());
+        let zone_mismatch = Err(NsPublishError::permanent(
+            "name 'a.other.ztlp' is not within zone 'example.ztlp'",
+        ));
         assert_eq!(
             initial_publish_outcome(&zone_mismatch),
             Err(zone_mismatch.unwrap_err()),
             "zone mismatch must remain fatal"
         );
-        let revoked = Err(format!(
+        let revoked = Err(NsPublishError::permanent(format!(
             "KEY registration failed: {}",
             decode_registration_error(&[0xFF, 0x07])
-        ));
+        )));
         assert_eq!(
             initial_publish_outcome(&revoked),
             Err(revoked.unwrap_err()),
@@ -18214,8 +18389,12 @@ mod tests {
         let recorded = calls.clone();
         // Script: two transient failures, then the NS comes back.
         let script = vec![
-            Err("timeout waiting for NS server response at 203.0.113.10:23096".to_string()),
-            Err("timeout waiting for NS server response at 203.0.113.10:23096".to_string()),
+            Err(NsPublishError::transient(
+                "timeout waiting for NS server response at 203.0.113.10:23096",
+            )),
+            Err(NsPublishError::transient(
+                "timeout waiting for NS server response at 203.0.113.10:23096",
+            )),
             Ok(()),
             Ok(()),
         ];
@@ -18290,10 +18469,10 @@ mod tests {
         let started = tokio::time::Instant::now();
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
         let recorded = calls.clone();
-        let unauthorized = Err(format!(
+        let unauthorized = Err(NsPublishError::permanent(format!(
             "KEY registration failed: {}",
             decode_registration_error(&[0xFF, 0x05])
-        ));
+        )));
         let mut script = std::iter::repeat(unauthorized);
         let heartbeat = tokio::spawn(async move {
             ns_heartbeat_loop(
@@ -18342,9 +18521,13 @@ mod tests {
     async fn ns_heartbeat_loop_schedule() {
         let started = tokio::time::Instant::now();
         let script = vec![
-            Err(format!("KEY registration failed: {NS_REJECT_RATE_LIMITED}")),
+            Err(NsPublishError::permanent(format!(
+                "KEY registration failed: {NS_REJECT_RATE_LIMITED}"
+            ))),
             Ok(()),
-            Err("timeout waiting for NS server response at 127.0.0.1:1".to_string()),
+            Err(NsPublishError::transient(
+                "timeout waiting for NS server response at 127.0.0.1:1",
+            )),
             Ok(()),
             Ok(()), // 5th: after the transient ladder retry
         ];

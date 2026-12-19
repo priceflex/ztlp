@@ -5740,6 +5740,49 @@ async fn cmd_listen(
         None
     };
 
+    // Resolve --forward hostnames (e.g., "admin-web:3000") to IPs before parsing.
+    // Docker Compose service names don't resolve as SocketAddr, so we resolve them here.
+    let resolved_forward: Vec<String> = {
+        let mut out = Vec::new();
+        for f in forward {
+            // Format: NAME:HOST:PORT or HOST:PORT
+            let parts: Vec<&str> = f.split(':').collect();
+            if parts.len() == 3 {
+                // NAME:HOST:PORT — resolve HOST
+                let name = parts[0];
+                let host = parts[1];
+                let port = parts[2];
+                match tokio::net::lookup_host((host, port.parse::<u16>().unwrap_or(0))).await {
+                    Ok(mut iter) => {
+                        if let Some(addr) = iter.next() {
+                            out.push(format!("{}:{}:{}", name, addr.ip(), port));
+                        } else {
+                            out.push(f.clone());
+                        }
+                    }
+                    Err(_) => out.push(f.clone()),
+                }
+            } else if parts.len() == 2 {
+                // HOST:PORT — resolve HOST
+                let host = parts[0];
+                let port = parts[1];
+                match tokio::net::lookup_host((host, port.parse::<u16>().unwrap_or(0))).await {
+                    Ok(mut iter) => {
+                        if let Some(addr) = iter.next() {
+                            out.push(format!("{}:{}", addr.ip(), port));
+                        } else {
+                            out.push(f.clone());
+                        }
+                    }
+                    Err(_) => out.push(f.clone()),
+                }
+            } else {
+                out.push(f.clone());
+            }
+        }
+        out
+    };
+
     // Load gateway identity up front — we need its NodeId for the
     // PunchAgent if --punch is enabled.
     let identity = load_or_generate_identity(key)?;
@@ -5850,8 +5893,41 @@ async fn cmd_listen(
     let _cfw = forward.to_vec();
     // identity already loaded above (before the punch block needs the NodeId).
 
-    if let (Some(r_addr), Some(reg_sock)) = (relay_addr, register_socket) {
-        if let Ok(target) = r_addr.parse::<std::net::SocketAddr>() {
+    // Relay address must be IP:PORT (not hostname) for SocketAddr parsing.
+    // Resolve the hostname if needed (e.g., "relay" -> 172.18.0.2).
+    let relay_addr_resolved: Option<SocketAddr> = if let Some(ref r_addr) = relay_addr {
+        match r_addr.parse::<SocketAddr>() {
+            Ok(addr) => Some(addr),
+            Err(_) => {
+                // Try to resolve hostname:port via DNS
+                if let Some((host, port_str)) = r_addr.rsplit_once(':') {
+                    match port_str.parse::<u16>() {
+                        Ok(port) => {
+                            match tokio::net::lookup_host((host, port)).await {
+                                Ok(mut iter) => iter.next(),
+                                Err(_) => {
+                                    eprintln!("Failed to resolve relay address: {}", r_addr);
+                                    None
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            eprintln!("Invalid relay port in: {}", r_addr);
+                            None
+                        }
+                    }
+                } else {
+                    eprintln!("Invalid relay address format: {}", r_addr);
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    if let (Some(target), Some(reg_sock)) = (relay_addr_resolved, register_socket) {
+        {
             println!(
                 "Enabling QUIC gateway registration for relay: {} (src={})",
                 target, local_addr
@@ -6002,8 +6078,6 @@ async fn cmd_listen(
                     }
                 }
             });
-        } else {
-            eprintln!("Invalid relay address format: {}", r_addr);
         }
     }
 
@@ -6180,7 +6254,7 @@ async fn cmd_listen(
         ));
     }
 
-    let service_registry = match ztlp_proto::tunnel::ServiceRegistry::from_forward_args(forward) {
+    let service_registry = match ztlp_proto::tunnel::ServiceRegistry::from_forward_args(&resolved_forward) {
         Ok(reg) => std::sync::Arc::new(reg),
         Err(e) => {
             eprintln!("Failed to parse --forward arguments: {}", e);

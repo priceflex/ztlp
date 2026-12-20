@@ -439,10 +439,31 @@ defmodule ZtlpRelay.UdpListener do
         do_register_gateway(sender, node_id, service_name, ttl)
 
       {:error, :bad_hmac} ->
-        Logger.warning(
-          "[UdpListener] GATEWAY_REGISTER from #{inspect(sender)} rejected: invalid HMAC " <>
-            "(zone=#{zone_id})"
-        )
+        # T-10 (2026-12-19): a V1 (0x0A) frame whose HMAC field is the
+        # all-zero 32-byte value `<<0::256>>` is the deprecated
+        # zero-HMAC dev-mode frame that v0.37–v0.39.3 gateways emit
+        # every 10 s alongside their signed V2 frame when `--zone` is
+        # set. Relays with per-zone secrets reject every one of those
+        # frames at warning level — ~4,680/hr (~112k/day) fleet-wide.
+        #
+        # The rejection itself is 100% unchanged (fail-closed: the
+        # frame is still refused, nothing is registered). Only the LOG
+        # LEVEL drops: the all-zero HMAC is a known signature of an
+        # un-upgraded gateway, not a spoofing attempt, so it logs at
+        # debug. Any NON-zero bad HMAC (potential spoofing /
+        # misconfigured secret) keeps its warning-level log.
+        if hmac == <<0::256>> do
+          Logger.debug(
+            "[UdpListener] GATEWAY_REGISTER from #{inspect(sender)} rejected: " <>
+              "invalid HMAC (zone=#{zone_id}) -- deprecated zero-HMAC V1 frame " <>
+              "(un-upgraded gateway; sends signed V2 0x0E frames instead)"
+          )
+        else
+          Logger.warning(
+            "[UdpListener] GATEWAY_REGISTER from #{inspect(sender)} rejected: invalid HMAC " <>
+              "(zone=#{zone_id})"
+          )
+        end
 
       {:error, :no_secret_configured_prod} ->
         Logger.error(

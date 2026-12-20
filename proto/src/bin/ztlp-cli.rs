@@ -477,11 +477,19 @@ enum Commands {
 
         /// Zone identifier for collision-safe V2 GATEWAY_REGISTER emission.
         ///
-        /// When set, the listener emits BOTH V1 (`0x0A`) and V2 (`0x0E`)
-        /// register packets in parallel. The V2 packet carries `zone` as a
-        /// length-prefixed field and the relay routes by `gw:<zone>` instead
-        /// of the truncated `gw-<org_slug>` from V1. This prevents
-        /// cross-tenant slug collisions on shared relays.
+        /// When set, the listener emits V2 (`0x0E`) register packets —
+        /// the V2 packet carries `zone` as a length-prefixed field and
+        /// the relay routes by `gw:<zone>` instead of the truncated
+        /// `gw-<org_slug>` from V1. This prevents cross-tenant slug
+        /// collisions on shared relays.
+        ///
+        /// Since v0.39.4 the deprecated V1 (`0x0A`) frame is NOT emitted
+        /// alongside V2 by default: the V1 frame carries a zeroed dev-mode
+        /// HMAC that prod-mode relays reject, flooding relay logs with
+        /// `invalid HMAC` warnings (~112k/day fleet-wide). Operators that
+        /// still talk to a pre-V2 relay must opt back in with
+        /// `--legacy-v1-register` (or `ZTLP_LEGACY_V1_REGISTER=1`), which
+        /// re-enables the parallel V1 emission for the migration window.
         ///
         /// Must be 1..=63 bytes (DNS-label limit). When omitted, only V1
         /// packets are emitted — strict backwards-compat behavior.
@@ -489,6 +497,21 @@ enum Commands {
         /// See docs/plans/2026-05-24-zone-keyed-gateway-register-IMPL.md.
         #[arg(long)]
         zone: Option<String>,
+
+        /// Opt back into emitting the deprecated V1 (`0x0A`)
+        /// GATEWAY_REGISTER frame alongside V2 when `--zone` is set.
+        ///
+        /// The V1 frame carries a zeroed dev-mode HMAC; relays running
+        /// with per-zone secrets reject it and log a warning per frame.
+        /// Default (v0.39.4+): with `--zone` set, only the signed V2
+        /// frame is emitted. Set this flag (or the env var
+        /// `ZTLP_LEGACY_V1_REGISTER=1`) ONLY while the relay you
+        /// register with is still pre-V2 and needs the V1 frame.
+        ///
+        /// Has no effect when `--zone` is unset — V1-only operation
+        /// (no `--zone`) is unchanged and keeps emitting V1.
+        #[arg(long, default_value_t = false)]
+        legacy_v1_register: bool,
 
         /// Env-var name to read the per-zone HMAC secret from for V2 frame
         /// signing. Defaults to `ZTLP_HMAC_SECRET_<UPPER_ZONE>` matching the
@@ -5241,6 +5264,62 @@ fn resolve_v2_config(
     Some((zone_str.to_string(), secret_bytes))
 }
 
+/// Decide whether the listener should ALSO emit the deprecated V1
+/// (`0x0A`) GATEWAY_REGISTER frame alongside V2.
+///
+/// # Decision matrix
+///
+/// | `--zone` set (V2 active)? | opt-in (`--legacy-v1-register` or env)? | emit V1? |
+/// |---------------------------|------------------------------------------|----------|
+/// | no                        | (any)                                    | YES — V1-only operation is unchanged backwards-compat behavior |
+/// | yes                       | no (default)                             | NO — V2-only; silences the zero-HMAC `invalid HMAC` warning flood on relays (~112k/day fleet-wide, T-10) |
+/// | yes                       | yes                                      | YES — migration window for pre-V2 relays |
+///
+/// The V1 frame carries a zeroed dev-mode HMAC (`build_gateway_register_packet`),
+/// which relays with per-zone secrets reject at warning level. Emitting it
+/// by default when V2 registration is active therefore only hurts: the
+/// relay-side reject is fail-closed either way, so nothing is lost by
+/// keeping the frame off unless the peer relay is literally pre-V2.
+///
+/// # Env opt-in
+///
+/// `ZTLP_LEGACY_V1_REGISTER` is honored when set to a non-empty value
+/// that is not `"0"` and not (case-insensitive) `"false"` / `"no"` /
+/// `"off"`. This mirrors the convention used for the other ZTLP
+/// boolean env switches. The CLI flag wins nothing here — either
+/// source opts in; the flag is the discoverable form, the env var is
+/// for service wrappers that cannot edit argv.
+fn should_emit_legacy_v1_register(
+    v2_active: bool,
+    legacy_flag: bool,
+    legacy_env: Option<&str>,
+) -> bool {
+    // No V2 registration in play -> V1-only operation, always emit V1
+    // (strict backwards-compat: existing V1-only tests/dev workflows
+    // must not break).
+    if !v2_active {
+        return true;
+    }
+
+    // V2 active: V1 emission is opt-in only.
+    if legacy_flag {
+        return true;
+    }
+
+    match legacy_env {
+        // Unset -> default off.
+        None => false,
+        Some(v) => {
+            let t = v.trim();
+            !t.is_empty()
+                && !t.eq_ignore_ascii_case("0")
+                && !t.eq_ignore_ascii_case("false")
+                && !t.eq_ignore_ascii_case("no")
+                && !t.eq_ignore_ascii_case("off")
+        }
+    }
+}
+
 /// Build a GATEWAY_REGISTER_V2 packet (type byte `0x0E`) for collision-safe
 /// zone-keyed relay routing.
 ///
@@ -5276,11 +5355,14 @@ fn resolve_v2_config(
 ///
 /// # Compatibility with V1
 ///
-/// V2 is additive — gateways send both V1 (`0x0A`) and V2 (`0x0E`) frames
-/// in parallel during the migration window. Relays accept both. New clients
-/// reach the V2-registered gateway via the routing key `gw:<zone_id>`; old
-/// clients still reach the V1-registered gateway via the legacy
-/// `gw-<truncated_org_slug>` key.
+/// Since T-10 (v0.39.4) a gateway running with `--zone` emits ONLY V2
+/// (`0x0E`) frames by default — the deprecated zero-HMAC V1 (`0x0A`)
+/// frame is suppressed unless the operator opts in with
+/// `--legacy-v1-register` / `ZTLP_LEGACY_V1_REGISTER=1` (migration
+/// window for pre-V2 relays). V1-only operation (no `--zone`) still
+/// emits V1 exclusively. New clients reach the V2-registered gateway
+/// via the routing key `gw:<zone_id>`; old clients still reach the
+/// V1-registered gateway via the legacy `gw-<truncated_org_slug>` key.
 fn build_gateway_register_v2_packet(
     node_id: &[u8; 16],
     zone_id: &str,
@@ -5657,6 +5739,7 @@ async fn cmd_listen(
     service_name: &str,
     zone: Option<&str>,
     zone_hmac_secret_env: Option<&str>,
+    legacy_v1_register: bool,
     ns_register_name: Option<&str>,
     http_inject_headers: bool,
     header_hmac_secret: Option<&str>,
@@ -5859,18 +5942,29 @@ async fn cmd_listen(
 
             // ─── V2 zone-keyed registration setup ──────────────────────
             //
-            // When --zone is set we emit BOTH V1 (0x0A) and V2 (0x0E) frames
-            // each registration tick. V2 carries the zone explicitly so the
+            // When --zone is set we emit the signed V2 (0x0E) frame each
+            // registration tick. V2 carries the zone explicitly so the
             // relay can route by `gw:<zone>` and avoid cross-tenant slug
             // collisions (see docs/plans/2026-05-24-zone-keyed-gateway-
             // register-IMPL.md).
             //
-            // The decision logic lives in `resolve_v2_config` (pure,
-            // tested). Key behavior: if --zone is set but the per-zone
-            // HMAC secret env var is missing/empty, we STILL emit V2
-            // (with a zero-byte HMAC). The relay's HMAC mode decides
-            // whether to accept the frame; the gateway must not silently
-            // fall back to V1-only just because a secret wasn't set.
+            // T-10 (2026-12-19): the deprecated V1 (0x0A) frame is NO
+            // LONGER emitted by default when V2 registration is active.
+            // The V1 frame carries a zeroed dev-mode HMAC that relays
+            // with per-zone secrets reject at warning level — measured
+            // at ~112k invalid-HMAC warnings/day fleet-wide. Operators
+            // that still need the V1 frame (pre-V2 relay) opt back in
+            // with --legacy-v1-register or ZTLP_LEGACY_V1_REGISTER=1.
+            // When --zone is NOT set (no V2 registration), the V1-only
+            // behavior is unchanged.
+            //
+            // The decision logic lives in `resolve_v2_config` and
+            // `should_emit_legacy_v1_register` (pure, tested). Key
+            // behavior: if --zone is set but the per-zone HMAC secret
+            // env var is missing/empty, we STILL emit V2 (with a
+            // zero-byte HMAC). The relay's HMAC mode decides whether
+            // to accept the frame; the gateway must not silently fall
+            // back to V1-only just because a secret wasn't set.
             // Pre-v0.30.7 the gateway silently disabled V2 in that case,
             // forcing 12 of 19 tenants to need manual secret injection
             // during the v0.30.5 fleet deploy.
@@ -5887,6 +5981,26 @@ async fn cmd_listen(
                         z
                     );
                 }
+            }
+
+            // T-10: should the deprecated zero-HMAC V1 frame ALSO be
+            // emitted? Default when --zone is set: NO (V2-only). Opt-in
+            // via --legacy-v1-register or ZTLP_LEGACY_V1_REGISTER=1.
+            let legacy_env = std::env::var("ZTLP_LEGACY_V1_REGISTER").ok();
+            let emit_v1 = should_emit_legacy_v1_register(
+                v2_config.is_some(),
+                legacy_v1_register,
+                legacy_env.as_deref(),
+            );
+            if v2_config.is_some() && !emit_v1 {
+                eprintln!(
+                    "{} --zone={} set: emitting V2-only registration (deprecated zero-HMAC \
+                     V1 frame suppressed — relays reject it with 'invalid HMAC' warnings). \
+                     Need it for a pre-V2 relay? Re-run with --legacy-v1-register or set \
+                     ZTLP_LEGACY_V1_REGISTER=1.",
+                    c_yellow("ℹ"),
+                    zone.unwrap_or("")
+                );
             }
 
             // Convert the cloned std socket to a tokio non-blocking socket so
@@ -5915,34 +6029,45 @@ async fn cmd_listen(
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs() as i64;
-                let pkt = build_gateway_register_packet(&node_id, &svc, ts);
 
-                match tokio_sock.send_to(&pkt, relay_addr).await {
-                    Ok(n) => {
-                        debug!("gateway registration sent to {} ({} bytes)", relay_addr, n);
-                        match &v2_config {
-                            Some((z, _)) => eprintln!(
-                                "{} gateway registered with {} (V1 service={}, V2 zone={})",
-                                c_green("✓"),
-                                relay_addr,
-                                svc,
-                                z
-                            ),
-                            None => eprintln!(
-                                "{} gateway registered with {} (service: {})",
-                                c_green("✓"),
-                                relay_addr,
-                                svc
-                            ),
+                // T-10: the deprecated zero-HMAC V1 frame is only sent
+                // when `emit_v1` is true — i.e. no V2 registration is
+                // active (unchanged V1-only behavior), or the operator
+                // explicitly opted in with --legacy-v1-register /
+                // ZTLP_LEGACY_V1_REGISTER=1. When --zone is set and no
+                // opt-in was given, ONLY the signed V2 frame goes out.
+                if emit_v1 {
+                    let pkt = build_gateway_register_packet(&node_id, &svc, ts);
+
+                    match tokio_sock.send_to(&pkt, relay_addr).await {
+                        Ok(n) => {
+                            debug!("gateway registration sent to {} ({} bytes)", relay_addr, n);
+                            match &v2_config {
+                                Some((z, _)) => eprintln!(
+                                    "{} gateway registered with {} (V1 service={}, V2 zone={})",
+                                    c_green("✓"),
+                                    relay_addr,
+                                    svc,
+                                    z
+                                ),
+                                None => eprintln!(
+                                    "{} gateway registered with {} (service: {})",
+                                    c_green("✓"),
+                                    relay_addr,
+                                    svc
+                                ),
+                            }
                         }
-                    }
-                    Err(e) => {
-                        eprintln!("Initial relay registration send error: {}", e);
+                        Err(e) => {
+                            eprintln!("Initial relay registration send error: {}", e);
+                        }
                     }
                 }
 
-                // Emit initial V2 packet immediately after V1 (the v1 emit
-                // is above; this fires the v2 if configured).
+                // Emit initial V2 packet (the v1 emit is above when
+                // opted in; this fires the v2 when configured). When
+                // V2-only (the T-10 default with --zone set), the V2
+                // frame carries the registration confirmation.
                 if let Some((z, secret)) = &v2_config {
                     match build_gateway_register_v2_packet(
                         &node_id,
@@ -5960,6 +6085,14 @@ async fn cmd_listen(
                                     "V2 gateway registration sent to {} (zone={})",
                                     relay_addr, z
                                 );
+                                if !emit_v1 {
+                                    eprintln!(
+                                        "{} gateway registered with {} (V2 zone={})",
+                                        c_green("✓"),
+                                        relay_addr,
+                                        z
+                                    );
+                                }
                             }
                         }
                         Err(e) => eprintln!("Initial V2 packet build error: {}", e),
@@ -5967,20 +6100,23 @@ async fn cmd_listen(
                 }
 
                 // Periodic re-registration loop on the SAME shared socket.
-                // Emits V1 every tick, and V2 alongside V1 when v2_config is Some.
+                // Emits V1 every tick when opted in (emit_v1), and V2
+                // whenever v2_config is Some.
                 loop {
                     tokio::time::sleep(RELAY_REREGISTER_INTERVAL).await;
                     let ts = std::time::SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs() as i64;
-                    let pkt = build_gateway_register_packet(&node_id, &svc, ts);
-                    match tokio_sock.send_to(&pkt, relay_addr).await {
-                        Ok(_) => {
-                            debug!("gateway reregistration sent to {}", relay_addr);
-                        }
-                        Err(e) => {
-                            eprintln!("background relay reregistration failed: {}", e);
+                    if emit_v1 {
+                        let pkt = build_gateway_register_packet(&node_id, &svc, ts);
+                        match tokio_sock.send_to(&pkt, relay_addr).await {
+                            Ok(_) => {
+                                debug!("gateway reregistration sent to {}", relay_addr);
+                            }
+                            Err(e) => {
+                                eprintln!("background relay reregistration failed: {}", e);
+                            }
                         }
                     }
                     if let Some((z, secret)) = &v2_config {
@@ -15164,6 +15300,7 @@ format. Use only while upgrading peers."
             service_name,
             zone,
             zone_hmac_secret_env,
+            legacy_v1_register,
             ns_register_name,
             http_inject_headers,
             header_hmac_secret,
@@ -15203,6 +15340,7 @@ format. Use only while upgrading peers."
                 service_name,
                 zone.as_deref(),
                 zone_hmac_secret_env.as_deref(),
+                *legacy_v1_register,
                 ns_register_name.as_deref(),
                 *http_inject_headers,
                 header_hmac_secret.as_deref(),
@@ -15952,6 +16090,50 @@ mod tests {
                     assert_eq!(name, "whoami.trs.ztlp");
                     assert_eq!(ns_server, None);
                     assert_eq!(timeout_secs, 10);
+                }
+                _ => panic!("wrong subcommand"),
+            }
+        }
+
+        // ── T-10: `ztlp listen --legacy-v1-register` clap wiring ──
+
+        #[test]
+        fn clap_parses_listen_legacy_v1_register_flag() {
+            // Default: flag absent -> false (V2-only when --zone set).
+            let cli =
+                Cli::try_parse_from(["ztlp", "listen", "--zone", "example.ztlp"]).expect("parses");
+            match cli.command {
+                Commands::Listen {
+                    zone,
+                    legacy_v1_register,
+                    ..
+                } => {
+                    assert_eq!(zone.as_deref(), Some("example.ztlp"));
+                    assert!(
+                        !legacy_v1_register,
+                        "--legacy-v1-register must default to false"
+                    );
+                }
+                _ => panic!("wrong subcommand"),
+            }
+
+            // Explicit opt-in -> true.
+            let cli = Cli::try_parse_from([
+                "ztlp",
+                "listen",
+                "--zone",
+                "example.ztlp",
+                "--legacy-v1-register",
+            ])
+            .expect("parses");
+            match cli.command {
+                Commands::Listen {
+                    legacy_v1_register, ..
+                } => {
+                    assert!(
+                        legacy_v1_register,
+                        "--legacy-v1-register must parse to true when passed"
+                    );
                 }
                 _ => panic!("wrong subcommand"),
             }
@@ -17549,6 +17731,80 @@ mod tests {
         let (zone, secret) = cfg.expect("default-env-name path should resolve via slugified var");
         assert_eq!(zone, "tech-rockstars.com");
         assert_eq!(secret, b"tr-secret");
+    }
+
+    // ─── T-10: should_emit_legacy_v1_register tests ──────────────────
+    //
+    // Behavior pinned here: when `--zone` is set (V2 registration
+    // active), the deprecated zero-HMAC V1 (0x0A) GATEWAY_REGISTER
+    // frame is NOT emitted by default. It was emitting every 10s and
+    // relays with per-zone secrets rejected each one at warning level
+    // (~112k invalid-HMAC warnings/day fleet-wide). Operators that
+    // still talk to a pre-V2 relay opt back in explicitly with
+    // `--legacy-v1-register` or `ZTLP_LEGACY_V1_REGISTER=1`.
+    //
+    // When `--zone` is NOT set there is no V2 registration at all and
+    // the V1-only behavior is unchanged (existing V1-only tests / dev
+    // workflows must not break).
+
+    /// (1) `--zone` set (V2 active) + no opt-in → V1 suppressed.
+    ///     This is the T-10 default: V2-only emission.
+    #[test]
+    fn zone_set_without_optin_suppresses_v1_register() {
+        assert!(
+            !should_emit_legacy_v1_register(true, false, None),
+            "--zone set with no opt-in must NOT emit the deprecated zero-HMAC V1 frame"
+        );
+    }
+
+    /// (1b) `--zone` set + env var explicitly falsy → still suppressed.
+    #[test]
+    fn zone_set_with_falsy_env_does_not_opt_in() {
+        for falsy in ["", "0", "false", "FALSE", "No", "off", "  "] {
+            assert!(
+                !should_emit_legacy_v1_register(true, false, Some(falsy)),
+                "env value {falsy:?} must not opt into legacy V1 emission"
+            );
+        }
+    }
+
+    /// (2) `--zone` set + `--legacy-v1-register` flag → BOTH V1 and V2.
+    #[test]
+    fn zone_set_with_legacy_flag_emits_both_v1_and_v2() {
+        assert!(
+            should_emit_legacy_v1_register(true, true, None),
+            "--zone + --legacy-v1-register must emit V1 alongside V2"
+        );
+    }
+
+    /// (2b) `--zone` set + `ZTLP_LEGACY_V1_REGISTER=1` env → BOTH V1 and V2.
+    #[test]
+    fn zone_set_with_legacy_env_emits_both_v1_and_v2() {
+        for truthy in ["1", "true", "TRUE", "yes", "on", "anything"] {
+            assert!(
+                should_emit_legacy_v1_register(true, false, Some(truthy)),
+                "env value {truthy:?} must opt into legacy V1 emission"
+            );
+        }
+    }
+
+    /// (3) No `--zone` (V2 inactive) → V1 behavior unchanged regardless
+    ///     of any opt-in state. Existing V1-only deployments keep
+    ///     registering exactly as before.
+    #[test]
+    fn no_zone_keeps_v1_behavior_unchanged() {
+        assert!(
+            should_emit_legacy_v1_register(false, false, None),
+            "no --zone must keep emitting V1 (backwards-compat default)"
+        );
+        assert!(
+            should_emit_legacy_v1_register(false, true, None),
+            "no --zone + flag: V1 still emitted"
+        );
+        assert!(
+            should_emit_legacy_v1_register(false, false, Some("0")),
+            "no --zone + falsy env: V1 still emitted (flag is a no-op without --zone)"
+        );
     }
 
     // ── Issue 1 (CLI port parsing): the `:port` suffix on a `ztlp connect <name>:<port>`

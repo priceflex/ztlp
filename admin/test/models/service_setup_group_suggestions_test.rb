@@ -26,7 +26,7 @@ class ServiceSetupGroupSuggestionsTest < ActionDispatch::IntegrationTest
   end
 
   def base_params(**over)
-    { fqdn: "billing.#{@zone.name}", host_note: "Box 10.42.42.50", backend: "127.0.0.1:8080",
+    { fqdn: "billing.#{@zone.name}", host_note: "Box 203.0.113.50", backend: "127.0.0.1:8080",
       protocol: "http", inject_headers: "1", access: "group" }.merge(over)
   end
 

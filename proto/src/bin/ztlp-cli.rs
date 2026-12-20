@@ -17825,7 +17825,7 @@ mod tests {
     #[test]
     fn validate_zone_length_accepts_normal_zone() {
         assert!(validate_zone_length("acme.ztlp").is_ok());
-        assert!(validate_zone_length("techrockstars.com").is_ok());
+        assert!(validate_zone_length("example.com").is_ok());
     }
 
     // ─── T-10: should_emit_legacy_v1_register tests ──────────────────

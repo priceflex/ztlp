@@ -30,6 +30,9 @@ class ServiceSetup
   attribute :punch, :boolean, default: true
   attribute :image_tag, :string
   attribute :subject_map_text, :string
+  # F-6: Opt-in new group suggestions
+  attribute :create_new_groups, :boolean, default: false
+  attr_accessor :new_group_names
 
   attr_reader :service, :gateway, :zone
 
@@ -39,6 +42,7 @@ class ServiceSetup
   validates :access, inclusion: { in: ACCESS }
   validate :name_in_a_zone
   validate :access_subject_present
+  validate :new_group_names_valid
 
   def label = @label
 
@@ -55,11 +59,16 @@ class ServiceSetup
     return false unless own_ok && gw_ok && svc_ok && errors.empty?
 
     Gateway.transaction do
+      # F-6: Create opted-in new groups FIRST (before gateway/service) so we can rollback cleanly
+      new_groups = (create_new_groups && access == "group") ? create_opted_in_groups : []
+
       @gateway.save!
       @service.gateway = @gateway
       @service.save!
-      rule = starting_rule
-      rule&.save!
+
+      # Build rules: existing group + any new groups (or legacy single rule)
+      rules = starting_rules(new_groups)
+      rules&.each(&:save!)
     end
     true
   rescue ActiveRecord::RecordInvalid => e
@@ -90,14 +99,47 @@ class ServiceSetup
                            protocol: protocol, min_assurance: min_assurance, description: description.to_s.strip.presence)
   end
 
-  def starting_rule
+  # F-6: Create the opted-in new groups (only when create_new_groups && access == "group")
+  def create_opted_in_groups
+    return [] unless new_group_names.present?
+
+    names = Array(new_group_names).map(&:to_s).map(&:strip).reject(&:blank?).uniq
+    names.filter_map do |name|
+      Group.create!(zone: @zone, name: name)
+    end
+  end
+
+  # F-6: Build policy rules: legacy existing group + any new groups (group mode only)
+  # Other access modes (any/device/role) unchanged from the original behavior.
+  def starting_rules(new_groups = [])
+    return legacy_starting_rule if access != "group"
+
+    rules = []
+    position = 0
+
+    # Existing group (legacy access_group_id)
+    if access_group_id.present?
+      rules << @service.policy_rules.build({ subject_type: "group", subject_id: access_group_id, position: position })
+      position += 1
+    end
+
+    # New groups
+    new_groups.each do |grp|
+      rules << @service.policy_rules.build({ subject_type: "group", subject_id: grp.id, position: position })
+      position += 1
+    end
+
+    rules
+  end
+
+  # Original single-rule behavior for non-group access modes (unchanged, backwards-compat).
+  def legacy_starting_rule
     attrs = case access
     when "any" then { subject_type: "any" }
-    when "group" then { subject_type: "group", subject_id: access_group_id }
     when "device" then { subject_type: "device", subject_id: access_device_id }
     when "role" then { subject_type: "role", subject_value: access_role }
     end
-    attrs && @service.policy_rules.build(attrs.merge(position: 0))
+    attrs && [ @service.policy_rules.build(attrs.merge(position: 0)) ]
   end
 
   def name_in_a_zone
@@ -116,12 +158,49 @@ class ServiceSetup
     return unless @zone
 
     ok = case access
-    when "group" then @zone.groups.exists?(id: access_group_id)
+    when "group" then @zone.groups.exists?(id: access_group_id) || opted_in_new_groups.any?
     when "device" then @zone.devices.where.not(status: "revoked").exists?(id: access_device_id)
     when "role" then User::ROLES.include?(access_role)
     else true
     end
     errors.add(:access, "pick the #{access} that may reach this service") unless ok
+  end
+
+  # F-6: Validate new group names when opted in (format, uniqueness in zone, no dupes among themselves)
+  def new_group_names_valid
+    return unless create_new_groups && access == "group"
+    names = Array(new_group_names).map(&:to_s).map(&:strip).reject(&:blank?)
+    return if names.empty?
+
+    seen = []
+    names.each do |name|
+      unless name.match?(Admin::USERNAME)
+        errors.add(:new_group_names, "'#{name}' must be a lowercase DNS label (a-z, 0-9, hyphen)")
+        next
+      end
+      if seen.include?(name)
+        errors.add(:new_group_names, "'#{name}' is listed twice")
+        next
+      end
+      seen << name
+      if @zone && @zone.groups.exists?(name: name)
+        errors.add(:new_group_names, "'#{name}' is already taken in this zone")
+      end
+    end
+  end
+
+  # The opted-in (non-blank) new group names; also used by the form to re-render inputs.
+  def opted_in_new_groups
+    return [] unless create_new_groups
+    Array(new_group_names).map(&:to_s).map(&:strip).reject(&:blank?)
+  end
+
+  # F-6: Suggested group names derived from the fqdn label (e.g. billing -> billing-users, billing-admins)
+  def self.suggested_group_names(fqdn)
+    return [] if fqdn.blank?
+    label = fqdn.to_s.strip.downcase.split(".").first
+    return [] if label.blank?
+    [ "#{label}-users", "#{label}-admins" ]
   end
 
   def copy_errors(record, prefix, skip: [])

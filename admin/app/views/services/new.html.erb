@@ -55,6 +55,23 @@
       <div class="field">
         <label class="check"><%= f.radio_button :access, "group" %> A group</label>
         <%= f.select :access_group_id, @zone_groups.map { |g| [ g.name, g.id ] }, { include_blank: "Choose a group" }, "aria-label": "Group" %>
+        <p class="hint">F-6 opt-in: you can create new groups for this service (opt-in only, never auto-created).</p>
+      </div>
+      <div class="field">
+        <label class="check">
+          <%= check_box_tag "setup[create_new_groups]", "1", @setup.create_new_groups, id: "setup_create_new_groups" %>
+          Create new group(s) for this service
+        </label>
+        <p class="hint">Opt-in only: check this box to create one or two groups with names derived from the service.</p>
+      </div>
+      <div class="field" id="new-group-suggestions">
+        <%= label_tag "setup_new_group_names_1", "New group 1 name" %>
+        <%= text_field_tag "setup[new_group_names][]", @setup.new_group_names&.first || "", class: "form-input", placeholder: "e.g. billing-users", id: "setup_new_group_names_1" %>
+        <p class="hint">First suggested group name (edit as needed). Format: lowercase DNS label (a-z, 0-9, hyphen).</p>
+        
+        <%= label_tag "setup_new_group_names_2", "New group 2 name" %>
+        <%= text_field_tag "setup[new_group_names][]", @setup.new_group_names&.second || "", class: "form-input", placeholder: "e.g. billing-admins", id: "setup_new_group_names_2" %>
+        <p class="hint">Second optional group name (can be left blank). Format: lowercase DNS label.</p>
       </div>
       <div class="field">
         <label class="check"><%= f.radio_button :access, "device" %> One device</label>

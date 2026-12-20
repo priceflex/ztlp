@@ -615,6 +615,21 @@
       else el.form.submit()
     })
 
+    // F-6: On load, if the opt-in checkbox is already checked, show the suggestions and pre-fill from fqdn
+    var optinCheckbox = document.getElementById('setup_create_new_groups')
+    var fqdnInput = document.querySelector("input[name='setup[fqdn]']")
+    if (optinCheckbox && optinCheckbox.checked && fqdnInput) {
+      var suggestionsDiv = document.getElementById('new-group-suggestions')
+      if (suggestionsDiv) suggestionsDiv.style.display = 'block'
+      var label = fqdnInput.value.trim().split('.')[0].toLowerCase()
+      if (label) {
+        var name1 = document.getElementById('setup_new_group_names_1')
+        var name2 = document.getElementById('setup_new_group_names_2')
+        if (name1 && !name1.value.trim()) name1.value = label + '-users'
+        if (name2 && !name2.value.trim()) name2.value = label + '-admins'
+      }
+    }
+
     document.addEventListener('submit', function (ev) {
       if (ev.target && ev.target.getAttribute) onFormSubmit(ev) // form OR submitter data-confirm
       if (ev.target && ev.target.hasAttribute && ev.target.hasAttribute('data-testid') && ev.target.getAttribute('data-testid') === 'test-access-form') onTestAccessSubmit(ev)
@@ -624,6 +639,28 @@
       const t = ev.target
       if (t && t.hasAttribute && t.hasAttribute('data-rule-type')) onRuleTypeChange(t)
       if (isAutoSubmitTarget(t) && t.form && typeof t.form.requestSubmit === 'function') t.form.requestSubmit()
+      // F-6: Show/hide new group suggestion inputs when opt-in checkbox is toggled
+      if (t && t.id === 'setup_create_new_groups') {
+        const suggestions = document.getElementById('new-group-suggestions')
+        if (suggestions) suggestions.style.display = t.checked ? 'block' : 'none'
+      }
+    })
+
+    // F-6: Auto-fill suggested group names from the fqdn input when opted in
+    document.addEventListener('input', function (ev) {
+      const t = ev.target
+      if (t && t.name === 'setup[fqdn]') {
+        const optin = document.getElementById('setup_create_new_groups')
+        if (optin && optin.checked) {
+          const label = t.value.trim().split('.')[0].toLowerCase()
+          if (label) {
+            const name1 = document.getElementById('setup_new_group_names_1')
+            const name2 = document.getElementById('setup_new_group_names_2')
+            if (name1 && !name1.value.trim()) name1.value = label + '-users'
+            if (name2 && !name2.value.trim()) name2.value = label + '-admins'
+          }
+        }
+      }
     })
 
     document.addEventListener('keydown', onKeydown)

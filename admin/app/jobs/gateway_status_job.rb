@@ -1,22 +1,51 @@
 # frozen_string_literal: true
 
 # Every 30 minutes: look up each Rust gateway's SVC record and mark it online / stale
-# (Ztlp::GatewayStatus). One gateway's NS error does not stop the others; the first error is
-# re-raised at the end so the job still fails visibly.
+# (Ztlp::GatewayStatus). NS records are fetched per zone — ONE SVC list + ONE KEY list per
+# zone per run (2 calls regardless of gateway count; B-1: 13 gateways in one zone used to
+# fire 26 requests into the NS metrics accept loop's per-IP burst cap, so gateways 11-13
+# were never status-checked). A zone whose list fails does not stop the others; the first
+# error is re-raised at the end so the job still fails visibly.
 class GatewayStatusJob < ApplicationJob
   queue_as :default
+
+  # Test seam: the fake NS client the zone batches are fetched with (see
+  # gateway_status_batch_test.rb). Production never sets it.
+  class_attribute :ns_client, default: Ztlp::NsClient
 
   def perform
     first_error = nil
     results = {}
-    Gateway.includes(:zone).where(kind: "rust_listen").find_each do |gateway|
-      results[gateway.ns_name] = Ztlp::GatewayStatus.check!(gateway)
-    rescue Ztlp::NsClient::NsError, SystemCallError, IOError, Timeout::Error => e
-      first_error ||= e
-      results[gateway.ns_name] = :error
+    Zone.order(:id).each do |zone|
+      next if zone.gateways.where(kind: "rust_listen").none?
+
+      zone_results, error = refresh_zone(zone)
+      if error
+        first_error ||= error
+        zone.gateways.where(kind: "rust_listen").each { |gateway| results[gateway.ns_name] = :error }
+      else
+        results.merge!(zone_results)
+      end
     end
     raise first_error if first_error
 
     results
+  end
+
+  private
+
+  # One zone: batched SVC + KEY lists, then every gateway checked from those records.
+  # A zone whose LIST fails returns [ nil, error ] so a bad zone cannot stop the others;
+  # per-gateway failures inside a listed zone are contained by check! itself.
+  def refresh_zone(zone)
+    records = Ztlp::ServiceRegistrar.records_for_gateways(zone, ns_client: ns_client)
+    zone_results = {}
+    zone.gateways.where(kind: "rust_listen").find_each do |gateway|
+      zone_results[gateway.ns_name] =
+        Ztlp::GatewayStatus.check!(gateway, ns_client: ns_client, records: records)
+    end
+    [ zone_results, nil ]
+  rescue Ztlp::NsClient::NsError, SystemCallError, IOError, Timeout::Error => e
+    [ nil, e ]
   end
 end

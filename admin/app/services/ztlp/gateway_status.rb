@@ -4,14 +4,19 @@ module Ztlp
   # Is the gateway on the name server? (slice 5: "Check now" + GatewayStatusJob). A gateway
   # publishes its own SVC record; finding it means online. A gateway that was online/registered and
   # has disappeared goes stale; a planned one stays planned until its first SVC shows up.
+  #
+  # `records` carries pre-fetched NS records for one zone (see
+  # .records_for_gateways): { svc: {name => record}, key: {name => record} }. The job passes it so a
+  # zone with N gateways costs 2 admin-API list calls instead of 2*N (B-1 NS metrics burst cap).
+  # Called without it (Check now), this class looks each record up per gateway, as before.
   class GatewayStatus
-    def self.check!(gateway, ns_client: NsClient)
-      record = ServiceRegistrar.lookup(gateway.ns_name, gateway.zone, ns_client: ns_client)
-      return :not_configured if record == :not_configured
+    def self.check!(gateway, ns_client: NsClient, records: nil)
+      svc = fetch!(gateway, ns_client, records, :svc)
+      return :not_configured if svc == :not_configured
 
-      record_reservation!(gateway, ns_client)
-      if record
-        data = record[:data] || {}
+      record_reservation!(gateway, ns_client, records)
+      if svc
+        data = svc[:data] || {}
         gateway.update!(status: "online", last_svc_seen_at: Time.current,
                         node_id_hex: data["node_id"].presence || gateway.node_id_hex,
                         addresses: ServiceRegistrar.addresses_of(data).presence || gateway.addresses)
@@ -23,15 +28,44 @@ module Ztlp
       end
     end
 
+    def self.refresh_zone!(zone, ns_client: NsClient)
+      records = ServiceRegistrar.records_for_gateways(zone, ns_client: ns_client)
+      results = {}
+      zone.gateways.where(kind: "rust_listen").find_each do |gateway|
+        results[gateway.ns_name] = check!(gateway, ns_client: ns_client, records: records)
+      end
+      results
+    end
+
     PIN = /\A\h{64}\z/
     NS_ERRORS = [ NsClient::NsError, SystemCallError, IOError, Timeout::Error, SocketError ].freeze
 
+    # The SVC record for the gateway: from the pre-fetched zone map when the job passed one
+    # (a name absent from the map = not on the NS), else one admin-API lookup as before.
+    def self.fetch!(gateway, ns_client, records, type)
+      if records
+        list = records[type]
+        return list.nil? ? :not_configured : list[gateway.ns_name]
+      end
+
+      type == :svc ? ServiceRegistrar.lookup(gateway.ns_name, gateway.zone, ns_client: ns_client) :
+                     ServiceRegistrar.key_lookup(gateway.ns_name, gateway.zone, ns_client: ns_client)
+    end
+    private_class_method :fetch!
+
     # Is the gateway's name reserved on the NS, and for which key? (docs/PLAN-gateway-tokens.md 4b) The
     # KEY record's public_key, lowercased, or nil when there is no KEY. A transport error leaves what is
-    # stored alone.
-    def self.record_reservation!(gateway, ns_client)
-      rec = ServiceRegistrar.key_lookup(gateway.ns_name, gateway.zone, ns_client: ns_client)
+    # stored alone. With pre-fetched `records`, a name absent from the KEY map clears the stored key
+    # (the zone list already proved there is no KEY); a transport error on the list leaves it alone.
+    def self.record_reservation!(gateway, ns_client, records = nil)
+      rec =
+        if records
+          records[:key]&.[](gateway.ns_name)
+        else
+          ServiceRegistrar.key_lookup(gateway.ns_name, gateway.zone, ns_client: ns_client)
+        end
       return if rec == :not_configured
+      return if rec.nil? && records.nil? # unbatched: nil can mean "transport failed", leave stored key
 
       key = rec.is_a?(Hash) ? (rec[:data] || {})["public_key"].to_s.strip.downcase : ""
       gateway.update!(reservation_key_hex: key.match?(PIN) ? key : nil, reservation_checked_at: Time.current)

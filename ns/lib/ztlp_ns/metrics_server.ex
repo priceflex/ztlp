@@ -26,7 +26,11 @@ defmodule ZtlpNs.MetricsServer do
   # Per-IP burst window (seconds) and max connections per IP within
   # that window. Protects against a single source flooding the
   # unauthenticated listener. Tunable via `:max_requests_per_ip` and
-  # `:rate_window_seconds`.
+  # `:rate_window_seconds` in Application config, and via the
+  # ZTLP_NS_METRICS_MAX_REQUESTS_PER_IP / ZTLP_NS_METRICS_RATE_WINDOW_SECONDS
+  # environment variables (env wins; invalid values fall back safely).
+  # B-1: the admin panel's GatewayStatusJob fires one admin-API request per
+  # gateway per cycle and used to blow through the default 20/10s cap.
   @rate_window_seconds 10
   @max_requests_per_ip 20
 
@@ -227,12 +231,42 @@ defmodule ZtlpNs.MetricsServer do
   end
 
   defp max_requests_per_ip do
-    Application.get_env(:ztlp_ns, :metrics_max_requests_per_ip, @max_requests_per_ip)
+    positive_env_int("ZTLP_NS_METRICS_MAX_REQUESTS_PER_IP") ||
+      positive_int(Application.get_env(:ztlp_ns, :metrics_max_requests_per_ip)) ||
+      @max_requests_per_ip
   end
 
   defp rate_window_seconds do
-    Application.get_env(:ztlp_ns, :metrics_rate_window_seconds, @rate_window_seconds)
+    positive_env_int("ZTLP_NS_METRICS_RATE_WINDOW_SECONDS") ||
+      positive_int(Application.get_env(:ztlp_ns, :metrics_rate_window_seconds)) ||
+      @rate_window_seconds
   end
+
+  # Positive-integer env override, or nil when unset/invalid (invalid values fall
+  # back to the Application config / compiled default instead of crashing the
+  # accept loop — same defensive shape as ZtlpNs.Config.admin_api_rate_limit/0).
+  defp positive_env_int(name) do
+    case System.get_env(name) do
+      nil -> nil
+      raw -> parse_positive_int(raw)
+    end
+  end
+
+  defp parse_positive_int(raw) when is_binary(raw) do
+    # Strict unsigned digits only: "+7", " 12 ", "1e3" are invalid env values and
+    # must fall back to the default, not be silently accepted.
+    if Regex.match?(~r/\A[0-9]+\z/, raw) do
+      case Integer.parse(raw) do
+        {n, ""} when n > 0 -> n
+        _ -> nil
+      end
+    end
+  end
+
+  defp parse_positive_int(n) when is_integer(n) and n > 0, do: n
+  defp parse_positive_int(_), do: nil
+
+  defp positive_int(n), do: parse_positive_int(n)
 
   @impl true
   def handle_call(:port, _from, %{port: p} = state), do: {:reply, p, state}

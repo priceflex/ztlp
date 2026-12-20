@@ -126,8 +126,11 @@ class GatewayInstallFlowTest < ActionDispatch::IntegrationTest
 
   test "the status job checks every gateway; a gateway that disappears goes stale" do
     online = @zone.gateways.create!(name: "old", kind: "rust_listen", status: "online", last_svc_seen_at: 2.days.ago)
-    Ztlp::ServiceRegistrar.stubs(:lookup).with { |fqdn, _z, **| fqdn == @gw.ns_name }.returns({ name: @gw.ns_name, data: { "node_id" => "aa" * 16 } })
-    Ztlp::ServiceRegistrar.stubs(:lookup).with { |fqdn, _z, **| fqdn == online.ns_name }.returns(nil)
+    # The job batches per zone through the NS list seam (one SVC + one KEY list per zone).
+    @zone.update!(ns_admin_api_secret_ct: "ef" * 32)
+    Ztlp::NsClient.stubs(:list).with { |_p, _s, **kw| kw[:type] == "svc" }
+                  .returns([ { name: @gw.ns_name, type: "svc", data: { "node_id" => "aa" * 16 } } ])
+    Ztlp::NsClient.stubs(:list).with { |_p, _s, **kw| kw[:type] == "key" }.returns([])
     GatewayStatusJob.perform_now
     assert_equal "online", @gw.reload.status
     assert_equal "stale", online.reload.status

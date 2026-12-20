@@ -26,7 +26,11 @@ defmodule ZtlpNs.MetricsServer do
   # Per-IP burst window (seconds) and max connections per IP within
   # that window. Protects against a single source flooding the
   # unauthenticated listener. Tunable via `:max_requests_per_ip` and
-  # `:rate_window_seconds`.
+  # `:rate_window_seconds` in Application config, and via the
+  # ZTLP_NS_METRICS_MAX_REQUESTS_PER_IP / ZTLP_NS_METRICS_RATE_WINDOW_SECONDS
+  # environment variables (env wins; invalid values fall back safely).
+  # B-1: the admin panel's GatewayStatusJob fires one admin-API request per
+  # gateway per cycle and used to blow through the default 20/10s cap.
   @rate_window_seconds 10
   @max_requests_per_ip 20
 
@@ -126,10 +130,16 @@ defmodule ZtlpNs.MetricsServer do
                 untrack_conn()
             end
           else
-            # Per-IP rate limited — close the socket, no process spawned
+            # Per-IP rate limited — close the socket, no process spawned.
+            # Release the slot maybe_bump_conn_count/0 took above: without
+            # this, every 429 leaks one :conns slot and after @max_connections
+            # rejections the listener refuses ALL connections (including the
+            # admin API) until the BEAM restarts (:persistent_term survives
+            # GenServer restarts).
             :inet.setopts(client, [packet: :raw])
             :gen_tcp.send(client, "HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n")
             :gen_tcp.close(client)
+            untrack_conn()
           end
         else
           # Global cap hit — close immediately, no process spawned
@@ -153,24 +163,46 @@ defmodule ZtlpNs.MetricsServer do
   # Trackers live in :persistent_term so they survive hibernation
   # and are accessible from spawned processes.
 
+  defp conn_counter_ref do
+    case :persistent_term.get({__MODULE__, :conns}, nil) do
+      nil ->
+        ref = :atomics.new(1, signed: true)
+        :persistent_term.put({__MODULE__, :conns}, ref)
+        ref
+
+      ref ->
+        ref
+    end
+  end
+
   defp maybe_bump_conn_count do
+    ref = conn_counter_ref()
     max = max_connections()
-    current = :persistent_term.get({__MODULE__, :conns}, 0)
-    if current >= max do
+
+    if :atomics.add_get(ref, 1, 1) > max do
+      :atomics.sub(ref, 1, 1)
       false
     else
-      :persistent_term.put({__MODULE__, :conns}, current + 1)
       true
     end
   end
 
   defp untrack_conn do
-    # [SAST fix] :persistent_term.update/2 does not exist — would raise
-    # UndefinedFunctionError on every connection teardown. See gateway's
-    # metrics_server.ex for the full explanation (identical bug, fixed
-    # identically across all 3 apps).
-    current = :persistent_term.get({__MODULE__, :conns}, 0)
-    :persistent_term.put({__MODULE__, :conns}, max(0, current - 1))
+    ref = conn_counter_ref()
+    clamp_sub_conn(ref)
+  end
+
+  defp clamp_sub_conn(ref) do
+    current = :atomics.get(ref, 1)
+
+    if current <= 0 do
+      :ok
+    else
+      case :atomics.compare_exchange(ref, 1, current, current - 1) do
+        :ok -> :ok
+        _ -> clamp_sub_conn(ref)
+      end
+    end
   end
 
   # Fixed-window burst limiter keyed by IP tuple.
@@ -227,12 +259,42 @@ defmodule ZtlpNs.MetricsServer do
   end
 
   defp max_requests_per_ip do
-    Application.get_env(:ztlp_ns, :metrics_max_requests_per_ip, @max_requests_per_ip)
+    positive_env_int("ZTLP_NS_METRICS_MAX_REQUESTS_PER_IP") ||
+      positive_int(Application.get_env(:ztlp_ns, :metrics_max_requests_per_ip)) ||
+      @max_requests_per_ip
   end
 
   defp rate_window_seconds do
-    Application.get_env(:ztlp_ns, :metrics_rate_window_seconds, @rate_window_seconds)
+    positive_env_int("ZTLP_NS_METRICS_RATE_WINDOW_SECONDS") ||
+      positive_int(Application.get_env(:ztlp_ns, :metrics_rate_window_seconds)) ||
+      @rate_window_seconds
   end
+
+  # Positive-integer env override, or nil when unset/invalid (invalid values fall
+  # back to the Application config / compiled default instead of crashing the
+  # accept loop — same defensive shape as ZtlpNs.Config.admin_api_rate_limit/0).
+  defp positive_env_int(name) do
+    case System.get_env(name) do
+      nil -> nil
+      raw -> parse_positive_int(raw)
+    end
+  end
+
+  defp parse_positive_int(raw) when is_binary(raw) do
+    # Strict unsigned digits only: "+7", " 12 ", "1e3" are invalid env values and
+    # must fall back to the default, not be silently accepted.
+    if Regex.match?(~r/\A[0-9]+\z/, raw) do
+      case Integer.parse(raw) do
+        {n, ""} when n > 0 -> n
+        _ -> nil
+      end
+    end
+  end
+
+  defp parse_positive_int(n) when is_integer(n) and n > 0, do: n
+  defp parse_positive_int(_), do: nil
+
+  defp positive_int(n), do: parse_positive_int(n)
 
   @impl true
   def handle_call(:port, _from, %{port: p} = state), do: {:reply, p, state}

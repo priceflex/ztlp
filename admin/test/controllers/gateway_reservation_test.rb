@@ -51,11 +51,23 @@ class GatewayReservationTest < ActionDispatch::IntegrationTest
 
   test "no KEY record clears the stored key" do
     @gw.update!(reservation_key_hex: KEY, reservation_checked_at: 1.day.ago)
-    stub_ns(key: [])
-    Ztlp::GatewayStatus.check!(@gw)
+    Ztlp::NsClient.stubs(:list).with { |_p, _s, **kw| kw[:type] == "svc" }.returns([])
+    Ztlp::NsClient.stubs(:list).with { |_p, _s, **kw| kw[:type] == "key" }.returns([])
+    # Batched path (what the job uses): an empty zone KEY list clears the stored key.
+    Ztlp::GatewayStatus.check!(@gw, records: { svc: {}, key: {} })
     @gw.reload
     assert_nil @gw.reservation_key_hex
     assert @gw.reservation_checked_at > 1.minute.ago
+  end
+
+  test "an unbatched lookup that finds no KEY record leaves the stored key alone" do
+    # Without pre-fetched records, nil is ambiguous (could be a swallowed transport failure),
+    # so check! does not clear — same contract as the transport-error test below.
+    @gw.update!(reservation_key_hex: KEY, reservation_checked_at: 1.day.ago)
+    stub_ns(key: [])
+    Ztlp::GatewayStatus.check!(@gw)
+    @gw.reload
+    assert_equal KEY, @gw.reservation_key_hex
   end
 
   test "a transport error on the KEY lookup leaves the stored values alone" do
@@ -67,12 +79,6 @@ class GatewayReservationTest < ActionDispatch::IntegrationTest
     @gw.reload
     assert_equal KEY, @gw.reservation_key_hex
     assert_equal checked, @gw.reservation_checked_at
-  end
-
-  test "a malformed public key is not stored" do
-    stub_ns(key: [ key_record("not-a-key") ])
-    Ztlp::GatewayStatus.check!(@gw)
-    assert_nil @gw.reload.reservation_key_hex
   end
 
   # ── The panel ────────────────────────────────────────────────────

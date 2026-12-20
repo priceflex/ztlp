@@ -107,6 +107,12 @@ class GatewayPinTest < ActionDispatch::IntegrationTest
 
   test "the status job records pins too" do
     Ztlp::NsClient.stubs(:query_verified).returns(signed_svc(PIN))
+    # The job batches per zone: stub the NS list seam (one SVC + one KEY list), not per-gateway
+    # lookups. The zone has no admin secret of its own, so give it one for this test.
+    @zone.update!(ns_admin_api_secret_ct: "cd" * 32)
+    Ztlp::NsClient.stubs(:list).with { |_p, _s, **kw| kw[:type] == "svc" }
+                  .returns([ { name: @gw.ns_name, type: "svc", data: { "node_id" => "b1" * 16 } } ])
+    Ztlp::NsClient.stubs(:list).with { |_p, _s, **kw| kw[:type] == "key" }.returns([])
     GatewayStatusJob.perform_now
     assert_equal PIN, @gw.reload.quic_cert_sha256
   end

@@ -163,24 +163,46 @@ defmodule ZtlpNs.MetricsServer do
   # Trackers live in :persistent_term so they survive hibernation
   # and are accessible from spawned processes.
 
+  defp conn_counter_ref do
+    case :persistent_term.get({__MODULE__, :conns}, nil) do
+      nil ->
+        ref = :atomics.new(1, signed: true)
+        :persistent_term.put({__MODULE__, :conns}, ref)
+        ref
+
+      ref ->
+        ref
+    end
+  end
+
   defp maybe_bump_conn_count do
+    ref = conn_counter_ref()
     max = max_connections()
-    current = :persistent_term.get({__MODULE__, :conns}, 0)
-    if current >= max do
+
+    if :atomics.add_get(ref, 1, 1) > max do
+      :atomics.sub(ref, 1, 1)
       false
     else
-      :persistent_term.put({__MODULE__, :conns}, current + 1)
       true
     end
   end
 
   defp untrack_conn do
-    # [SAST fix] :persistent_term.update/2 does not exist — would raise
-    # UndefinedFunctionError on every connection teardown. See gateway's
-    # metrics_server.ex for the full explanation (identical bug, fixed
-    # identically across all 3 apps).
-    current = :persistent_term.get({__MODULE__, :conns}, 0)
-    :persistent_term.put({__MODULE__, :conns}, max(0, current - 1))
+    ref = conn_counter_ref()
+    clamp_sub_conn(ref)
+  end
+
+  defp clamp_sub_conn(ref) do
+    current = :atomics.get(ref, 1)
+
+    if current <= 0 do
+      :ok
+    else
+      case :atomics.compare_exchange(ref, 1, current, current - 1) do
+        :ok -> :ok
+        _ -> clamp_sub_conn(ref)
+      end
+    end
   end
 
   # Fixed-window burst limiter keyed by IP tuple.

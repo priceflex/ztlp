@@ -31,11 +31,15 @@ defmodule ZtlpNs.MetricsBurstConfigTest do
     :ok
   end
 
-  # Reads the global connection-slot counter (:persistent_term, default 0).
-  # Every served connection releases its slot again, so the count must be 0
-  # once a test's in-flight requests complete — including on the 429 path.
+  # Reads the global connection-slot atomic counter (stored in :persistent_term,
+  # default 0 when uninitialized). Every served connection releases its slot
+  # again, so the count must be 0 once a test's in-flight requests complete —
+  # including on the 429 path.
   defp conn_count do
-    :persistent_term.get({ZtlpNs.MetricsServer, :conns}, 0)
+    case :persistent_term.get({ZtlpNs.MetricsServer, :conns}, nil) do
+      nil -> 0
+      ref -> :atomics.get(ref, 1)
+    end
   end
 
   defp restore(key, nil), do: System.delete_env(key)

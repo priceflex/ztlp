@@ -505,8 +505,11 @@ enum Commands {
         /// with per-zone secrets reject it and log a warning per frame.
         /// Default (v0.39.4+): with `--zone` set, only the signed V2
         /// frame is emitted. Set this flag (or the env var
-        /// `ZTLP_LEGACY_V1_REGISTER=1`) ONLY while the relay you
-        /// register with is still pre-V2 and needs the V1 frame.
+        /// `ZTLP_LEGACY_V1_REGISTER=1`) when a client or relay still
+        /// requires the legacy service alias — e.g. secretless dev
+        /// relays where `--zone acme --service-name gw-acme` registers
+        /// only `gw:acme`, or raw-IP clients using `--service gw-acme`
+        /// that supply their own NodeID.
         ///
         /// Has no effect when `--zone` is unset — V1-only operation
         /// (no `--zone`) is unchanged and keeps emitting V1.
@@ -5222,6 +5225,11 @@ fn build_gateway_register_packet(
 /// Keep this rule byte-for-byte identical to the relay's; if they
 /// drift, V2 frames will route correctly but the relay won't be able
 /// to verify HMACs in `:prod` mode (or will verify the wrong ones).
+///
+/// Zone length is validated separately by `validate_zone_length/1`
+/// at startup (before V1 is suppressed) so an oversized `--zone`
+/// fails fast with a clear error instead of silently disabling
+/// registration.
 fn resolve_v2_config(
     zone: Option<&str>,
     zone_hmac_secret_env: Option<&str>,
@@ -5262,6 +5270,28 @@ fn resolve_v2_config(
     };
 
     Some((zone_str.to_string(), secret_bytes))
+}
+
+/// Maximum allowed `--zone` length in bytes (DNS-label limit, 63).
+pub const MAX_ZONE_LEN: usize = 63;
+
+/// Validate that a zone string is within the 1..=63 byte limit.
+///
+/// Returns `Ok(())` when the zone is valid, or `Err` with a clear
+/// message when it is empty or exceeds `MAX_ZONE_LEN`. Called at
+/// startup (before the V1 emission decision) so an oversized zone
+/// fails fast instead of silently disabling registration.
+fn validate_zone_length(zone: &str) -> Result<(), String> {
+    if zone.is_empty() {
+        return Err("zone must not be empty".to_string());
+    }
+    if zone.len() > MAX_ZONE_LEN {
+        return Err(format!(
+            "zone exceeds {MAX_ZONE_LEN} bytes (DNS-label limit); got {} bytes",
+            zone.len()
+        ));
+    }
+    Ok(())
 }
 
 /// Decide whether the listener should ALSO emit the deprecated V1
@@ -5968,6 +5998,19 @@ async fn cmd_listen(
             // Pre-v0.30.7 the gateway silently disabled V2 in that case,
             // forcing 12 of 19 tenants to need manual secret injection
             // during the v0.30.5 fleet deploy.
+
+            // Validate --zone length at startup, before the V1 suppression
+            // decision, so an oversized zone fails fast with a clear error
+            // instead of silently disabling registration (the V2 packet
+            // builder rejects zones > 63 bytes, leaving the gateway running
+            // without ever sending a registration frame).
+            if let Some(z) = zone {
+                validate_zone_length(z).map_err(|e| {
+                    eprintln!("{} invalid --zone: {}", c_red("✗"), e);
+                    e
+                })?;
+            }
+
             let v2_config = resolve_v2_config(zone.as_deref(), zone_hmac_secret_env.as_deref());
             if let Some((z, secret)) = &v2_config {
                 if secret.is_empty() {
@@ -6087,7 +6130,8 @@ async fn cmd_listen(
                                 );
                                 if !emit_v1 {
                                     eprintln!(
-                                        "{} gateway registered with {} (V2 zone={})",
+                                        "{} sent V2 GATEWAY_REGISTER to {} (UDP send succeeded; zone={}) — \
+                                         relay acceptance not yet confirmed",
                                         c_green("✓"),
                                         relay_addr,
                                         z
@@ -17731,6 +17775,57 @@ mod tests {
         let (zone, secret) = cfg.expect("default-env-name path should resolve via slugified var");
         assert_eq!(zone, "tech-rockstars.com");
         assert_eq!(secret, b"tr-secret");
+    }
+
+    // ─── T-10: validate_zone_length tests ────────────────────────────
+    //
+    // An oversized --zone must be rejected at startup (before V1 is
+    // suppressed) with a clear error. Without this, the V2 packet
+    // builder rejects the zone on every tick and the gateway runs
+    // without ever sending a registration frame.
+
+    /// A zone of exactly 63 bytes (the DNS-label max) is accepted.
+    #[test]
+    fn validate_zone_length_accepts_max_length() {
+        let zone = "a".repeat(63);
+        assert!(
+            validate_zone_length(&zone).is_ok(),
+            "63-byte zone must be accepted"
+        );
+    }
+
+    /// A zone of 64 bytes (one over the limit) is rejected with a
+    /// message that names the limit so operators can fix it.
+    #[test]
+    fn validate_zone_length_rejects_oversized_zone() {
+        let zone = "a".repeat(64);
+        let err =
+            validate_zone_length(&zone).expect_err("64-byte zone must be rejected at startup");
+        assert!(
+            err.contains("63"),
+            "error must mention the 63-byte limit; got: {err}"
+        );
+        assert!(
+            err.contains("64"),
+            "error must mention the actual byte count; got: {err}"
+        );
+    }
+
+    /// An empty zone string is rejected.
+    #[test]
+    fn validate_zone_length_rejects_empty_zone() {
+        let err = validate_zone_length("").expect_err("empty zone must be rejected");
+        assert!(
+            err.contains("empty"),
+            "error must mention empty; got: {err}"
+        );
+    }
+
+    /// A normal short zone passes validation.
+    #[test]
+    fn validate_zone_length_accepts_normal_zone() {
+        assert!(validate_zone_length("acme.ztlp").is_ok());
+        assert!(validate_zone_length("techrockstars.com").is_ok());
     }
 
     // ─── T-10: should_emit_legacy_v1_register tests ──────────────────

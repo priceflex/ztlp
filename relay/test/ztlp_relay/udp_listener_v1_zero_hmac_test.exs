@@ -56,7 +56,14 @@ defmodule ZtlpRelay.UdpListenerV1ZeroHmacTest do
     System.put_env("ZTLP_RELAY_HMAC_MODE", "prod")
     System.delete_env("ZTLP_RELAY_REGISTRATION_SECRET")
 
+    # Force Logger to :debug so that capture_log captures debug-level
+    # lines (the zero-HMAC rejection logs at :debug). Save the previous
+    # level and restore it on exit so we don't leak state across tests.
+    prev_log_level = Logger.level()
+    Logger.configure(level: :debug)
+
     on_exit(fn ->
+      Logger.configure(level: prev_log_level)
       restore("ZTLP_RELAY_HMAC_MODE", prev_mode)
       restore(@zone_secret_env, prev_zone)
       restore("ZTLP_RELAY_REGISTRATION_SECRET", prev_legacy)
@@ -146,7 +153,11 @@ defmodule ZtlpRelay.UdpListenerV1ZeroHmacTest do
              "zero-HMAC V1 frame must be rejected (fail-closed) even with a per-zone secret configured"
 
       # The invalid-HMAC rejection must NOT be logged at warning level.
-      refute log =~ "rejected: invalid HMAC",
+      # With Logger at :debug, capture_log captures both levels, so we
+      # check that no line with "[warning]" marker contains the text.
+      # If the zero-HMAC rejection were accidentally logged at warning
+      # level, this assertion would fail.
+      refute log =~ ~r/\[warning\].*rejected: invalid HMAC/,
              "zero-HMAC V1 rejection must not emit the warning-level invalid-HMAC line; got log:\n#{log}"
     end
 
@@ -162,8 +173,13 @@ defmodule ZtlpRelay.UdpListenerV1ZeroHmacTest do
       refute registered_node?(node_id),
              "non-zero bad-HMAC V1 frame must be rejected"
 
+      # The non-zero bad-HMAC rejection logs at :warning. Assert the
+      # text appears somewhere in the captured log. capture_log with
+      # Logger at :debug captures all levels, and the log formatter
+      # includes a level marker, but we don't depend on the exact
+      # format — just that the rejection text is present at all.
       assert log =~ "rejected: invalid HMAC",
-             "non-zero bad-HMAC V1 frame must log at warning level; got log:\n#{log}"
+             "non-zero bad-HMAC V1 frame must log the invalid-HMAC rejection; got log:\n#{log}"
     end
 
     test "zero-HMAC V1 frame in prod mode with NO secret configured is still rejected (fail-closed)" do

@@ -75,7 +75,7 @@ class ServiceSetup
     errors.add(:base, e.record.errors.full_messages.to_sentence)
     false
   rescue ActiveRecord::RecordNotUnique
-    errors.add(:base, "A group with that name was just created in this zone; pick a different name")
+    errors.add(:base, "A service, gateway, or group with that name was just created in this zone; pick a different name")
     false
   end
 

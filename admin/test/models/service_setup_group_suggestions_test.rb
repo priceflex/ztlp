@@ -234,24 +234,23 @@ class ServiceSetupGroupSuggestionsTest < ActionDispatch::IntegrationTest
     assert_nil Group.find_by(name: "billing-users")
   end
 
-  # Test 10 (CodeRabbit stability fix): concurrent duplicate group creation -> RecordNotUnique rescue
+  # Test 10 (CodeRabbit stability fix): concurrent duplicate creation -> RecordNotUnique rescue
   test "concurrent duplicate group name shows clean error instead of 500" do
     as_admin
 
-    # Pre-create the group that will be submitted
-    existing = @zone.groups.create!(name: "race-users")
-
-    # Submit the same name again; the second insert will violate the unique index
-    # and raise RecordNotUnique instead of RecordInvalid
-    assert_no_difference -> { Group.count } do
-      post services_path, params: { setup: base_params(
-        new_group_names: [ "race-users" ],
-        create_new_groups: "1"
-      ) }
+    # Simulate a concurrent insert racing past the exists? check and hitting the DB unique index.
+    setup = ServiceSetup.new(base_params(
+      new_group_names: [ "race-users" ],
+      create_new_groups: "1"
+    ))
+    setup.define_singleton_method(:create_opted_in_groups) do
+      raise ActiveRecord::RecordNotUnique, "Duplicate entry 'race-users'"
     end
 
-    # Must show a clean error message, not a 500
-    assert_response :unprocessable_content
-    assert_select ".err", text: /already taken|just created/i
+    assert_no_difference -> { Gateway.count + Service.count + Group.count } do
+      refute setup.save
+    end
+
+    assert_includes setup.errors.full_messages.join(" "), "just created in this zone"
   end
 end

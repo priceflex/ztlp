@@ -598,11 +598,11 @@
     if (!name1 && !name2) return
     const v1 = label + '-users'
     const v2 = label + '-admins'
-    if (name1 && !name1.dataset.userEdited) {
+    if (name1 && !name1.dataset.userEdited && (!name1.value.trim() || name1.value === name1.dataset.autoValue)) {
       name1.value = v1
       name1.dataset.autoValue = v1
     }
-    if (name2 && !name2.dataset.userEdited) {
+    if (name2 && !name2.dataset.userEdited && (!name2.value.trim() || name2.value === name2.dataset.autoValue)) {
       name2.value = v2
       name2.dataset.autoValue = v2
     }

@@ -207,4 +207,51 @@ class ServiceSetupGroupSuggestionsTest < ActionDispatch::IntegrationTest
     assert_empty ServiceSetup.suggested_group_names("")
     assert_empty ServiceSetup.suggested_group_names(nil)
   end
+
+  # Test 9 (CodeRabbit Major fix): foreign-zone access_group_id must be rejected
+  # even when valid opted-in new group names are also supplied
+  test "foreign-zone access_group_id rejected even with valid new groups" do
+    as_admin
+
+    # Create a second zone with its own group
+    foreign_zone = Zone.create!(name: "foreign.test", ns_addr: "203.0.113.20:23096")
+    foreign_group = foreign_zone.groups.create!(name: "foreign-staff")
+
+    # Attempt to submit with foreign access_group_id + valid new group name
+    assert_no_difference -> { Group.count } do
+      post services_path, params: { setup: base_params(
+        access_group_id: foreign_group.id,  # belongs to foreign_zone, not @zone
+        new_group_names: [ "billing-users" ],
+        create_new_groups: "1"
+      ) }
+    end
+
+    # Must show validation error on access_group_id
+    assert_response :unprocessable_content
+    assert_select ".err", text: /not a group in this zone/i
+
+    # Verify NO groups were created (transaction rolled back)
+    assert_nil Group.find_by(name: "billing-users")
+  end
+
+  # Test 10 (CodeRabbit stability fix): concurrent duplicate group creation -> RecordNotUnique rescue
+  test "concurrent duplicate group name shows clean error instead of 500" do
+    as_admin
+
+    # Pre-create the group that will be submitted
+    existing = @zone.groups.create!(name: "race-users")
+
+    # Submit the same name again; the second insert will violate the unique index
+    # and raise RecordNotUnique instead of RecordInvalid
+    assert_no_difference -> { Group.count } do
+      post services_path, params: { setup: base_params(
+        new_group_names: [ "race-users" ],
+        create_new_groups: "1"
+      ) }
+    end
+
+    # Must show a clean error message, not a 500
+    assert_response :unprocessable_content
+    assert_select ".err", text: /already taken|just created/i
+  end
 end

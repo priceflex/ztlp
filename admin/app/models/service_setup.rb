@@ -74,6 +74,9 @@ class ServiceSetup
   rescue ActiveRecord::RecordInvalid => e
     errors.add(:base, e.record.errors.full_messages.to_sentence)
     false
+  rescue ActiveRecord::RecordNotUnique
+    errors.add(:base, "A group with that name was just created in this zone; pick a different name")
+    false
   end
 
   private
@@ -157,13 +160,22 @@ class ServiceSetup
   def access_subject_present
     return unless @zone
 
-    ok = case access
-    when "group" then @zone.groups.exists?(id: access_group_id) || opted_in_new_groups.any?
-    when "device" then @zone.devices.where.not(status: "revoked").exists?(id: access_device_id)
-    when "role" then User::ROLES.include?(access_role)
-    else true
+    if access == "group"
+      # CodeRabbit (Major, PR #168): a foreign-zone access_group_id must be rejected
+      # on its own, even when opted-in new group names also pass the check below.
+      if access_group_id.present? && !@zone.groups.exists?(id: access_group_id)
+        errors.add(:access_group_id, "is not a group in this zone")
+        return
+      end
+      return if @zone.groups.exists?(id: access_group_id)
+      return if opted_in_new_groups.any?
+
+      errors.add(:access, "pick the group that may reach this service")
+    elsif access == "device"
+      errors.add(:access, "pick the device that may reach this service") unless @zone.devices.where.not(status: "revoked").exists?(id: access_device_id)
+    elsif access == "role"
+      errors.add(:access, "pick the role that may reach this service") unless User::ROLES.include?(access_role)
     end
-    errors.add(:access, "pick the #{access} that may reach this service") unless ok
   end
 
   # F-6: Validate new group names when opted in (format, uniqueness in zone, no dupes among themselves)

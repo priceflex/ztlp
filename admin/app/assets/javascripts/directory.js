@@ -592,6 +592,22 @@
   }
 
   // --- Wire it all up ---------------------------------------------------
+  function applySuggestions(label) {
+    const name1 = document.getElementById('setup_new_group_names_1')
+    const name2 = document.getElementById('setup_new_group_names_2')
+    if (!name1 && !name2) return
+    const v1 = label + '-users'
+    const v2 = label + '-admins'
+    if (name1 && !name1.dataset.userEdited) {
+      name1.value = v1
+      name1.dataset.autoValue = v1
+    }
+    if (name2 && !name2.dataset.userEdited) {
+      name2.value = v2
+      name2.dataset.autoValue = v2
+    }
+  }
+
   function wire() {
     initTheme()
 
@@ -625,8 +641,14 @@
       if (label) {
         var name1 = document.getElementById('setup_new_group_names_1')
         var name2 = document.getElementById('setup_new_group_names_2')
-        if (name1 && !name1.value.trim()) name1.value = label + '-users'
-        if (name2 && !name2.value.trim()) name2.value = label + '-admins'
+        if (name1 && !name1.value.trim()) {
+          name1.value = label + '-users'
+          name1.dataset.autoValue = name1.value
+        }
+        if (name2 && !name2.value.trim()) {
+          name2.value = label + '-admins'
+          name2.dataset.autoValue = name2.value
+        }
       }
     }
 
@@ -643,23 +665,34 @@
       if (t && t.id === 'setup_create_new_groups') {
         const suggestions = document.getElementById('new-group-suggestions')
         if (suggestions) suggestions.style.display = t.checked ? 'block' : 'none'
+        // CodeRabbit (PR #168): derive suggestions from the current FQDN when the
+        // box becomes checked, including when the FQDN was typed before checking.
+        // Preserve any names the operator already edited.
+        if (t.checked) {
+          const fqdnEl = document.querySelector("input[name='setup[fqdn]']")
+          if (fqdnEl) {
+            const label = fqdnEl.value.trim().split('.')[0].toLowerCase()
+            if (label) applySuggestions(label)
+          }
+        }
       }
     })
 
-    // F-6: Auto-fill suggested group names from the fqdn input when opted in
+    // F-6: Auto-fill suggested group names from the fqdn input when opted in.
+    // CodeRabbit (PR #168): track whether each input was manually edited so we
+    // only update untouched suggestions and never overwrite operator intent.
     document.addEventListener('input', function (ev) {
       const t = ev.target
       if (t && t.name === 'setup[fqdn]') {
         const optin = document.getElementById('setup_create_new_groups')
         if (optin && optin.checked) {
           const label = t.value.trim().split('.')[0].toLowerCase()
-          if (label) {
-            const name1 = document.getElementById('setup_new_group_names_1')
-            const name2 = document.getElementById('setup_new_group_names_2')
-            if (name1 && !name1.value.trim()) name1.value = label + '-users'
-            if (name2 && !name2.value.trim()) name2.value = label + '-admins'
-          }
+          if (label) applySuggestions(label)
         }
+      }
+      // Mark name inputs as user-edited the moment they type anything manually
+      if (t && (t.id === 'setup_new_group_names_1' || t.id === 'setup_new_group_names_2')) {
+        t.dataset.userEdited = '1'
       }
     })
 

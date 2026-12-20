@@ -15,20 +15,45 @@ defmodule ZtlpNs.MetricsBurstConfigTest do
     System.delete_env(@max_req_env)
     System.delete_env(@window_env)
 
-    # Fresh burst counters per test (the limiter is a persistent_term counters ref).
+    # Fresh burst counters AND connection count per test: both live in
+    # :persistent_term and survive GenServer restarts, so a leak (e.g. a
+    # 429 path that never releases its slot) would bleed across tests.
     :persistent_term.erase({ZtlpNs.MetricsServer, :burst_counters})
+    :persistent_term.erase({ZtlpNs.MetricsServer, :conns})
 
     on_exit(fn ->
       restore(@max_req_env, prev_max)
       restore(@window_env, prev_window)
       :persistent_term.erase({ZtlpNs.MetricsServer, :burst_counters})
+      :persistent_term.erase({ZtlpNs.MetricsServer, :conns})
     end)
 
     :ok
   end
 
+  # Reads the global connection-slot counter (:persistent_term, default 0).
+  # Every served connection releases its slot again, so the count must be 0
+  # once a test's in-flight requests complete — including on the 429 path.
+  defp conn_count do
+    :persistent_term.get({ZtlpNs.MetricsServer, :conns}, 0)
+  end
+
   defp restore(key, nil), do: System.delete_env(key)
   defp restore(key, value), do: System.put_env(key, value)
+
+  # Polls `fun` until it returns true (bounded: ~20 x 50ms). Handler tasks
+  # release their connection slots asynchronously, so slot assertions must
+  # poll rather than read the counter immediately.
+  defp assert_eventually(fun, message) do
+    Enum.reduce_while(1..20, false, fn _, _ ->
+      if fun.() do
+        {:halt, true}
+      else
+        :timer.sleep(50)
+        {:cont, false}
+      end
+    end) || flunk(message)
+  end
 
   defp start_burst_server(port) do
     {:ok, pid} = ZtlpNs.MetricsServer.start_link(name: nil, enabled: true, port: port)
@@ -90,17 +115,37 @@ defmodule ZtlpNs.MetricsBurstConfigTest do
       GenServer.stop(pid)
     end
 
-    test "ZTLP_NS_METRICS_RATE_WINDOW_SECONDS widens the window so a capped source keeps being served" do
+    test "ZTLP_NS_METRICS_RATE_WINDOW_SECONDS narrows the window so a capped source recovers (1s beats the 10s default)" do
       System.put_env(@max_req_env, "5")
-      System.put_env(@window_env, "60")
+      System.put_env(@window_env, "1")
       port = unique_port(24_200)
       {:ok, pid} = start_burst_server(port)
       :timer.sleep(100)
 
-      # 5 allowed, 6th is 429 within the window.
+      # Exhaust the cap: 5 allowed, 6th is 429 within the window.
       first_five = for _ <- 1..5, do: request_status(port)
       assert Enum.all?(first_five, &(&1 == 200))
       assert request_status(port) == 429
+
+      # A 1s window must have expired — the next request is served 200. This is
+      # what distinguishes the env override from the 10s default: under the
+      # default window the bucket started seconds ago, so this request would
+      # still be 429. Sleep 2.5s, not 1.1s: windows are measured in whole
+      # seconds (System.system_time(:second)), so a sleep that spans only one
+      # epoch boundary can still land inside the bucket's second — 2.5s is
+      # comfortably past any 1s-window expiry while staying far below the 10s
+      # default, so the assertion still proves the override won.
+      :timer.sleep(2_500)
+      assert request_status(port) == 200,
+             "window override of 1s did not take effect — request still rate-limited"
+
+      # Regression guard for the :conns slot leak on the per-IP 429 path: 429
+      # responses never released their connection slot, so repeated rejections
+      # starved the whole listener (including the admin API) until BEAM restart.
+      # Handler tasks release slots asynchronously; poll until they are all
+      # back (bounded), then assert the counter returned to 0.
+      assert_eventually(fn -> conn_count() == 0 end,
+                        ":conns leaked slots after 429 responses (count: #{conn_count()})")
 
       GenServer.stop(pid)
     end
@@ -127,6 +172,10 @@ defmodule ZtlpNs.MetricsBurstConfigTest do
         assert Enum.at(statuses, 20) == 429,
                "bad value #{inspect(bad)}: 21st request should be 429 (default cap 20), got #{inspect(statuses)}"
 
+        # The 429 must not leak its connection slot either (see the window test).
+        assert_eventually(fn -> conn_count() == 0 end,
+                          ":conns leaked slots after the fallback-cap 429 for #{inspect(bad)} (count: #{conn_count()})")
+
         GenServer.stop(pid)
         :persistent_term.erase({ZtlpNs.MetricsServer, :burst_counters})
         System.delete_env(@max_req_env)
@@ -147,6 +196,11 @@ defmodule ZtlpNs.MetricsBurstConfigTest do
       statuses = for _ <- 1..31, do: request_status(port)
       assert Enum.take(statuses, 30) |> Enum.all?(&(&1 == 200))
       assert Enum.at(statuses, 30) == 429, "env cap 30 should win over Application config 100"
+
+      # Every 200 and the 429 must give their connection slots back (the 429
+      # path leaked one until untrack_conn was added there).
+      assert_eventually(fn -> conn_count() == 0 end,
+                        ":conns leaked slots after the burst-cap 429 (count: #{conn_count()})")
 
       GenServer.stop(pid)
     end

@@ -9,6 +9,14 @@
 class GatewayStatusJob < ApplicationJob
   queue_as :default
 
+  # Transport/NS errors one zone's batched list may raise (NsClient.list: the SVC
+  # and KEY admin-API requests). Deliberately the SAME set as
+  # Ztlp::GatewayStatus::NS_ERRORS — with batching, the zone lists run OUTSIDE
+  # record_reservation!'s rescue, so a SocketError from the KEY request (e.g.
+  # DNS failure after the SVC list succeeded) would otherwise escape the job
+  # before later zones are checked.
+  NS_ERRORS = [ Ztlp::NsClient::NsError, SystemCallError, IOError, Timeout::Error, SocketError ].freeze
+
   # Test seam: the fake NS client the zone batches are fetched with (see
   # gateway_status_batch_test.rb). Production never sets it.
   class_attribute :ns_client, default: Ztlp::NsClient
@@ -45,7 +53,7 @@ class GatewayStatusJob < ApplicationJob
         Ztlp::GatewayStatus.check!(gateway, ns_client: ns_client, records: records)
     end
     [ zone_results, nil ]
-  rescue Ztlp::NsClient::NsError, SystemCallError, IOError, Timeout::Error => e
+  rescue *NS_ERRORS => e
     [ nil, e ]
   end
 end

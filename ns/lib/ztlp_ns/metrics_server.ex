@@ -130,10 +130,16 @@ defmodule ZtlpNs.MetricsServer do
                 untrack_conn()
             end
           else
-            # Per-IP rate limited — close the socket, no process spawned
+            # Per-IP rate limited — close the socket, no process spawned.
+            # Release the slot maybe_bump_conn_count/0 took above: without
+            # this, every 429 leaks one :conns slot and after @max_connections
+            # rejections the listener refuses ALL connections (including the
+            # admin API) until the BEAM restarts (:persistent_term survives
+            # GenServer restarts).
             :inet.setopts(client, [packet: :raw])
             :gen_tcp.send(client, "HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n")
             :gen_tcp.close(client)
+            untrack_conn()
           end
         else
           # Global cap hit — close immediately, no process spawned

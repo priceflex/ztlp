@@ -158,6 +158,48 @@ class GatewayStatusBatchTest < ActiveSupport::TestCase
     end
   end
 
+  test "SocketError on the batched KEY list marks that zone :error, later zones still run, and the job re-raises" do
+    # CodeRabbit PR #166: the batched KEY list runs OUTSIDE record_reservation!'s
+    # rescue, which includes SocketError (GatewayStatus::NS_ERRORS). A DNS failure on
+    # the KEY request must not stop later zones. Zone.primary is always the FIRST
+    # zone (lowest id), so the healthy zone BEFORE the failing one is @zone itself;
+    # the healthy zone AFTER it proves the job kept going past the failure.
+    before = @zone # Zone.primary: lowest id, processed first
+    failing = Zone.create!(name: "batch-dns-fail.example.ztlp", ns_addr: "203.0.113.15:23096",
+                           ns_admin_api_secret_ct: "05" * 32)
+    after = Zone.create!(name: "batch-dns-after.example.ztlp", ns_addr: "203.0.113.16:23096",
+                         ns_admin_api_secret_ct: "06" * 32)
+
+    before_gws = Array.new(2) { |i| before.gateways.create!(name: "before#{i}", kind: "rust_listen", status: "planned") }
+    failing_gws = Array.new(2) { |i| failing.gateways.create!(name: "failing#{i}", kind: "rust_listen", status: "planned") }
+    after_gws = Array.new(2) { |i| after.gateways.create!(name: "after#{i}", kind: "rust_listen", status: "planned") }
+
+    helper = self
+    dns_client = Object.new
+    dns_client.define_singleton_method(:list) do |_port, _secret, type:, zone:, **|
+      raise SocketError, "getaddrinfo: nodename nor servname provided" if zone == failing.name && type == "key"
+
+      case type
+      when "svc" then [ before, after ].flat_map { |z| z.gateways.where(kind: "rust_listen").map { |gw| helper.svc_record(gw, node_id: "ee" * 16) } }
+      when "key" then [ before, after ].flat_map { |z| z.gateways.where(kind: "rust_listen").map { |gw| helper.key_record(gw, public_key: "ff" * 32) } }
+      end
+    end
+
+    with_ns_client(dns_client) do
+      error = assert_raises(SocketError) { GatewayStatusJob.perform_now }
+      assert_match(/getaddrinfo/, error.message)
+
+      # The zone whose KEY list failed is :error and its gateways untouched...
+      assert_equal Array.new(2, "planned"), failing_gws.map { |gw| gw.reload.status },
+                   "a SocketError on the KEY list must not touch the failed zone's gateways"
+      # ...the zone BEFORE it was checked normally...
+      assert_equal Array.new(2, "online"), before_gws.map { |gw| gw.reload.status }
+      # ...and the zone AFTER it still ran (the actual containment regression).
+      assert_equal Array.new(2, "online"), after_gws.map { |gw| gw.reload.status },
+                   "zones after the SocketError zone must still be checked"
+    end
+  end
+
   test "single-gateway check! still looks records up per call when no pre-fetched records are given" do
     gw = @zone.gateways.create!(name: "solo", kind: "rust_listen", status: "planned")
     client = FakeNsClient.new(svc: [ svc_record(gw) ], key: [ key_record(gw) ])

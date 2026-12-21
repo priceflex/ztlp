@@ -5,7 +5,12 @@ defmodule ZtlpNs.X509 do
   Provides functions to create self-signed root CA certificates,
   intermediate CA certificates, service certificates (server), and
   client certificates (for mTLS). All certificate generation uses
-  RSA or Ed25519 keys (via Erlang `:public_key`) with no external deps.
+  ECDSA P-256 or RSA keys (via Erlang `:public_key`) with no external deps.
+
+  ## Key Types
+
+  - ECDSA P-256 (preferred): smaller keys, faster operations, FIPS-approved
+  - RSA-4096 / RSA-2048: maximum client compatibility
 
   ## OIDs for ZTLP Extensions
 
@@ -29,6 +34,12 @@ defmodule ZtlpNs.X509 do
   # RSA SHA-256 with RSA
   @rsa_sha256_oid {1, 2, 840, 113549, 1, 1, 11}
   @rsa_oid {1, 2, 840, 113549, 1, 1, 1}
+  # ECDSA with SHA-256
+  @ecdsa_sha256_oid {1, 2, 840, 10045, 4, 3, 2}
+  # id-ecPublicKey OID
+  @ec_public_key_oid {1, 2, 840, 10045, 2, 1}
+  # prime256v1 (secp256r1) OID
+  @prime256v1_oid {1, 2, 840, 10045, 3, 1, 7}
   # DER-encoded NULL
   @der_null <<5, 0>>
 
@@ -42,6 +53,14 @@ defmodule ZtlpNs.X509 do
   def int_to_assurance(n), do: Map.get(@assurance_values, n, :unknown)
 
   # ── Key Generation ─────────────────────────────────────────────────
+
+  @doc "Generate an ECDSA P-256 keypair."
+  @spec generate_ecdsa_p256_keypair() :: {tuple(), tuple()}
+  def generate_ecdsa_p256_keypair do
+    private_key = :public_key.generate_key({:namedCurve, :secp256r1})
+    {:ECPrivateKey, _, _, _, public_key, _} = private_key
+    {public_key, private_key}
+  end
 
   @doc "Generate an RSA-4096 keypair."
   @spec generate_rsa_keypair() :: {tuple(), tuple()}
@@ -72,12 +91,11 @@ defmodule ZtlpNs.X509 do
     validity_years = Keyword.get(opts, :validity_years, 10)
     serial = Keyword.get(opts, :serial, generate_serial())
 
-    {:RSAPrivateKey, _, modulus, public_exponent, _, _, _, _, _, _, _} = private_key
-    public_key = {:RSAPublicKey, modulus, public_exponent}
+    {public_key, sig_alg_oid} = extract_public_key_and_alg(private_key)
 
     subject_rdn = build_rdn(subject)
     validity = build_validity(validity_years * 365)
-    sig_alg = {:AlgorithmIdentifier, @rsa_sha256_oid, @der_null}
+    sig_alg = {:AlgorithmIdentifier, sig_alg_oid, @der_null}
     pub_key_info = build_spki(public_key)
 
     extensions = [
@@ -102,14 +120,15 @@ defmodule ZtlpNs.X509 do
     validity_years = Keyword.get(opts, :validity_years, 3)
     serial = Keyword.get(opts, :serial, generate_serial())
 
-    {:RSAPrivateKey, _, mod, pub_exp, _, _, _, _, _, _, _} = issuer_private_key
-    issuer_pub = {:RSAPublicKey, mod, pub_exp}
+    {_issuer_pub, sig_alg_oid} = extract_public_key_and_alg(issuer_private_key)
 
     issuer_rdn = build_rdn(issuer_subject)
     subject_rdn = build_rdn(subject)
     validity = build_validity(validity_years * 365)
-    sig_alg = {:AlgorithmIdentifier, @rsa_sha256_oid, @der_null}
+    sig_alg = {:AlgorithmIdentifier, sig_alg_oid, @der_null}
     pub_key_info = build_spki(subject_public_key)
+
+    issuer_pub = extract_public_key(issuer_private_key)
 
     extensions = [
       basic_constraints_ext(true, 0, true),
@@ -135,14 +154,15 @@ defmodule ZtlpNs.X509 do
     san_dns = Keyword.get(opts, :san_dns, [])
     serial = Keyword.get(opts, :serial, generate_serial())
 
-    {:RSAPrivateKey, _, mod, pub_exp, _, _, _, _, _, _, _} = issuer_private_key
-    issuer_pub = {:RSAPublicKey, mod, pub_exp}
+    {_issuer_pub, sig_alg_oid} = extract_public_key_and_alg(issuer_private_key)
 
     issuer_rdn = build_rdn(issuer_subject)
     subject_rdn = build_rdn(%{cn: hostname})
     validity = build_validity(validity_days)
-    sig_alg = {:AlgorithmIdentifier, @rsa_sha256_oid, @der_null}
+    sig_alg = {:AlgorithmIdentifier, sig_alg_oid, @der_null}
     pub_key_info = build_spki(subject_public_key)
+
+    issuer_pub = extract_public_key(issuer_private_key)
 
     all_dns = Enum.uniq([hostname | san_dns])
 
@@ -175,14 +195,15 @@ defmodule ZtlpNs.X509 do
     attestation_verified = Keyword.get(opts, :attestation_verified, false)
     serial = Keyword.get(opts, :serial, generate_serial())
 
-    {:RSAPrivateKey, _, mod, pub_exp, _, _, _, _, _, _, _} = issuer_private_key
-    issuer_pub = {:RSAPublicKey, mod, pub_exp}
+    {_issuer_pub, sig_alg_oid} = extract_public_key_and_alg(issuer_private_key)
 
     issuer_rdn = build_rdn(issuer_subject)
     subject_rdn = build_rdn(%{cn: node_name, o: zone})
     validity = build_validity(validity_days)
-    sig_alg = {:AlgorithmIdentifier, @rsa_sha256_oid, @der_null}
+    sig_alg = {:AlgorithmIdentifier, sig_alg_oid, @der_null}
     pub_key_info = build_spki(subject_public_key)
+
+    issuer_pub = extract_public_key(issuer_private_key)
 
     node_id_hex = Base.encode16(node_id, case: :lower)
     san_uri = "ztlp://node/#{node_id_hex}"
@@ -265,7 +286,11 @@ defmodule ZtlpNs.X509 do
   @doc "Encode a private key to PEM format."
   @spec private_key_to_pem(term()) :: String.t()
   def private_key_to_pem(key) do
-    entry = :public_key.pem_entry_encode(:RSAPrivateKey, key)
+    pem_type = case key do
+      {:RSAPrivateKey, _, _, _, _, _, _, _, _, _, _} -> :RSAPrivateKey
+      {:ECPrivateKey, _, _, _, _, _} -> :ECPrivateKey
+    end
+    entry = :public_key.pem_entry_encode(pem_type, key)
     :public_key.pem_encode([entry])
   end
 
@@ -287,15 +312,30 @@ defmodule ZtlpNs.X509 do
       ca_otp = :public_key.pkix_decode_cert(ca_cert_der, :otp)
       {:OTPCertificate, ca_tbs, _, _} = ca_otp
       {:OTPTBSCertificate, _, _, _, _, _, _, ca_pub_info, _, _, _} = ca_tbs
-      {:OTPSubjectPublicKeyInfo, _, ca_pub_key} = ca_pub_info
+      {:OTPSubjectPublicKeyInfo, _alg, ca_pub_key} = ca_pub_info
 
       # Get the TBS DER and signature from the cert
       cert_record = :public_key.pkix_decode_cert(cert_der, :plain)
-      {:Certificate, tbs_cert, alg_record, sig_bits} = cert_record
+      {:Certificate, tbs_cert, sig_alg_record, sig_bits} = cert_record
       tbs_der = :public_key.der_encode(:TBSCertificate, tbs_cert)
-      {:AlgorithmIdentifier, alg_oid, _params} = alg_record
+      {:AlgorithmIdentifier, sig_oid, _params} = sig_alg_record
 
-      :public_key.verify(tbs_der, digest_for_oid(alg_oid), sig_bits, ca_pub_key)
+      # For ECDSA, :public_key.verify/4 expects an :ECPrivateKey record format,
+      # but it only reads the public key field (private key bytes are ignored).
+      # We construct a fake record with the CA's public point.
+      verify_key =
+        case ca_pub_key do
+          {:ECPoint, point} when byte_size(point) == 65 ->
+            # ECDSA P-256: wrap the point in a fake ECPrivateKey record
+            # Structure: {:ECPrivateKey, version, priv_key_bin, params, pub_key, attrs}
+            {:ECPrivateKey, 1, <<0>>, {:namedCurve, {1, 2, 840, 10045, 3, 1, 7}}, point, :asn1_NOVALUE}
+
+          _ ->
+            # RSA or other: use as-is
+            ca_pub_key
+        end
+
+      :public_key.verify(tbs_der, digest_for_oid(sig_oid), sig_bits, verify_key)
     rescue
       _ -> false
     catch
@@ -346,6 +386,25 @@ defmodule ZtlpNs.X509 do
     :public_key.der_encode(:Certificate, cert)
   end
 
+  # ── Internal: Key Type Detection ──────────────────────────────────
+
+  defp extract_public_key_and_alg({:RSAPrivateKey, _, modulus, public_exponent, _, _, _, _, _, _, _}) do
+    public_key = {:RSAPublicKey, modulus, public_exponent}
+    {public_key, @rsa_sha256_oid}
+  end
+
+  defp extract_public_key_and_alg({:ECPrivateKey, _, _, _, public_key, _}) do
+    {public_key, @ecdsa_sha256_oid}
+  end
+
+  defp extract_public_key({:RSAPrivateKey, _, modulus, public_exponent, _, _, _, _, _, _, _}) do
+    {:RSAPublicKey, modulus, public_exponent}
+  end
+
+  defp extract_public_key({:ECPrivateKey, _, _, _, public_key, _}) do
+    public_key
+  end
+
   # ── Internal: RDN Building ─────────────────────────────────────────
 
   defp build_rdn(attrs) do
@@ -394,6 +453,16 @@ defmodule ZtlpNs.X509 do
     pub_der = :public_key.der_encode(:RSAPublicKey, pub)
     alg = {:AlgorithmIdentifier, @rsa_oid, @der_null}
     {:SubjectPublicKeyInfo, alg, pub_der}
+  end
+
+  # ECDSA P-256 public key: id-ecPublicKey (1.2.840.10045.2.1) with
+  # prime256v1 (1.2.840.10045.3.1.7) as the curve parameters.
+  # Input: raw 65-byte uncompressed point (0x04 || X || Y)
+  defp build_spki(point) when is_binary(point) and byte_size(point) == 65 do
+    # DER-encode the curve OID for the AlgorithmIdentifier parameters
+    curve_oid_der = encode_oid(@prime256v1_oid)
+    alg = {:AlgorithmIdentifier, @ec_public_key_oid, curve_oid_der}
+    {:SubjectPublicKeyInfo, alg, point}
   end
 
   # ── Internal: Validity ─────────────────────────────────────────────
@@ -521,6 +590,11 @@ defmodule ZtlpNs.X509 do
 
   defp extract_public_key_bytes({:RSAPublicKey, _, _} = pub) do
     :public_key.der_encode(:RSAPublicKey, pub)
+  end
+
+  # ECDSA P-256 public key: raw uncompressed point (0x04 || X || Y), 65 bytes
+  defp extract_public_key_bytes(point) when is_binary(point) and byte_size(point) == 65 do
+    point
   end
 
   # ── Internal: Extension Extraction ─────────────────────────────────
@@ -670,5 +744,6 @@ defmodule ZtlpNs.X509 do
   end
 
   defp digest_for_oid({1, 2, 840, 113549, 1, 1, 11}), do: :sha256
+  defp digest_for_oid({1, 2, 840, 10045, 4, 3, 2}), do: :sha256
   defp digest_for_oid(_), do: :sha256
 end

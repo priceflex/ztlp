@@ -5,7 +5,7 @@ use ztlp_crypto::{
     engine::{InitiatorConfig, ResponderConfig},
     error::{CryptoError, Result},
     keys::{KeyHandle, SoftwareKeyHandle},
-    negotiation::{Ack, Offer},
+    negotiation::{Ack, Offer, TLV_TYPE_ACK, TLV_TYPE_OFFER},
     policy::{check_negotiated_suite, choose_attempt_suite, Policy},
     suite::{
         AeadAlg, Family, HashAlg, KemAlg, KeyType, MacAlg, SigAlg, Suite, SuiteId, SuiteRegistry,
@@ -28,7 +28,8 @@ fn suite_registry_builtin_and_ids() {
 
     let supported = registry.supported();
     assert!(supported.contains(&SuiteId::DEFAULT_CLASSIC));
-    assert!(supported.contains(&SuiteId::DEFAULT_HYBRID_KEX));
+    // DEFAULT_HYBRID_KEX (0x0002) is NOT supported until S2 wires Noise_XXhfs
+    assert!(!supported.contains(&SuiteId::DEFAULT_HYBRID_KEX));
     assert!(!supported.contains(&SuiteId::FIPS_CLASSIC));
 }
 
@@ -413,4 +414,201 @@ fn engine_record_signing_and_token_mac() {
     let mac_fips = engine.token_mac(Family::Fips, b"key", b"token");
     assert_ne!(mac_default, mac_fips);
     assert_ne!(mac_default, [0u8; 32]);
+}
+
+#[test]
+fn channel_binding_prologue_matching_succeeds() {
+    let registry = SuiteRegistry::builtin(Some(Arc::new(DefaultBackend)), None);
+    let policy = Policy::new(vec![SuiteId::DEFAULT_CLASSIC], SuiteId::DEFAULT_CLASSIC);
+    let engine = Engine::new(registry, policy);
+
+    let init_key = SoftwareKeyHandle::new_x25519(Zeroizing::new(vec![0x55u8; 32])).unwrap();
+    let resp_key = SoftwareKeyHandle::new_x25519(Zeroizing::new(vec![0x66u8; 32])).unwrap();
+    let cb = [0xAAu8; 32];
+
+    // Matching channel_binding on both sides should succeed
+    let mut initiator = engine
+        .initiator(InitiatorConfig {
+            static_key: &init_key,
+            node_id: [1u8; 16],
+            attempt: SuiteId::DEFAULT_CLASSIC,
+            peer_known_new: true,
+            channel_binding: Some(cb),
+        })
+        .unwrap();
+
+    let mut responder = engine
+        .responder(ResponderConfig {
+            static_key: &resp_key,
+            node_id: [2u8; 16],
+            peer_known_new: true,
+            channel_binding: Some(cb),
+        })
+        .unwrap();
+
+    let m1 = initiator.write_message(b"test").unwrap();
+    let p1 = responder.read_message(&m1).unwrap();
+    assert_eq!(p1, b"test");
+
+    let m2 = responder.write_message(b"ok").unwrap();
+    let p2 = initiator.read_message(&m2).unwrap();
+    assert_eq!(p2, b"ok");
+
+    let m3 = initiator.write_message(b"").unwrap();
+    let _p3 = responder.read_message(&m3).unwrap();
+
+    // Both should finish successfully
+    assert!(initiator.finish().is_ok());
+    assert!(responder.finish().is_ok());
+}
+
+#[test]
+fn channel_binding_prologue_mismatch_fails() {
+    let registry = SuiteRegistry::builtin(Some(Arc::new(DefaultBackend)), None);
+    let policy = Policy::new(vec![SuiteId::DEFAULT_CLASSIC], SuiteId::DEFAULT_CLASSIC);
+    let engine = Engine::new(registry, policy);
+
+    let init_key = SoftwareKeyHandle::new_x25519(Zeroizing::new(vec![0x77u8; 32])).unwrap();
+    let resp_key = SoftwareKeyHandle::new_x25519(Zeroizing::new(vec![0x88u8; 32])).unwrap();
+    let cb_init = [0xBBu8; 32];
+    let cb_resp = [0xCCu8; 32];
+
+    // Mismatched channel_binding should fail
+    let mut initiator = engine
+        .initiator(InitiatorConfig {
+            static_key: &init_key,
+            node_id: [1u8; 16],
+            attempt: SuiteId::DEFAULT_CLASSIC,
+            peer_known_new: true,
+            channel_binding: Some(cb_init),
+        })
+        .unwrap();
+
+    let mut responder = engine
+        .responder(ResponderConfig {
+            static_key: &resp_key,
+            node_id: [2u8; 16],
+            peer_known_new: true,
+            channel_binding: Some(cb_resp),
+        })
+        .unwrap();
+
+    // Complete the full handshake - mismatched prologue will be detected
+    let m1 = initiator.write_message(b"test").unwrap();
+    let _ = responder.read_message(&m1).unwrap(); // May succeed
+
+    let m2 = responder.write_message(b"ok").unwrap();
+    let result = initiator.read_message(&m2);
+    // The handshake should fail at some point due to prologue mismatch
+    // Either during read or during finish
+    let handshake_failed =
+        result.is_err() || initiator.finish().is_err() || responder.finish().is_err();
+
+    assert!(
+        handshake_failed,
+        "Expected handshake to fail with mismatched prologue"
+    );
+}
+
+#[test]
+fn responder_policy_enforcement_revoked_suite() {
+    let registry = SuiteRegistry::builtin(Some(Arc::new(DefaultBackend)), None);
+    let mut policy = Policy::new(vec![SuiteId::DEFAULT_CLASSIC], SuiteId::DEFAULT_CLASSIC);
+    policy.revoked.push(SuiteId::DEFAULT_CLASSIC);
+    let engine = Engine::new(registry, policy);
+
+    let resp_key = SoftwareKeyHandle::new_x25519(Zeroizing::new(vec![0x99u8; 32])).unwrap();
+
+    // Responder should reject revoked suite
+    let result = engine.responder(ResponderConfig {
+        static_key: &resp_key,
+        node_id: [1u8; 16],
+        peer_known_new: true,
+        channel_binding: None,
+    });
+
+    assert!(matches!(result, Err(CryptoError::PolicyViolation(_))));
+}
+
+#[test]
+fn responder_policy_enforcement_disallowed_suite() {
+    // Create an engine with a policy that doesn't allow the suite
+    let registry = SuiteRegistry::builtin(Some(Arc::new(DefaultBackend)), None);
+    let strict_policy = Policy::new(vec![], SuiteId::DEFAULT_CLASSIC);
+    let strict_engine = Engine::new(registry, strict_policy);
+
+    let resp_key = SoftwareKeyHandle::new_x25519(Zeroizing::new(vec![0xAAu8; 32])).unwrap();
+
+    let result = strict_engine.responder(ResponderConfig {
+        static_key: &resp_key,
+        node_id: [1u8; 16],
+        peer_known_new: true,
+        channel_binding: None,
+    });
+
+    assert!(matches!(result, Err(CryptoError::PolicyViolation(_))));
+}
+
+#[test]
+fn responder_policy_enforcement_minimum_above_suite() {
+    let registry = SuiteRegistry::builtin(Some(Arc::new(DefaultBackend)), None);
+    // Set minimum to DEFAULT_HYBRID_KEX (0x0002) but only DEFAULT_CLASSIC is allowed
+    let policy = Policy::new(vec![SuiteId::DEFAULT_CLASSIC], SuiteId::DEFAULT_HYBRID_KEX);
+    let engine = Engine::new(registry, policy);
+
+    let resp_key = SoftwareKeyHandle::new_x25519(Zeroizing::new(vec![0xBBu8; 32])).unwrap();
+
+    // Responder should reject suite below minimum
+    let result = engine.responder(ResponderConfig {
+        static_key: &resp_key,
+        node_id: [1u8; 16],
+        peer_known_new: true,
+        channel_binding: None,
+    });
+
+    assert!(matches!(result, Err(CryptoError::PolicyViolation(_))));
+}
+
+#[test]
+fn offer_decode_boundary_short_value_len_fails() {
+    // Create an Offer with declared length shorter than actual content
+    let mut data = vec![TLV_TYPE_OFFER];
+    data.extend_from_slice(&[0x00, 0x02]); // Declare length = 2, but actual needs more
+    data.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]); // Extra trailing bytes
+
+    let result = Offer::decode(&data);
+    assert!(matches!(result, Err(CryptoError::TlvError(_))));
+}
+
+#[test]
+fn offer_decode_boundary_extended_value_len_returns_correct_consumed() {
+    let offer = Offer::new(vec![SuiteId::DEFAULT_CLASSIC, SuiteId::DEFAULT_HYBRID_KEX]);
+    let enc = offer.encode();
+    let (dec, consumed) = Offer::decode(&enc).unwrap();
+    assert_eq!(consumed, enc.len());
+    assert_eq!(dec, offer);
+}
+
+#[test]
+fn ack_decode_boundary_short_value_len_fails() {
+    // Create an Ack with declared length shorter than actual content
+    let mut data = vec![TLV_TYPE_ACK];
+    data.extend_from_slice(&[0x00, 0x04]); // Declare length = 4, but actual needs more
+    data.extend_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06]); // Extra trailing bytes
+
+    let result = Ack::decode(&data);
+    assert!(matches!(result, Err(CryptoError::TlvError(_))));
+}
+
+#[test]
+fn ack_decode_boundary_extended_value_len_returns_correct_consumed() {
+    let ack = Ack::new(
+        SuiteId::DEFAULT_CLASSIC,
+        vec![SuiteId::DEFAULT_CLASSIC],
+        SuiteId::DEFAULT_CLASSIC,
+    );
+    let enc = ack.encode();
+    let (dec, consumed) = Ack::decode(&enc).unwrap();
+    assert_eq!(consumed, enc.len());
+    assert_eq!(dec, ack);
 }

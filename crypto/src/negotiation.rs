@@ -68,16 +68,18 @@ impl Offer {
             return Err(CryptoError::TlvError("TLV truncated".to_string()));
         }
 
-        let mut offset = 3;
+        // Slice to the declared body — all parsing must stay within bounds
+        let body = &data[3..3 + value_len];
+        let mut offset = 0;
 
         if value_len < 4 {
             return Err(CryptoError::TlvError("Offer value too short".to_string()));
         }
 
-        let version = data[offset];
+        let version = body[offset];
         offset += 1;
 
-        let count = data[offset] as usize;
+        let count = body[offset] as usize;
         offset += 1;
 
         if value_len < 4 + count * 2 {
@@ -86,19 +88,18 @@ impl Offer {
 
         let mut suites = Vec::new();
         for _ in 0..count {
-            if offset + 2 > data.len() {
+            if offset + 2 > body.len() {
                 return Err(CryptoError::TlvError("Suite list truncated".to_string()));
             }
-            let suite_id = u16::from_be_bytes([data[offset], data[offset + 1]]);
+            let suite_id = u16::from_be_bytes([body[offset], body[offset + 1]]);
             suites.push(SuiteId(suite_id));
             offset += 2;
         }
 
-        if offset + 2 > data.len() {
+        if offset + 2 > body.len() {
             return Err(CryptoError::TlvError("Flags truncated".to_string()));
         }
-        let flags = u16::from_be_bytes([data[offset], data[offset + 1]]);
-        offset += 2;
+        let flags = u16::from_be_bytes([body[offset], body[offset + 1]]);
 
         Ok((
             Self {
@@ -106,7 +107,7 @@ impl Offer {
                 suites,
                 flags,
             },
-            offset,
+            3 + value_len, // Return consumed bytes
         ))
     }
 
@@ -171,19 +172,21 @@ impl Ack {
             return Err(CryptoError::TlvError("TLV truncated".to_string()));
         }
 
-        let mut offset = 3;
+        // Slice to the declared body — all parsing must stay within bounds
+        let body = &data[3..3 + value_len];
+        let mut offset = 0;
 
         if value_len < 8 {
             return Err(CryptoError::TlvError("Ack value too short".to_string()));
         }
 
-        let version = data[offset];
+        let version = body[offset];
         offset += 1;
 
-        let chosen = u16::from_be_bytes([data[offset], data[offset + 1]]);
+        let chosen = u16::from_be_bytes([body[offset], body[offset + 1]]);
         offset += 2;
 
-        let count = data[offset] as usize;
+        let count = body[offset] as usize;
         offset += 1;
 
         if value_len < 8 + count * 2 {
@@ -192,25 +195,24 @@ impl Ack {
 
         let mut suites = Vec::new();
         for _ in 0..count {
-            if offset + 2 > data.len() {
+            if offset + 2 > body.len() {
                 return Err(CryptoError::TlvError("Suite list truncated".to_string()));
             }
-            let suite_id = u16::from_be_bytes([data[offset], data[offset + 1]]);
+            let suite_id = u16::from_be_bytes([body[offset], body[offset + 1]]);
             suites.push(SuiteId(suite_id));
             offset += 2;
         }
 
-        if offset + 2 > data.len() {
+        if offset + 2 > body.len() {
             return Err(CryptoError::TlvError("Policy min truncated".to_string()));
         }
-        let policy_min = u16::from_be_bytes([data[offset], data[offset + 1]]);
+        let policy_min = u16::from_be_bytes([body[offset], body[offset + 1]]);
         offset += 2;
 
-        if offset + 2 > data.len() {
+        if offset + 2 > body.len() {
             return Err(CryptoError::TlvError("Flags truncated".to_string()));
         }
-        let flags = u16::from_be_bytes([data[offset], data[offset + 1]]);
-        offset += 2;
+        let flags = u16::from_be_bytes([body[offset], body[offset + 1]]);
 
         Ok((
             Self {
@@ -220,7 +222,7 @@ impl Ack {
                 policy_min: SuiteId(policy_min),
                 flags,
             },
-            offset,
+            3 + value_len, // Return consumed bytes
         ))
     }
 }

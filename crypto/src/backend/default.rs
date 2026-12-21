@@ -1,6 +1,6 @@
 use crate::error::{CryptoError, Result};
 use crate::keys::KeyHandle;
-use crate::suite::{AeadAlg, HashAlg, KemAlg, KeyType, MacAlg, SigAlg, Suite};
+use crate::suite::{AeadAlg, HashAlg, KemAlg, KeyType, MacAlg, SigAlg, Suite, SuiteId};
 use zeroize::Zeroizing;
 
 /// Default backend implementing all primitives using RustCrypto crates + aws-lc-rs for ML-KEM
@@ -15,8 +15,10 @@ impl Backend for DefaultBackend {
         false // Not FIPS-approved
     }
 
-    fn supports(&self, _suite: &Suite) -> bool {
-        true // Default backend supports all default suites
+    fn supports(&self, suite: &Suite) -> bool {
+        // S1: Only DEFAULT_CLASSIC (0x0001) is supported
+        // DEFAULT_HYBRID_KEX (0x0002) will be supported in S2 when Noise_XXhfs is implemented
+        suite.id == SuiteId::DEFAULT_CLASSIC
     }
 
     fn aead(&self, alg: AeadAlg, key: &[u8]) -> Result<Box<dyn Aead>> {

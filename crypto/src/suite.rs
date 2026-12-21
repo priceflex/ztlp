@@ -170,13 +170,31 @@ impl SuiteRegistry {
         });
 
         if let Some(backend) = default {
-            registry.backends.insert(0x0001, backend.clone());
-            registry.backends.insert(0x0002, backend);
+            // Only register suite if the backend supports it
+            if let Some(suite_def) = registry.suites.get(&0x0001) {
+                if backend.supports(suite_def) {
+                    registry.backends.insert(0x0001, backend.clone());
+                }
+            }
+            if let Some(suite_def) = registry.suites.get(&0x0002) {
+                if backend.supports(suite_def) {
+                    registry.backends.insert(0x0002, backend);
+                }
+            }
         }
 
         if let Some(backend) = fips {
-            registry.backends.insert(0x0101, backend.clone());
-            registry.backends.insert(0x0102, backend);
+            // Only register suite if the backend supports it
+            if let Some(suite_def) = registry.suites.get(&0x0101) {
+                if backend.supports(suite_def) {
+                    registry.backends.insert(0x0101, backend.clone());
+                }
+            }
+            if let Some(suite_def) = registry.suites.get(&0x0102) {
+                if backend.supports(suite_def) {
+                    registry.backends.insert(0x0102, backend);
+                }
+            }
         }
 
         registry
@@ -195,16 +213,35 @@ impl SuiteRegistry {
             .backends
             .keys()
             .map(|&k| SuiteId(k))
-            .filter(|&id| self.suites.contains_key(&id.0))
+            .filter(|&id| {
+                if let Some(suite) = self.suites.get(&id.0) {
+                    if let Some(backend) = self.backends.get(&id.0) {
+                        return backend.supports(suite);
+                    }
+                }
+                false
+            })
             .collect();
         supported.sort_by_key(|s| s.0);
         supported
     }
 
     pub fn backend_for(&self, id: SuiteId) -> Result<&Arc<dyn crate::backend::Backend>> {
-        self.backends
+        let backend = self
+            .backends
             .get(&id.0)
-            .ok_or(CryptoError::UnsupportedSuite(id.0))
+            .ok_or(CryptoError::UnsupportedSuite(id.0))?;
+
+        let suite = self
+            .suites
+            .get(&id.0)
+            .ok_or(CryptoError::UnsupportedSuite(id.0))?;
+
+        if !backend.supports(suite) {
+            return Err(CryptoError::UnsupportedSuite(id.0));
+        }
+
+        Ok(backend)
     }
 }
 

@@ -107,6 +107,21 @@ impl Engine {
             .local_private_key(&local_private)
             .map_err(|e| CryptoError::HandshakeError(format!("Failed to set local key: {}", e)))?;
 
+        // Enforce channel_binding with domain-separated prologue if provided
+        let mut builder = builder;
+        let prologue_data;
+        if let Some(ref cb) = cfg.channel_binding {
+            prologue_data = {
+                let mut p = Vec::with_capacity(11 + 32);
+                p.extend_from_slice(b"ztlp-cb-v1:");
+                p.extend_from_slice(cb);
+                p
+            };
+            builder = builder.prologue(&prologue_data).map_err(|e| {
+                CryptoError::HandshakeError(format!("Failed to set prologue: {}", e))
+            })?;
+        }
+
         let noise_hs = builder.build_initiator().map_err(|e| {
             CryptoError::HandshakeError(format!("Failed to build initiator: {}", e))
         })?;
@@ -116,7 +131,13 @@ impl Engine {
             aead_alg,
             suite_id: cfg.attempt,
             policy_minimum: self.policy.minimum,
-            policy_allowed: self.policy.allowed.clone(),
+            policy_allowed: self
+                .policy
+                .allowed
+                .iter()
+                .copied()
+                .filter(|s| !self.policy.revoked.contains(s))
+                .collect(),
             noise_hs,
             node_id: cfg.node_id,
             peer_node_id: [0u8; 16],
@@ -136,6 +157,21 @@ impl Engine {
             .get(suite_id)
             .ok_or(CryptoError::UnsupportedSuite(suite_id.0))?;
 
+        // Enforce policy BEFORE building the responder handshake
+        if !self.policy.is_allowed(suite_id) {
+            return Err(CryptoError::PolicyViolation(format!(
+                "Suite {:#06x} not allowed by policy",
+                suite_id.0
+            )));
+        }
+
+        if !self.policy.is_above_minimum(suite_id) {
+            return Err(CryptoError::PolicyViolation(format!(
+                "Suite {:#06x} below minimum {:#06x}",
+                suite_id.0, self.policy.minimum.0
+            )));
+        }
+
         let backend = Arc::clone(self.registry.backend_for(suite_id)?);
         let aead_alg = suite.aead;
 
@@ -153,6 +189,21 @@ impl Engine {
             .local_private_key(&local_private)
             .map_err(|e| CryptoError::HandshakeError(format!("Failed to set local key: {}", e)))?;
 
+        // Enforce channel_binding with domain-separated prologue if provided
+        let mut builder = builder;
+        let prologue_data;
+        if let Some(ref cb) = cfg.channel_binding {
+            prologue_data = {
+                let mut p = Vec::with_capacity(11 + 32);
+                p.extend_from_slice(b"ztlp-cb-v1:");
+                p.extend_from_slice(cb);
+                p
+            };
+            builder = builder.prologue(&prologue_data).map_err(|e| {
+                CryptoError::HandshakeError(format!("Failed to set prologue: {}", e))
+            })?;
+        }
+
         let noise_hs = builder.build_responder().map_err(|e| {
             CryptoError::HandshakeError(format!("Failed to build responder: {}", e))
         })?;
@@ -162,7 +213,13 @@ impl Engine {
             aead_alg,
             suite_id,
             policy_minimum: self.policy.minimum,
-            policy_allowed: self.policy.allowed.clone(),
+            policy_allowed: self
+                .policy
+                .allowed
+                .iter()
+                .copied()
+                .filter(|s| !self.policy.revoked.contains(s))
+                .collect(),
             noise_hs,
             node_id: cfg.node_id,
             peer_node_id: [0u8; 16],
@@ -374,6 +431,12 @@ impl Handshake {
             self.peer_node_id.copy_from_slice(node_id);
 
             if let Ok((ack, consumed)) = Ack::decode(rest) {
+                if ack.chosen != self.suite_id {
+                    return Err(CryptoError::PolicyViolation(format!(
+                        "Responder chose {} but we expected {}",
+                        ack.chosen.0, self.suite_id.0
+                    )));
+                }
                 if ack.chosen < self.policy_minimum {
                     return Err(CryptoError::DowngradeDetected);
                 }

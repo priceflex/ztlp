@@ -641,13 +641,30 @@
       if (label) {
         var name1 = document.getElementById('setup_new_group_names_1')
         var name2 = document.getElementById('setup_new_group_names_2')
-        if (name1 && !name1.value.trim()) {
-          name1.value = label + '-users'
-          name1.dataset.autoValue = name1.value
+        var expected1 = label + '-users'
+        var expected2 = label + '-admins'
+        var hasError = !!document.querySelector('.err')
+        if (name1) {
+          var v1 = name1.value.trim()
+          if (v1 === expected1) {
+            name1.dataset.autoValue = expected1
+          } else if (!v1 && !hasError) {
+            name1.value = expected1
+            name1.dataset.autoValue = expected1
+          } else {
+            name1.dataset.userEdited = '1'
+          }
         }
-        if (name2 && !name2.value.trim()) {
-          name2.value = label + '-admins'
-          name2.dataset.autoValue = name2.value
+        if (name2) {
+          var v2 = name2.value.trim()
+          if (v2 === expected2) {
+            name2.dataset.autoValue = expected2
+          } else if (!v2 && !hasError) {
+            name2.value = expected2
+            name2.dataset.autoValue = expected2
+          } else {
+            name2.dataset.userEdited = '1'
+          }
         }
       }
     }

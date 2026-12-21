@@ -180,15 +180,15 @@ async-trait = "0.1"
 # - `quinn-proto` : sans-io state machine; used by iOS NE (no tokio, <15MB).
 # - `rustls`      : TLS provider required by quinn (we still tunnel Noise
 #                   inside the QUIC stream for Ed25519 identity binding).
-quinn = { version = "0.11.12" }
-quinn-proto = { version = "0.11.19" }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log", "bloom"] }
+quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-aws-lc-rs", "log", "bloom"] }
 rustls = { version = "0.23.46" }
 # Self-signed cert generator. Needed only for the tokio-backed server endpoint
 # because rustls/quinn always require a server certificate even though we pin
 # identity via the Noise XX prologue tunneled over stream 0 (so the X.509
 # layer is effectively ignored). Gated behind `quic-transport` to keep the
 # default + ios-sync builds lean.
-rcgen = { version = "0.13", features = ["x509-parser"] }
+rcgen = { version = "0.13", default-features = false, features = ["x509-parser", "pem", "aws_lc_rs"] }
 # D5.T2: cert_mint needs explicit time::OffsetDateTime for leaf validity
 # windows. Already pulled transitively by rcgen but we declare it directly
 # so future rcgen bumps don't silently break us.

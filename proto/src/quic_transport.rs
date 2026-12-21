@@ -757,10 +757,17 @@ pub mod tokio_endpoint {
     use std::net::SocketAddr;
     use std::sync::Arc;
 
+    /// Return the default ZTLP TLS 1.3 crypto provider (`aws-lc-rs`), whose
+    /// `kx_groups` lead with hybrid post-quantum `X25519MLKEM768` followed by
+    /// classical `X25519` fallback for legacy/non-PQ peers.
+    pub fn default_tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    }
+
     fn ensure_crypto() {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         });
     }
 
@@ -1357,14 +1364,15 @@ pub mod tokio_endpoint {
         }
     }
 
-    /// Signature algorithms of the process crypto provider (ring, installed
-    /// by [`ensure_crypto`]). Used to verify the server's CertificateVerify.
+    /// Signature algorithms of the process crypto provider (`aws-lc-rs`,
+    /// installed by [`ensure_crypto`]). Used to verify the server's
+    /// CertificateVerify.
     fn signature_algorithms() -> rustls::crypto::WebPkiSupportedAlgorithms {
         ensure_crypto();
         rustls::crypto::CryptoProvider::get_default()
             .map(|p| p.signature_verification_algorithms)
             .unwrap_or_else(|| {
-                rustls::crypto::ring::default_provider().signature_verification_algorithms
+                rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms
             })
     }
 
@@ -3518,5 +3526,189 @@ mod tests {
     fn sans_io_constructor_returns_ok() {
         let conn = SansIoConnection::new(QuicEndpointConfig::default());
         assert!(conn.is_ok());
+    }
+}
+
+#[cfg(all(test, feature = "quic-transport"))]
+mod pq_kx_tests {
+    use super::tokio_endpoint::default_tls_crypto_provider;
+    use rustls::pki_types::ServerName;
+    use rustls::{ClientConfig, ClientConnection, NamedGroup, ServerConfig, ServerConnection};
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    fn drive_tls_handshake(client: &mut ClientConnection, server: &mut ServerConnection) {
+        let mut buf = Vec::new();
+        for _ in 0..32 {
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+            buf.clear();
+            client.write_tls(&mut buf).expect("client write_tls");
+            if !buf.is_empty() {
+                let mut r = Cursor::new(buf.as_slice());
+                server.read_tls(&mut r).expect("server read_tls");
+                server.process_new_packets().expect("server process");
+            }
+            buf.clear();
+            server.write_tls(&mut buf).expect("server write_tls");
+            if !buf.is_empty() {
+                let mut r = Cursor::new(buf.as_slice());
+                client.read_tls(&mut r).expect("client read_tls");
+                client.process_new_packets().expect("client process");
+            }
+        }
+        assert!(
+            !client.is_handshaking() && !server.is_handshaking(),
+            "TLS 1.3 handshake did not complete within 32 rounds"
+        );
+    }
+
+    fn make_self_signed_cert() -> (
+        Vec<rustls::pki_types::CertificateDer<'static>>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    ) {
+        let certified = rcgen::generate_simple_self_signed(vec!["gw.example.ztlp".to_string()])
+            .expect("generate self-signed cert");
+        let cert_der = certified.cert.der().clone();
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()),
+        );
+        (vec![cert_der], key_der)
+    }
+
+    #[derive(Debug)]
+    struct AcceptAnyServerCert;
+
+    impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &default_tls_crypto_provider().signature_verification_algorithms,
+            )
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &default_tls_crypto_provider().signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            default_tls_crypto_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    #[test]
+    fn pq1_default_provider_prefers_x25519mlkem768_and_negotiates_hybrid_pq() {
+        let provider = default_tls_crypto_provider();
+        assert_eq!(
+            provider.kx_groups.first().map(|g| g.name()),
+            Some(NamedGroup::X25519MLKEM768),
+            "default ZTLP TLS provider must prefer hybrid X25519MLKEM768 first"
+        );
+
+        let (certs, key) = make_self_signed_cert();
+        let server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .expect("TLS 1.3")
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .expect("server cert"),
+        );
+        let client_cfg = Arc::new(
+            ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .expect("TLS 1.3")
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
+                .with_no_client_auth(),
+        );
+
+        let sni = ServerName::try_from("gw.example.ztlp".to_string()).unwrap();
+        let mut client = ClientConnection::new(client_cfg, sni).unwrap();
+        let mut server = ServerConnection::new(server_cfg).unwrap();
+        drive_tls_handshake(&mut client, &mut server);
+
+        assert_eq!(
+            client.negotiated_key_exchange_group().map(|g| g.name()),
+            Some(NamedGroup::X25519MLKEM768),
+            "client must negotiate hybrid X25519MLKEM768 with default peer"
+        );
+        assert_eq!(
+            server.negotiated_key_exchange_group().map(|g| g.name()),
+            Some(NamedGroup::X25519MLKEM768),
+            "server must negotiate hybrid X25519MLKEM768 with default peer"
+        );
+    }
+
+    #[test]
+    fn pq1_classical_only_server_falls_back_to_x25519() {
+        let client_provider = default_tls_crypto_provider();
+        let mut classical_server_provider = rustls::crypto::aws_lc_rs::default_provider();
+        classical_server_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+        let classical_server_provider = Arc::new(classical_server_provider);
+
+        let (certs, key) = make_self_signed_cert();
+        let server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(classical_server_provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .expect("TLS 1.3")
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .expect("server cert"),
+        );
+        let client_cfg = Arc::new(
+            ClientConfig::builder_with_provider(client_provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .expect("TLS 1.3")
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
+                .with_no_client_auth(),
+        );
+
+        let sni = ServerName::try_from("gw.example.ztlp".to_string()).unwrap();
+        let mut client = ClientConnection::new(client_cfg, sni).unwrap();
+        let mut server = ServerConnection::new(server_cfg).unwrap();
+        drive_tls_handshake(&mut client, &mut server);
+
+        assert_eq!(
+            client.negotiated_key_exchange_group().map(|g| g.name()),
+            Some(NamedGroup::X25519),
+            "client must fall back cleanly to X25519 against classical-only gateways"
+        );
+        assert_eq!(
+            server.negotiated_key_exchange_group().map(|g| g.name()),
+            Some(NamedGroup::X25519)
+        );
     }
 }

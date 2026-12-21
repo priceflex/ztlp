@@ -592,6 +592,22 @@
   }
 
   // --- Wire it all up ---------------------------------------------------
+  function applySuggestions(label) {
+    const name1 = document.getElementById('setup_new_group_names_1')
+    const name2 = document.getElementById('setup_new_group_names_2')
+    if (!name1 && !name2) return
+    const v1 = label + '-users'
+    const v2 = label + '-admins'
+    if (name1 && !name1.dataset.userEdited && (!name1.value.trim() || name1.value === name1.dataset.autoValue)) {
+      name1.value = v1
+      name1.dataset.autoValue = v1
+    }
+    if (name2 && !name2.dataset.userEdited && (!name2.value.trim() || name2.value === name2.dataset.autoValue)) {
+      name2.value = v2
+      name2.dataset.autoValue = v2
+    }
+  }
+
   function wire() {
     initTheme()
 
@@ -615,6 +631,44 @@
       else el.form.submit()
     })
 
+    // F-6: On load, if the opt-in checkbox is already checked, show the suggestions and pre-fill from fqdn
+    var optinCheckbox = document.getElementById('setup_create_new_groups')
+    var fqdnInput = document.querySelector("input[name='setup[fqdn]']")
+    if (optinCheckbox && optinCheckbox.checked && fqdnInput) {
+      var suggestionsDiv = document.getElementById('new-group-suggestions')
+      if (suggestionsDiv) suggestionsDiv.style.display = 'block'
+      var label = fqdnInput.value.trim().split('.')[0].toLowerCase()
+      if (label) {
+        var name1 = document.getElementById('setup_new_group_names_1')
+        var name2 = document.getElementById('setup_new_group_names_2')
+        var expected1 = label + '-users'
+        var expected2 = label + '-admins'
+        var hasError = !!document.querySelector('.err')
+        if (name1) {
+          var v1 = name1.value.trim()
+          if (v1 === expected1) {
+            name1.dataset.autoValue = expected1
+          } else if (!v1 && !hasError) {
+            name1.value = expected1
+            name1.dataset.autoValue = expected1
+          } else {
+            name1.dataset.userEdited = '1'
+          }
+        }
+        if (name2) {
+          var v2 = name2.value.trim()
+          if (v2 === expected2) {
+            name2.dataset.autoValue = expected2
+          } else if (!v2 && !hasError) {
+            name2.value = expected2
+            name2.dataset.autoValue = expected2
+          } else {
+            name2.dataset.userEdited = '1'
+          }
+        }
+      }
+    }
+
     document.addEventListener('submit', function (ev) {
       if (ev.target && ev.target.getAttribute) onFormSubmit(ev) // form OR submitter data-confirm
       if (ev.target && ev.target.hasAttribute && ev.target.hasAttribute('data-testid') && ev.target.getAttribute('data-testid') === 'test-access-form') onTestAccessSubmit(ev)
@@ -624,6 +678,39 @@
       const t = ev.target
       if (t && t.hasAttribute && t.hasAttribute('data-rule-type')) onRuleTypeChange(t)
       if (isAutoSubmitTarget(t) && t.form && typeof t.form.requestSubmit === 'function') t.form.requestSubmit()
+      // F-6: Show/hide new group suggestion inputs when opt-in checkbox is toggled
+      if (t && t.id === 'setup_create_new_groups') {
+        const suggestions = document.getElementById('new-group-suggestions')
+        if (suggestions) suggestions.style.display = t.checked ? 'block' : 'none'
+        // CodeRabbit (PR #168): derive suggestions from the current FQDN when the
+        // box becomes checked, including when the FQDN was typed before checking.
+        // Preserve any names the operator already edited.
+        if (t.checked) {
+          const fqdnEl = document.querySelector("input[name='setup[fqdn]']")
+          if (fqdnEl) {
+            const label = fqdnEl.value.trim().split('.')[0].toLowerCase()
+            if (label) applySuggestions(label)
+          }
+        }
+      }
+    })
+
+    // F-6: Auto-fill suggested group names from the fqdn input when opted in.
+    // CodeRabbit (PR #168): track whether each input was manually edited so we
+    // only update untouched suggestions and never overwrite operator intent.
+    document.addEventListener('input', function (ev) {
+      const t = ev.target
+      if (t && t.name === 'setup[fqdn]') {
+        const optin = document.getElementById('setup_create_new_groups')
+        if (optin && optin.checked) {
+          const label = t.value.trim().split('.')[0].toLowerCase()
+          if (label) applySuggestions(label)
+        }
+      }
+      // Mark name inputs as user-edited the moment they type anything manually
+      if (t && (t.id === 'setup_new_group_names_1' || t.id === 'setup_new_group_names_2')) {
+        t.dataset.userEdited = '1'
+      }
     })
 
     document.addEventListener('keydown', onKeydown)

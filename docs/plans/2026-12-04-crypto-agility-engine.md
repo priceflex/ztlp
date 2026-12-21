@@ -1,8 +1,8 @@
 # Crypto agility engine: design
 
-> **Status: Phase 0 SHIPPED.** The RSA-default-removal slice (section 8) landed as
-> `SEC-5` (#161) and `SEC-6` (#163) in **v0.39.2**: ECDSA P-256 is the NS CA default,
+> **Status: Phase 0 (Section 8) implemented by this PR.** ECDSA P-256 is now the NS CA default,
 > unknown `key_type`s raise `ArgumentError`, and service certs are ECDSA by default.
+> Prerequisite security hardening (`SEC-5` #161 and `SEC-6` #163) shipped earlier in **v0.39.2**.
 > Everything below describing section 8 as "proposed" is written from before that ship.
 
 Status: **design, nothing here is implemented.** Tracking issue: #146 (with the owner's comment adding
@@ -471,8 +471,12 @@ Flag bit 0 = "channel binding supported" (section 4.5). Unknown TLV types are sk
 Compatibility (verified in code): every current reader ignores bytes after the NodeID.
 The Rust readers return the rest and the callers drop it (`quic_transport.rs:2835`, `:2868`;
 `bin/ztlp-cli.rs:6236`). The Elixir QUIC path matches `<<nid::16-bytes, _::binary>>`
-(`gateway/lib/ztlp_gateway/quic/handshake.ex:138`). The Elixir UDP path drops the msg1
-payload (`session.ex:1559`). The interop tests in slice 1 must confirm this end to end.
+(`gateway/lib/ztlp_gateway/quic/handshake.ex:138`). **However**, the current UDP `parse_format_field`
+accepts only an empty suffix or `[FORMAT_FIELD_TYPE, 1, 2]` (exactly three bytes) and rejects
+extra trailing bytes with `Malformed`. **Therefore, UDP Offer/Ack rollout MUST be gated on peer
+capability or use a versioned format tag rather than unconditionally appending to the v2 format field,**
+and must be tested against current responders to avoid breaking compatibility. The interop tests
+in slice 1 must confirm this end to end.
 
 ### 4.2 Choosing the attempt suite
 

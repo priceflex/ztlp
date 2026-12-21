@@ -159,6 +159,20 @@ defmodule ZtlpNs.CAKeyTypeTest do
       {:ok, root_der} = X509.pem_to_der(root_pem)
       {:ok, root_info} = X509.parse_cert(root_der)
       assert root_info.is_ca == true
+
+      # Verify cryptographic chain signatures:
+      # 1. Extract intermediate cert (first PEM block in chain_pem)
+      [inter_pem | _] =
+        chain_pem
+        |> String.split(~r/-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----/s, include_captures: true, trim: true)
+        |> Enum.reject(&(&1 == ""))
+      {:ok, inter_der} = X509.pem_to_der(inter_pem)
+
+      # 2. Verify leaf cert was signed by intermediate
+      assert X509.verify_cert(cert_der, inter_der), "Leaf cert must be signed by intermediate CA"
+
+      # 3. Verify intermediate cert was signed by root
+      assert X509.verify_cert(inter_der, root_der), "Intermediate cert must be signed by root CA"
     end
   end
 

@@ -95,7 +95,9 @@ defmodule ZtlpNs.X509 do
 
     subject_rdn = build_rdn(subject)
     validity = build_validity(validity_years * 365)
-    sig_alg = {:AlgorithmIdentifier, sig_alg_oid, @der_null}
+    # RFC 5758 Section 3.2: ECDSA AlgorithmIdentifier.parameters MUST be absent (:asn1_NOVALUE)
+    # Only RSA sig algorithms use NULL parameters (@der_null)
+    sig_alg = build_sig_alg(sig_alg_oid)
     pub_key_info = build_spki(public_key)
 
     extensions = [
@@ -125,7 +127,8 @@ defmodule ZtlpNs.X509 do
     issuer_rdn = build_rdn(issuer_subject)
     subject_rdn = build_rdn(subject)
     validity = build_validity(validity_years * 365)
-    sig_alg = {:AlgorithmIdentifier, sig_alg_oid, @der_null}
+    # RFC 5758 Section 3.2: ECDSA AlgorithmIdentifier.parameters MUST be absent (:asn1_NOVALUE)
+    sig_alg = build_sig_alg(sig_alg_oid)
     pub_key_info = build_spki(subject_public_key)
 
     issuer_pub = extract_public_key(issuer_private_key)
@@ -159,7 +162,8 @@ defmodule ZtlpNs.X509 do
     issuer_rdn = build_rdn(issuer_subject)
     subject_rdn = build_rdn(%{cn: hostname})
     validity = build_validity(validity_days)
-    sig_alg = {:AlgorithmIdentifier, sig_alg_oid, @der_null}
+    # RFC 5758 Section 3.2: ECDSA AlgorithmIdentifier.parameters MUST be absent (:asn1_NOVALUE)
+    sig_alg = build_sig_alg(sig_alg_oid)
     pub_key_info = build_spki(subject_public_key)
 
     issuer_pub = extract_public_key(issuer_private_key)
@@ -200,7 +204,8 @@ defmodule ZtlpNs.X509 do
     issuer_rdn = build_rdn(issuer_subject)
     subject_rdn = build_rdn(%{cn: node_name, o: zone})
     validity = build_validity(validity_days)
-    sig_alg = {:AlgorithmIdentifier, sig_alg_oid, @der_null}
+    # RFC 5758 Section 3.2: ECDSA AlgorithmIdentifier.parameters MUST be absent (:asn1_NOVALUE)
+    sig_alg = build_sig_alg(sig_alg_oid)
     pub_key_info = build_spki(subject_public_key)
 
     issuer_pub = extract_public_key(issuer_private_key)
@@ -385,6 +390,14 @@ defmodule ZtlpNs.X509 do
     cert = {:Certificate, tbs, sig_alg, signature}
     :public_key.der_encode(:Certificate, cert)
   end
+
+  # Build AlgorithmIdentifier with correct parameters per RFC 5758 Section 3.2
+  # ECDSA sig algorithms (ecdsa-with-SHA256) MUST have absent parameters (:asn1_NOVALUE)
+  # RSA sig algorithms (sha256WithRSAEncryption) use NULL parameters (@der_null)
+  defp build_sig_alg(@ecdsa_sha256_oid), do: {:AlgorithmIdentifier, @ecdsa_sha256_oid, :asn1_NOVALUE}
+  defp build_sig_alg(@rsa_sha256_oid), do: {:AlgorithmIdentifier, @rsa_sha256_oid, @der_null}
+  # Fallback for any other OID: use NULL (should not occur in practice)
+  defp build_sig_alg(oid), do: {:AlgorithmIdentifier, oid, @der_null}
 
   # ── Internal: Key Type Detection ──────────────────────────────────
 

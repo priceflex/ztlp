@@ -115,71 +115,68 @@ impl SuiteRegistry {
 
     pub fn builtin(
         default: Option<Arc<dyn crate::backend::Backend>>,
-        _fips: Option<Arc<dyn crate::backend::Backend>>,
+        fips: Option<Arc<dyn crate::backend::Backend>>,
     ) -> Self {
         let mut registry = Self::new();
 
-        // Register default backend suites
+        // Always register built-in suite definitions
+        registry.register(Suite {
+            id: SuiteId::DEFAULT_CLASSIC,
+            name: "DEFAULT-CLASSIC",
+            noise_pattern: "Noise_XX_25519_ChaChaPoly_BLAKE2s",
+            kem: None,
+            static_key: KeyType::X25519,
+            aead: AeadAlg::ChaCha20Poly1305,
+            hash: HashAlg::Blake2s,
+            record_sig: SigAlg::Ed25519,
+            token_mac: MacAlg::HmacBlake2s,
+            legacy_derivation: true,
+        });
+        registry.register(Suite {
+            id: SuiteId::DEFAULT_HYBRID_KEX,
+            name: "DEFAULT-HYBRID-KEX",
+            noise_pattern: "Noise_XXhfs_25519_ChaChaPoly_BLAKE2s_MlKem768",
+            kem: Some(KemAlg::MlKem768),
+            static_key: KeyType::X25519,
+            aead: AeadAlg::ChaCha20Poly1305,
+            hash: HashAlg::Blake2s,
+            record_sig: SigAlg::Ed25519,
+            token_mac: MacAlg::HmacBlake2s,
+            legacy_derivation: false,
+        });
+        registry.register(Suite {
+            id: SuiteId::FIPS_CLASSIC,
+            name: "FIPS-CLASSIC",
+            noise_pattern: "Noise_XX_P256_AESGCM_SHA256",
+            kem: None,
+            static_key: KeyType::P256,
+            aead: AeadAlg::Aes256Gcm,
+            hash: HashAlg::Sha256,
+            record_sig: SigAlg::EcdsaP256Sha256,
+            token_mac: MacAlg::HmacSha256,
+            legacy_derivation: false,
+        });
+        registry.register(Suite {
+            id: SuiteId::FIPS_HYBRID_KEX,
+            name: "FIPS-HYBRID-KEX",
+            noise_pattern: "Noise_XXhfs_P256_AESGCM_SHA256_MlKem768",
+            kem: Some(KemAlg::MlKem768),
+            static_key: KeyType::P256,
+            aead: AeadAlg::Aes256Gcm,
+            hash: HashAlg::Sha256,
+            record_sig: SigAlg::EcdsaP256Sha256,
+            token_mac: MacAlg::HmacSha256,
+            legacy_derivation: false,
+        });
+
         if let Some(backend) = default {
-            // Suite 0x0001: DEFAULT-CLASSIC
-            registry.register(Suite {
-                id: SuiteId::DEFAULT_CLASSIC,
-                name: "DEFAULT-CLASSIC",
-                noise_pattern: "Noise_XX_25519_ChaChaPoly_BLAKE2s",
-                kem: None,
-                static_key: KeyType::X25519,
-                aead: AeadAlg::ChaCha20Poly1305,
-                hash: HashAlg::Blake2s,
-                record_sig: SigAlg::Ed25519,
-                token_mac: MacAlg::HmacBlake2s,
-                legacy_derivation: true,
-            });
             registry.backends.insert(0x0001, backend.clone());
+            registry.backends.insert(0x0002, backend);
+        }
 
-            // Suite 0x0002: DEFAULT-HYBRID-KEX
-            registry.register(Suite {
-                id: SuiteId::DEFAULT_HYBRID_KEX,
-                name: "DEFAULT-HYBRID-KEX",
-                noise_pattern: "Noise_XXhfs_25519_ChaChaPoly_BLAKE2s_MlKem768",
-                kem: Some(KemAlg::MlKem768),
-                static_key: KeyType::X25519,
-                aead: AeadAlg::ChaCha20Poly1305,
-                hash: HashAlg::Blake2s,
-                record_sig: SigAlg::Ed25519,
-                token_mac: MacAlg::HmacBlake2s,
-                legacy_derivation: false,
-            });
-            registry.backends.insert(0x0002, backend.clone());
-
-            // FIPS suites
-            // Suite 0x0101: FIPS-CLASSIC
-            registry.register(Suite {
-                id: SuiteId::FIPS_CLASSIC,
-                name: "FIPS-CLASSIC",
-                noise_pattern: "Noise_XX_P256_AESGCM_SHA256",
-                kem: None,
-                static_key: KeyType::P256,
-                aead: AeadAlg::Aes256Gcm,
-                hash: HashAlg::Sha256,
-                record_sig: SigAlg::EcdsaP256Sha256,
-                token_mac: MacAlg::HmacSha256,
-                legacy_derivation: false,
-            });
-            // Note: FIPS backend not provided in builtin(), would need to be added
-
-            // Suite 0x0102: FIPS-HYBRID-KEX
-            registry.register(Suite {
-                id: SuiteId::FIPS_HYBRID_KEX,
-                name: "FIPS-HYBRID-KEX",
-                noise_pattern: "Noise_XXhfs_P256_AESGCM_SHA256_MlKem768",
-                kem: Some(KemAlg::MlKem768),
-                static_key: KeyType::P256,
-                aead: AeadAlg::Aes256Gcm,
-                hash: HashAlg::Sha256,
-                record_sig: SigAlg::EcdsaP256Sha256,
-                token_mac: MacAlg::HmacSha256,
-                legacy_derivation: false,
-            });
+        if let Some(backend) = fips {
+            registry.backends.insert(0x0101, backend.clone());
+            registry.backends.insert(0x0102, backend);
         }
 
         registry
@@ -207,7 +204,7 @@ impl SuiteRegistry {
     pub fn backend_for(&self, id: SuiteId) -> Result<&Arc<dyn crate::backend::Backend>> {
         self.backends
             .get(&id.0)
-            .ok_or_else(|| CryptoError::UnsupportedSuite(id.0))
+            .ok_or(CryptoError::UnsupportedSuite(id.0))
     }
 }
 

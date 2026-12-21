@@ -17,8 +17,8 @@ curve25519-dalek = "5.1.0"
 aes-gcm = "0.10"
 hkdf = "0.12"
 
-# Post-quantum KEM (ML-KEM-768)
-aws-lc-rs = "1.8"
+# Post-quantum KEM (ML-KEM-768 / ML-KEM-1024)
+aws-lc-rs = "1.20"
 
 # Zeroization, errors, randomness
 zeroize = "1.8"

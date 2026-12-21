@@ -4,14 +4,14 @@ use crate::suite::SuiteId;
 pub const TLV_TYPE_OFFER: u8 = 0xA1;
 pub const TLV_TYPE_ACK: u8 = 0xA2;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offer {
     pub version: u8,
     pub suites: Vec<SuiteId>,
     pub flags: u16,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ack {
     pub version: u8,
     pub chosen: SuiteId,
@@ -80,7 +80,7 @@ impl Offer {
         let count = data[offset] as usize;
         offset += 1;
 
-        if value_len < 4 + count * 2 + 2 {
+        if value_len < 4 + count * 2 {
             return Err(CryptoError::TlvError("Offer value truncated".to_string()));
         }
 
@@ -112,9 +112,9 @@ impl Offer {
 
     pub fn compute_transcript_hash(&self) -> Vec<u8> {
         // Hash the encoded Offer for transcript binding
-        use blake2::{digest::Update, Blake2s256};
+        use blake2::{Blake2s256, Digest};
         let mut hasher = Blake2s256::new();
-        hasher.update(&self.encode());
+        hasher.update(self.encode());
         hasher.finalize().to_vec()
     }
 }
@@ -186,7 +186,7 @@ impl Ack {
         let count = data[offset] as usize;
         offset += 1;
 
-        if value_len < 8 + count * 2 + 4 {
+        if value_len < 8 + count * 2 {
             return Err(CryptoError::TlvError("Ack value truncated".to_string()));
         }
 

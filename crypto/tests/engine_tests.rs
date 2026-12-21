@@ -1,228 +1,416 @@
-#[cfg(test)]
-mod tests {
-    use zeroize::Zeroizing;
-    use ztlp_crypto::{
-        backend::DefaultBackend,
-        error::CryptoError,
-        keys::{KeyHandle, SoftwareKeyHandle},
-        negotiation::{Ack, Offer},
-        policy::{check_negotiated_suite, choose_attempt_suite, Policy, PolicySource},
-        suite::{AeadAlg, Family, HashAlg, KeyType, MacAlg, SigAlg, Suite, SuiteId, SuiteRegistry},
-        Engine,
-    };
+use std::sync::Arc;
+use zeroize::Zeroizing;
+use ztlp_crypto::{
+    backend::{Aead, Backend, DefaultBackend, Hasher, Kem, Mac},
+    engine::{InitiatorConfig, ResponderConfig},
+    error::{CryptoError, Result},
+    keys::{KeyHandle, SoftwareKeyHandle},
+    negotiation::{Ack, Offer},
+    policy::{check_negotiated_suite, choose_attempt_suite, Policy},
+    suite::{
+        AeadAlg, Family, HashAlg, KemAlg, KeyType, MacAlg, SigAlg, Suite, SuiteId, SuiteRegistry,
+    },
+    Engine,
+};
 
-    #[test]
-    fn test_suite_registry_builtin() {
-        let default_backend = std::sync::Arc::new(DefaultBackend);
-        let registry = SuiteRegistry::builtin(Some(default_backend), None);
+#[test]
+fn suite_registry_builtin_and_ids() {
+    let default_backend = Arc::new(DefaultBackend);
+    let registry = SuiteRegistry::builtin(Some(default_backend), None);
 
-        let supported = registry.supported();
-        assert!(supported.contains(&SuiteId::DEFAULT_CLASSIC));
-        assert!(supported.contains(&SuiteId::DEFAULT_HYBRID_KEX));
+    assert_eq!(SuiteId::DEFAULT_CLASSIC.0, 0x0001);
+    assert_eq!(SuiteId::DEFAULT_HYBRID_KEX.0, 0x0002);
+    assert_eq!(SuiteId::FIPS_CLASSIC.0, 0x0101);
+    assert_eq!(SuiteId::FIPS_HYBRID_KEX.0, 0x0102);
+
+    assert_eq!(SuiteId::DEFAULT_CLASSIC.family(), Family::Default);
+    assert_eq!(SuiteId::FIPS_CLASSIC.family(), Family::Fips);
+
+    let supported = registry.supported();
+    assert!(supported.contains(&SuiteId::DEFAULT_CLASSIC));
+    assert!(supported.contains(&SuiteId::DEFAULT_HYBRID_KEX));
+    assert!(!supported.contains(&SuiteId::FIPS_CLASSIC));
+}
+
+#[test]
+fn swappable_custom_backend_replaces_default_without_caller_changes() {
+    struct MockBackend;
+    impl Backend for MockBackend {
+        fn name(&self) -> &'static str {
+            "mock-fips-backend"
+        }
+        fn approved_mode(&self) -> bool {
+            true
+        }
+        fn supports(&self, suite: &Suite) -> bool {
+            suite.id.family() == Family::Fips
+        }
+        fn aead(&self, alg: AeadAlg, key: &[u8]) -> Result<Box<dyn Aead>> {
+            DefaultBackend.aead(alg, key)
+        }
+        fn hash(&self, alg: HashAlg) -> Box<dyn Hasher> {
+            DefaultBackend.hash(alg)
+        }
+        fn mac(&self, alg: MacAlg, key: &[u8]) -> Result<Box<dyn Mac>> {
+            DefaultBackend.mac(alg, key)
+        }
+        fn hkdf(
+            &self,
+            alg: HashAlg,
+            salt: &[u8],
+            ikm: &[u8],
+            info: &[u8],
+            out: &mut [u8],
+        ) -> Result<()> {
+            DefaultBackend.hkdf(alg, salt, ikm, info, out)
+        }
+        fn kem(&self, alg: KemAlg) -> Result<Box<dyn Kem>> {
+            DefaultBackend.kem(alg)
+        }
+        fn verify(&self, alg: SigAlg, pk: &[u8], msg: &[u8], sig: &[u8]) -> Result<()> {
+            DefaultBackend.verify(alg, pk, msg, sig)
+        }
+        fn generate_key(&self, kt: KeyType) -> Result<Box<dyn KeyHandle>> {
+            DefaultBackend.generate_key(kt)
+        }
+        fn fill_random(&self, out: &mut [u8]) -> Result<()> {
+            DefaultBackend.fill_random(out)
+        }
+        fn noise_resolver(
+            &self,
+            static_key: Option<&dyn KeyHandle>,
+        ) -> Box<dyn snow::resolvers::CryptoResolver + Send + Sync> {
+            DefaultBackend.noise_resolver(static_key)
+        }
     }
 
-    #[test]
-    fn test_suite_ids() {
-        assert_eq!(SuiteId::DEFAULT_CLASSIC.0, 0x0001);
-        assert_eq!(SuiteId::DEFAULT_HYBRID_KEX.0, 0x0002);
-        assert_eq!(SuiteId::FIPS_CLASSIC.0, 0x0101);
-        assert_eq!(SuiteId::FIPS_HYBRID_KEX.0, 0x0102);
+    let registry = SuiteRegistry::builtin(None, Some(Arc::new(MockBackend)));
+    let backend = registry.backend_for(SuiteId::FIPS_CLASSIC).unwrap();
+    assert_eq!(backend.name(), "mock-fips-backend");
+    assert!(backend.approved_mode());
+    assert!(registry.backend_for(SuiteId::DEFAULT_CLASSIC).is_err());
+}
 
-        assert_eq!(SuiteId::DEFAULT_CLASSIC.family(), Family::Default);
-        assert_eq!(SuiteId::FIPS_CLASSIC.family(), Family::Fips);
+#[test]
+fn aead_chacha20_and_aes256_gcm_roundtrip_and_tamper_rejection() {
+    let backend = DefaultBackend;
+    let key = [0x42u8; 32];
+    let nonce = [0x01u8; 12];
+    let aad = b"ztlp-header-v1";
+    let pt = b"post-quantum agile payload";
+
+    for alg in [AeadAlg::ChaCha20Poly1305, AeadAlg::Aes256Gcm] {
+        let cipher = backend.aead(alg, &key).unwrap();
+        let mut ct = cipher.seal(&nonce, aad, pt);
+        assert_ne!(ct, pt);
+        assert_eq!(cipher.open(&nonce, aad, &ct).unwrap(), pt);
+
+        // Tampered ciphertext must fail authentication
+        ct[0] ^= 0xff;
+        assert!(matches!(
+            cipher.open(&nonce, aad, &ct),
+            Err(CryptoError::DecryptionFailed)
+        ));
     }
+}
 
-    #[test]
-    fn test_policy_allowed_and_minimum() {
-        let policy = Policy::new(
-            vec![SuiteId::DEFAULT_CLASSIC, SuiteId::DEFAULT_HYBRID_KEX],
-            SuiteId::DEFAULT_CLASSIC,
-        );
+#[test]
+fn hash_mac_and_hkdf_all_algorithms() {
+    let backend = DefaultBackend;
 
-        assert!(policy.is_allowed(SuiteId::DEFAULT_CLASSIC));
-        assert!(policy.is_allowed(SuiteId::DEFAULT_HYBRID_KEX));
-        assert!(!policy.is_allowed(SuiteId::FIPS_CLASSIC));
+    for (alg, expected_len) in [
+        (HashAlg::Blake2s, 32),
+        (HashAlg::Sha256, 32),
+        (HashAlg::Sha384, 48),
+    ] {
+        let mut h = backend.hash(alg);
+        h.update(b"ztlp-crypto");
+        assert_eq!(h.finalize().len(), expected_len);
 
-        assert!(policy.is_above_minimum(SuiteId::DEFAULT_CLASSIC));
-        assert!(policy.is_above_minimum(SuiteId::DEFAULT_HYBRID_KEX));
-        assert!(!policy.is_above_minimum(SuiteId(0x0000)));
-    }
-
-    #[test]
-    fn test_policy_revoked() {
-        let mut policy = Policy::new(
-            vec![SuiteId::DEFAULT_CLASSIC, SuiteId::DEFAULT_HYBRID_KEX],
-            SuiteId::DEFAULT_CLASSIC,
-        );
-        policy.revoked.push(SuiteId::DEFAULT_CLASSIC);
-
-        assert!(!policy.is_allowed(SuiteId::DEFAULT_CLASSIC));
-        assert!(policy.is_allowed(SuiteId::DEFAULT_HYBRID_KEX));
-    }
-
-    #[test]
-    fn test_choose_attempt_suite() {
-        let policy = Policy::new(
-            vec![SuiteId::DEFAULT_CLASSIC, SuiteId::DEFAULT_HYBRID_KEX],
-            SuiteId::DEFAULT_CLASSIC,
-        );
-
-        let peer_suites = vec![SuiteId::DEFAULT_CLASSIC];
-        let chosen = choose_attempt_suite(&peer_suites, &policy).unwrap();
-        assert_eq!(chosen, SuiteId::DEFAULT_CLASSIC);
-
-        let peer_suites = vec![SuiteId::DEFAULT_CLASSIC, SuiteId::DEFAULT_HYBRID_KEX];
-        let chosen = choose_attempt_suite(&peer_suites, &policy).unwrap();
-        assert_eq!(chosen, SuiteId::DEFAULT_HYBRID_KEX); // Picks highest
-
-        // No intersection
-        let peer_suites = vec![SuiteId::FIPS_CLASSIC];
-        let result = choose_attempt_suite(&peer_suites, &policy);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_check_negotiated_suite_downgrade() {
-        let policy = Policy::new(
-            vec![SuiteId::DEFAULT_CLASSIC, SuiteId::DEFAULT_HYBRID_KEX],
-            SuiteId::DEFAULT_CLASSIC,
-        );
-
-        // No downgrade
-        check_negotiated_suite(SuiteId::DEFAULT_CLASSIC, SuiteId::DEFAULT_CLASSIC, &policy)
+        let mut okm = [0u8; 32];
+        backend
+            .hkdf(alg, b"salt", b"ikm", b"ztlp-info", &mut okm)
             .unwrap();
+        assert_ne!(okm, [0u8; 32]);
+    }
+
+    for alg in [MacAlg::HmacBlake2s, MacAlg::HmacSha256] {
+        let mut m = backend.mac(alg, b"secret-key").unwrap();
+        m.update(b"enrollment-token");
+        let tag = m.finalize();
+        assert_eq!(tag.len(), 32);
+    }
+}
+
+#[test]
+fn x25519_dh_and_ed25519_sign_verify() {
+    let backend = DefaultBackend;
+
+    let alice = backend.generate_key(KeyType::X25519).unwrap();
+    let bob = backend.generate_key(KeyType::X25519).unwrap();
+    assert_eq!(alice.public_key().len(), 32);
+    assert_eq!(bob.public_key().len(), 32);
+    assert_ne!(alice.public_key(), bob.public_key());
+
+    let ss_a = alice.agree(&bob.public_key()).unwrap();
+    let ss_b = bob.agree(&alice.public_key()).unwrap();
+    assert_eq!(ss_a.as_slice(), ss_b.as_slice());
+
+    // Low-order all-zeros peer key must be rejected
+    assert!(alice.agree(&[0u8; 32]).is_err());
+
+    // Ed25519 sign + verify
+    let signer = backend.generate_key(KeyType::Ed25519).unwrap();
+    let msg = b"canonical-ns-record";
+    let sig = signer.sign(msg).unwrap();
+    backend
+        .verify(SigAlg::Ed25519, &signer.public_key(), msg, &sig)
+        .unwrap();
+    assert!(backend
+        .verify(SigAlg::Ed25519, &signer.public_key(), b"tampered", &sig)
+        .is_err());
+}
+
+#[test]
+fn real_ml_kem_768_and_1024_roundtrip_via_aws_lc_rs() {
+    let backend = DefaultBackend;
+
+    for alg in [KemAlg::MlKem768, KemAlg::MlKem1024] {
+        let kem = backend.kem(alg).unwrap();
+        let (pk, sk) = kem.keypair().unwrap();
+        assert!(!pk.is_empty());
+
+        let (ct, ss_enc) = kem.encapsulate(&pk).unwrap();
+        assert_eq!(ss_enc.len(), 32);
+
+        let ss_dec = sk.decapsulate(&ct).unwrap();
+        assert_eq!(ss_enc.as_slice(), ss_dec.as_slice());
+
+        // Decapsulating with a different key / tampered ciphertext must not match
+        let (_pk2, sk2) = kem.keypair().unwrap();
+        let mut bad_ct = ct.clone();
+        bad_ct[0] ^= 0xff;
+        let ss_bad = sk2.decapsulate(&bad_ct).unwrap();
+        assert_ne!(ss_enc.as_slice(), ss_bad.as_slice());
+    }
+}
+
+#[test]
+fn policy_selection_revocation_and_downgrade_checks() {
+    let mut policy = Policy::new(
+        vec![SuiteId::DEFAULT_CLASSIC, SuiteId::DEFAULT_HYBRID_KEX],
+        SuiteId::DEFAULT_CLASSIC,
+    );
+
+    let chosen = choose_attempt_suite(
+        &[SuiteId::DEFAULT_CLASSIC, SuiteId::DEFAULT_HYBRID_KEX],
+        &policy,
+    )
+    .unwrap();
+    assert_eq!(chosen, SuiteId::DEFAULT_HYBRID_KEX);
+
+    // No intersection
+    assert!(choose_attempt_suite(&[SuiteId::FIPS_CLASSIC], &policy).is_err());
+
+    // Downgrade detected when negotiated < attempted
+    assert!(matches!(
         check_negotiated_suite(
-            SuiteId::DEFAULT_CLASSIC,
             SuiteId::DEFAULT_HYBRID_KEX,
+            SuiteId::DEFAULT_CLASSIC,
             &policy,
+        ),
+        Err(CryptoError::DowngradeDetected)
+    ));
+
+    // Revoking a suite removes it from allowed
+    policy.revoked.push(SuiteId::DEFAULT_CLASSIC);
+    assert!(!policy.is_allowed(SuiteId::DEFAULT_CLASSIC));
+    assert!(policy.is_allowed(SuiteId::DEFAULT_HYBRID_KEX));
+}
+
+#[test]
+fn offer_and_ack_tlv_roundtrip() {
+    let offer = Offer::new(vec![SuiteId::DEFAULT_CLASSIC, SuiteId::DEFAULT_HYBRID_KEX]);
+    let enc = offer.encode();
+    let (dec, consumed) = Offer::decode(&enc).unwrap();
+    assert_eq!(consumed, enc.len());
+    assert_eq!(dec, offer);
+    assert_eq!(
+        dec.compute_transcript_hash(),
+        offer.compute_transcript_hash()
+    );
+
+    let ack = Ack::new(
+        SuiteId::DEFAULT_CLASSIC,
+        vec![SuiteId::DEFAULT_CLASSIC],
+        SuiteId::DEFAULT_CLASSIC,
+    );
+    let enc_ack = ack.encode();
+    let (dec_ack, consumed_ack) = Ack::decode(&enc_ack).unwrap();
+    assert_eq!(consumed_ack, enc_ack.len());
+    assert_eq!(dec_ack, ack);
+}
+
+#[test]
+fn full_suite_0x0001_noise_xx_handshake_and_bidirectional_aead() {
+    let registry = SuiteRegistry::builtin(Some(Arc::new(DefaultBackend)), None);
+    let policy = Policy::new(vec![SuiteId::DEFAULT_CLASSIC], SuiteId::DEFAULT_CLASSIC);
+    let engine = Engine::new(registry, policy);
+
+    let init_key = SoftwareKeyHandle::new_x25519(Zeroizing::new(vec![0x11u8; 32])).unwrap();
+    let resp_key = SoftwareKeyHandle::new_x25519(Zeroizing::new(vec![0x22u8; 32])).unwrap();
+    let init_id = [0xAAu8; 16];
+    let resp_id = [0xBBu8; 16];
+
+    let mut initiator = engine
+        .initiator(InitiatorConfig {
+            static_key: &init_key,
+            node_id: init_id,
+            attempt: SuiteId::DEFAULT_CLASSIC,
+            peer_known_new: true,
+            channel_binding: None,
+        })
+        .unwrap();
+
+    let mut responder = engine
+        .responder(ResponderConfig {
+            static_key: &resp_key,
+            node_id: resp_id,
+            peer_known_new: true,
+            channel_binding: None,
+        })
+        .unwrap();
+
+    // 3-message Noise_XX exchange with Offer/Ack TLVs
+    let m1 = initiator.write_message(b"hello-from-init").unwrap();
+    let p1 = responder.read_message(&m1).unwrap();
+    assert_eq!(p1, b"hello-from-init");
+
+    let m2 = responder.write_message(b"hello-from-resp").unwrap();
+    let p2 = initiator.read_message(&m2).unwrap();
+    assert_eq!(p2, b"hello-from-resp");
+
+    let m3 = initiator.write_message(b"done").unwrap();
+    let p3 = responder.read_message(&m3).unwrap();
+    assert_eq!(p3, b"done");
+
+    let est_init = initiator.finish().unwrap();
+    let est_resp = responder.finish().unwrap();
+
+    assert_eq!(est_init.suite, SuiteId::DEFAULT_CLASSIC);
+    assert_eq!(est_resp.suite, SuiteId::DEFAULT_CLASSIC);
+    assert!(!est_init.peer_was_legacy);
+    assert!(!est_resp.peer_was_legacy);
+    assert_eq!(est_init.peer_node_id, resp_id);
+    assert_eq!(est_resp.peer_node_id, init_id);
+    assert_eq!(
+        est_init.rekey_chain.as_slice(),
+        est_resp.rekey_chain.as_slice()
+    );
+
+    // Bidirectional transport AEAD verification
+    let nonce = [0u8; 12];
+    let ct_i2r = est_init.send.seal(&nonce, b"i2r", b"ping from initiator");
+    assert_eq!(
+        est_resp.recv.open(&nonce, b"i2r", &ct_i2r).unwrap(),
+        b"ping from initiator"
+    );
+
+    let ct_r2i = est_resp.send.seal(&nonce, b"r2i", b"pong from responder");
+    assert_eq!(
+        est_init.recv.open(&nonce, b"r2i", &ct_r2i).unwrap(),
+        b"pong from responder"
+    );
+}
+
+#[test]
+fn legacy_peer_compat_and_downgrade_rejection() {
+    let registry = SuiteRegistry::builtin(Some(Arc::new(DefaultBackend)), None);
+    let policy = Policy::new(vec![SuiteId::DEFAULT_CLASSIC], SuiteId::DEFAULT_CLASSIC);
+    let engine = Engine::new(registry, policy);
+
+    let init_key = SoftwareKeyHandle::new_x25519(Zeroizing::new(vec![0x33u8; 32])).unwrap();
+    let resp_key = SoftwareKeyHandle::new_x25519(Zeroizing::new(vec![0x44u8; 32])).unwrap();
+
+    // Case 1: legacy initiator -> new responder with peer_known_new = false -> succeeds with peer_was_legacy = true
+    let mut legacy_init = engine
+        .initiator(InitiatorConfig {
+            static_key: &init_key,
+            node_id: [1u8; 16],
+            attempt: SuiteId::DEFAULT_CLASSIC,
+            peer_known_new: false,
+            channel_binding: None,
+        })
+        .unwrap();
+    legacy_init.set_legacy_mode(true);
+
+    let mut resp_compat = engine
+        .responder(ResponderConfig {
+            static_key: &resp_key,
+            node_id: [2u8; 16],
+            peer_known_new: false,
+            channel_binding: None,
+        })
+        .unwrap();
+
+    let m1 = legacy_init.write_message(b"legacy").unwrap();
+    assert_eq!(resp_compat.read_message(&m1).unwrap(), b"legacy");
+    let m2 = resp_compat.write_message(b"ok").unwrap();
+    assert_eq!(legacy_init.read_message(&m2).unwrap(), b"ok");
+    let m3 = legacy_init.write_message(b"").unwrap();
+    assert_eq!(resp_compat.read_message(&m3).unwrap(), b"");
+    assert!(resp_compat.finish().unwrap().peer_was_legacy);
+
+    // Case 2: legacy initiator -> responder with peer_known_new = true -> DowngradeDetected!
+    let mut legacy_init2 = engine
+        .initiator(InitiatorConfig {
+            static_key: &init_key,
+            node_id: [1u8; 16],
+            attempt: SuiteId::DEFAULT_CLASSIC,
+            peer_known_new: false,
+            channel_binding: None,
+        })
+        .unwrap();
+    legacy_init2.set_legacy_mode(true);
+
+    let mut resp_strict = engine
+        .responder(ResponderConfig {
+            static_key: &resp_key,
+            node_id: [2u8; 16],
+            peer_known_new: true,
+            channel_binding: None,
+        })
+        .unwrap();
+
+    let m1_strict = legacy_init2.write_message(b"stripped").unwrap();
+    assert!(matches!(
+        resp_strict.read_message(&m1_strict),
+        Err(CryptoError::DowngradeDetected)
+    ));
+}
+
+#[test]
+fn engine_record_signing_and_token_mac() {
+    let registry = SuiteRegistry::builtin(Some(Arc::new(DefaultBackend)), None);
+    let policy = Policy::new(vec![SuiteId::DEFAULT_CLASSIC], SuiteId::DEFAULT_CLASSIC);
+    let engine = Engine::new(registry, policy);
+
+    let ed_key = DefaultBackend.generate_key(KeyType::Ed25519).unwrap();
+    let canonical = b"svc.app.example.ztlp:v1";
+    let sig = engine
+        .sign_record(SuiteId::DEFAULT_CLASSIC, ed_key.as_ref(), canonical)
+        .unwrap();
+    engine
+        .verify_record(
+            SuiteId::DEFAULT_CLASSIC,
+            &ed_key.public_key(),
+            canonical,
+            &sig,
         )
         .unwrap();
 
-        // Downgrade detected
-        let result = check_negotiated_suite(
-            SuiteId::DEFAULT_HYBRID_KEX,
-            SuiteId::DEFAULT_CLASSIC,
-            &policy,
-        );
-        assert!(matches!(result, Err(CryptoError::DowngradeDetected)));
-    }
-
-    #[test]
-    fn test_offer_tlv_encoding_decoding() {
-        let offer = Offer::new(vec![SuiteId::DEFAULT_CLASSIC, SuiteId::DEFAULT_HYBRID_KEX]);
-
-        let encoded = offer.encode();
-        let (decoded, _) = Offer::decode(&encoded).unwrap();
-
-        assert_eq!(decoded.version, offer.version);
-        assert_eq!(decoded.suites, offer.suites);
-        assert_eq!(decoded.flags, offer.flags);
-    }
-
-    #[test]
-    fn test_ack_tlv_encoding_decoding() {
-        let ack = Ack::new(
-            SuiteId::DEFAULT_CLASSIC,
-            vec![SuiteId::DEFAULT_CLASSIC, SuiteId::DEFAULT_HYBRID_KEX],
-            SuiteId::DEFAULT_CLASSIC,
-        );
-
-        let encoded = ack.encode();
-        let (decoded, _) = Ack::decode(&encoded).unwrap();
-
-        assert_eq!(decoded.version, ack.version);
-        assert_eq!(decoded.chosen, ack.chosen);
-        assert_eq!(decoded.suites, ack.suites);
-        assert_eq!(decoded.policy_min, ack.policy_min);
-    }
-
-    #[test]
-    fn test_software_key_handle_x25519() {
-        let mut secret = vec![0u8; 32];
-        secret[0] = 1; // Arbitrary test key
-        let zeroized = Zeroizing::new(secret);
-
-        let key = SoftwareKeyHandle::new_x25519(zeroized).unwrap();
-        assert_eq!(key.key_type(), KeyType::X25519);
-        assert_eq!(key.public_key().len(), 32);
-
-        // Test agreement
-        let peer_secret = vec![0u8; 32];
-        peer_secret[0] = 2;
-        let peer_key = SoftwareKeyHandle::new_x25519(Zeroizing::new(peer_secret)).unwrap();
-
-        let shared1 = key.agree(&peer_key.public_key()).unwrap();
-        let shared2 = peer_key.agree(&key.public_key()).unwrap();
-
-        assert_eq!(shared1.as_slice(), shared2.as_slice());
-    }
-
-    #[test]
-    fn test_software_key_handle_ed25519() {
-        let mut secret = vec![0u8; 32];
-        secret[0] = 3;
-        let zeroized = Zeroizing::new(secret);
-
-        let key = SoftwareKeyHandle::new_ed25519(zeroized).unwrap();
-        assert_eq!(key.key_type(), KeyType::Ed25519);
-        assert_eq!(key.public_key().len(), 32);
-
-        // Test sign
-        let msg = b"test message";
-        let sig = key.sign(msg).unwrap();
-        assert_eq!(sig.len(), 64);
-    }
-
-    #[test]
-    fn test_default_backend_aead() {
-        let backend = DefaultBackend;
-
-        let key = [0u8; 32];
-        let aead = backend.aead(AeadAlg::ChaCha20Poly1305, &key).unwrap();
-        let nonce = [0u8; 12];
-        let aad = b"associated data";
-        let plaintext = b"hello world";
-
-        let ciphertext = aead.seal(&nonce, aad, plaintext);
-        let decrypted = aead.open(&nonce, aad, &ciphertext).unwrap();
-
-        assert_eq!(decrypted, plaintext);
-    }
-
-    #[test]
-    fn test_default_backend_hash() {
-        let backend = DefaultBackend;
-
-        let mut hasher = backend.hash(HashAlg::Blake2s);
-        hasher.update(b"test data");
-        let hash1 = hasher.finalize();
-
-        let mut hasher = backend.hash(HashAlg::Sha256);
-        hasher.update(b"test data");
-        let hash2 = hasher.finalize();
-
-        assert_eq!(hash1.len(), 32); // Blake2s-256
-        assert_eq!(hash2.len(), 32); // SHA-256
-        assert_ne!(hash1, hash2);
-    }
-
-    #[test]
-    fn test_engine_token_mac() {
-        let default_backend = std::sync::Arc::new(DefaultBackend);
-        let registry = SuiteRegistry::builtin(Some(default_backend), None);
-        let policy = Policy::new(vec![SuiteId::DEFAULT_CLASSIC], SuiteId::DEFAULT_CLASSIC);
-
-        let engine = Engine::new(registry, policy);
-        let key = b"test key";
-        let data = b"test data";
-
-        let mac_default = engine.token_mac(Family::Default, key, data);
-        assert_eq!(mac_default.len(), 32);
-
-        let mac_fips = engine.token_mac(Family::Fips, key, data);
-        assert_eq!(mac_fips.len(), 32);
-
-        // Different families should produce different MACs
-        assert_ne!(mac_default, mac_fips);
-    }
+    let mac_default = engine.token_mac(Family::Default, b"key", b"token");
+    let mac_fips = engine.token_mac(Family::Fips, b"key", b"token");
+    assert_ne!(mac_default, mac_fips);
+    assert_ne!(mac_default, [0u8; 32]);
 }

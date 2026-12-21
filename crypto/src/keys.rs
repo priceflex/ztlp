@@ -16,6 +16,10 @@ pub trait KeyHandle: Send + Sync {
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>>;
     fn agree(&self, peer_public: &[u8]) -> Result<Zeroizing<Vec<u8>>>;
     fn storage(&self) -> KeyStorage;
+    /// Optional raw private key bytes for software-backed keys (returns `None` for TPM/Secure Enclave).
+    fn export_private_key(&self) -> Option<Zeroizing<Vec<u8>>> {
+        None
+    }
 }
 
 /// Software-backed key handle for X25519 and Ed25519
@@ -32,9 +36,13 @@ impl SoftwareKeyHandle {
             return Err(CryptoError::InvalidKey);
         }
 
-        // Derive public key from secret - placeholder
-        // Real implementation would use x25519-dalek or curve25519-dalek
-        let public_key = secret.as_slice().to_vec(); // Temporary
+        let mut secret_arr = [0u8; 32];
+        secret_arr.copy_from_slice(&secret);
+        let public_key =
+            curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(secret_arr)
+                .to_bytes()
+                .to_vec();
+        zeroize::Zeroize::zeroize(&mut secret_arr);
 
         Ok(Self {
             key_type: KeyType::X25519,
@@ -85,13 +93,24 @@ impl KeyHandle for SoftwareKeyHandle {
         }
     }
 
-    fn agree(&self, _peer_public: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    fn agree(&self, peer_public: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         match self.key_type {
             KeyType::X25519 => {
-                // X25519 DH - placeholder for now
-                Err(CryptoError::BackendError(
-                    "X25519 agree pending".to_string(),
-                ))
+                if peer_public.len() != 32 {
+                    return Err(CryptoError::InvalidKey);
+                }
+                let mut peer_arr = [0u8; 32];
+                peer_arr.copy_from_slice(peer_public);
+                let mut secret_arr = [0u8; 32];
+                secret_arr.copy_from_slice(&self.secret_key);
+                let shared = curve25519_dalek::montgomery::MontgomeryPoint(peer_arr)
+                    .mul_clamped(secret_arr)
+                    .to_bytes();
+                zeroize::Zeroize::zeroize(&mut secret_arr);
+                if shared.iter().all(|&b| b == 0) {
+                    return Err(CryptoError::InvalidKey);
+                }
+                Ok(Zeroizing::new(shared.to_vec()))
             }
             _ => Err(CryptoError::InvalidKey),
         }
@@ -99,6 +118,10 @@ impl KeyHandle for SoftwareKeyHandle {
 
     fn storage(&self) -> KeyStorage {
         self.storage
+    }
+
+    fn export_private_key(&self) -> Option<Zeroizing<Vec<u8>>> {
+        Some(self.secret_key.clone())
     }
 }
 

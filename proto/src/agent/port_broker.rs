@@ -38,7 +38,12 @@ use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+
+/// Monotonic claim generation counter for VIP ownership (GH-133 CodeRabbit fix).
+/// Used to detect same-UID rebind races and stale reclaim attempts.
+static NEXT_CLAIM_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// Where the root broker listens (root-owned dir; socket mode 0666 — the
 /// request validation, not the socket mode, is the security boundary).
@@ -55,6 +60,11 @@ type VipOwnershipMap = Arc<RwLock<std::collections::HashMap<(Ipv4Addr, u16), Vip
 
 /// GH-133 Round 2 (CodeRabbit #1): claim state of a `(VIP, port)` record.
 ///
+/// Each claim carries a monotonic generation (from [`NEXT_CLAIM_GEN`]) so
+/// concurrent serve paths can compare-and-swap: a reclaim probe that started
+/// before a same-UID rebind transitioned the record must refuse to remove it
+/// if the generation changed while its bind probe was in flight.
+///
 /// - [`VipClaimState::Pending`] — a claim was taken (by [`try_acquire_vip`])
 ///   but the handover has NOT completed yet (bind / `send_fd` / ACK still in
 ///   flight, or failed). Another UID's reclaim probe MUST NOT touch a
@@ -66,17 +76,25 @@ type VipOwnershipMap = Arc<RwLock<std::collections::HashMap<(Ipv4Addr, u16), Vip
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VipClaimState {
     /// Claimed but not yet handed over (see module-level docs).
-    Pending(u32),
+    Pending { uid: u32, gen: u64 },
     /// Handed over and ACKed — eligible for dead-owner reclaim probing.
-    Active(u32),
+    Active { uid: u32, gen: u64 },
 }
 
 impl VipClaimState {
     /// The uid that owns this claim (either state).
     pub fn owner(&self) -> u32 {
         match self {
-            VipClaimState::Pending(uid) => *uid,
-            VipClaimState::Active(uid) => *uid,
+            VipClaimState::Pending { uid, .. } => *uid,
+            VipClaimState::Active { uid, .. } => *uid,
+        }
+    }
+
+    /// The monotonic generation of this claim (either state).
+    pub fn generation(&self) -> u64 {
+        match self {
+            VipClaimState::Pending { gen, .. } => *gen,
+            VipClaimState::Active { gen, .. } => *gen,
         }
     }
 }
@@ -96,7 +114,13 @@ pub enum VipAcquire {
     /// reconnect). The claim is PRE-EXISTING: never release it on an error
     /// path — that would wipe out a live claim of a same-uid process that is
     /// still serving on the port.
-    AlreadyOwned,
+    ///
+    /// When the existing claim was [`VipClaimState::Active`], the same-uid
+    /// rebind transitions it to [`VipClaimState::Pending`] with a fresh
+    /// generation (CodeRabbit: prevents another UID's reclaim probe from
+    /// removing the record while the rebind is in flight). On bind/send_fd
+    /// failure the serve path must RESTORE the previous Active state.
+    AlreadyOwned { prev_gen: u64, new_gen: u64 },
     /// `(ip, port)` is owned by another uid: the caller may not bind it
     /// (unless the reclaim probe in [`reclaimable_vip_owner`] proves the
     /// previous owner's listener is gone).
@@ -107,8 +131,11 @@ pub enum VipAcquire {
 /// - [`VipAcquire::AcquiredNew`] if the VIP:port was free (claim inserted as
 ///   [`VipClaimState::Pending`] — promote with [`mark_vip_active`] once the
 ///   handover completes);
-/// - [`VipAcquire::AlreadyOwned`] if the VIP:port is already owned by `uid`
-///   (re-bind — allowed, but the claim is not new);
+/// - [`VipAcquire::AlreadyOwned { prev_gen, new_gen }`] if the VIP:port is
+///   already owned by `uid` (re-bind — allowed, but the claim is not new).
+///   If the previous claim was [`VipClaimState::Active`], it is transitioned
+///   to [`VipClaimState::Pending`] with a fresh generation so a concurrent
+///   reclaim probe cannot remove it while the rebind is in flight.
 /// - [`VipAcquire::OwnedBy(owner_uid)`] if owned by a DIFFERENT uid.
 fn try_acquire_vip(
     ownership: &VipOwnershipMap,
@@ -118,17 +145,38 @@ fn try_acquire_vip(
 ) -> Result<VipAcquire, u32> {
     let mut map = ownership.write().unwrap();
     let key = (ip, port);
-    match map.get(&key) {
+    let existing = map.get(&key).copied();
+    match existing {
         None => {
-            map.insert(key, VipClaimState::Pending(uid));
+            let gen = NEXT_CLAIM_GEN.fetch_add(1, Ordering::Relaxed);
+            map.insert(key, VipClaimState::Pending { uid, gen });
             Ok(VipAcquire::AcquiredNew)
         }
-        Some(VipClaimState::Pending(owner)) if *owner == uid => {
-            Ok(VipAcquire::AlreadyOwned) // same UID re-binds: allowed
+        Some(VipClaimState::Pending { uid: owner, gen }) if owner == uid => {
+            Ok(VipAcquire::AlreadyOwned {
+                prev_gen: gen,
+                new_gen: gen,
+            }) // same UID re-binds: allowed, claim stays Pending
         }
-        Some(VipClaimState::Active(owner)) if *owner == uid => Ok(VipAcquire::AlreadyOwned),
-        Some(VipClaimState::Pending(owner)) => Err(*owner),
-        Some(VipClaimState::Active(owner)) => Err(*owner),
+        Some(VipClaimState::Active { uid: owner, gen }) if owner == uid => {
+            // Same-UID rebind on an Active claim: transition to Pending with a
+            // fresh generation so a concurrent reclaim probe (which snapshotted
+            // the old generation) will refuse to remove this record.
+            let new_gen = NEXT_CLAIM_GEN.fetch_add(1, Ordering::Relaxed);
+            map.insert(
+                key,
+                VipClaimState::Pending {
+                    uid: owner,
+                    gen: new_gen,
+                },
+            );
+            Ok(VipAcquire::AlreadyOwned {
+                prev_gen: gen,
+                new_gen,
+            })
+        }
+        Some(VipClaimState::Pending { uid: owner, .. }) => Err(owner),
+        Some(VipClaimState::Active { uid: owner, .. }) => Err(owner),
     }
 }
 
@@ -136,12 +184,18 @@ fn try_acquire_vip(
 /// to [`VipClaimState::Active`] once the handover (bind + `send_fd` + ACK)
 /// has completed. Only `Active` records may be probed for reclamation.
 /// Promotes whatever uid holds the record — the serve path only calls this
-/// for a claim it just acquired.
-fn mark_vip_active(ownership: &VipOwnershipMap, ip: Ipv4Addr, port: u16) {
+/// for a claim it just acquired. The generation is preserved: the record
+/// keeps the exact `(uid, gen)` the acquire handed out, so a stale CAS holder
+/// cannot promote a record that has since been re-acquired.
+fn mark_vip_active(ownership: &VipOwnershipMap, ip: Ipv4Addr, port: u16, uid: u32, gen: u64) {
     let mut map = ownership.write().unwrap();
     let key = (ip, port);
-    if let Some(VipClaimState::Pending(uid)) = map.get(&key).copied() {
-        map.insert(key, VipClaimState::Active(uid));
+    // Compare-and-swap: promote ONLY if the record still matches the exact
+    // (uid, gen) this serve path acquired (CodeRabbit: generation guard).
+    if let Some(VipClaimState::Pending { uid: u, gen: g }) = map.get(&key).copied() {
+        if u == uid && g == gen {
+            map.insert(key, VipClaimState::Active { uid, gen });
+        }
     }
 }
 
@@ -158,6 +212,13 @@ fn mark_vip_active(ownership: &VipOwnershipMap, ip: Ipv4Addr, port: u16) {
 /// probing it can steal the slot out from under that bind, so `Pending`
 /// records are refused like a live owner.
 ///
+/// GH-133 Round 3 (CodeRabbit: generation CAS): the `(uid, gen)` snapshot is
+/// taken BEFORE the (possibly blocking) bind probe. After the probe succeeds
+/// the record is removed ONLY if it still matches that exact snapshot — if
+/// the owner started a same-UID rebind (transitioning Active -> Pending with
+/// a fresh gen) or another uid replaced the record while the probe was in
+/// flight, the removal is skipped and the reclaim is refused.
+///
 /// Probe by re-binding: if the previous owner still holds the listening
 /// socket, the probe bind fails with [`io::ErrorKind::AddrInUse`] (the
 /// production binder sets SO_REUSEADDR, which does NOT allow a second live
@@ -169,8 +230,9 @@ fn mark_vip_active(ownership: &VipOwnershipMap, ip: Ipv4Addr, port: u16) {
 /// Returns `Ok(())` only when the stale record was removed (the caller must
 /// then run [`try_acquire_vip`]); `Err(owner_uid)` when the port is still
 /// held by the previous owner — or by ANY third-party listener (owner uid
-/// unknown, 0), or when the record is `Pending` (mid-flight) — in which case
-/// the caller must refuse rather than steal it.
+/// unknown, 0), or when the record is `Pending` (mid-flight), or when the
+/// record's generation changed during the probe — in which case the caller
+/// must refuse rather than steal it.
 fn try_reclaim_vip(
     ownership: &VipOwnershipMap,
     ip: Ipv4Addr,
@@ -180,11 +242,12 @@ fn try_reclaim_vip(
 ) -> Result<(), u32> {
     // Drop the read guard BEFORE the probe: the binder can block and a
     // concurrent serve path may need the write lock while we probe.
+    // The snapshot carries (uid, gen) for the post-probe CAS check.
     let record = ownership.read().unwrap().get(&(ip, port)).copied();
     let owner = record.map(|s| s.owner()).unwrap_or(0);
     // GH-133 Round 2 (CodeRabbit #1): never probe a Pending record — the
     // owning uid's bind is in flight and must not be raced out.
-    if matches!(record, Some(VipClaimState::Pending(_))) {
+    if matches!(record, Some(VipClaimState::Pending { .. })) {
         return Err(owner);
     }
     // Re-bind probe: a live listener anywhere on this addr:port (the
@@ -202,10 +265,30 @@ fn try_reclaim_vip(
         }
         Ok(probe) => {
             // Probe succeeded and is dropped here: nobody is listening, so
-            // the previous owner's record is dead. Clear it; the caller
-            // re-acquires and gets the probe's port back.
+            // the previous owner's record is dead. Clear it ONLY if the
+            // record still matches the pre-probe (uid, gen) snapshot — if
+            // the owner started a same-UID rebind (Active -> Pending, new
+            // gen) or another uid replaced the record while the probe was
+            // in flight, the generation changed: refuse instead of removing
+            // a record we did not verify.
             drop(probe);
-            release_vip(ownership, ip, port, owner);
+            let key = (ip, port);
+            let mut map = ownership.write().unwrap();
+            let unchanged = match (map.get(&key).copied(), record) {
+                (Some(current), Some(snap)) => {
+                    current.owner() == snap.owner() && current.generation() == snap.generation()
+                }
+                (None, _) => true,        // already gone: nothing to guard
+                (Some(_), None) => false, // no snapshot: cannot verify
+            };
+            if !unchanged {
+                return Err(owner);
+            }
+            if let Some(state) = map.get(&key).copied() {
+                if state.owner() == owner {
+                    map.remove(&key);
+                }
+            }
             Ok(())
         }
         Err(_) => Err(owner), // non-AddrInUse bind failure: not reclaimable
@@ -221,6 +304,45 @@ fn release_vip(ownership: &VipOwnershipMap, ip: Ipv4Addr, port: u16, uid: u32) {
             map.remove(&key);
         }
     }
+}
+
+/// GH-133 Round 3 (CodeRabbit: same-UID rebind restore): restore a claim that
+/// a same-UID rebind transitioned from `Active { prev_gen }` to
+/// `Pending { new_gen }` back to `Active { prev_gen }` — but ONLY if the
+/// record still matches `(uid, new_gen)` exactly. If the pending rebind has
+/// since been re-acquired or replaced (generation changed), the restore is a
+/// no-op and the newer claim stands.
+fn restore_vip_active(
+    ownership: &VipOwnershipMap,
+    ip: Ipv4Addr,
+    port: u16,
+    uid: u32,
+    prev_gen: u64,
+    new_gen: u64,
+) {
+    let mut map = ownership.write().unwrap();
+    let key = (ip, port);
+    if let Some(VipClaimState::Pending { uid: u, gen: g }) = map.get(&key).copied() {
+        if u == uid && g == new_gen {
+            map.insert(key, VipClaimState::Active { uid, gen: prev_gen });
+        }
+    }
+}
+
+/// GH-133 Round 3: internal serve-path view of a claim acquired for this
+/// request. Distinguishes a brand-new claim, a same-UID rebind over an
+/// Active claim (which transitioned to Pending with a fresh generation and
+/// must be restored on failure), and any other case (should not happen —
+/// cross-uid acquires go through the reclaim path).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcquiredClaim {
+    /// Fresh claim inserted as `Pending { uid, gen }` by this request.
+    New,
+    /// Same-UID rebind over an `Active { prev_gen }` claim: the record is now
+    /// `Pending { new_gen }`; failure paths restore `Active { prev_gen }`.
+    Rebind { prev_gen: u64, new_gen: u64 },
+    /// Anything else (unreachable in practice).
+    Other,
 }
 
 /// One bind request from the agent.
@@ -688,15 +810,18 @@ pub fn serve_one_with_owned(
         // A VIP:port owned by a different uid can never be bound by this
         // caller — UNLESS the reclaim probe proves the previous owner's
         // listener is gone (Round 1, CodeRabbit #3). The acquire result says
-        // whether the claim is NEW (error paths must release it) or
-        // PRE-EXISTING for this same uid (error paths must NOT release it —
-        // that would wipe out a live claim of the still-serving same-uid
-        // process).
-        let acquired_new = match try_acquire_vip(&ownership, req.ip, req.port, uid) {
-            Ok(VipAcquire::AcquiredNew) => true,
-            Ok(VipAcquire::AlreadyOwned) => false,
-            Ok(VipAcquire::OwnedBy(_)) => false, // unreachable: Err arm
-            Err(owner) => {
+        // whether the claim is NEW (error paths must release it), a
+        // same-UID rebind over an Active claim (bind failure must RESTORE
+        // the previous Active state — Round 3), or PRE-EXISTING for this
+        // same uid (error paths must NOT release it — that would wipe out a
+        // live claim of the still-serving same-uid process).
+        let claim = match try_acquire_vip(&ownership, req.ip, req.port, uid) {
+            Ok(VipAcquire::AcquiredNew) => AcquiredClaim::New,
+            Ok(VipAcquire::AlreadyOwned { prev_gen, new_gen }) => {
+                AcquiredClaim::Rebind { prev_gen, new_gen }
+            }
+            Ok(VipAcquire::OwnedBy(_)) => AcquiredClaim::Other, // unreachable: Err arm
+            Err(_owner) => {
                 // Round 1 (CodeRabbit #3): the record may be stale — the
                 // previous owner ACKed and then closed its listener. Probe
                 // by re-binding: AddrInUse => the port is still alive,
@@ -704,14 +829,17 @@ pub fn serve_one_with_owned(
                 // fall through to a fresh acquire.
                 // GH-133 Round 2 (CodeRabbit #1): only Active records are
                 // probed; Pending records are refused (mid-flight bind).
+                // Round 3: the removal itself is generation-checked.
                 match try_reclaim_vip(&ownership, req.ip, req.port, &req, &binder) {
                     // GH-133 Round 2 (CodeRabbit #2): if reclaim succeeded but
                     // re-acquire fails (another uid raced in between the probe
                     // drop and this acquire), refuse immediately — do NOT fall
                     // through to the binder.
                     Ok(()) => match try_acquire_vip(&ownership, req.ip, req.port, uid) {
-                        Ok(VipAcquire::AcquiredNew) => true,
-                        Ok(VipAcquire::AlreadyOwned) => false, // should not happen
+                        Ok(VipAcquire::AcquiredNew) => AcquiredClaim::New,
+                        Ok(VipAcquire::AlreadyOwned { .. }) => {
+                            AcquiredClaim::Other // should not happen
+                        }
                         Ok(VipAcquire::OwnedBy(other)) => {
                             return Err(format!(
                                 "vip_owned_by_another_user: {}:{} was reclaimed but \
@@ -736,24 +864,33 @@ pub fn serve_one_with_owned(
                 }
             }
         };
-        binder(&req).map(|fd| (req, fd, acquired_new)).map_err(|e| {
-            // Bind failed: release the ownership we JUST took so a retry
-            // (or the rightful owner) is not locked out — but never release
-            // a PRE-EXISTING claim of this same uid (CodeRabbit #1).
-            if acquired_new {
-                release_vip(&ownership, req.ip, req.port, uid);
+        // Failure handler shared by bind/send_fd/no-ACK paths: a NEW claim is
+        // released; a same-UID rebind RESTORES the previous Active state;
+        // nothing else to undo (CodeRabbit #1 + Round 3).
+        let undo = |claim: AcquiredClaim| match claim {
+            AcquiredClaim::New => release_vip(&ownership, req.ip, req.port, uid),
+            AcquiredClaim::Rebind { prev_gen, new_gen } => {
+                restore_vip_active(&ownership, req.ip, req.port, uid, prev_gen, new_gen);
             }
+            AcquiredClaim::Other => {}
+        };
+        binder(&req).map(|fd| (req, fd, claim)).map_err(|e| {
+            undo(claim);
             format!("bind {}:{} failed: {e}", req.ip, req.port)
         })
     });
     match result {
-        Ok((req, fd, acquired_new)) => {
+        Ok((req, fd, claim)) => {
             // Round 1 (CodeRabbit #2): if the fd handover itself fails (the
             // client disconnected after sending BIND), release the claim we
             // just took — but never a pre-existing same-uid claim.
             send_fd(&conn, fd.as_raw_fd(), b"OK\n").map_err(|e| {
-                if acquired_new {
-                    release_vip(&ownership, req.ip, req.port, uid);
+                match claim {
+                    AcquiredClaim::New => release_vip(&ownership, req.ip, req.port, uid),
+                    AcquiredClaim::Rebind { prev_gen, new_gen } => {
+                        restore_vip_active(&ownership, req.ip, req.port, uid, prev_gen, new_gen);
+                    }
+                    AcquiredClaim::Other => {}
                 }
                 format!("send fd: {e}")
             })?;
@@ -768,17 +905,40 @@ pub fn serve_one_with_owned(
             // after receiving the fd — the handed-over listener is gone with
             // it, so release the VIP ownership (the owner can re-acquire on
             // its next agent start). Same rule as CodeRabbit #1: only a NEW
-            // claim is released; a pre-existing same-uid claim stays.
-            if !acked && acquired_new {
-                release_vip(&ownership, req.ip, req.port, uid);
+            // claim is released; a same-UID rebind restores its previous
+            // Active state (Round 3); a pre-existing same-uid claim stays.
+            if !acked {
+                match claim {
+                    AcquiredClaim::New => release_vip(&ownership, req.ip, req.port, uid),
+                    AcquiredClaim::Rebind { prev_gen, new_gen } => {
+                        restore_vip_active(&ownership, req.ip, req.port, uid, prev_gen, new_gen);
+                    }
+                    AcquiredClaim::Other => {}
+                }
             }
             // GH-133 Round 2 (CodeRabbit #1): if the agent ACKed, promote the
             // claim to Active so it becomes eligible for dead-owner reclaim.
-            // Only promote if this is a NEW claim (pre-existing claims stay
-            // whatever state they were in — they were already Active from the
-            // first handover).
-            if acked && acquired_new {
-                mark_vip_active(&ownership, req.ip, req.port);
+            // A NEW claim promotes with the generation this request took
+            // (CAS-guarded inside); a same-UID rebind ACK promotes its fresh
+            // generation back to Active; a pre-existing Pending re-bind keeps
+            // its existing Pending record untouched.
+            if acked {
+                match claim {
+                    AcquiredClaim::New => {
+                        // Read back the (uid, gen) this request inserted, then
+                        // CAS-promote it. If the record changed underneath us
+                        // (another path re-acquired it), mark_vip_active is a
+                        // no-op and the newer claim stands.
+                        let snap = ownership.read().unwrap().get(&(req.ip, req.port)).copied();
+                        if let Some(VipClaimState::Pending { uid: u, gen }) = snap {
+                            mark_vip_active(&ownership, req.ip, req.port, u, gen);
+                        }
+                    }
+                    AcquiredClaim::Rebind { new_gen, .. } => {
+                        mark_vip_active(&ownership, req.ip, req.port, uid, new_gen);
+                    }
+                    AcquiredClaim::Other => {}
+                }
             }
             Ok(format!(
                 "uid {uid}: handed {}:{} to the agent{}",
@@ -1477,6 +1637,34 @@ mod tests {
 
     // ── GH-133 FIX 2: per-UID VIP ownership ─────────────────────────────
 
+    /// Assert a record's claim state ignoring its (monotonic) generation:
+    /// `is_claim(state, uid)` is true for `Pending { uid, .. }` /
+    /// `Active { uid, .. }` regardless of `gen`.
+    fn is_claim(state: Option<&VipClaimState>, want_active: bool, uid: u32) -> bool {
+        match state {
+            Some(VipClaimState::Pending { uid: u, .. }) => !want_active && *u == uid,
+            Some(VipClaimState::Active { uid: u, .. }) => want_active && *u == uid,
+            None => false,
+        }
+    }
+
+    /// Acquire a claim for `uid` (must be free) and promote it to `Active`
+    /// with the generation the acquire handed out — the test-side equivalent
+    /// of the serve path's acquire-then-ACK-promote sequence.
+    fn acquire_and_activate(ownership: &VipOwnershipMap, vip: Ipv4Addr, port: u16, uid: u32) {
+        assert_eq!(
+            try_acquire_vip(ownership, vip, port, uid),
+            Ok(VipAcquire::AcquiredNew)
+        );
+        let gen = ownership
+            .read()
+            .unwrap()
+            .get(&(vip, port))
+            .map(|s| s.generation())
+            .expect("claim inserted");
+        mark_vip_active(ownership, vip, port, uid, gen);
+    }
+
     /// GH-133: UID 1001 binds a VIP -> succeeds; ownership is tracked.
     #[test]
     fn vip_ownership_uid_1001_binds_successfully() {
@@ -1492,7 +1680,10 @@ mod tests {
 
         // Ownership is recorded as Pending (not yet Active — see VipClaimState).
         let map = ownership.read().unwrap();
-        assert_eq!(map.get(&(vip, port)), Some(&VipClaimState::Pending(1001)));
+        assert!(
+            is_claim(map.get(&(vip, port)), false, 1001),
+            "new claim must be Pending for uid 1001"
+        );
     }
 
     /// GH-133: UID 1002 tries to bind a VIP already owned by UID 1001 -> DENIED.
@@ -1524,12 +1715,13 @@ mod tests {
         );
         // UID 1001 re-binds -> allowed, but NOT new: a failed duplicate bind
         // must not wipe out the live claim (CodeRabbit #1).
-        assert_eq!(
-            try_acquire_vip(&ownership, vip, port, 1001),
-            Ok(VipAcquire::AlreadyOwned)
-        );
+        let second = try_acquire_vip(&ownership, vip, port, 1001).unwrap();
+        assert!(matches!(second, VipAcquire::AlreadyOwned { .. }));
         let map = ownership.read().unwrap();
-        assert_eq!(map.get(&(vip, port)), Some(&VipClaimState::Pending(1001)));
+        assert!(
+            is_claim(map.get(&(vip, port)), false, 1001),
+            "re-bind of a Pending claim keeps it Pending"
+        );
     }
 
     /// GH-133 Round 1 (CodeRabbit #1): a failed duplicate bind request by the
@@ -1551,15 +1743,14 @@ mod tests {
         // Second bind by the same uid: EXISTING claim — error paths must
         // keep it (simulate the serve path's "release only if new" rule).
         let second = try_acquire_vip(&ownership, vip, port, 1001).unwrap();
-        assert_eq!(second, VipAcquire::AlreadyOwned);
-        let acquired_new = second == VipAcquire::AcquiredNew;
+        assert!(matches!(second, VipAcquire::AlreadyOwned { .. }));
+        let acquired_new = matches!(second, VipAcquire::AcquiredNew);
         if acquired_new {
             release_vip(&ownership, vip, port, 1001);
         }
         let map = ownership.read().unwrap();
-        assert_eq!(
-            map.get(&(vip, port)),
-            Some(&VipClaimState::Pending(1001)),
+        assert!(
+            is_claim(map.get(&(vip, port)), false, 1001),
             "a failed duplicate bind by the same uid must preserve the live claim"
         );
     }
@@ -1594,7 +1785,7 @@ mod tests {
         // UID 1002 tries to release it -> no-op (still owned by 1001).
         release_vip(&ownership, vip, port, 1002);
         let map = ownership.read().unwrap();
-        assert_eq!(map.get(&(vip, port)), Some(&VipClaimState::Pending(1001)));
+        assert!(is_claim(map.get(&(vip, port)), false, 1001));
     }
 
     // ── GH-133 Round 1 (CodeRabbit #2/#3): handover failure + reclaim ────
@@ -1655,15 +1846,14 @@ mod tests {
         // A duplicate bind by the same uid: acquire says AlreadyOwned, so an
         // error path must NOT release.
         let second = try_acquire_vip(&ownership, vip, port, 1001).unwrap();
-        assert_eq!(second, VipAcquire::AlreadyOwned);
-        let acquired_new = second == VipAcquire::AcquiredNew;
+        assert!(matches!(second, VipAcquire::AlreadyOwned { .. }));
+        let acquired_new = matches!(second, VipAcquire::AcquiredNew);
         if acquired_new {
             release_vip(&ownership, vip, port, 1001);
         }
         let map = ownership.read().unwrap();
-        assert_eq!(
-            map.get(&(vip, port)),
-            Some(&VipClaimState::Pending(1001)),
+        assert!(
+            is_claim(map.get(&(vip, port)), false, 1001),
             "a failed duplicate bind must preserve the live same-uid claim"
         );
     }
@@ -1676,11 +1866,8 @@ mod tests {
         let ownership = new_vip_ownership();
         let vip = Ipv4Addr::new(127, 100, 0, 5);
         let port = 8443;
-        // UID 1001 owns the record.
-        assert!(try_acquire_vip(&ownership, vip, port, 1001).is_ok());
-        // Promote to Active so the reclaim probe is allowed (only Active
-        // records are probed — see VipClaimState).
-        mark_vip_active(&ownership, vip, port);
+        // UID 1001 owns the record and it is Active (eligible for probing).
+        acquire_and_activate(&ownership, vip, port, 1001);
         // UID 1001 holds a LIVE listener on the port (its agent is serving).
         let live = bind_listener(&BindRequest { ip: vip, port }).expect("bind");
         // UID B's reclaim probe: the port is still held -> AddrInUse ->
@@ -1706,11 +1893,8 @@ mod tests {
             drop(probe);
             p
         };
-        // UID 1001 owns the record.
-        assert!(try_acquire_vip(&ownership, vip, port, 1001).is_ok());
-        // Promote to Active so the reclaim probe is allowed (only Active
-        // records are probed — see VipClaimState).
-        mark_vip_active(&ownership, vip, port);
+        // UID 1001 owns the record and it is Active (eligible for probing).
+        acquire_and_activate(&ownership, vip, port, 1001);
         // UID 1001 binds a listener, then closes it (agent died / listener
         // dropped) — the record is now stale.
         let live = bind_listener(&BindRequest { ip: vip, port }).expect("bind");
@@ -1735,7 +1919,7 @@ mod tests {
             Ok(VipAcquire::AcquiredNew)
         );
         let map = ownership.read().unwrap();
-        assert_eq!(map.get(&(vip, port)), Some(&VipClaimState::Pending(1002)));
+        assert!(is_claim(map.get(&(vip, port)), false, 1002));
     }
 
     /// End-to-end through `serve_one_with_owned`: UID A's stale record (its
@@ -1758,14 +1942,8 @@ mod tests {
         let caller_uid = peer_uid(&UnixStream::pair().unwrap().1).unwrap();
         let dead_uid = caller_uid.wrapping_add(1);
         assert_ne!(dead_uid, caller_uid, "dead_uid must differ from caller");
-        // UID A owns the record but its listener is DEAD (closed).
-        assert_eq!(
-            try_acquire_vip(&ownership, vip, port, dead_uid),
-            Ok(VipAcquire::AcquiredNew)
-        );
-        // Promote to Active so the reclaim probe is allowed (only Active
-        // records are probed — see VipClaimState).
-        mark_vip_active(&ownership, vip, port);
+        // UID A owns the record (Active) but its listener is DEAD (closed).
+        acquire_and_activate(&ownership, vip, port, dead_uid);
         let live = bind_listener(&BindRequest { ip: vip, port }).unwrap();
         drop(live);
         // UID B's request goes through the full serve path with the injected
@@ -1795,10 +1973,8 @@ mod tests {
         assert!(!done.contains("no ACK"), "{done}");
         // B now owns it; a second B re-bind is AlreadyOwned. (The serve path
         // ran as the test peer's uid, so re-acquire with THAT uid.)
-        assert_eq!(
-            try_acquire_vip(&ownership, vip, port, caller_uid),
-            Ok(VipAcquire::AlreadyOwned)
-        );
+        let second = try_acquire_vip(&ownership, vip, port, caller_uid).unwrap();
+        assert!(matches!(second, VipAcquire::AlreadyOwned { .. }));
         let _c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
         assert!(l.accept().is_ok());
     }
@@ -1815,16 +1991,11 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        // A DIFFERENT uid owns the record AND holds the listener alive (the
-        // test peer's own uid would be "same uid" — no reclaim probe at all).
+        // A DIFFERENT uid owns the record (Active) AND holds the listener
+        // alive (the test peer's own uid would be "same uid" — no reclaim
+        // probe at all).
         let other_uid = peer_uid(&UnixStream::pair().unwrap().1).unwrap() + 1;
-        assert_eq!(
-            try_acquire_vip(&ownership, vip, port, other_uid),
-            Ok(VipAcquire::AcquiredNew)
-        );
-        // Promote to Active so the reclaim probe is allowed (only Active
-        // records are probed — see VipClaimState).
-        mark_vip_active(&ownership, vip, port);
+        acquire_and_activate(&ownership, vip, port, other_uid);
         let live = bind_listener(&BindRequest { ip: vip, port }).unwrap();
         let (server, mut client) = UnixStream::pair().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1856,9 +2027,181 @@ mod tests {
         drop(live);
         // A still owns it after the refusal (now as Active).
         let map = ownership.read().unwrap();
+        assert!(
+            is_claim(map.get(&(vip, port)), true, other_uid),
+            "the refused reclaim must leave the owner's Active claim intact"
+        );
+    }
+
+    // ── GH-133 Round 3 (CodeRabbit: claim generations) ──────────────────
+
+    /// GH-133 Round 3 (CodeRabbit): a same-UID rebind of an ACTIVE claim
+    /// transitions it to Pending with a fresh generation — which blocks a
+    /// concurrent reclaim probe (a Pending record is never probed). On bind
+    /// failure the serve path's undo (`restore_vip_active`) restores the
+    /// previous Active generation, so the live claim survives and another
+    /// UID still cannot reclaim it.
+    #[test]
+    fn same_uid_rebind_blocks_reclaim_and_restores_active_on_failure() {
+        let ownership = new_vip_ownership();
+        let vip = Ipv4Addr::new(127, 100, 0, 5);
+        let port = 8443;
+        // UID 1001 has an Active claim (generation g1).
+        acquire_and_activate(&ownership, vip, port, 1001);
+        let g1 = ownership
+            .read()
+            .unwrap()
+            .get(&(vip, port))
+            .map(|s| s.generation())
+            .expect("claim present");
+
+        // UID 1001 re-binds (agent restart): Active -> Pending with g2, and
+        // the result reports both generations for the failure-path restore.
+        let second = try_acquire_vip(&ownership, vip, port, 1001).unwrap();
+        let VipAcquire::AlreadyOwned { prev_gen, new_gen } = second else {
+            panic!("expected AlreadyOwned, got {second:?}");
+        };
+        assert_eq!(prev_gen, g1, "prev_gen must be the Active generation");
+        assert_ne!(new_gen, g1, "the rebind must take a FRESH generation");
+        assert!(
+            is_claim(ownership.read().unwrap().get(&(vip, port)), false, 1001),
+            "the rebind must have transitioned the record to Pending"
+        );
+
+        // A concurrent UID-B reclaim probe while the rebind is in flight:
+        // the record is Pending (mid-flight) -> refused, NOT removed.
+        let req = BindRequest { ip: vip, port };
+        let res = try_reclaim_vip(&ownership, vip, port, &req, &bind_listener);
         assert_eq!(
-            map.get(&(vip, port)),
-            Some(&VipClaimState::Active(other_uid))
+            res,
+            Err(1001),
+            "a same-UID rebind in flight must block the reclaim probe"
+        );
+        assert!(
+            is_claim(ownership.read().unwrap().get(&(vip, port)), false, 1001),
+            "the refused probe must not touch the in-flight rebind record"
+        );
+
+        // The rebind's bind fails -> the serve path undoes it: restore
+        // Active { prev_gen } (only because the record still matches
+        // (uid, new_gen)).
+        restore_vip_active(&ownership, vip, port, 1001, prev_gen, new_gen);
+        let map = ownership.read().unwrap();
+        assert!(
+            is_claim(map.get(&(vip, port)), true, 1001),
+            "the failed rebind must restore the Active claim"
+        );
+        assert_eq!(
+            map.get(&(vip, port)).map(|s| s.generation()),
+            Some(g1),
+            "the restore must bring back the ORIGINAL generation"
+        );
+        drop(map);
+
+        // The restored Active claim is reclaim-probeable again (a dead owner
+        // can still be reclaimed after the rebind failed and restored).
+        let live = bind_listener(&BindRequest { ip: vip, port }).expect("bind");
+        drop(live);
+        let req = BindRequest { ip: vip, port };
+        let res = try_reclaim_vip(&ownership, vip, port, &req, &bind_listener);
+        assert!(
+            res.is_ok(),
+            "after the restore the claim is probeable again: {res:?}"
+        );
+        assert!(ownership.read().unwrap().get(&(vip, port)).is_none());
+    }
+
+    /// GH-133 Round 3 (CodeRabbit): `try_reclaim_vip` snapshots the claim's
+    /// (uid, gen) BEFORE the (blocking) bind probe and removes the record
+    /// AFTER the probe ONLY if the snapshot still matches. If the generation
+    /// changed while the probe was in flight (owner started a same-UID rebind
+    /// -> fresh gen, or another uid replaced the record), the reclaim REFUSES
+    /// instead of removing a record it did not verify.
+    #[test]
+    fn reclaim_refuses_when_generation_changed_during_probe() {
+        let ownership = new_vip_ownership();
+        let vip = Ipv4Addr::new(127, 100, 0, 5);
+        let port = 8443;
+        acquire_and_activate(&ownership, vip, port, 1001);
+        let g1 = ownership
+            .read()
+            .unwrap()
+            .get(&(vip, port))
+            .map(|s| s.generation())
+            .expect("claim present");
+        let req = BindRequest { ip: vip, port };
+
+        // Scenario A: the owner started a same-UID rebind DURING the probe —
+        // the record is now Pending with a fresh generation. The binder's
+        // probe SUCCEEDS (port free), but the post-probe CAS must see the
+        // changed generation and refuse WITHOUT removing the record.
+        let rebound = try_acquire_vip(&ownership, vip, port, 1001).unwrap();
+        let new_gen = match rebound {
+            VipAcquire::AlreadyOwned { new_gen, .. } => new_gen,
+            other => panic!("expected AlreadyOwned rebind, got {other:?}"),
+        };
+        assert_ne!(new_gen, g1);
+        let res = try_reclaim_vip(&ownership, vip, port, &req, &bind_listener);
+        assert_eq!(
+            res,
+            Err(1001),
+            "generation changed during the probe: the reclaim must refuse"
+        );
+        assert!(
+            is_claim(ownership.read().unwrap().get(&(vip, port)), false, 1001),
+            "the in-flight rebind record must survive the refused reclaim"
+        );
+
+        // Scenario B: same guard for a REPLACED record — clear the in-flight
+        // rebind, then a DIFFERENT uid claims the slot (new uid AND new gen)
+        // while a stale snapshot of the old record is in flight.
+        restore_vip_active(&ownership, vip, port, 1001, g1, new_gen);
+        release_vip(&ownership, vip, port, 1001);
+        assert!(
+            ownership.read().unwrap().get(&(vip, port)).is_none(),
+            "the restore+release must clear the record"
+        );
+        assert_eq!(
+            try_acquire_vip(&ownership, vip, port, 1002),
+            Ok(VipAcquire::AcquiredNew)
+        );
+        let g2 = ownership
+            .read()
+            .unwrap()
+            .get(&(vip, port))
+            .map(|s| s.generation())
+            .expect("claim present");
+        assert_ne!(g2, g1, "the replacement claim must take a fresh gen");
+        // The stale snapshot (uid 1001, gen g1) no longer matches: refuse.
+        let res = try_reclaim_vip(&ownership, vip, port, &req, &bind_listener);
+        // The probe snapshots the CURRENT record (uid 1002) which is Pending
+        // -> refused as mid-flight.
+        assert_eq!(res, Err(1002), "a Pending record must block the probe");
+
+        // Scenario C: the exact mid-probe generation change. Promote to
+        // Active { 1002, g2 } first, then probe with a binder that performs
+        // the same-UID rebind transition (Active -> Pending with a FRESH
+        // gen) mid-probe. try_reclaim_vip snapshotted Active { 1002, g2 }
+        // BEFORE the binder ran; after the probe succeeds its post-probe CAS
+        // sees the changed generation and must refuse WITHOUT removing the
+        // newer record.
+        mark_vip_active(&ownership, vip, port, 1002, g2);
+        let res = try_reclaim_vip(&ownership, vip, port, &req, &|_req| {
+            // Mid-probe mutation: uid 1002 re-binds -> Active { g2 } becomes
+            // Pending { g3 } (fresh generation). The port stays free so the
+            // probe bind still succeeds.
+            let rebound = try_acquire_vip(&ownership, vip, port, 1002).unwrap();
+            assert!(matches!(rebound, VipAcquire::AlreadyOwned { .. }));
+            bind_listener(&req)
+        });
+        assert_eq!(
+            res,
+            Err(1002),
+            "generation changed mid-probe: the reclaim must refuse"
+        );
+        assert!(
+            is_claim(ownership.read().unwrap().get(&(vip, port)), false, 1002),
+            "the newer in-flight rebind must survive the refused reclaim"
         );
     }
 

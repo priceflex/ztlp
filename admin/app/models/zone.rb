@@ -14,6 +14,7 @@ class Zone < ApplicationRecord
   has_many :enrollments
   has_many :gateways
   has_many :services
+  has_many :trusted_domains
   # PolicyRule has no zone_id (rules belong to a service's gateway);
   # zone-scoped rule lookups must go through the gateway join.
 

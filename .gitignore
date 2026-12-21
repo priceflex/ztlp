@@ -12,6 +12,7 @@ ZTLP_RFC_Draft_v0.5.docx
 
 # Rust build artifacts
 /proto/target/
+/crypto/target/
 /desktop/src-tauri/target/
 /desktop/src-tauri/gen/
 /desktop/src-tauri/binaries/

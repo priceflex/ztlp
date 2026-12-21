@@ -317,8 +317,16 @@ impl Handshake {
 
             if self.send_offer {
                 let offer = Offer::new(self.policy_allowed.clone());
-                self.sent_offer_hash = Some(offer.compute_transcript_hash());
-                payload.extend_from_slice(&offer.try_encode()?);
+                // Encode first to catch oversized suite lists early
+                let encoded_offer = offer.try_encode()?;
+                // Compute transcript hash on the encoded bytes
+                self.sent_offer_hash = {
+                    use blake2::{Blake2s256, Digest};
+                    let mut hasher = Blake2s256::new();
+                    hasher.update(&encoded_offer);
+                    Some(hasher.finalize().to_vec())
+                };
+                payload.extend_from_slice(&encoded_offer);
                 self.offer = Some(offer);
             }
             payload.extend_from_slice(app_payload);

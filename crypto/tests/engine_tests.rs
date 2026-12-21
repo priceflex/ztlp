@@ -5,7 +5,7 @@ use ztlp_crypto::{
     engine::{InitiatorConfig, ResponderConfig},
     error::{CryptoError, Result},
     keys::{KeyHandle, SoftwareKeyHandle},
-    negotiation::{Ack, Offer, TLV_TYPE_ACK, TLV_TYPE_OFFER},
+    negotiation::{embed_ack, embed_offer, Ack, Offer, TLV_TYPE_ACK, TLV_TYPE_OFFER},
     policy::{check_negotiated_suite, choose_attempt_suite, Policy},
     suite::{
         AeadAlg, Family, HashAlg, KemAlg, KeyType, MacAlg, SigAlg, Suite, SuiteId, SuiteRegistry,
@@ -237,8 +237,8 @@ fn offer_and_ack_tlv_roundtrip() {
     assert_eq!(consumed, enc.len());
     assert_eq!(dec, offer);
     assert_eq!(
-        dec.compute_transcript_hash(),
-        offer.compute_transcript_hash()
+        dec.compute_transcript_hash().unwrap(),
+        offer.compute_transcript_hash().unwrap()
     );
 
     let ack = Ack::new(
@@ -639,4 +639,82 @@ fn ack_try_encode_rejects_more_than_255_suites() {
     // try_encode should return TlvError
     let result = ack.try_encode();
     assert!(matches!(result, Err(CryptoError::TlvError(_))));
+}
+
+#[test]
+fn embed_offer_rejects_oversized_suite_list() {
+    let node_id = [0xAAu8; 16];
+    let mut suites = Vec::new();
+    for _ in 0..256 {
+        suites.push(SuiteId::DEFAULT_CLASSIC);
+    }
+    let offer = Offer::new(suites);
+    let app_payload = b"test payload";
+
+    // embed_offer should return TlvError without panicking
+    let result = embed_offer(&node_id, &offer, app_payload);
+    assert!(matches!(result, Err(CryptoError::TlvError(_))));
+}
+
+#[test]
+fn embed_ack_rejects_oversized_suite_list() {
+    let node_id = [0xAAu8; 16];
+    let mut suites = Vec::new();
+    for _ in 0..256 {
+        suites.push(SuiteId::DEFAULT_CLASSIC);
+    }
+    let ack = Ack::new(SuiteId::DEFAULT_CLASSIC, suites, SuiteId::DEFAULT_CLASSIC);
+    let app_payload = b"test payload";
+
+    // embed_ack should return TlvError without panicking
+    let result = embed_ack(&node_id, &ack, app_payload);
+    assert!(matches!(result, Err(CryptoError::TlvError(_))));
+}
+
+#[test]
+fn offer_compute_transcript_hash_rejects_oversized_suite_list() {
+    let mut suites = Vec::new();
+    for _ in 0..256 {
+        suites.push(SuiteId::DEFAULT_CLASSIC);
+    }
+    let offer = Offer::new(suites);
+
+    // compute_transcript_hash should return TlvError without panicking
+    let result = offer.compute_transcript_hash();
+    assert!(matches!(result, Err(CryptoError::TlvError(_))));
+}
+
+#[test]
+fn initiator_write_message_with_oversized_policy_returns_error() {
+    // Create a registry and engine
+    let registry = SuiteRegistry::builtin(Some(Arc::new(DefaultBackend)), None);
+
+    // Create a policy with 256 suites (exceeds u8::MAX)
+    let mut allowed = Vec::new();
+    for _ in 0..256 {
+        allowed.push(SuiteId::DEFAULT_CLASSIC);
+    }
+    let policy = Policy::new(allowed, SuiteId::DEFAULT_CLASSIC);
+    let engine = Engine::new(registry, policy);
+
+    let init_key = SoftwareKeyHandle::new_x25519(Zeroizing::new(vec![0x11u8; 32])).unwrap();
+
+    // Initiator should be created successfully (attempt suite is checked, not policy_allowed count)
+    let mut initiator = engine
+        .initiator(InitiatorConfig {
+            static_key: &init_key,
+            node_id: [0xAAu8; 16],
+            attempt: SuiteId::DEFAULT_CLASSIC,
+            peer_known_new: true,
+            channel_binding: None,
+        })
+        .unwrap();
+
+    // write_message should return TlvError when trying to encode the oversized offer
+    let result = initiator.write_message(b"test");
+    assert!(
+        matches!(result, Err(CryptoError::TlvError(_))),
+        "Expected TlvError for oversized suite list, got: {:?}",
+        result
+    );
 }

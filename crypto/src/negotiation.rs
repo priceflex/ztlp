@@ -122,16 +122,13 @@ impl Offer {
         ))
     }
 
-    pub fn compute_transcript_hash(&self) -> Vec<u8> {
+    pub fn compute_transcript_hash(&self) -> Result<Vec<u8>> {
         // Hash the encoded Offer for transcript binding
         use blake2::{Blake2s256, Digest};
         let mut hasher = Blake2s256::new();
-        // Safe to unwrap: transcript hashing is only called internally after validation
-        let encoded = self
-            .try_encode()
-            .expect("suite list must have <= 255 entries");
+        let encoded = self.try_encode()?;
         hasher.update(&encoded);
-        hasher.finalize().to_vec()
+        Ok(hasher.finalize().to_vec())
     }
 }
 
@@ -281,19 +278,19 @@ pub fn extract_tlvs(payload: &[u8]) -> Result<(Option<Offer>, Option<Ack>, Vec<u
 }
 
 /// Embed Offer TLV into a payload after NodeID
-pub fn embed_offer(node_id: &[u8; 16], offer: &Offer, app_payload: &[u8]) -> Vec<u8> {
+pub fn embed_offer(node_id: &[u8; 16], offer: &Offer, app_payload: &[u8]) -> Result<Vec<u8>> {
     let mut result = Vec::new();
     result.extend_from_slice(node_id);
-    result.extend_from_slice(&offer.encode());
+    result.extend_from_slice(&offer.try_encode()?);
     result.extend_from_slice(app_payload);
-    result
+    Ok(result)
 }
 
 /// Embed Ack TLV into a payload after NodeID
-pub fn embed_ack(node_id: &[u8; 16], ack: &Ack, app_payload: &[u8]) -> Vec<u8> {
+pub fn embed_ack(node_id: &[u8; 16], ack: &Ack, app_payload: &[u8]) -> Result<Vec<u8>> {
     let mut result = Vec::new();
     result.extend_from_slice(node_id);
-    result.extend_from_slice(&ack.encode());
+    result.extend_from_slice(&ack.try_encode()?);
     result.extend_from_slice(app_payload);
-    result
+    Ok(result)
 }

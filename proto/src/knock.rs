@@ -662,8 +662,10 @@ impl AsyncUdpSocket for KnockFilterSocket {
         // move together — Quinn reads `bufs[j]` keyed by `meta[j].len`, so
         // moving only the meta would hand Quinn the *dropped* entry's
         // bytes under the kept entry's metadata. With coalesced buffers
-        // (stride < len) kept segments are compacted inside their buffer
-        // and `meta[j].stride` is reset to the new `meta[j].len`.
+        // (stride < len) kept segments are compacted inside their buffer;
+        // the stride is preserved when multiple segments remain (Quinn
+        // splits the buffer into `stride`-byte datagrams) and reset to the
+        // new `len` when only one segment is left.
         let mut write = 0usize;
         for read in 0..count {
             let src_addr = meta[read].addr;
@@ -674,7 +676,12 @@ impl AsyncUdpSocket for KnockFilterSocket {
             // datagram independently (final segment may be shorter), keep
             // only the admitted ones, compacted inside this buffer.
             if stride > 0 && stride < total {
-                let kept = self.classify_strided_buffer(
+                // Capture the original stride BEFORE compaction may overwrite
+                // meta[read]. Quinn splits a coalesced GRO buffer into
+                // stride-byte datagrams, so we must preserve the original
+                // stride when multiple segments remain after compaction.
+                let orig_stride = stride;
+                let (kept, kept_segments) = self.classify_strided_buffer(
                     read,
                     bufs,
                     total,
@@ -693,9 +700,16 @@ impl AsyncUdpSocket for KnockFilterSocket {
                         left[write][..kept].copy_from_slice(&right[0][..kept]);
                     }
                     meta[write].len = kept;
-                    // No coalescing survives compaction — every retained
-                    // segment now occupies the whole buffer.
-                    meta[write].stride = kept;
+                    // FIX (CodeRabbit PR #173, stride): preserve the original
+                    // stride when multiple compacted segments remain, because
+                    // Quinn splits a coalesced GRO buffer of length `len` into
+                    // `stride`-byte datagrams. Reset stride to len only when
+                    // exactly one segment remains.
+                    if kept_segments == 1 {
+                        meta[write].stride = kept;
+                    } else {
+                        meta[write].stride = orig_stride;
+                    }
                     write += 1;
                 }
                 continue;
@@ -755,8 +769,9 @@ impl AsyncUdpSocket for KnockFilterSocket {
 impl KnockFilterSocket {
     /// Classify every stride-sized datagram inside `bufs[read][..total]`
     /// through the admission gate, compacting the [`KnockDecision::AllowTraffic`]
-    /// segments to the front of that buffer in place. Returns the number of
-    /// retained bytes (0 = drop the whole entry).
+    /// segments to the front of that buffer in place. Returns `(kept_bytes, kept_segments)`
+    /// where `kept_bytes` is the total bytes retained (0 = drop the whole entry) and
+    /// `kept_segments` is the number of individual datagrams kept.
     ///
     /// FIX (CodeRabbit PR #173): with GRO coalescing (`stride < len`) each
     /// segment is an independent datagram and must be gated individually —
@@ -772,10 +787,11 @@ impl KnockFilterSocket {
         src_addr: SocketAddr,
         now_unix_secs: u64,
         now_instant: Instant,
-    ) -> usize {
+    ) -> (usize, usize) {
         let buf = &mut bufs[read];
         let mut out = 0usize;
         let mut off = 0usize;
+        let mut kept_segments = 0usize;
         while off < total {
             let end = (off + stride).min(total);
             // Copy the segment out: compaction writes below `off` would
@@ -788,13 +804,14 @@ impl KnockFilterSocket {
                 KnockDecision::AllowTraffic => {
                     buf[out..out + seg.len()].copy_from_slice(&seg);
                     out += seg.len();
+                    kept_segments += 1;
                 }
                 // Knock consumed or dropped — segment never reaches QUIC.
                 KnockDecision::AdmitKnock { .. } | KnockDecision::Drop(_) => {}
             }
             off = end;
         }
-        out
+        (out, kept_segments)
     }
 }
 
@@ -1766,9 +1783,13 @@ mod tests {
         // front (16 bytes total).
         assert_eq!(n, 1, "coalesced buffer retained");
         assert_eq!(meta[0].len, 16, "116 consumed + 6 + 10 kept");
+        // CRITICAL: With stride=116 and total=132, we have 2 segments: [0..116]
+        // (knock, consumed) and [116..132] (16 bytes, kept as one segment).
+        // After compaction, kept_segments=1 (the 16-byte segment), so stride
+        // should be reset to 16. This is the single-segment case.
         assert_eq!(
             meta[0].stride, 16,
-            "stride reset to len (no coalescing left)"
+            "single kept segment: stride reset to len"
         );
         assert_eq!(meta[0].addr, src_admitted);
         assert_eq!(
@@ -1793,6 +1814,43 @@ mod tests {
         let mut meta1 = [make_meta()];
         let n1 = drive_poll_recv(&sock2, &mut bufs1, &mut meta1);
         assert_eq!(n1, 0, "buffer with zero admitted segments is dropped whole");
+
+        // CRITICAL TEST: Multiple kept segments preserve original stride.
+        // Create a coalesced buffer with stride=8 where ALL segments are
+        // admitted traffic (no knock). After compaction, we should have 2 kept
+        // segments (16 bytes total), and the stride should be preserved at 8
+        // (NOT reset to 16) so Quinn can split the buffer into two 8-byte
+        // datagrams.
+        let mut buffer3 = Vec::new();
+        // Two 8-byte segments from the admitted source
+        buffer3.extend_from_slice(&[0xC0, 0x01, 0x02, 0x03, 0xC0, 0x02, 0x00, 0x00]);
+        buffer3.extend_from_slice(&[0xC0, 0x03, 0x04, 0x05, 0xC0, 0x04, 0x00, 0x00]);
+        let total3 = buffer3.len();
+        assert_eq!(total3, 16);
+
+        let fake3 = Arc::new(StridedFakeSocket::new(buffer3, src_admitted, total3, 8));
+        let sock3 = KnockFilterSocket::new(fake3, gate.clone());
+        let mut buf2 = [0u8; 1500];
+        let mut bufs2 = [IoSliceMut::new(&mut buf2)];
+        let mut meta2 = [make_meta()];
+        let n2 = drive_poll_recv(&sock3, &mut bufs2, &mut meta2);
+
+        assert_eq!(n2, 1, "coalesced buffer with 2 kept segments retained");
+        assert_eq!(meta2[0].len, 16, "both 8-byte segments kept");
+        // THE KEY ASSERTION: stride must be preserved at 8, NOT reset to 16.
+        // Quinn needs stride=8 to split the 16-byte buffer into two 8-byte datagrams.
+        assert_eq!(
+            meta2[0].stride, 8,
+            "stride preserved at original 8 for 2 kept segments (NOT reset to 16)"
+        );
+        assert_eq!(meta2[0].addr, src_admitted);
+        assert_eq!(
+            &buf2[..16],
+            &[
+                0xC0, 0x01, 0x02, 0x03, 0xC0, 0x02, 0x00, 0x00, // first segment
+                0xC0, 0x03, 0x04, 0x05, 0xC0, 0x04, 0x00, 0x00, // second segment
+            ]
+        );
     }
 
     /// FakeSocket that delivers a single strided buffer

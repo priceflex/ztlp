@@ -1,0 +1,30 @@
+[package]
+name = "ztlp-crypto"
+version = "0.1.0"
+edition = "2021"
+description = "ZTLP Cryptographic Agility Engine — standalone crypto crate for suite registry, policy, backends, and handshake"
+license = "MIT"
+
+[dependencies]
+# Core crypto crates (aligned with proto/Cargo.toml versions)
+snow = { version = "0.10.3", features = ["risky-raw-split"] }
+chacha20poly1305 = "0.10"
+blake2 = "0.10"
+sha2 = { version = "0.10", default-features = false }
+hmac = "0.12"
+ed25519-dalek = { version = "3.0.0", features = ["alloc"] }
+curve25519-dalek = "5.1.0"
+aes-gcm = "0.10"
+hkdf = "0.12"
+
+# Post-quantum KEM (ML-KEM-768)
+aws-lc-rs = "1.8"
+
+# Zeroization, errors, randomness
+zeroize = "1.8"
+thiserror = "1"
+rand = "0.8"
+
+[dev-dependencies]
+# For testing utilities only
+

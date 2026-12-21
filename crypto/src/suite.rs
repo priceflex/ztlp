@@ -1,0 +1,218 @@
+use crate::error::{CryptoError, Result};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SuiteId(pub u16);
+
+impl SuiteId {
+    pub const DEFAULT_CLASSIC: SuiteId = SuiteId(0x0001);
+    pub const DEFAULT_HYBRID_KEX: SuiteId = SuiteId(0x0002);
+    pub const FIPS_CLASSIC: SuiteId = SuiteId(0x0101);
+    pub const FIPS_HYBRID_KEX: SuiteId = SuiteId(0x0102);
+
+    pub fn family(self) -> Family {
+        match self.0 >> 8 {
+            0x01 => Family::Fips,
+            _ => Family::Default,
+        }
+    }
+
+    pub fn step(self) -> u8 {
+        self.0 as u8
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Family {
+    Default,
+    Fips,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum KeyType {
+    X25519,
+    Ed25519,
+    P256,
+    P384,
+    EcdsaP256,
+    MlDsa65,
+    MlDsa87,
+    SlhDsaSha2_128s,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AeadAlg {
+    ChaCha20Poly1305,
+    Aes256Gcm,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum HashAlg {
+    Blake2s,
+    Sha256,
+    Sha384,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum KemAlg {
+    MlKem768,
+    MlKem1024,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MacAlg {
+    HmacBlake2s,
+    HmacSha256,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SigAlg {
+    Ed25519,
+    EcdsaP256Sha256,
+    Composite(&'static [SigAlg]),
+    MlDsa65,
+    MlDsa87,
+    SlhDsaSha2_128s,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SuiteLifecycle {
+    Experimental,
+    Active,
+    Preferred,
+    Deprecated,
+    Disabled,
+    Revoked,
+}
+
+#[derive(Clone, Debug)]
+pub struct Suite {
+    pub id: SuiteId,
+    pub name: &'static str,
+    pub noise_pattern: &'static str,
+    pub kem: Option<KemAlg>,
+    pub static_key: KeyType,
+    pub aead: AeadAlg,
+    pub hash: HashAlg,
+    pub record_sig: SigAlg,
+    pub token_mac: MacAlg,
+    pub legacy_derivation: bool,
+}
+
+pub struct SuiteRegistry {
+    suites: HashMap<u16, Suite>,
+    backends: HashMap<u16, Arc<dyn crate::backend::Backend>>,
+}
+
+impl SuiteRegistry {
+    pub fn new() -> Self {
+        Self {
+            suites: HashMap::new(),
+            backends: HashMap::new(),
+        }
+    }
+
+    pub fn builtin(
+        default: Option<Arc<dyn crate::backend::Backend>>,
+        _fips: Option<Arc<dyn crate::backend::Backend>>,
+    ) -> Self {
+        let mut registry = Self::new();
+
+        // Register default backend suites
+        if let Some(backend) = default {
+            // Suite 0x0001: DEFAULT-CLASSIC
+            registry.register(Suite {
+                id: SuiteId::DEFAULT_CLASSIC,
+                name: "DEFAULT-CLASSIC",
+                noise_pattern: "Noise_XX_25519_ChaChaPoly_BLAKE2s",
+                kem: None,
+                static_key: KeyType::X25519,
+                aead: AeadAlg::ChaCha20Poly1305,
+                hash: HashAlg::Blake2s,
+                record_sig: SigAlg::Ed25519,
+                token_mac: MacAlg::HmacBlake2s,
+                legacy_derivation: true,
+            });
+            registry.backends.insert(0x0001, backend.clone());
+
+            // Suite 0x0002: DEFAULT-HYBRID-KEX
+            registry.register(Suite {
+                id: SuiteId::DEFAULT_HYBRID_KEX,
+                name: "DEFAULT-HYBRID-KEX",
+                noise_pattern: "Noise_XXhfs_25519_ChaChaPoly_BLAKE2s_MlKem768",
+                kem: Some(KemAlg::MlKem768),
+                static_key: KeyType::X25519,
+                aead: AeadAlg::ChaCha20Poly1305,
+                hash: HashAlg::Blake2s,
+                record_sig: SigAlg::Ed25519,
+                token_mac: MacAlg::HmacBlake2s,
+                legacy_derivation: false,
+            });
+            registry.backends.insert(0x0002, backend.clone());
+
+            // FIPS suites
+            // Suite 0x0101: FIPS-CLASSIC
+            registry.register(Suite {
+                id: SuiteId::FIPS_CLASSIC,
+                name: "FIPS-CLASSIC",
+                noise_pattern: "Noise_XX_P256_AESGCM_SHA256",
+                kem: None,
+                static_key: KeyType::P256,
+                aead: AeadAlg::Aes256Gcm,
+                hash: HashAlg::Sha256,
+                record_sig: SigAlg::EcdsaP256Sha256,
+                token_mac: MacAlg::HmacSha256,
+                legacy_derivation: false,
+            });
+            // Note: FIPS backend not provided in builtin(), would need to be added
+
+            // Suite 0x0102: FIPS-HYBRID-KEX
+            registry.register(Suite {
+                id: SuiteId::FIPS_HYBRID_KEX,
+                name: "FIPS-HYBRID-KEX",
+                noise_pattern: "Noise_XXhfs_P256_AESGCM_SHA256_MlKem768",
+                kem: Some(KemAlg::MlKem768),
+                static_key: KeyType::P256,
+                aead: AeadAlg::Aes256Gcm,
+                hash: HashAlg::Sha256,
+                record_sig: SigAlg::EcdsaP256Sha256,
+                token_mac: MacAlg::HmacSha256,
+                legacy_derivation: false,
+            });
+        }
+
+        registry
+    }
+
+    pub fn register(&mut self, suite: Suite) {
+        self.suites.insert(suite.id.0, suite);
+    }
+
+    pub fn get(&self, id: SuiteId) -> Option<&Suite> {
+        self.suites.get(&id.0)
+    }
+
+    pub fn supported(&self) -> Vec<SuiteId> {
+        let mut supported: Vec<_> = self
+            .backends
+            .keys()
+            .map(|&k| SuiteId(k))
+            .filter(|&id| self.suites.contains_key(&id.0))
+            .collect();
+        supported.sort_by_key(|s| s.0);
+        supported
+    }
+
+    pub fn backend_for(&self, id: SuiteId) -> Result<&Arc<dyn crate::backend::Backend>> {
+        self.backends
+            .get(&id.0)
+            .ok_or_else(|| CryptoError::UnsupportedSuite(id.0))
+    }
+}
+
+impl Default for SuiteRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}

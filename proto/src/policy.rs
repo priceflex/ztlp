@@ -452,6 +452,7 @@ pub trait NsResolver: Send + Sync {
 ///
 /// - `"*"` matches everything
 /// - `"*.zone.ztlp"` matches any identity ending in `.zone.ztlp`
+/// - FED-4: Also matches federated user shorthand patterns (e.g., `alice@company-b.example.ztlp` matches `alice.users.company-b.example.ztlp`)
 /// - Otherwise, exact match
 fn matches_pattern(identity: &str, pattern: &str) -> bool {
     if pattern == "*" {
@@ -460,6 +461,21 @@ fn matches_pattern(identity: &str, pattern: &str) -> bool {
     if let Some(suffix) = pattern.strip_prefix("*.") {
         return identity.ends_with(&format!(".{}", suffix)) || identity == suffix;
     }
+
+    // FED-4: Also check for federated user matching in synchronous path
+    // This ensures allow = ["alice@company-b.example.ztlp"] works in authorize_peer()
+    if let Some(pattern_canon) = canonicalize_user_pattern(pattern) {
+        if let Some(identity_canon) = canonicalize_user_pattern(identity) {
+            if pattern_canon == identity_canon {
+                return true;
+            }
+        }
+        // Also try matching the pattern directly against identity
+        if identity == pattern_canon {
+            return true;
+        }
+    }
+
     identity == pattern
 }
 
@@ -549,13 +565,9 @@ async fn matches_pattern_async(identity: &str, pattern: &str, resolver: &dyn NsR
             .or_else(|| canonicalize_group_pattern(group_name));
 
         let members = if let Some(ref canon) = canonical_group {
-            // Try canonical name first, then legacy format for backwards compatibility
-            let mut result = resolver.group_members(canon).await;
-            if result.is_empty() && canon != group_name {
-                // Fallback to legacy format
-                result = resolver.group_members(group_name).await;
-            }
-            result
+            // FED-4 SECURITY FIX: Query ONLY the canonical key, no fallback on empty/revoked groups
+            // An empty/revoked canonical group MUST NOT fall back to stale legacy entries
+            resolver.group_members(canon).await
         } else {
             // Not a valid group pattern, try legacy lookup
             resolver.group_members(group_name).await
@@ -682,6 +694,15 @@ pub fn canonicalize_user_pattern(input: &str) -> Option<String> {
         return canonicalize_user_pattern(rest);
     }
 
+    // FED-4 FIX: Check @ shorthand FIRST (before .users. check)
+    // This ensures alice@dept.users.example.ztlp parses as alice.users.dept.users.example.ztlp
+    if let Some((user, domain)) = input.split_once('@') {
+        if is_valid_label(user) && is_valid_zone(domain) {
+            return Some(format!("{}.users.{}", user, domain));
+        }
+        return None;
+    }
+
     // Check for canonical NS name: username.users.domain.ztlp
     if let Some(pos) = input.find(".users.") {
         let username = &input[..pos];
@@ -691,16 +712,6 @@ pub fn canonicalize_user_pattern(input: &str) -> Option<String> {
             return Some(format!("{}.users.{}", username, domain));
         }
         return None;
-    }
-
-    // Try shorthand format: username@domain
-    if let Some(at_pos) = input.find('@') {
-        let username = &input[..at_pos];
-        let domain = &input[at_pos + 1..];
-
-        if is_valid_label(username) && is_valid_zone(domain) {
-            return Some(format!("{}.users.{}", username, domain));
-        }
     }
 
     None
@@ -722,15 +733,8 @@ pub fn canonicalize_group_pattern(input: &str) -> Option<String> {
         return canonicalize_group_pattern(&input[1..]);
     }
 
-    if let Some(pos) = input.find(".groups.") {
-        let group_name = &input[..pos];
-        let domain = &input[pos + 8..]; // skip ".groups."
-
-        if is_valid_label(group_name) && is_valid_zone(domain) {
-            return Some(format!("{}.groups.{}", group_name, domain));
-        }
-        return None;
-    }
+    // FED-4 FIX: Check : shorthand and group: FIRST (before .groups. check)
+    // This ensures dept.groups.example.ztlp:bookkeepers parses cleanly
 
     // Try legacy format: group:<name>@<domain>
     if let Some(rest) = input.strip_prefix("group:") {
@@ -746,13 +750,21 @@ pub fn canonicalize_group_pattern(input: &str) -> Option<String> {
     }
 
     // Try domain-first shorthand: <domain>:<group>
-    if let Some(colon_pos) = input.find(':') {
-        let domain = &input[..colon_pos];
-        let group_name = &input[colon_pos + 1..];
-
+    if let Some((domain, group_name)) = input.split_once(':') {
         if is_valid_zone(domain) && is_valid_label(group_name) {
             return Some(format!("{}.groups.{}", group_name, domain));
         }
+        return None;
+    }
+
+    if let Some(pos) = input.find(".groups.") {
+        let group_name = &input[..pos];
+        let domain = &input[pos + 8..]; // skip ".groups."
+
+        if is_valid_label(group_name) && is_valid_zone(domain) {
+            return Some(format!("{}.groups.{}", group_name, domain));
+        }
+        return None;
     }
 
     None
@@ -1090,7 +1102,7 @@ default = "deny"
 
 [[services]]
 name = "whoami"
-allow = ["stevens-mac-studio.trs.ztlp", "group:blitz@trs.ztlp"]
+allow = ["workstation-a.example.ztlp", "group:ops@example.ztlp"]
 "#;
 
     #[tokio::test]
@@ -1099,7 +1111,7 @@ allow = ["stevens-mac-studio.trs.ztlp", "group:blitz@trs.ztlp"]
         let resolver = MockResolver::new();
         assert!(
             engine
-                .authorize_peer("stevens-mac-studio.trs.ztlp", "whoami", Some(&resolver))
+                .authorize_peer("workstation-a.example.ztlp", "whoami", Some(&resolver))
                 .await
         );
         assert!(
@@ -1113,8 +1125,9 @@ allow = ["stevens-mac-studio.trs.ztlp", "group:blitz@trs.ztlp"]
     async fn authorize_peer_resolves_group_rules_through_the_ns() {
         let engine = PolicyEngine::from_toml(WHOAMI_POLICY).unwrap();
         let mut resolver = MockResolver::new();
+        // FIX #2: Use canonical key format for groups
         resolver.groups.insert(
-            "blitz@trs.ztlp".to_string(),
+            "ops.groups.example.ztlp".to_string(),
             vec!["steve@trs.ztlp".to_string()],
         );
         resolver.devices.insert(
@@ -1138,7 +1151,7 @@ allow = ["stevens-mac-studio.trs.ztlp", "group:blitz@trs.ztlp"]
         );
         assert!(
             engine
-                .authorize_peer("stevens-mac-studio.trs.ztlp", "whoami", None)
+                .authorize_peer("workstation-a.example.ztlp", "whoami", None)
                 .await
         );
     }
@@ -1148,7 +1161,7 @@ allow = ["stevens-mac-studio.trs.ztlp", "group:blitz@trs.ztlp"]
         let engine = PolicyEngine::from_toml(WHOAMI_POLICY).unwrap();
         assert!(
             !engine
-                .authorize_peer("stevens-mac-studio.trs.ztlp", "admin", None)
+                .authorize_peer("workstation-a.example.ztlp", "admin", None)
                 .await
         );
     }
@@ -1178,7 +1191,7 @@ allow = ["stevens-mac-studio.trs.ztlp", "group:blitz@trs.ztlp"]
         let engine = PolicyEngine::load_or_deny(Some(&missing));
         assert!(
             !engine
-                .authorize_peer("stevens-mac-studio.trs.ztlp", "whoami", None)
+                .authorize_peer("workstation-a.example.ztlp", "whoami", None)
                 .await,
             "a policy file the operator configured but that cannot load must fail closed"
         );
@@ -1192,7 +1205,7 @@ allow = ["stevens-mac-studio.trs.ztlp", "group:blitz@trs.ztlp"]
         let engine = PolicyEngine::load_or_deny(Some(&path));
         assert!(
             engine
-                .authorize_peer("stevens-mac-studio.trs.ztlp", "whoami", None)
+                .authorize_peer("workstation-a.example.ztlp", "whoami", None)
                 .await
         );
         assert!(
@@ -1223,7 +1236,7 @@ default = "deny"
 # whoami.trs.ztlp
 [[services]]
 name = "whoami"
-allow = ["stevens-mac-studio.trs.ztlp", "group:blitz@trs.ztlp"]
+allow = ["workstation-a.example.ztlp", "group:ops@example.ztlp"]
 # --forward whoami:127.0.0.1:8095
 
 [[services]]
@@ -1231,8 +1244,8 @@ name = "ssh"
 allow = []
 "#;
         let engine = PolicyEngine::from_toml(toml).unwrap();
-        assert!(engine.authorize("stevens-mac-studio.trs.ztlp", "whoami"));
-        assert!(!engine.authorize("stevens-mac-studio.trs.ztlp", "ssh"));
+        assert!(engine.authorize("workstation-a.example.ztlp", "whoami"));
+        assert!(!engine.authorize("workstation-a.example.ztlp", "ssh"));
     }
 
     #[test]
@@ -1303,8 +1316,9 @@ allow = ["group:techs@tunnel.ztlp"]
 "#;
         let engine = PolicyEngine::from_toml(toml).unwrap();
         let mut resolver = MockResolver::new();
+        // FIX #2: Use canonical key format for groups
         resolver.groups.insert(
-            "techs@tunnel.ztlp".to_string(),
+            "techs.groups.tunnel.ztlp".to_string(),
             vec![
                 "alice@tunnel.ztlp".to_string(),
                 "bob@tunnel.ztlp".to_string(),
@@ -1335,8 +1349,9 @@ allow = ["group:techs@tunnel.ztlp"]
 "#;
         let engine = PolicyEngine::from_toml(toml).unwrap();
         let mut resolver = MockResolver::new();
+        // FIX #2: Use canonical key format for groups
         resolver.groups.insert(
-            "techs@tunnel.ztlp".to_string(),
+            "techs.groups.tunnel.ztlp".to_string(),
             vec!["alice@tunnel.ztlp".to_string()],
         );
         // Device "alice.tunnel.ztlp" is owned by user "alice@tunnel.ztlp"
@@ -1432,8 +1447,9 @@ allow = ["group:techs@tunnel.ztlp", "bob.tunnel.ztlp"]
 "#;
         let engine = PolicyEngine::from_toml(toml).unwrap();
         let mut resolver = MockResolver::new();
+        // FIX #2: Use canonical key format for groups
         resolver.groups.insert(
-            "techs@tunnel.ztlp".to_string(),
+            "techs.groups.tunnel.ztlp".to_string(),
             vec!["alice@tunnel.ztlp".to_string()],
         );
         resolver.devices.insert(
@@ -1510,12 +1526,13 @@ allow = ["group:sales@tunnel.ztlp", "group:techs@tunnel.ztlp"]
 "#;
         let engine = PolicyEngine::from_toml(toml).unwrap();
         let mut resolver = MockResolver::new();
+        // FIX #2: Use canonical key format for groups
         resolver.groups.insert(
-            "sales@tunnel.ztlp".to_string(),
+            "sales.groups.tunnel.ztlp".to_string(),
             vec!["alice@tunnel.ztlp".to_string()],
         );
         resolver.groups.insert(
-            "techs@tunnel.ztlp".to_string(),
+            "techs.groups.tunnel.ztlp".to_string(),
             vec!["bob@tunnel.ztlp".to_string()],
         );
 
@@ -1962,6 +1979,105 @@ allow = ["company-b.example.ztlp:bookkeepers"]
                 )
                 .await,
             "Device should authorize via owner group membership"
+        );
+    }
+
+    // ==================== CodeRabbit Fix Tests ====================
+
+    #[tokio::test]
+    async fn test_fix1_sync_authorize_peer_federated_user_matching() {
+        // FIX #1: Synchronous authorize_peer() with allow = ["alice@company-b.example.ztlp"]
+        // should authorize alice.users.company-b.example.ztlp and deny bob.users.company-b.example.ztlp
+        let toml = r#"
+default = "deny"
+
+[[services]]
+name = "powerbooks"
+allow = ["alice@company-b.example.ztlp"]
+"#;
+        let engine = PolicyEngine::from_toml(toml).unwrap();
+
+        // Synchronous authorize_peer with NO resolver (tests sync match_pattern)
+        assert!(
+            engine
+                .authorize_peer("alice.users.company-b.example.ztlp", "powerbooks", None)
+                .await,
+            "FIX #1: Sync path should match alice@domain shorthand against canonical identity"
+        );
+
+        assert!(
+            !engine
+                .authorize_peer("bob.users.company-b.example.ztlp", "powerbooks", None)
+                .await,
+            "FIX #1: Sync path should deny non-matching user"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fix2_empty_canonical_group_no_legacy_fallback() {
+        // FIX #2: Revoked/empty canonical group should NOT fall back to stale legacy entry
+        // bookkeepers.groups.company-b.example.ztlp -> [] should NOT query bookkeepers@company-b.example.ztlp
+        let toml = r#"
+default = "deny"
+
+[[services]]
+name = "powerbooks"
+allow = ["bookkeepers.groups.company-b.example.ztlp"]
+"#;
+        let engine = PolicyEngine::from_toml(toml).unwrap();
+        let mut resolver = MockResolver::new();
+
+        // Canonical group is EMPTY (revoked)
+        resolver.groups.insert(
+            "bookkeepers.groups.company-b.example.ztlp".to_string(),
+            vec![],
+        );
+
+        // Legacy group has stale members (should NOT be used!)
+        resolver.groups.insert(
+            "bookkeepers@company-b.example.ztlp".to_string(),
+            vec!["alice.users.company-b.example.ztlp".to_string()],
+        );
+
+        // FIX #2: Empty canonical group MUST NOT fall back to legacy
+        assert!(
+            !engine
+                .authorize_async(
+                    "alice.users.company-b.example.ztlp",
+                    "powerbooks",
+                    &resolver
+                )
+                .await,
+            "FIX #2: Empty canonical group should NOT fall back to stale legacy members"
+        );
+    }
+
+    #[test]
+    fn test_fix3_parse_at_delimiter_before_users_marker() {
+        // FIX #3: canonicalize_user_pattern should parse @ BEFORE .users.
+        // alice@dept.users.example.ztlp should parse as alice.users.dept.users.example.ztlp
+        assert_eq!(
+            canonicalize_user_pattern("alice@dept.users.example.ztlp"),
+            Some("alice.users.dept.users.example.ztlp".to_string()),
+            "FIX #3: @ shorthand should be parsed before .users. marker"
+        );
+    }
+
+    #[test]
+    fn test_fix3_parse_colon_before_groups_marker() {
+        // FIX #3: canonicalize_group_pattern should parse : and group: BEFORE .groups.
+        // dept.groups.example.ztlp:bookkeepers should parse cleanly
+        assert_eq!(
+            canonicalize_group_pattern("dept.groups.example.ztlp:bookkeepers"),
+            Some("bookkeepers.groups.dept.groups.example.ztlp".to_string()),
+            "FIX #3: : shorthand should be parsed before .groups. marker"
+        );
+
+        // Also test legacy format works
+        assert_eq!(
+            canonicalize_group_pattern("group:bookkeepers@company-b.example.ztlp"),
+            Some("bookkeepers.groups.company-b.example.ztlp".to_string()),
+            "FIX #3: Legacy format should still work"
         );
     }
 }

@@ -744,10 +744,18 @@ defmodule ZtlpNs.X509 do
   defp encode_oid_component(n) when n < 128, do: <<n>>
   defp encode_oid_component(n), do: encode_oid_vlq(n, [])
 
-  defp encode_oid_vlq(0, [last | rest]) do
-    :erlang.list_to_binary(Enum.reverse([last | Enum.map(rest, fn b -> b ||| 0x80 end)]))
+  defp encode_oid_vlq(n, acc) when n >= 128 do
+    encode_oid_vlq(div(n, 128), [rem(n, 128) | acc])
   end
-  defp encode_oid_vlq(n, acc), do: encode_oid_vlq(div(n, 128), [rem(n, 128) | acc])
+
+  defp encode_oid_vlq(n, acc) do
+    # n < 128, so this is the final (least significant) group
+    all_groups = [n | acc]  # most significant first
+    # Set 0x80 on all but the last (least significant)
+    {but_last, [final]} = Enum.split(all_groups, -1)
+    Enum.map(but_last, fn b -> b ||| 0x80 end) ++ [final]
+    |> :erlang.list_to_binary()
+  end
 
   defp chunk_string(string, size) do
     string

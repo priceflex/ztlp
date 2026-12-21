@@ -474,7 +474,7 @@ The Rust readers return the rest and the callers drop it (`quic_transport.rs:283
 (`gateway/lib/ztlp_gateway/quic/handshake.ex:138`). **However**, the current UDP `parse_format_field`
 accepts only an empty suffix or `[FORMAT_FIELD_TYPE, 1, 2]` (exactly three bytes) and rejects
 extra trailing bytes with `Malformed`. **Therefore, UDP Offer/Ack rollout MUST be gated on peer
-capability or use a versioned format tag rather than unconditionally appending to the v2 format field,**
+capability (advertised in signed NS records) rather than unconditionally appending to the v2 format field,**
 and must be tested against current responders to avoid breaking compatibility. The interop tests
 in slice 1 must confirm this end to end.
 
@@ -747,12 +747,7 @@ Change (proposed):
    `key_type: :rsa4096` still yields RSA. An unknown type raises. An issued service cert verifies
    against the chain with `:public_key.pkix_path_validation`.
 
-Rotation note for existing deployments: an existing CA is loaded from disk and keeps its stored
-`key_type` (`cert_authority.ex:323`, `:583`), so upgrading changes nothing by itself. To move off
-RSA: create a new EC root and intermediate, add the new root to every trust bundle that holds the
-old one, re-issue service certificates from the new intermediate, then remove the old root after
-the longest certificate lifetime has passed. The old RSA root may also sign an EC intermediate
-during the overlap if relying parties cannot take a second root quickly.
+Rotation note for existing deployments: the CA loads from disk but does **not** persist `key_type` on disk — a restart reads the key file and infers its type from the PEM header (`EC PRIVATE KEY` → `:ecdsa_p256`, `RSA PRIVATE KEY` → `:rsa4096`). Therefore an existing RSA CA, when upgraded and restarted, will load its RSA key unchanged; calling `rotate_intermediate` will generate a **new ECDSA intermediate** signed by the existing RSA root (which works via cross-type issuer signing — RSA root signs ECDSA intermediate without issue). To move off RSA: create a new EC root and intermediate, add the new root to every trust bundle that holds the old one, re-issue service certificates from the new intermediate, then remove the old root after the longest certificate lifetime has passed. The old RSA root may also sign an EC intermediate during the overlap if relying parties cannot take a second root quickly.
 
 ---
 

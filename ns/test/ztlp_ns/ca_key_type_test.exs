@@ -232,6 +232,56 @@ defmodule ZtlpNs.CAKeyTypeTest do
       # Verify intermediate is signed by root (issuer key type drives sig alg)
       assert X509.verify_cert(inter_der, root_der)
     end
+
+    test "DER OID encoding produces standard bytes for prime256v1 and ecdsa-with-SHA256" do
+      # Test the exact DER bytes for standard OIDs
+      # prime256v1 (secp256r1): {1, 2, 840, 10045, 3, 1, 7}
+      # Expected: <<6, 8, 42, 134, 72, 206, 61, 3, 1, 7>>
+      #   6 = OID tag
+      #   8 = length
+      #   42 = 40*1 + 2 (first two arcs)
+      #   134, 72 = 840 encoded as base-128 (0x86, 0x48)
+      #   206, 61 = 10045 encoded as base-128 (0xCE, 0x3D)
+      #   3, 1, 7 = remaining arcs
+
+      # ecdsa-with-SHA256: {1, 2, 840, 10045, 4, 3, 2}
+      # Expected: <<6, 8, 42, 134, 72, 206, 61, 4, 3, 2>>
+
+      # Create an ECDSA cert to extract and verify the OIDs
+      {_pub, priv} = X509.generate_ecdsa_p256_keypair()
+      cert_der = X509.create_root_ca(priv, %{cn: "OID Test", o: "ZTL"})
+
+      # Decode the cert using public_key to verify OIDs are correct
+      cert = :public_key.pkix_decode_cert(cert_der, :otp)
+
+      # Use tuple_to_list to safely navigate the structure
+      cert_parts = Tuple.to_list(cert)
+      
+      # The TBS certificate is the second element (index 1)
+      tbs_cert = Enum.at(cert_parts, 1)
+      tbs_parts = Tuple.to_list(tbs_cert)
+      
+      # From TBS: {:OTPTBSCertificate, version, serial, sig_alg, issuer, validity, subject, spki, ...}
+      # sig_alg is at index 3, spki is at index 7
+      tbs_sig_alg = Enum.at(tbs_parts, 3)
+      spki = Enum.at(tbs_parts, 7)
+      
+      # The outer signature algorithm is at index 2 of the cert
+      sig_alg_outer = Enum.at(cert_parts, 2)
+
+      # Verify the signature algorithm is ecdsa-with-SHA256
+      assert {:SignatureAlgorithm, {1, 2, 840, 10045, 4, 3, 2}, :asn1_NOVALUE} = sig_alg_outer
+      assert {:SignatureAlgorithm, {1, 2, 840, 10045, 4, 3, 2}, :asn1_NOVALUE} = tbs_sig_alg
+
+      # Verify the public key algorithm is id-ecPublicKey with secp256r1 curve
+      # Format: {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, alg_oid, {:namedCurve, curve_oid}}, pub_key}
+      case spki do
+        {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, _alg_oid, {:namedCurve, curve_oid}}, _pub_key} ->
+          assert curve_oid == {1, 2, 840, 10045, 3, 1, 7}
+        other ->
+          flunk("Expected EC public key with curve OID, got: #{inspect(other)}")
+      end
+    end
   end
 
   describe "CA info shows key type" do

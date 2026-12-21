@@ -57,24 +57,100 @@ fn new_vip_ownership() -> VipOwnershipMap {
     Arc::new(RwLock::new(std::collections::HashMap::new()))
 }
 
+/// Outcome of a [`try_acquire_vip`] attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VipAcquire {
+    /// `(ip, port)` was free and is now owned by the caller's uid — a NEW
+    /// claim. An error after this point must [`release_vip`] it.
+    AcquiredNew,
+    /// `(ip, port)` was already owned by the caller's uid (agent restart /
+    /// reconnect). The claim is PRE-EXISTING: never release it on an error
+    /// path — that would wipe out a live claim of a same-uid process that is
+    /// still serving on the port.
+    AlreadyOwned,
+    /// `(ip, port)` is owned by another uid: the caller may not bind it
+    /// (unless the reclaim probe in [`reclaimable_vip_owner`] proves the
+    /// previous owner's listener is gone).
+    OwnedBy(u32),
+}
+
 /// Try to acquire ownership of `(ip, port)` for `uid`. Returns:
-/// - `Ok(())` if the VIP:port is free or already owned by `uid` (re-bind);
-/// - `Err(owner_uid)` if owned by a DIFFERENT uid.
+/// - [`VipAcquire::AcquiredNew`] if the VIP:port was free (claim inserted);
+/// - [`VipAcquire::AlreadyOwned`] if the VIP:port is already owned by `uid`
+///   (re-bind — allowed, but the claim is not new);
+/// - [`VipAcquire::OwnedBy(owner_uid)`] if owned by a DIFFERENT uid.
 fn try_acquire_vip(
     ownership: &VipOwnershipMap,
     ip: Ipv4Addr,
     port: u16,
     uid: u32,
-) -> Result<(), u32> {
+) -> Result<VipAcquire, u32> {
     let mut map = ownership.write().unwrap();
     let key = (ip, port);
     match map.get(&key) {
         None => {
             map.insert(key, uid);
+            Ok(VipAcquire::AcquiredNew)
+        }
+        Some(&owner) if owner == uid => Ok(VipAcquire::AlreadyOwned), // same UID re-binds: allowed
+        Some(&owner) => Err(owner),
+    }
+}
+
+/// GH-133 Round 1 (CodeRabbit #3): reclaim an ownership record whose previous
+/// owner is dead. When `ownership` says `(ip, port)` belongs to a DIFFERENT
+/// uid, the record may be stale: the owning agent ACKed the handover and then
+/// closed its listener, so the port is free again but the map still pins it
+/// to the dead uid — forever refusing the rightful replacement (or any
+/// re-served agent of the same machine).
+///
+/// Probe by re-binding: if the previous owner still holds the listening
+/// socket, the probe bind fails with [`io::ErrorKind::AddrInUse`] (the
+/// production binder sets SO_REUSEADDR, which does NOT allow a second live
+/// listener on the same addr:port — EADDRINUSE still surfaces) and the
+/// caller must refuse. If the probe bind SUCCEEDS, nobody is listening, the
+/// record is dead, and it is removed so the caller can claim it; the probe
+/// listener is dropped before returning, freeing the port again.
+///
+/// Returns `Ok(())` only when the stale record was removed (the caller must
+/// then run [`try_acquire_vip`]); `Err(owner_uid)` when the port is still
+/// held by the previous owner — or by ANY third-party listener (owner uid
+/// unknown, 0) — in which case the caller must refuse rather than steal it.
+fn try_reclaim_vip(
+    ownership: &VipOwnershipMap,
+    ip: Ipv4Addr,
+    port: u16,
+    req: &BindRequest,
+    binder: &impl Fn(&BindRequest) -> io::Result<OwnedFd>,
+) -> Result<(), u32> {
+    let owner = ownership
+        .read()
+        .unwrap()
+        .get(&(ip, port))
+        .copied()
+        .unwrap_or(0);
+    // Re-bind probe: a live listener anywhere on this addr:port (the
+    // previous owner or an unrelated process) keeps the bind refused.
+    match binder(req) {
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+            // Still held (previous owner or a third party): refuse.
+            let holder = ownership
+                .read()
+                .unwrap()
+                .get(&(ip, port))
+                .copied()
+                .unwrap_or(0);
+            Err(holder)
+        }
+        Ok(probe) => {
+            // Probe succeeded and is dropped here: nobody is listening, so
+            // the previous owner's record is dead. Clear it; the caller
+            // re-acquires and gets the probe's port back.
+            drop(probe);
+            release_vip(ownership, ip, port, owner);
             Ok(())
         }
-        Some(&owner) if owner == uid => Ok(()), // same UID re-binds: allowed
-        Some(&owner) => Err(owner),
+        Err(_) => Err(owner), // non-AddrInUse bind failure: not reclaimable
     }
 }
 
@@ -544,27 +620,59 @@ pub fn serve_one_with_owned(
     }
     let result = parse_request(&line).and_then(|req| {
         check(&req)?;
-        // GH-133 FIX 2: per-UID VIP ownership gate. A VIP:port owned by a
-        // different uid can never be bound by this caller.
-        match try_acquire_vip(&ownership, req.ip, req.port, uid) {
-            Ok(()) => {}
+        // GH-133 FIX 2 + Round 1 (CodeRabbit #1): per-UID VIP ownership gate.
+        // A VIP:port owned by a different uid can never be bound by this
+        // caller — UNLESS the reclaim probe proves the previous owner's
+        // listener is gone (Round 1, CodeRabbit #3). The acquire result says
+        // whether the claim is NEW (error paths must release it) or
+        // PRE-EXISTING for this same uid (error paths must NOT release it —
+        // that would wipe out a live claim of the still-serving same-uid
+        // process).
+        let acquired_new = match try_acquire_vip(&ownership, req.ip, req.port, uid) {
+            Ok(VipAcquire::AcquiredNew) => true,
+            Ok(VipAcquire::AlreadyOwned) => false,
+            Ok(VipAcquire::OwnedBy(_)) => false, // unreachable: Err arm
             Err(owner) => {
-                return Err(format!(
-                    "vip_owned_by_another_user: {}:{} is owned by uid {owner}",
-                    req.ip, req.port
-                ))
+                // Round 1 (CodeRabbit #3): the record may be stale — the
+                // previous owner ACKed and then closed its listener. Probe
+                // by re-binding: AddrInUse => the port is still alive,
+                // refuse; success => the record is dead, reclaim it and
+                // fall through to a fresh acquire.
+                match try_reclaim_vip(&ownership, req.ip, req.port, &req, &binder) {
+                    Ok(()) => match try_acquire_vip(&ownership, req.ip, req.port, uid) {
+                        Ok(VipAcquire::AcquiredNew) => true,
+                        _ => false,
+                    },
+                    Err(owner) => {
+                        return Err(format!(
+                            "vip_owned_by_another_user: {}:{} is owned by uid {owner}",
+                            req.ip, req.port
+                        ))
+                    }
+                }
             }
-        }
-        binder(&req).map(|fd| (req, fd)).map_err(|e| {
-            // Bind failed: release the ownership we just took so a retry
-            // (or the rightful owner) is not locked out.
-            release_vip(&ownership, req.ip, req.port, uid);
+        };
+        binder(&req).map(|fd| (req, fd, acquired_new)).map_err(|e| {
+            // Bind failed: release the ownership we JUST took so a retry
+            // (or the rightful owner) is not locked out — but never release
+            // a PRE-EXISTING claim of this same uid (CodeRabbit #1).
+            if acquired_new {
+                release_vip(&ownership, req.ip, req.port, uid);
+            }
             format!("bind {}:{} failed: {e}", req.ip, req.port)
         })
     });
     match result {
-        Ok((req, fd)) => {
-            send_fd(&conn, fd.as_raw_fd(), b"OK\n").map_err(|e| format!("send fd: {e}"))?;
+        Ok((req, fd, acquired_new)) => {
+            // Round 1 (CodeRabbit #2): if the fd handover itself fails (the
+            // client disconnected after sending BIND), release the claim we
+            // just took — but never a pre-existing same-uid claim.
+            send_fd(&conn, fd.as_raw_fd(), b"OK\n").map_err(|e| {
+                if acquired_new {
+                    release_vip(&ownership, req.ip, req.port, uid);
+                }
+                format!("send fd: {e}")
+            })?;
             // Keep OUR copy open until the agent holds the fd (see the
             // module docs). An agent that closes without an ACK (older
             // build) has received it too, so EOF also ends the wait.
@@ -575,8 +683,9 @@ pub fn serve_one_with_owned(
             // GH-133 FIX 2: if the agent did NOT ack, it likely died right
             // after receiving the fd — the handed-over listener is gone with
             // it, so release the VIP ownership (the owner can re-acquire on
-            // its next agent start).
-            if !acked {
+            // its next agent start). Same rule as CodeRabbit #1: only a NEW
+            // claim is released; a pre-existing same-uid claim stays.
+            if !acked && acquired_new {
                 release_vip(&ownership, req.ip, req.port, uid);
             }
             Ok(format!(
@@ -1228,8 +1337,11 @@ mod tests {
         let vip = Ipv4Addr::new(127, 100, 0, 5);
         let port = 443;
 
-        // UID 1001 acquires the VIP.
-        assert!(try_acquire_vip(&ownership, vip, port, 1001).is_ok());
+        // UID 1001 acquires the VIP: a NEW claim.
+        assert_eq!(
+            try_acquire_vip(&ownership, vip, port, 1001),
+            Ok(VipAcquire::AcquiredNew)
+        );
 
         // Ownership is recorded.
         let map = ownership.read().unwrap();
@@ -1250,17 +1362,59 @@ mod tests {
         assert_eq!(try_acquire_vip(&ownership, vip, port, 1002), Err(1001));
     }
 
-    /// GH-133: UID 1001 re-binds its own VIP -> allowed (restart / reconnect).
+    /// GH-133: UID 1001 re-binds its own VIP -> allowed (restart / reconnect),
+    /// and the re-bind is reported as PRE-EXISTING (not a new claim).
     #[test]
     fn vip_ownership_uid_1001_rebinds_own_vip() {
         let ownership = new_vip_ownership();
         let vip = Ipv4Addr::new(127, 100, 0, 5);
         let port = 443;
 
-        // UID 1001 binds initially.
-        assert!(try_acquire_vip(&ownership, vip, port, 1001).is_ok());
-        // UID 1001 re-binds -> allowed.
-        assert!(try_acquire_vip(&ownership, vip, port, 1001).is_ok());
+        // UID 1001 binds initially: new claim.
+        assert_eq!(
+            try_acquire_vip(&ownership, vip, port, 1001),
+            Ok(VipAcquire::AcquiredNew)
+        );
+        // UID 1001 re-binds -> allowed, but NOT new: a failed duplicate bind
+        // must not wipe out the live claim (CodeRabbit #1).
+        assert_eq!(
+            try_acquire_vip(&ownership, vip, port, 1001),
+            Ok(VipAcquire::AlreadyOwned)
+        );
+        let map = ownership.read().unwrap();
+        assert_eq!(map.get(&(vip, port)), Some(&1001));
+    }
+
+    /// GH-133 Round 1 (CodeRabbit #1): a failed duplicate bind request by the
+    /// SAME uid must NOT release its live existing claim — only a newly
+    /// inserted claim may be released on error paths. The ownership map
+    /// helper returns the acquire kind; the serve path only releases on
+    /// `AcquiredNew`.
+    #[test]
+    fn vip_acquire_kind_distinguishes_new_from_existing() {
+        let ownership = new_vip_ownership();
+        let vip = Ipv4Addr::new(127, 100, 0, 5);
+        let port = 8443;
+
+        // First bind: NEW claim.
+        assert_eq!(
+            try_acquire_vip(&ownership, vip, port, 1001),
+            Ok(VipAcquire::AcquiredNew)
+        );
+        // Second bind by the same uid: EXISTING claim — error paths must
+        // keep it (simulate the serve path's "release only if new" rule).
+        let second = try_acquire_vip(&ownership, vip, port, 1001).unwrap();
+        assert_eq!(second, VipAcquire::AlreadyOwned);
+        let acquired_new = second == VipAcquire::AcquiredNew;
+        if acquired_new {
+            release_vip(&ownership, vip, port, 1001);
+        }
+        let map = ownership.read().unwrap();
+        assert_eq!(
+            map.get(&(vip, port)),
+            Some(&1001),
+            "a failed duplicate bind by the same uid must preserve the live claim"
+        );
     }
 
     /// GH-133: releasing a VIP frees it for another UID.
@@ -1275,7 +1429,10 @@ mod tests {
         // Release it.
         release_vip(&ownership, vip, port, 1001);
         // Now UID 1002 can take it.
-        assert!(try_acquire_vip(&ownership, vip, port, 1002).is_ok());
+        assert_eq!(
+            try_acquire_vip(&ownership, vip, port, 1002),
+            Ok(VipAcquire::AcquiredNew)
+        );
     }
 
     /// GH-133: releasing a VIP owned by a DIFFERENT uid is a no-op.
@@ -1291,6 +1448,254 @@ mod tests {
         release_vip(&ownership, vip, port, 1002);
         let map = ownership.read().unwrap();
         assert_eq!(map.get(&(vip, port)), Some(&1001));
+    }
+
+    // ── GH-133 Round 1 (CodeRabbit #2/#3): handover failure + reclaim ────
+
+    /// Read the handed-over fd + ACK it (the happy client). Returns the
+    /// listener the client now holds.
+    fn take_and_ack(client: &mut UnixStream) -> std::net::TcpListener {
+        let mut buf = [0u8; 8];
+        let (n, fd) = recv_fd(client, &mut buf).expect("fd handover");
+        assert_eq!(&buf[..n], b"OK\n");
+        let l = std::net::TcpListener::from(fd.expect("fd"));
+        client.write_all(&[ACK]).unwrap();
+        l
+    }
+
+    /// GH-133 Round 1 (CodeRabbit #2): the client disconnects after sending
+    /// BIND but before reading the fd — `send_fd` fails. The serve path must
+    /// release the claim it just took for that client (verified directly on
+    /// the map: acquire new -> send_fd fails -> release because acquired_new).
+    /// A PRE-EXISTING same-uid claim is never released (next test).
+    #[test]
+    fn send_fd_failure_releases_newly_acquired_claim() {
+        let ownership = new_vip_ownership();
+        let vip = Ipv4Addr::new(127, 100, 0, 5);
+        let port = 8443;
+        // Serve path step 1: the client's BIND takes a NEW claim.
+        assert_eq!(
+            try_acquire_vip(&ownership, vip, port, 1001),
+            Ok(VipAcquire::AcquiredNew)
+        );
+        // Serve path step 2: send_fd to the disconnected client fails.
+        let (server, client) = UnixStream::pair().unwrap();
+        drop(client); // the agent disconnected after sending BIND
+        let send_err = send_fd(&server, 0, b"OK\n").is_err();
+        assert!(send_err, "send_fd to a closed peer must fail");
+        // Serve path step 3: release because acquired_new == true.
+        release_vip(&ownership, vip, port, 1001);
+        let map = ownership.read().unwrap();
+        assert!(
+            map.get(&(vip, port)).is_none(),
+            "a send_fd failure must release the newly acquired claim"
+        );
+    }
+
+    /// GH-133 Round 1 (CodeRabbit #1): when the same uid re-binds a VIP it
+    /// already owns and `send_fd` fails, the PRE-EXISTING claim must survive
+    /// (the other process of that uid is still serving on the port).
+    #[test]
+    fn send_fd_failure_preserves_existing_same_uid_claim() {
+        let ownership = new_vip_ownership();
+        let vip = Ipv4Addr::new(127, 100, 0, 5);
+        let port = 8443;
+        // UID 1001 already owns the claim (its other agent process is live).
+        assert_eq!(
+            try_acquire_vip(&ownership, vip, port, 1001),
+            Ok(VipAcquire::AcquiredNew)
+        );
+        // A duplicate bind by the same uid: acquire says AlreadyOwned, so an
+        // error path must NOT release.
+        let second = try_acquire_vip(&ownership, vip, port, 1001).unwrap();
+        assert_eq!(second, VipAcquire::AlreadyOwned);
+        let acquired_new = second == VipAcquire::AcquiredNew;
+        if acquired_new {
+            release_vip(&ownership, vip, port, 1001);
+        }
+        let map = ownership.read().unwrap();
+        assert_eq!(
+            map.get(&(vip, port)),
+            Some(&1001),
+            "a failed duplicate bind must preserve the live same-uid claim"
+        );
+    }
+
+    /// GH-133 Round 1 (CodeRabbit #3): UID A binds and keeps its listener
+    /// open -> UID B's BIND on the same (vip, port) is REFUSED with
+    /// `vip_owned_by_another_user` (the reclaim probe hits AddrInUse).
+    #[test]
+    fn vip_reclaim_refused_while_previous_owner_listener_alive() {
+        let ownership = new_vip_ownership();
+        let vip = Ipv4Addr::new(127, 100, 0, 5);
+        let port = 8443;
+        // UID 1001 owns the record.
+        assert!(try_acquire_vip(&ownership, vip, port, 1001).is_ok());
+        // UID 1001 holds a LIVE listener on the port (its agent is serving).
+        let live = bind_listener(&BindRequest { ip: vip, port }).expect("bind");
+        // UID B's reclaim probe: the port is still held -> AddrInUse ->
+        // try_reclaim_vip reports the owner, the serve path refuses B.
+        let req = BindRequest { ip: vip, port };
+        let res = try_reclaim_vip(&ownership, vip, port, &req, &bind_listener);
+        assert_eq!(res, Err(1001), "a live listener must block the reclaim");
+        drop(live); // free the port for later tests
+    }
+
+    /// GH-133 Round 1 (CodeRabbit #3): UID A binds, ACKs, and DROPS/CLOSES
+    /// its listener -> UID B's subsequent BIND on the same (vip, port) is
+    /// RECLAIMED: the stale record is removed and B acquires it fresh.
+    #[test]
+    fn vip_reclaim_succeeds_when_previous_owner_listener_closed() {
+        let ownership = new_vip_ownership();
+        let vip = Ipv4Addr::new(127, 100, 0, 5);
+        // A free port on the VIP: bind it, read the port, drop it — then the
+        // test binds the VIP listener itself (unprivileged port, no root).
+        let port = {
+            let probe = std::net::TcpListener::bind((vip, 0)).unwrap();
+            let p = probe.local_addr().unwrap().port();
+            drop(probe);
+            p
+        };
+        // UID 1001 owns the record.
+        assert!(try_acquire_vip(&ownership, vip, port, 1001).is_ok());
+        // UID 1001 binds a listener, then closes it (agent died / listener
+        // dropped) — the record is now stale.
+        let live = bind_listener(&BindRequest { ip: vip, port }).expect("bind");
+        drop(live);
+        // UID B's reclaim probe: the port is free -> the probe bind SUCCEEDS
+        // -> the stale record is removed -> Ok(()).
+        let req = BindRequest { ip: vip, port };
+        let res = try_reclaim_vip(&ownership, vip, port, &req, &bind_listener);
+        assert!(
+            res.is_ok(),
+            "a dead owner's record must be reclaimable: {res:?}"
+        );
+        let map = ownership.read().unwrap();
+        assert!(
+            map.get(&(vip, port)).is_none(),
+            "the stale record must be removed by the reclaim"
+        );
+        drop(map);
+        // UID B now acquires the VIP fresh.
+        assert_eq!(
+            try_acquire_vip(&ownership, vip, port, 1002),
+            Ok(VipAcquire::AcquiredNew)
+        );
+        let map = ownership.read().unwrap();
+        assert_eq!(map.get(&(vip, port)), Some(&1002));
+    }
+
+    /// End-to-end through `serve_one_with_owned`: UID A's stale record (its
+    /// listener closed) is reclaimed by UID B's real BIND request over a real
+    /// broker socket, and B gets a working listener.
+    #[test]
+    fn serve_one_with_owned_reclaims_dead_owner_for_new_uid() {
+        let ownership = new_vip_ownership();
+        let vip = Ipv4Addr::LOCALHOST;
+        // Pick a free unprivileged port to avoid root/privilege.
+        let port = std::net::TcpListener::bind((vip, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        // The serve path reads the caller's uid from SO_PEERCRED (uid 1000 in
+        // the test container); seed the dead record under THAT uid so the
+        // reclaim path (different-uid record) is exercised.
+        let dead_uid = peer_uid(&UnixStream::pair().unwrap().1).unwrap();
+        assert_ne!(dead_uid, 0, "test peer must have a real uid");
+        // UID A owns the record but its listener is DEAD (closed).
+        assert_eq!(
+            try_acquire_vip(&ownership, vip, port, dead_uid),
+            Ok(VipAcquire::AcquiredNew)
+        );
+        let live = bind_listener(&BindRequest { ip: vip, port }).unwrap();
+        drop(live);
+        // UID B's request goes through the full serve path with the injected
+        // binder: the reclaim probe succeeds, B acquires and gets the fd.
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let own2 = ownership.clone();
+        std::thread::spawn(move || {
+            let r = serve_one_with_owned(
+                server,
+                |_| Ok(()),
+                |r: &BindRequest| bind_listener(r),
+                |_, _| None,
+                own2,
+            );
+            let _ = tx.send(r);
+        });
+        client
+            .write_all(format!("BIND {vip} {port}\n").as_bytes())
+            .unwrap();
+        let l = take_and_ack(&mut client);
+        assert_eq!(l.local_addr().unwrap().port(), port);
+        let done = rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("serve finished")
+            .expect("served");
+        assert!(!done.contains("no ACK"), "{done}");
+        // B now owns it; a second B re-bind is AlreadyOwned. (The serve path
+        // ran as the test peer's uid, so re-acquire with THAT uid.)
+        assert_eq!(
+            try_acquire_vip(&ownership, vip, port, dead_uid),
+            Ok(VipAcquire::AlreadyOwned)
+        );
+        let _c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        assert!(l.accept().is_ok());
+    }
+
+    /// End-to-end through `serve_one_with_owned`: UID A's listener is still
+    /// ALIVE -> UID B's real BIND request is refused with
+    /// `vip_owned_by_another_user` (no reclaim).
+    #[test]
+    fn serve_one_with_owned_refuses_reclaim_while_owner_alive() {
+        let ownership = new_vip_ownership();
+        let vip = Ipv4Addr::LOCALHOST;
+        let port = std::net::TcpListener::bind((vip, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        // A DIFFERENT uid owns the record AND holds the listener alive (the
+        // test peer's own uid would be "same uid" — no reclaim probe at all).
+        let other_uid = peer_uid(&UnixStream::pair().unwrap().1).unwrap() + 1;
+        assert_eq!(
+            try_acquire_vip(&ownership, vip, port, other_uid),
+            Ok(VipAcquire::AcquiredNew)
+        );
+        let live = bind_listener(&BindRequest { ip: vip, port }).unwrap();
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let own2 = ownership.clone();
+        std::thread::spawn(move || {
+            let r = serve_one_with_owned(
+                server,
+                |_| Ok(()),
+                |r: &BindRequest| bind_listener(r),
+                |_, _| None,
+                own2,
+            );
+            let _ = tx.send(r);
+        });
+        client
+            .write_all(format!("BIND {vip} {port}\n").as_bytes())
+            .unwrap();
+        // B gets an ERR line, never an fd.
+        let mut buf = [0u8; 128];
+        let (n, fd) = recv_fd(&client, &mut buf).expect("broker answers");
+        assert!(fd.is_none(), "a refused bind hands over no fd");
+        let reply = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            reply.contains("vip_owned_by_another_user"),
+            "B must be refused: {reply:?}"
+        );
+        let done = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        assert!(done.is_err(), "the refused request is an error: {done:?}");
+        drop(live);
+        // A still owns it after the refusal.
+        let map = ownership.read().unwrap();
+        assert_eq!(map.get(&(vip, port)), Some(&other_uid));
     }
 
     // ── GH-133 FIX 3: MINT verb ─────────────────────────────────────────

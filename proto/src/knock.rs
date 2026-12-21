@@ -349,10 +349,17 @@ struct AdmittedPeer {
 
 struct GateState {
     admitted: HashMap<SocketAddr, AdmittedPeer>,
-    /// `(node_id, nonce) -> timestamp of the accepted knock`. Bounded by
-    /// `max_replay_entries`; entries whose timestamp leaves the replay
+    /// Accepted knock triples `(node_id, nonce, timestamp) -> ()`. Bounded
+    /// by `max_replay_entries`; entries whose timestamp leaves the replay
     /// window are evicted first.
-    seen_nonces: HashMap<([u8; 16], [u8; 8]), u64>,
+    ///
+    /// **FIX (CodeRabbit PR #173)**: Changed key from `(node_id, nonce)` to
+    /// `(node_id, nonce, timestamp)` so that the same `(node_id, nonce)` pair
+    /// at different timestamps (e.g., t=1000 and t=1001) are tracked
+    /// independently. The old key caused a replay of `(node, nonce, 1000)` to
+    /// be accepted after `(node, nonce, 1001)` was seen, because the second
+    /// overwrote the first in the map. Now each triple is a distinct key.
+    seen_nonces: HashMap<([u8; 16], [u8; 8], u64), ()>,
 }
 
 impl std::fmt::Debug for GateState {
@@ -490,11 +497,13 @@ impl KnockGate {
         // All checks passed — atomically check replay + capacity and record.
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
 
-        let nonce_key = (frame.node_id, frame.nonce);
-        if let Some(&prev_ts) = state.seen_nonces.get(&nonce_key) {
-            if prev_ts == frame.timestamp {
-                return KnockDecision::Drop(DropReason::Replay);
-            }
+        // FIX (CodeRabbit PR #173): Key is the full triple (node_id, nonce,
+        // timestamp). A replay is an *exact* triple repeat. Two different
+        // timestamps under the same (node_id, nonce) are distinct legitimate
+        // re-knocks and must not evict each other from the cache.
+        let nonce_key = (frame.node_id, frame.nonce, frame.timestamp);
+        if state.seen_nonces.contains_key(&nonce_key) {
+            return KnockDecision::Drop(DropReason::Replay);
         }
 
         // Admission capacity: evict expired entries first; refuse if still
@@ -517,7 +526,7 @@ impl KnockGate {
             }
         }
 
-        state.seen_nonces.insert(nonce_key, frame.timestamp);
+        state.seen_nonces.insert(nonce_key, ());
         state.admitted.insert(
             src,
             AdmittedPeer {
@@ -562,9 +571,13 @@ impl KnockGate {
 
     /// Drop replay entries whose timestamp fell out of the replay window.
     /// Caller holds the lock.
+    ///
+    /// **FIX (CodeRabbit PR #173)**: Updated to work with the new triple-key
+    /// structure `(node_id, nonce, timestamp)`. The timestamp is now part of
+    /// the key, so we extract it from the key tuple for the window check.
     fn prune_replay_cache(&self, state: &mut GateState, now_unix_secs: u64) {
         let cutoff = now_unix_secs.saturating_sub(self.replay_window_secs);
-        state.seen_nonces.retain(|_, &mut ts| ts >= cutoff);
+        state.seen_nonces.retain(|&(_, _, ts), _| ts >= cutoff);
     }
 
     /// Lazy expiry check for the non-knock fast path. Caller does NOT hold
@@ -642,37 +655,78 @@ impl AsyncUdpSocket for KnockFilterSocket {
         let now_unix_secs = KnockGate::now_unix_secs();
         let now_instant = Instant::now();
 
-        // Compact retained packets into meta slots 0..write, exactly like
-        // PunchSocket: payload bytes stay in caller-owned buffers, only
-        // the meta entries move.
+        // Compact retained datagrams into buffer/meta slots 0..write.
+        //
+        // FIX (CodeRabbit PR #173, MAJOR): when a kept entry `i` is moved
+        // down to `out_idx < i`, BOTH the meta entry AND the payload bytes
+        // move together — Quinn reads `bufs[j]` keyed by `meta[j].len`, so
+        // moving only the meta would hand Quinn the *dropped* entry's
+        // bytes under the kept entry's metadata. With coalesced buffers
+        // (stride < len) kept segments are compacted inside their buffer
+        // and `meta[j].stride` is reset to the new `meta[j].len`.
         let mut write = 0usize;
         for read in 0..count {
-            let m = &meta[read];
-            let payload = &bufs[read][..m.len];
+            let src_addr = meta[read].addr;
+            let total = meta[read].len;
+            let stride = meta[read].stride;
 
-            if payload.is_empty() {
-                // Defensive: empty datagrams pass through harmlessly.
-                if write != read {
-                    meta[write] = meta[read];
+            // Coalesced GRO-style buffer: classify each stride-sized
+            // datagram independently (final segment may be shorter), keep
+            // only the admitted ones, compacted inside this buffer.
+            if stride > 0 && stride < total {
+                let kept = self.classify_strided_buffer(
+                    read,
+                    bufs,
+                    total,
+                    stride,
+                    src_addr,
+                    now_unix_secs,
+                    now_instant,
+                );
+                if kept > 0 {
+                    if write != read {
+                        meta[write] = meta[read];
+                        // Payload bytes already live in bufs[read] (kept
+                        // segments were compacted in place); move them to
+                        // slot `write` together with the meta.
+                        let (left, right) = bufs.split_at_mut(read);
+                        left[write][..kept].copy_from_slice(&right[0][..kept]);
+                    }
+                    meta[write].len = kept;
+                    // No coalescing survives compaction — every retained
+                    // segment now occupies the whole buffer.
+                    meta[write].stride = kept;
+                    write += 1;
                 }
-                write += 1;
                 continue;
             }
 
+            let payload = &bufs[read][..total];
+
+            // FIX (CodeRabbit PR #173): empty datagrams are NOT passed
+            // through unexamined. They go through the admission gate like
+            // any other datagram: an empty packet from an unadmitted
+            // source is dropped, and only an admitted source's empty
+            // packet is forwarded to QUIC.
             match self
                 .gate
-                .process_datagram(m.addr, payload, now_unix_secs, now_instant)
+                .process_datagram(src_addr, payload, now_unix_secs, now_instant)
             {
                 KnockDecision::AllowTraffic => {
                     if write != read {
                         meta[write] = meta[read];
+                        // Move the payload bytes together with the meta so
+                        // slot `write` holds the kept entry's actual bytes.
+                        let (left, right) = bufs.split_at_mut(read);
+                        left[write][..total].copy_from_slice(&right[0][..total]);
                     }
                     write += 1;
                 }
                 // Valid knock: gate consumed it and admitted `src`.
                 // Never forward knock bytes to QUIC.
                 KnockDecision::AdmitKnock { .. } => {}
-                // Unauthenticated / invalid: drop silently, zero reply.
+                // Unauthenticated / invalid (including empty datagrams
+                // from unadmitted sources): drop silently, zero reply.
                 KnockDecision::Drop(_) => {}
             }
         }
@@ -694,6 +748,53 @@ impl AsyncUdpSocket for KnockFilterSocket {
 
     fn max_receive_segments(&self) -> usize {
         self.inner.max_receive_segments()
+    }
+}
+
+#[cfg(feature = "quic-transport")]
+impl KnockFilterSocket {
+    /// Classify every stride-sized datagram inside `bufs[read][..total]`
+    /// through the admission gate, compacting the [`KnockDecision::AllowTraffic`]
+    /// segments to the front of that buffer in place. Returns the number of
+    /// retained bytes (0 = drop the whole entry).
+    ///
+    /// FIX (CodeRabbit PR #173): with GRO coalescing (`stride < len`) each
+    /// segment is an independent datagram and must be gated individually —
+    /// an admitted segment must not smuggle a coalesced unadmitted one
+    /// (or a consumed knock) through to QUIC.
+    #[allow(clippy::too_many_arguments)]
+    fn classify_strided_buffer(
+        &self,
+        read: usize,
+        bufs: &mut [IoSliceMut<'_>],
+        total: usize,
+        stride: usize,
+        src_addr: SocketAddr,
+        now_unix_secs: u64,
+        now_instant: Instant,
+    ) -> usize {
+        let buf = &mut bufs[read];
+        let mut out = 0usize;
+        let mut off = 0usize;
+        while off < total {
+            let end = (off + stride).min(total);
+            // Copy the segment out: compaction writes below `off` would
+            // otherwise alias the slice being read.
+            let seg = buf[off..end].to_vec();
+            match self
+                .gate
+                .process_datagram(src_addr, &seg, now_unix_secs, now_instant)
+            {
+                KnockDecision::AllowTraffic => {
+                    buf[out..out + seg.len()].copy_from_slice(&seg);
+                    out += seg.len();
+                }
+                // Knock consumed or dropped — segment never reaches QUIC.
+                KnockDecision::AdmitKnock { .. } | KnockDecision::Drop(_) => {}
+            }
+            off = end;
+        }
+        out
     }
 }
 
@@ -1495,6 +1596,261 @@ mod tests {
             .expect("admitted datagram must be delivered");
         assert_eq!(&payload, &[0xC0, 0x01, 0x02, 0x03]);
         assert_eq!(src, peer.local_addr().unwrap());
+    }
+
+    // ── CodeRabbit PR #173 fixes: unit tests ────────────────────────────
+
+    /// FIX 1 (CodeRabbit): Replay triple tracking — same (node_id, nonce)
+    /// at t=1000 and t=1001 must be tracked independently. Replaying
+    /// t=1000 after t=1001 was accepted must STILL be rejected as Replay.
+    #[test]
+    fn replay_triple_tracked_independently_by_timestamp() {
+        let sk = signing_key(1);
+        let gate = default_gate(&[(NODE_A, sk.clone())]);
+        let src = addr(8001);
+
+        let node_id = NODE_A;
+        let nonce = [0x42; 8];
+        let t1 = 1000u64;
+        let t2 = 1001u64;
+        let inst = Instant::now();
+
+        // First knock at t=1000
+        let frame1 = KnockFrame::sign(node_id, GATEWAY, t1, nonce, &sk);
+        let d1 = gate.process_datagram(src, &frame1.encode(), t1, inst);
+        assert_eq!(d1, KnockDecision::AdmitKnock { node_id });
+
+        // Second knock at t=1001 with same nonce (legitimate re-knock)
+        let frame2 = KnockFrame::sign(node_id, GATEWAY, t2, nonce, &sk);
+        let d2 = gate.process_datagram(src, &frame2.encode(), t2, inst);
+        assert_eq!(d2, KnockDecision::AdmitKnock { node_id });
+
+        // Replay of t=1000 must STILL be rejected, even though t=1001 was
+        // accepted in between. The old (node_id, nonce) key would have
+        // overwritten t=1000 with t=1001, allowing the replay.
+        let d3 = gate.process_datagram(src, &frame1.encode(), t1, inst);
+        assert_eq!(
+            d3,
+            KnockDecision::Drop(DropReason::Replay),
+            "replay of (node, nonce, t1) must be caught even after (node, nonce, t2) was seen"
+        );
+    }
+
+    /// FIX 2 (CodeRabbit, MAJOR): When compacting bufs+meta in poll_recv,
+    /// BOTH the meta entry AND the payload bytes must move together. If
+    /// bufs[0] is dropped and bufs[1] is allowed, bufs[0] must receive
+    /// bufs[1]'s exact payload bytes (not the dropped entry's bytes).
+    #[cfg(feature = "quic-transport")]
+    #[test]
+    fn poll_recv_compacts_payload_bytes_with_meta() {
+        let sk = signing_key(1);
+        let gate = default_gate(&[(NODE_A, sk.clone())]);
+        let src_admitted = addr(8002);
+        let src_dropped = addr(8003);
+        let t = now();
+
+        // First: admit src_admitted with a knock
+        let knock = KnockFrame::sign(NODE_A, GATEWAY, t, [1; 8], &sk)
+            .encode()
+            .to_vec();
+
+        // Queue: [knock (consumed), unadmitted traffic (dropped), admitted traffic (kept)]
+        let fake = Arc::new(FakeSocket::new(vec![
+            (knock, src_admitted),                        // consumed
+            (vec![0xDE, 0xAD, 0xBE, 0xEF], src_dropped),  // dropped (unknocked)
+            (vec![0xC0, 0x01, 0x02, 0x03], src_admitted), // kept (admitted)
+        ]));
+        let sock = KnockFilterSocket::new(fake, gate.clone());
+
+        let mut bufs_owned: [[u8; 1500]; 3] = [[0u8; 1500]; 3];
+        let mut meta = [make_meta(); 3];
+        let mut bufs = {
+            let [a, b, c] = &mut bufs_owned;
+            [IoSliceMut::new(a), IoSliceMut::new(b), IoSliceMut::new(c)]
+        };
+        let n = drive_poll_recv(&sock, &mut bufs, &mut meta);
+
+        // Only the admitted packet is visible to Quinn
+        assert_eq!(n, 1);
+        assert_eq!(meta[0].addr, src_admitted);
+        assert_eq!(meta[0].len, 4);
+
+        // CRITICAL: bufs[0] must contain the KEPT entry's bytes, not the
+        // dropped entry's bytes. The old code would have moved only the meta
+        // and left bufs[0] with the dropped entry's payload.
+        assert_eq!(
+            &bufs_owned[0][..4],
+            &[0xC0, 0x01, 0x02, 0x03],
+            "bufs[0] must contain the kept entry's payload bytes"
+        );
+    }
+
+    /// FIX 3 (CodeRabbit): Empty datagrams from unadmitted sources must be
+    /// dropped by the admission gate, not passed through harmlessly.
+    #[cfg(feature = "quic-transport")]
+    #[test]
+    fn empty_datagram_from_unadmitted_source_dropped() {
+        let gate = default_gate(&[]);
+        let src = addr(8004);
+
+        // Queue: empty datagram from unadmitted source
+        let fake = Arc::new(FakeSocket::new(vec![
+            (vec![], src), // empty, unadmitted
+        ]));
+        let sock = KnockFilterSocket::new(fake, gate.clone());
+
+        let mut buf0 = [0u8; 1500];
+        let mut bufs = [IoSliceMut::new(&mut buf0)];
+        let mut meta = [make_meta()];
+        let n = drive_poll_recv(&sock, &mut bufs, &mut meta);
+
+        // Empty datagram from unadmitted source must be dropped
+        assert_eq!(
+            n, 0,
+            "empty datagram from unadmitted source must be dropped"
+        );
+        assert_eq!(gate.admitted_count(), 0);
+    }
+
+    /// FIX 4 (CodeRabbit): A GRO-coalesced buffer (`stride < len`) packs
+    /// several datagrams into one buffer slot. Each stride-sized segment
+    /// must be classified independently: a knock-shaped segment is consumed
+    /// (never forwarded to QUIC), unadmitted-source segments are dropped,
+    /// admitted segments are kept and compacted to the front (`meta[i].len`
+    /// updated; whole entry dropped when no segment is kept).
+    #[cfg(feature = "quic-transport")]
+    #[test]
+    fn strided_buffer_classifies_each_segment_independently() {
+        let sk = signing_key(1);
+        let gate = default_gate(&[(NODE_A, sk.clone())]);
+        let src_admitted = addr(8005);
+        let src_unadmitted = addr(8006);
+        let t = now();
+        let inst = Instant::now();
+
+        // Pre-admit src_admitted with a standalone knock datagram.
+        let knock = KnockFrame::sign(NODE_A, GATEWAY, t, [2; 8], &sk);
+        assert_eq!(
+            gate.process_datagram(src_admitted, &knock.encode(), t, inst),
+            KnockDecision::AdmitKnock { node_id: NODE_A }
+        );
+
+        // Coalesced buffer with stride=116 (KNOCK_FRAME_LEN): the knock is a
+        // full-stride segment, followed by two shorter traffic segments.
+        // Segments: [knock (consumed), traffic1 6B (kept), traffic2 10B (kept)].
+        let stride = KNOCK_FRAME_LEN;
+        let mut buffer = Vec::new();
+        let knock_seg = KnockFrame::sign(NODE_A, GATEWAY, t, [3; 8], &sk).encode();
+        buffer.extend_from_slice(&knock_seg); // [0..116] knock-shaped → consumed
+        buffer.extend_from_slice(&[0xC0, 0x01, 0x02, 0x03, 0xC0, 0x02]); // [116..122] kept
+        buffer.extend_from_slice(&[0xC0, 0x03, 0x04, 0x05, 0xC0, 0x04, 0xC0, 0x05, 0xC0, 0x06]); // [122..132] kept
+        let total_len = buffer.len();
+        assert_eq!(total_len, 132);
+
+        let fake = Arc::new(StridedFakeSocket::new(
+            buffer,
+            src_admitted,
+            total_len,
+            stride,
+        ));
+        let sock = KnockFilterSocket::new(fake, gate.clone());
+
+        let mut buf0 = [0u8; 1500];
+        let mut bufs = [IoSliceMut::new(&mut buf0)];
+        let mut meta = [make_meta()];
+
+        let n = drive_poll_recv(&sock, &mut bufs, &mut meta);
+
+        // One buffer retained: the knock-shaped segment was consumed by the
+        // gate and the two admitted traffic segments were compacted to the
+        // front (16 bytes total).
+        assert_eq!(n, 1, "coalesced buffer retained");
+        assert_eq!(meta[0].len, 16, "116 consumed + 6 + 10 kept");
+        assert_eq!(
+            meta[0].stride, 16,
+            "stride reset to len (no coalescing left)"
+        );
+        assert_eq!(meta[0].addr, src_admitted);
+        assert_eq!(
+            &buf0[..16],
+            &[
+                0xC0, 0x01, 0x02, 0x03, 0xC0, 0x02, // first kept segment
+                0xC0, 0x03, 0x04, 0x05, 0xC0, 0x04, 0xC0, 0x05, 0xC0,
+                0x06, // second kept segment
+            ]
+        );
+
+        // A second coalesced buffer where EVERY segment is from an unadmitted
+        // source must vanish entirely (n=0).
+        let mut buffer2 = Vec::new();
+        buffer2.extend_from_slice(&[0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11]);
+        buffer2.extend_from_slice(&[0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22]);
+        let total2 = buffer2.len();
+        let fake2 = Arc::new(StridedFakeSocket::new(buffer2, src_unadmitted, total2, 8));
+        let sock2 = KnockFilterSocket::new(fake2, gate.clone());
+        let mut buf1 = [0u8; 1500];
+        let mut bufs1 = [IoSliceMut::new(&mut buf1)];
+        let mut meta1 = [make_meta()];
+        let n1 = drive_poll_recv(&sock2, &mut bufs1, &mut meta1);
+        assert_eq!(n1, 0, "buffer with zero admitted segments is dropped whole");
+    }
+
+    /// FakeSocket that delivers a single strided buffer
+    #[cfg(feature = "quic-transport")]
+    #[derive(Debug)]
+    struct StridedFakeSocket {
+        buffer: Vec<u8>,
+        src: SocketAddr,
+        total_len: usize,
+        stride: usize,
+    }
+
+    #[cfg(feature = "quic-transport")]
+    impl StridedFakeSocket {
+        fn new(buffer: Vec<u8>, src: SocketAddr, total_len: usize, stride: usize) -> Self {
+            Self {
+                buffer,
+                src,
+                total_len,
+                stride,
+            }
+        }
+    }
+
+    #[cfg(feature = "quic-transport")]
+    impl AsyncUdpSocket for StridedFakeSocket {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            unimplemented!("write path not exercised")
+        }
+
+        fn try_send(&self, _transmit: &Transmit) -> io::Result<()> {
+            unimplemented!("write path not exercised")
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut Context<'_>,
+            bufs: &mut [IoSliceMut<'_>],
+            meta: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            if bufs.is_empty() || meta.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let len = self.total_len.min(bufs[0].len());
+            bufs[0][..len].copy_from_slice(&self.buffer[..len]);
+            meta[0] = RecvMeta {
+                addr: self.src,
+                len,
+                stride: self.stride,
+                ecn: None,
+                dst_ip: None,
+            };
+            Poll::Ready(Ok(1))
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok("127.0.0.1:0".parse().unwrap())
+        }
     }
 }
 

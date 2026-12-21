@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.39.4 — 2026-12-20
+
+- **Admin Panel — Add Service opt-in group suggestions (#168):** operators can
+  now choose existing group(s) or opt into creating 1–2 suggested service-named
+  groups (e.g. `<service>-users`, `<service>-admins`) atomically inside the
+  Add Service transaction, with independent zone validation and duplicate-race
+  handling.
+- **Reliability — per-zone batched `GatewayStatusJob` and env-configurable NS
+  metrics burst cap (#166):** reduced `GatewayStatusJob` NS admin-API calls
+  from `2 * N` per gateway to 2 per zone (`svc` + `key`), made the NS metrics
+  accept-loop burst cap configurable via `ZTLP_NS_METRICS_MAX_REQUESTS_PER_IP`
+  / `ZTLP_NS_METRICS_RATE_WINDOW_SECONDS`, and fixed an atomic `:conns`
+  connection-slot leak on the per-IP 429 path.
+- **Operations — V2-only `GATEWAY_REGISTER` default when `--zone` is set and
+  quiet zero-HMAC V1 reject logs (#167):** `ztlp listen --zone` no longer
+  emits deprecated zero-HMAC V1 `0x0A` frames by default (explicit opt-in via
+  `--legacy-v1-register` / `ZTLP_LEGACY_V1_REGISTER=1`), and the relay logs
+  rejected zero-HMAC V1 frames from un-upgraded gateways at `debug` level while
+  preserving fail-closed rejection and `warning` logs on non-zero bad HMACs.
+- **macOS app 1.4.4 (build 39004):** bundles `ztlp` 0.39.4.
+
 ## v0.39.3 — 2026-12-18
 
 - **Security — NS `:legacy` CIDR audit attribution and structured QUIC TOFU

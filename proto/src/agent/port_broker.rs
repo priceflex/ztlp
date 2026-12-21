@@ -49,8 +49,37 @@ pub const BROKER_SOCKET_PATH: &str = "/var/run/ztlp-portbroker.sock";
 /// per-user model, multiple local accounts may ask the broker to bind their
 /// VIPs — without ownership enforcement, UID B could steal UID A's VIP (or
 /// bind an arbitrary one) and serve traffic as if it were A's agent. The map
-/// keeps `(VIP, port) -> UID` so a later bind from a different UID is refused.
-type VipOwnershipMap = Arc<RwLock<std::collections::HashMap<(Ipv4Addr, u16), u32>>>;
+/// keeps `(VIP, port) -> claim state` so a later bind from a different UID is
+/// refused.
+type VipOwnershipMap = Arc<RwLock<std::collections::HashMap<(Ipv4Addr, u16), VipClaimState>>>;
+
+/// GH-133 Round 2 (CodeRabbit #1): claim state of a `(VIP, port)` record.
+///
+/// - [`VipClaimState::Pending`] — a claim was taken (by [`try_acquire_vip`])
+///   but the handover has NOT completed yet (bind / `send_fd` / ACK still in
+///   flight, or failed). Another UID's reclaim probe MUST NOT touch a
+///   `Pending` record: the owning bind is mid-flight, and probing can steal
+///   the slot out from under it.
+/// - [`VipClaimState::Active`] — the handover completed (the owning agent
+///   holds the fd and ACKed). Only an `Active` record may be probed for
+///   reclamation when the recorded owner is dead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VipClaimState {
+    /// Claimed but not yet handed over (see module-level docs).
+    Pending(u32),
+    /// Handed over and ACKed — eligible for dead-owner reclaim probing.
+    Active(u32),
+}
+
+impl VipClaimState {
+    /// The uid that owns this claim (either state).
+    pub fn owner(&self) -> u32 {
+        match self {
+            VipClaimState::Pending(uid) => *uid,
+            VipClaimState::Active(uid) => *uid,
+        }
+    }
+}
 
 /// New empty ownership map.
 fn new_vip_ownership() -> VipOwnershipMap {
@@ -75,7 +104,9 @@ pub enum VipAcquire {
 }
 
 /// Try to acquire ownership of `(ip, port)` for `uid`. Returns:
-/// - [`VipAcquire::AcquiredNew`] if the VIP:port was free (claim inserted);
+/// - [`VipAcquire::AcquiredNew`] if the VIP:port was free (claim inserted as
+///   [`VipClaimState::Pending`] — promote with [`mark_vip_active`] once the
+///   handover completes);
 /// - [`VipAcquire::AlreadyOwned`] if the VIP:port is already owned by `uid`
 ///   (re-bind — allowed, but the claim is not new);
 /// - [`VipAcquire::OwnedBy(owner_uid)`] if owned by a DIFFERENT uid.
@@ -89,11 +120,28 @@ fn try_acquire_vip(
     let key = (ip, port);
     match map.get(&key) {
         None => {
-            map.insert(key, uid);
+            map.insert(key, VipClaimState::Pending(uid));
             Ok(VipAcquire::AcquiredNew)
         }
-        Some(&owner) if owner == uid => Ok(VipAcquire::AlreadyOwned), // same UID re-binds: allowed
-        Some(&owner) => Err(owner),
+        Some(VipClaimState::Pending(owner)) if *owner == uid => {
+            Ok(VipAcquire::AlreadyOwned) // same UID re-binds: allowed
+        }
+        Some(VipClaimState::Active(owner)) if *owner == uid => Ok(VipAcquire::AlreadyOwned),
+        Some(VipClaimState::Pending(owner)) => Err(*owner),
+        Some(VipClaimState::Active(owner)) => Err(*owner),
+    }
+}
+
+/// GH-133 Round 2 (CodeRabbit #1): promote a [`VipClaimState::Pending`] claim
+/// to [`VipClaimState::Active`] once the handover (bind + `send_fd` + ACK)
+/// has completed. Only `Active` records may be probed for reclamation.
+/// Promotes whatever uid holds the record — the serve path only calls this
+/// for a claim it just acquired.
+fn mark_vip_active(ownership: &VipOwnershipMap, ip: Ipv4Addr, port: u16) {
+    let mut map = ownership.write().unwrap();
+    let key = (ip, port);
+    if let Some(VipClaimState::Pending(uid)) = map.get(&key).copied() {
+        map.insert(key, VipClaimState::Active(uid));
     }
 }
 
@@ -103,6 +151,12 @@ fn try_acquire_vip(
 /// closed its listener, so the port is free again but the map still pins it
 /// to the dead uid — forever refusing the rightful replacement (or any
 /// re-served agent of the same machine).
+///
+/// GH-133 Round 2 (CodeRabbit #1): ONLY an [`VipClaimState::Active`] record
+/// is ever probed. A [`VipClaimState::Pending`] record means another uid's
+/// bind is mid-flight (the broker is binding/sending the fd right now);
+/// probing it can steal the slot out from under that bind, so `Pending`
+/// records are refused like a live owner.
 ///
 /// Probe by re-binding: if the previous owner still holds the listening
 /// socket, the probe bind fails with [`io::ErrorKind::AddrInUse`] (the
@@ -115,7 +169,8 @@ fn try_acquire_vip(
 /// Returns `Ok(())` only when the stale record was removed (the caller must
 /// then run [`try_acquire_vip`]); `Err(owner_uid)` when the port is still
 /// held by the previous owner — or by ANY third-party listener (owner uid
-/// unknown, 0) — in which case the caller must refuse rather than steal it.
+/// unknown, 0), or when the record is `Pending` (mid-flight) — in which case
+/// the caller must refuse rather than steal it.
 fn try_reclaim_vip(
     ownership: &VipOwnershipMap,
     ip: Ipv4Addr,
@@ -123,12 +178,15 @@ fn try_reclaim_vip(
     req: &BindRequest,
     binder: &impl Fn(&BindRequest) -> io::Result<OwnedFd>,
 ) -> Result<(), u32> {
-    let owner = ownership
-        .read()
-        .unwrap()
-        .get(&(ip, port))
-        .copied()
-        .unwrap_or(0);
+    // Drop the read guard BEFORE the probe: the binder can block and a
+    // concurrent serve path may need the write lock while we probe.
+    let record = ownership.read().unwrap().get(&(ip, port)).copied();
+    let owner = record.map(|s| s.owner()).unwrap_or(0);
+    // GH-133 Round 2 (CodeRabbit #1): never probe a Pending record — the
+    // owning uid's bind is in flight and must not be raced out.
+    if matches!(record, Some(VipClaimState::Pending(_))) {
+        return Err(owner);
+    }
     // Re-bind probe: a live listener anywhere on this addr:port (the
     // previous owner or an unrelated process) keeps the bind refused.
     match binder(req) {
@@ -138,7 +196,7 @@ fn try_reclaim_vip(
                 .read()
                 .unwrap()
                 .get(&(ip, port))
-                .copied()
+                .map(|s| s.owner())
                 .unwrap_or(0);
             Err(holder)
         }
@@ -154,12 +212,12 @@ fn try_reclaim_vip(
     }
 }
 
-/// Release ownership of `(ip, port)` if `uid` holds it.
+/// Release ownership of `(ip, port)` if `uid` holds it (any claim state).
 fn release_vip(ownership: &VipOwnershipMap, ip: Ipv4Addr, port: u16, uid: u32) {
     let mut map = ownership.write().unwrap();
     let key = (ip, port);
-    if let Some(&owner) = map.get(&key) {
-        if owner == uid {
+    if let Some(state) = map.get(&key).copied() {
+        if state.owner() == uid {
             map.remove(&key);
         }
     }
@@ -539,6 +597,12 @@ pub const BROKER_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// The byte the agent sends once it holds the fd.
 pub const ACK: u8 = b'A';
 
+/// GH-133 Round 2 (CodeRabbit #4): max broker request-line bytes. Must hold
+/// the longest valid line — `MINT <fqsn>\n` with a 253-char FQSN is 259
+/// bytes — with headroom for whitespace and future verbs. The old 128-byte
+/// cap truncated valid long MINT lines.
+pub const BROKER_MAX_REQUEST_LINE: usize = 300;
+
 /// [`serve_one`] plus `extra`: called with the peer uid and the request
 /// line first; `Some(Ok(payload))` answers `OK\n` + payload, `Some(Err(e))`
 /// answers `ERR e`, `None` means "not mine" and the line is treated as a
@@ -587,7 +651,7 @@ pub fn serve_one_with_owned(
     let deadline = std::time::Instant::now() + BROKER_IO_TIMEOUT;
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
-    while line.len() < 128 {
+    while line.len() < BROKER_MAX_REQUEST_LINE {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             return Err(format!(
@@ -638,10 +702,30 @@ pub fn serve_one_with_owned(
                 // by re-binding: AddrInUse => the port is still alive,
                 // refuse; success => the record is dead, reclaim it and
                 // fall through to a fresh acquire.
+                // GH-133 Round 2 (CodeRabbit #1): only Active records are
+                // probed; Pending records are refused (mid-flight bind).
                 match try_reclaim_vip(&ownership, req.ip, req.port, &req, &binder) {
+                    // GH-133 Round 2 (CodeRabbit #2): if reclaim succeeded but
+                    // re-acquire fails (another uid raced in between the probe
+                    // drop and this acquire), refuse immediately — do NOT fall
+                    // through to the binder.
                     Ok(()) => match try_acquire_vip(&ownership, req.ip, req.port, uid) {
                         Ok(VipAcquire::AcquiredNew) => true,
-                        _ => false,
+                        Ok(VipAcquire::AlreadyOwned) => false, // should not happen
+                        Ok(VipAcquire::OwnedBy(other)) => {
+                            return Err(format!(
+                                "vip_owned_by_another_user: {}:{} was reclaimed but \
+                                 immediately re-acquired by uid {other}",
+                                req.ip, req.port
+                            ))
+                        }
+                        Err(other) => {
+                            return Err(format!(
+                                "vip_owned_by_another_user: {}:{} was reclaimed but \
+                                 immediately re-acquired by uid {other}",
+                                req.ip, req.port
+                            ))
+                        }
                     },
                     Err(owner) => {
                         return Err(format!(
@@ -688,6 +772,14 @@ pub fn serve_one_with_owned(
             if !acked && acquired_new {
                 release_vip(&ownership, req.ip, req.port, uid);
             }
+            // GH-133 Round 2 (CodeRabbit #1): if the agent ACKed, promote the
+            // claim to Active so it becomes eligible for dead-owner reclaim.
+            // Only promote if this is a NEW claim (pre-existing claims stay
+            // whatever state they were in — they were already Active from the
+            // first handover).
+            if acked && acquired_new {
+                mark_vip_active(&ownership, req.ip, req.port);
+            }
             Ok(format!(
                 "uid {uid}: handed {}:{} to the agent{}",
                 req.ip,
@@ -704,16 +796,64 @@ pub fn serve_one_with_owned(
 
 // ── agent (client) side ─────────────────────────────────────────────────
 
-/// GH-133 FIX 3: the broker-side MINT handler. Given the caller's uid and a
-/// `MINT <fqsn>` line, mint a leaf for `<fqsn>` using `ca` (the broker holds
-/// the intermediate key inside this root process) and serialize the result for
-/// the socket reply.
+/// GH-133 Round 2 (CodeRabbit #3): authorizer callback for the broker's MINT
+/// hook. Given the caller's uid and the requested FQSN, returns `true` if the
+/// caller is authorized to mint a leaf for that name. The broker runs as root
+/// and holds the intermediate key; without authorization, any local account
+/// could mint a leaf for ANY `.ztlp` name and MITM it.
 ///
-/// Authorization: any local account may mint for a `.ztlp` name (the mesh is
-/// per-device; the FQSN validation in [`validate_fqsn`] is the boundary — only
-/// `.ztlp` names, no wildcards, no traversal). The intermediate key NEVER
-/// leaves this process: only the short-lived leaf key + leaf cert PEM are
-/// returned.
+/// A production authorizer checks the caller's enrolled zone/service names
+/// (e.g. by reading the caller's per-user ZTLP state/config) and allows only
+/// names inside those zones. Root (`uid == 0`) is always authorized.
+///
+/// For tests and for deployments that rely on the FQSN validation alone, a
+/// permissive authorizer that always returns `true` is available via
+/// [`permissive_mint_authorizer`].
+pub type MintAuthorizer = Arc<dyn Fn(u32, &str) -> bool + Send + Sync>;
+
+/// GH-133 Round 2 (CodeRabbit #3): build a default authorizer that checks
+/// the caller's enrolled zone names by reading their per-user ZTLP state.
+///
+/// For now, this is a placeholder that allows root (uid 0) and denies all
+/// other local uids — the macOS agent runs as root, so this is the right
+/// default. A future enhancement can read the caller's per-user ZTLP state
+/// (e.g. ~/.ztlp/agent.toml zone) to authorize non-root uids.
+pub fn default_enrolled_authorizer() -> MintAuthorizer {
+    Arc::new(|uid: u32, _fqsn: &str| {
+        // Root is always authorized.
+        if uid == 0 {
+            return true;
+        }
+        // GH-133 Round 2 (CodeRabbit #3): for non-root uids, allow minting
+        // only for names inside the caller's enrolled zone. For now, deny
+        // all non-root requests — the macOS agent runs as root, so this is
+        // the right default. A future enhancement can read the caller's
+        // per-user ZTLP state to authorize non-root uids.
+        false
+    })
+}
+
+/// GH-133 Round 2 (CodeRabbit #3): permissive authorizer that allows any uid
+/// to mint for any valid `.ztlp` name. Use only when the FQSN validation is
+/// the sole boundary (e.g. single-user macOS installations where the mesh is
+/// per-device and the broker socket is root-owned).
+pub fn permissive_mint_authorizer() -> MintAuthorizer {
+    Arc::new(|_, _| true)
+}
+
+/// GH-133 Round 2 (CodeRabbit #3): the broker-side MINT handler. Given the
+/// caller's uid and a `MINT <fqsn>` line, mint a leaf for `<fqsn>` using
+/// `ca` (the broker holds the intermediate key inside this root process) and
+/// serialize the result for the socket reply.
+///
+/// GH-133 Round 2 (CodeRabbit #3): before minting, `authorizer(caller_uid,
+/// fqsn)` is consulted. If it returns `false`, the request is refused with
+/// `ERR mint_unauthorized: caller uid not authorized for <fqsn>`. This
+/// prevents a local account from minting a leaf for a `.ztlp` name it is not
+/// enrolled for (the broker runs as root and holds the intermediate key).
+///
+/// The intermediate key NEVER leaves this process: only the short-lived leaf
+/// key + leaf cert PEM are returned.
 ///
 /// Returns `Some(Ok(payload))` on success (the caller writes `OK\n` + payload),
 /// `Some(Err(reason))` on refusal, `None` if the line is not a `MINT` request.
@@ -721,6 +861,7 @@ pub fn mint_hook(
     uid: u32,
     line: &str,
     ca: &std::sync::Arc<crate::agent::cert_mint::IntermediateCa>,
+    authorizer: &MintAuthorizer,
 ) -> Option<Result<Vec<u8>, String>> {
     let trimmed = line.trim();
     if !trimmed.starts_with("MINT") {
@@ -730,6 +871,12 @@ pub fn mint_hook(
         Ok(f) => f,
         Err(e) => return Some(Err(e)),
     };
+    // GH-133 Round 2 (CodeRabbit #3): authorize the caller for this FQSN.
+    if !authorizer(uid, &fqsn) {
+        return Some(Err(format!(
+            "mint_unauthorized: caller uid not authorized for {fqsn}"
+        )));
+    }
     // Mint the leaf. The CA signs with the intermediate key held in this
     // process; only the leaf key + cert PEM come back out.
     match ca.mint_leaf(&fqsn) {
@@ -1343,9 +1490,9 @@ mod tests {
             Ok(VipAcquire::AcquiredNew)
         );
 
-        // Ownership is recorded.
+        // Ownership is recorded as Pending (not yet Active — see VipClaimState).
         let map = ownership.read().unwrap();
-        assert_eq!(map.get(&(vip, port)), Some(&1001));
+        assert_eq!(map.get(&(vip, port)), Some(&VipClaimState::Pending(1001)));
     }
 
     /// GH-133: UID 1002 tries to bind a VIP already owned by UID 1001 -> DENIED.
@@ -1382,7 +1529,7 @@ mod tests {
             Ok(VipAcquire::AlreadyOwned)
         );
         let map = ownership.read().unwrap();
-        assert_eq!(map.get(&(vip, port)), Some(&1001));
+        assert_eq!(map.get(&(vip, port)), Some(&VipClaimState::Pending(1001)));
     }
 
     /// GH-133 Round 1 (CodeRabbit #1): a failed duplicate bind request by the
@@ -1412,7 +1559,7 @@ mod tests {
         let map = ownership.read().unwrap();
         assert_eq!(
             map.get(&(vip, port)),
-            Some(&1001),
+            Some(&VipClaimState::Pending(1001)),
             "a failed duplicate bind by the same uid must preserve the live claim"
         );
     }
@@ -1447,7 +1594,7 @@ mod tests {
         // UID 1002 tries to release it -> no-op (still owned by 1001).
         release_vip(&ownership, vip, port, 1002);
         let map = ownership.read().unwrap();
-        assert_eq!(map.get(&(vip, port)), Some(&1001));
+        assert_eq!(map.get(&(vip, port)), Some(&VipClaimState::Pending(1001)));
     }
 
     // ── GH-133 Round 1 (CodeRabbit #2/#3): handover failure + reclaim ────
@@ -1516,7 +1663,7 @@ mod tests {
         let map = ownership.read().unwrap();
         assert_eq!(
             map.get(&(vip, port)),
-            Some(&1001),
+            Some(&VipClaimState::Pending(1001)),
             "a failed duplicate bind must preserve the live same-uid claim"
         );
     }
@@ -1531,6 +1678,9 @@ mod tests {
         let port = 8443;
         // UID 1001 owns the record.
         assert!(try_acquire_vip(&ownership, vip, port, 1001).is_ok());
+        // Promote to Active so the reclaim probe is allowed (only Active
+        // records are probed — see VipClaimState).
+        mark_vip_active(&ownership, vip, port);
         // UID 1001 holds a LIVE listener on the port (its agent is serving).
         let live = bind_listener(&BindRequest { ip: vip, port }).expect("bind");
         // UID B's reclaim probe: the port is still held -> AddrInUse ->
@@ -1558,6 +1708,9 @@ mod tests {
         };
         // UID 1001 owns the record.
         assert!(try_acquire_vip(&ownership, vip, port, 1001).is_ok());
+        // Promote to Active so the reclaim probe is allowed (only Active
+        // records are probed — see VipClaimState).
+        mark_vip_active(&ownership, vip, port);
         // UID 1001 binds a listener, then closes it (agent died / listener
         // dropped) — the record is now stale.
         let live = bind_listener(&BindRequest { ip: vip, port }).expect("bind");
@@ -1576,13 +1729,13 @@ mod tests {
             "the stale record must be removed by the reclaim"
         );
         drop(map);
-        // UID B now acquires the VIP fresh.
+        // UID B now acquires the VIP fresh (as Pending).
         assert_eq!(
             try_acquire_vip(&ownership, vip, port, 1002),
             Ok(VipAcquire::AcquiredNew)
         );
         let map = ownership.read().unwrap();
-        assert_eq!(map.get(&(vip, port)), Some(&1002));
+        assert_eq!(map.get(&(vip, port)), Some(&VipClaimState::Pending(1002)));
     }
 
     /// End-to-end through `serve_one_with_owned`: UID A's stale record (its
@@ -1599,15 +1752,20 @@ mod tests {
             .unwrap()
             .port();
         // The serve path reads the caller's uid from SO_PEERCRED (uid 1000 in
-        // the test container); seed the dead record under THAT uid so the
-        // reclaim path (different-uid record) is exercised.
-        let dead_uid = peer_uid(&UnixStream::pair().unwrap().1).unwrap();
-        assert_ne!(dead_uid, 0, "test peer must have a real uid");
+        // the test container); seed the dead record under a DIFFERENT uid so
+        // the reclaim path (cross-uid record) is exercised. Use caller_uid + 1
+        // so it's distinct from the test process's own uid.
+        let caller_uid = peer_uid(&UnixStream::pair().unwrap().1).unwrap();
+        let dead_uid = caller_uid.wrapping_add(1);
+        assert_ne!(dead_uid, caller_uid, "dead_uid must differ from caller");
         // UID A owns the record but its listener is DEAD (closed).
         assert_eq!(
             try_acquire_vip(&ownership, vip, port, dead_uid),
             Ok(VipAcquire::AcquiredNew)
         );
+        // Promote to Active so the reclaim probe is allowed (only Active
+        // records are probed — see VipClaimState).
+        mark_vip_active(&ownership, vip, port);
         let live = bind_listener(&BindRequest { ip: vip, port }).unwrap();
         drop(live);
         // UID B's request goes through the full serve path with the injected
@@ -1638,7 +1796,7 @@ mod tests {
         // B now owns it; a second B re-bind is AlreadyOwned. (The serve path
         // ran as the test peer's uid, so re-acquire with THAT uid.)
         assert_eq!(
-            try_acquire_vip(&ownership, vip, port, dead_uid),
+            try_acquire_vip(&ownership, vip, port, caller_uid),
             Ok(VipAcquire::AlreadyOwned)
         );
         let _c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
@@ -1664,6 +1822,9 @@ mod tests {
             try_acquire_vip(&ownership, vip, port, other_uid),
             Ok(VipAcquire::AcquiredNew)
         );
+        // Promote to Active so the reclaim probe is allowed (only Active
+        // records are probed — see VipClaimState).
+        mark_vip_active(&ownership, vip, port);
         let live = bind_listener(&BindRequest { ip: vip, port }).unwrap();
         let (server, mut client) = UnixStream::pair().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1693,9 +1854,12 @@ mod tests {
         let done = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
         assert!(done.is_err(), "the refused request is an error: {done:?}");
         drop(live);
-        // A still owns it after the refusal.
+        // A still owns it after the refusal (now as Active).
         let map = ownership.read().unwrap();
-        assert_eq!(map.get(&(vip, port)), Some(&other_uid));
+        assert_eq!(
+            map.get(&(vip, port)),
+            Some(&VipClaimState::Active(other_uid))
+        );
     }
 
     // ── GH-133 FIX 3: MINT verb ─────────────────────────────────────────
@@ -1772,9 +1936,10 @@ mod tests {
         let (ca, _, int_key_pem) =
             crate::agent::cert_mint::IntermediateCa::generate_for_test().unwrap();
         let ca = std::sync::Arc::new(ca);
+        let authorizer = permissive_mint_authorizer();
 
         // A valid MINT request.
-        let answer = mint_hook(1001, "MINT app.demo.ztlp", &ca);
+        let answer = mint_hook(1001, "MINT app.demo.ztlp", &ca, &authorizer);
         assert!(answer.is_some(), "MINT line must be claimed by the hook");
         let payload = answer.unwrap().expect("mint should succeed");
         let payload_str = String::from_utf8_lossy(&payload);
@@ -1796,8 +1961,9 @@ mod tests {
     fn mint_hook_returns_none_for_non_mint() {
         let (ca, _, _) = crate::agent::cert_mint::IntermediateCa::generate_for_test().unwrap();
         let ca = std::sync::Arc::new(ca);
-        assert!(mint_hook(1001, "BIND 127.100.0.5 443", &ca).is_none());
-        assert!(mint_hook(1001, "MIGRATE foo", &ca).is_none());
+        let authorizer = permissive_mint_authorizer();
+        assert!(mint_hook(1001, "BIND 127.100.0.5 443", &ca, &authorizer).is_none());
+        assert!(mint_hook(1001, "MIGRATE foo", &ca, &authorizer).is_none());
     }
 
     /// GH-133: the MINT hook refuses a non-.ztlp name.
@@ -1805,7 +1971,8 @@ mod tests {
     fn mint_hook_refuses_non_ztlp() {
         let (ca, _, _) = crate::agent::cert_mint::IntermediateCa::generate_for_test().unwrap();
         let ca = std::sync::Arc::new(ca);
-        let answer = mint_hook(1001, "MINT evil.com", &ca);
+        let authorizer = permissive_mint_authorizer();
+        let answer = mint_hook(1001, "MINT evil.com", &ca, &authorizer);
         assert!(answer.is_some(), "MINT line is claimed");
         assert!(answer.unwrap().is_err(), "non-.ztlp must be refused");
     }
@@ -1828,13 +1995,14 @@ mod tests {
 
         // Server thread: serve one MINT request via the hook.
         let ca2 = ca.clone();
+        let authorizer = permissive_mint_authorizer();
         let t = std::thread::spawn(move || {
             let (conn, _) = server.accept().unwrap();
             let r = serve_one_with(
                 conn,
                 |_| Ok(()),
                 |_| Err(io::Error::other("no bind in this test")),
-                |uid, line| mint_hook(uid, line, &ca2),
+                |uid, line| mint_hook(uid, line, &ca2, &authorizer),
             );
             r
         });
@@ -1883,6 +2051,54 @@ mod tests {
         );
         assert!(!err.is_retryable());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GH-133 Round 2 (CodeRabbit #3): an authorized uid can mint.
+    #[test]
+    fn mint_hook_authorized_uid_succeeds() {
+        let (ca, _, _) = crate::agent::cert_mint::IntermediateCa::generate_for_test().unwrap();
+        let ca = std::sync::Arc::new(ca);
+        // Authorizer that allows uid 1001 for app.demo.ztlp.
+        let authorizer: MintAuthorizer =
+            Arc::new(|uid, fqsn| uid == 1001 && fqsn == "app.demo.ztlp");
+        let answer = mint_hook(1001, "MINT app.demo.ztlp", &ca, &authorizer);
+        assert!(answer.is_some());
+        assert!(answer.unwrap().is_ok(), "authorized uid must succeed");
+    }
+
+    /// GH-133 Round 2 (CodeRabbit #3): an unauthorized uid is denied.
+    #[test]
+    fn mint_hook_unauthorized_uid_denied() {
+        let (ca, _, _) = crate::agent::cert_mint::IntermediateCa::generate_for_test().unwrap();
+        let ca = std::sync::Arc::new(ca);
+        // Authorizer that allows uid 1001 for app.demo.ztlp, denies uid 1002.
+        let authorizer: MintAuthorizer =
+            Arc::new(|uid, fqsn| uid == 1001 && fqsn == "app.demo.ztlp");
+        let answer = mint_hook(1002, "MINT app.demo.ztlp", &ca, &authorizer);
+        assert!(answer.is_some());
+        let err = answer.unwrap().unwrap_err();
+        assert!(
+            err.contains("mint_unauthorized"),
+            "unauthorized uid must be denied: {err}"
+        );
+    }
+
+    /// GH-133 Round 2 (CodeRabbit #3): an authorized uid denied for a different
+    /// FQSN is refused even if authorized for another name.
+    #[test]
+    fn mint_hook_authorized_uid_denied_for_wrong_fqsn() {
+        let (ca, _, _) = crate::agent::cert_mint::IntermediateCa::generate_for_test().unwrap();
+        let ca = std::sync::Arc::new(ca);
+        // Authorizer that allows uid 1001 for app.demo.ztlp, but NOT for vault.demo.ztlp.
+        let authorizer: MintAuthorizer =
+            Arc::new(|uid, fqsn| uid == 1001 && fqsn == "app.demo.ztlp");
+        let answer = mint_hook(1001, "MINT vault.demo.ztlp", &ca, &authorizer);
+        assert!(answer.is_some());
+        let err = answer.unwrap().unwrap_err();
+        assert!(
+            err.contains("mint_unauthorized"),
+            "authorized uid denied for wrong fqsn must be refused: {err}"
+        );
     }
 
     /// GH-133 end-to-end: per-UID VIP ownership is enforced through

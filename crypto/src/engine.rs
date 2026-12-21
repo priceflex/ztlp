@@ -318,7 +318,7 @@ impl Handshake {
             if self.send_offer {
                 let offer = Offer::new(self.policy_allowed.clone());
                 self.sent_offer_hash = Some(offer.compute_transcript_hash());
-                payload.extend_from_slice(&offer.encode());
+                payload.extend_from_slice(&offer.try_encode()?);
                 self.offer = Some(offer);
             }
             payload.extend_from_slice(app_payload);
@@ -344,7 +344,7 @@ impl Handshake {
                     self.policy_allowed.clone(),
                     self.policy_minimum,
                 );
-                payload.extend_from_slice(&ack.encode());
+                payload.extend_from_slice(&ack.try_encode()?);
             }
             payload.extend_from_slice(app_payload);
 

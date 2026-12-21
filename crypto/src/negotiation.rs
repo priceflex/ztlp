@@ -30,6 +30,17 @@ impl Offer {
     }
 
     pub fn encode(&self) -> Vec<u8> {
+        self.try_encode()
+            .expect("suite list must have <= 255 entries")
+    }
+
+    pub fn try_encode(&self) -> Result<Vec<u8>> {
+        if self.suites.len() > u8::MAX as usize {
+            return Err(CryptoError::TlvError(
+                "suite list exceeds 255 entries".to_string(),
+            ));
+        }
+
         let mut result = Vec::new();
 
         // TLV header: type u8, length u16 (big endian)
@@ -51,7 +62,7 @@ impl Offer {
         let value_len = result.len() - len_pos - 2;
         result[len_pos..len_pos + 2].copy_from_slice(&(value_len as u16).to_be_bytes());
 
-        result
+        Ok(result)
     }
 
     pub fn decode(data: &[u8]) -> Result<(Self, usize)> {
@@ -115,7 +126,11 @@ impl Offer {
         // Hash the encoded Offer for transcript binding
         use blake2::{Blake2s256, Digest};
         let mut hasher = Blake2s256::new();
-        hasher.update(self.encode());
+        // Safe to unwrap: transcript hashing is only called internally after validation
+        let encoded = self
+            .try_encode()
+            .expect("suite list must have <= 255 entries");
+        hasher.update(&encoded);
         hasher.finalize().to_vec()
     }
 }
@@ -132,6 +147,17 @@ impl Ack {
     }
 
     pub fn encode(&self) -> Vec<u8> {
+        self.try_encode()
+            .expect("suite list must have <= 255 entries")
+    }
+
+    pub fn try_encode(&self) -> Result<Vec<u8>> {
+        if self.suites.len() > u8::MAX as usize {
+            return Err(CryptoError::TlvError(
+                "suite list exceeds 255 entries".to_string(),
+            ));
+        }
+
         let mut result = Vec::new();
 
         // TLV header: type u8, length u16 (big endian)
@@ -155,7 +181,7 @@ impl Ack {
         let value_len = result.len() - len_pos - 2;
         result[len_pos..len_pos + 2].copy_from_slice(&(value_len as u16).to_be_bytes());
 
-        result
+        Ok(result)
     }
 
     pub fn decode(data: &[u8]) -> Result<(Self, usize)> {

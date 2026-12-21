@@ -493,20 +493,20 @@ fn channel_binding_prologue_mismatch_fails() {
         })
         .unwrap();
 
-    // Complete the full handshake - mismatched prologue will be detected
+    // First message should succeed
     let m1 = initiator.write_message(b"test").unwrap();
-    let _ = responder.read_message(&m1).unwrap(); // May succeed
+    let _ = responder.read_message(&m1).unwrap();
 
+    // Second message will fail to decrypt due to prologue mismatch
+    // (initiator and responder have different channel_binding values)
     let m2 = responder.write_message(b"ok").unwrap();
     let result = initiator.read_message(&m2);
-    // The handshake should fail at some point due to prologue mismatch
-    // Either during read or during finish
-    let handshake_failed =
-        result.is_err() || initiator.finish().is_err() || responder.finish().is_err();
 
+    // The handshake should fail at read_message with decryption error
     assert!(
-        handshake_failed,
-        "Expected handshake to fail with mismatched prologue"
+        result.is_err(),
+        "Expected handshake to fail at read_message with mismatched prologue, got: {:?}",
+        result
     );
 }
 
@@ -611,4 +611,32 @@ fn ack_decode_boundary_extended_value_len_returns_correct_consumed() {
     let (dec, consumed) = Ack::decode(&enc).unwrap();
     assert_eq!(consumed, enc.len());
     assert_eq!(dec, ack);
+}
+
+#[test]
+fn offer_try_encode_rejects_more_than_255_suites() {
+    // Create an Offer with 256 suites (> u8::MAX)
+    let mut suites = Vec::new();
+    for _ in 0..256 {
+        suites.push(SuiteId::DEFAULT_CLASSIC);
+    }
+    let offer = Offer::new(suites);
+
+    // try_encode should return TlvError
+    let result = offer.try_encode();
+    assert!(matches!(result, Err(CryptoError::TlvError(_))));
+}
+
+#[test]
+fn ack_try_encode_rejects_more_than_255_suites() {
+    // Create an Ack with 256 suites (> u8::MAX)
+    let mut suites = Vec::new();
+    for _ in 0..256 {
+        suites.push(SuiteId::DEFAULT_CLASSIC);
+    }
+    let ack = Ack::new(SuiteId::DEFAULT_CLASSIC, suites, SuiteId::DEFAULT_CLASSIC);
+
+    // try_encode should return TlvError
+    let result = ack.try_encode();
+    assert!(matches!(result, Err(CryptoError::TlvError(_))));
 }

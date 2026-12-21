@@ -9,7 +9,8 @@ defmodule ZtlpNs.Application do
   3. **TrustAnchor** — creates ETS table for root keys
   4. **Store** — GenServer that ensures Mnesia tables exist and are ready
   5. **AntiEntropy** — periodic Merkle-tree sync with cluster peers
-  6. **Server** — opens the UDP socket for queries (depends on Store)
+  6. **Federation** — ETS trust store for cross-domain lookup forwarding (FED-3)
+  7. **Server** — opens the UDP socket for queries (depends on Store)
 
   Uses `:one_for_one` strategy because each component is independent
   and can be restarted without affecting the others. Unlike the old ETS
@@ -132,6 +133,9 @@ defmodule ZtlpNs.Application do
       ZtlpNs.Store,
       ZtlpNs.RateLimiter,
       ZtlpNs.AdminApiRateLimiter,
+      # Federation trust store (ETS) — must be up before Server so the
+      # lookup path can consult trusted peers on local misses (FED-3).
+      ZtlpNs.Federation,
       {Task.Supervisor, name: ZtlpNs.QuerySupervisor, max_children: ZtlpNs.Config.worker_pool_size()},
       ZtlpNs.EndpointStore,
       ZtlpNs.Audit,

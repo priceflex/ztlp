@@ -186,7 +186,16 @@ defmodule ZtlpNs.Server do
           <<0x02, record_bin::binary>>
 
         :not_found ->
-          <<0x03, name_len::16, name::binary, type_byte::8>>
+          # FED-3: on local miss, try federated lookup for outbound/mutual
+          # trusted domains before returning not-found.
+          case ZtlpNs.Federation.resolve_federated(name, type) do
+            {:ok, federated_record} ->
+              record_bin = Record.encode(federated_record)
+              <<0x02, record_bin::binary>>
+
+            {:error, _} ->
+              <<0x03, name_len::16, name::binary, type_byte::8>>
+          end
 
         {:error, :revoked} ->
           <<0x04, name_len::16, name::binary>>

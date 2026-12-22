@@ -54,14 +54,14 @@ class HostedPerTenantFlowTest(unittest.TestCase):
                 "LAUNCH_UDP_POOL_END": "24199",
                 "LAUNCH_REFERRAL_REQUIRED": "0",
                 "LAUNCH_REQUIRE_POW": "0",
-                "LAUNCH_TOKEN_SECRET": "test-launch-secret-f2",
+                "LAUNCH_TOKEN_SECRET": "test-launch-secret-f2",  # gitleaks:allow
             },
             clear=False,
         )
         self.env_patch.start()
         self.app = LaunchApp(
             db_path=self.db_path,
-            token_secret="test-launch-secret-f2",
+            token_secret="test-launch-secret-f2",  # gitleaks:allow
             require_pow=False,
             referrals_required=False,
         )

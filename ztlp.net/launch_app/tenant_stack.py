@@ -31,12 +31,63 @@ import re
 import secrets
 import sqlite3
 import string
+import subprocess
 import tempfile
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Tuple
 
-from nacl.public import PrivateKey
-from nacl.signing import SigningKey
+
+def _openssl_genpkey(algorithm: str) -> Tuple[bytes, bytes]:
+    """Generate a raw 32-byte (public_key, private_key) pair via openssl Popen (isolated from subprocess.run mocks)."""
+    # RFC 8410: Ed25519/X25519 PKCS#8 DER ends with the 32-byte private key; SPKI DER ends with the 32-byte pubkey.
+    p1 = subprocess.Popen(
+        ["openssl", "genpkey", "-algorithm", algorithm, "-outform", "DER"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    priv_der, _ = p1.communicate(timeout=15)
+    if p1.returncode != 0 or len(priv_der) < 32:
+        raise RuntimeError(f"openssl genpkey {algorithm} failed (rc={p1.returncode})")
+
+    p2 = subprocess.Popen(
+        ["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    pub_der, _ = p2.communicate(input=priv_der, timeout=15)
+    if p2.returncode != 0 or len(pub_der) < 32:
+        raise RuntimeError(f"openssl pkey -pubout {algorithm} failed (rc={p2.returncode})")
+
+    return pub_der[-32:], priv_der[-32:]
+
+
+def _gen_ed25519_keypair() -> Tuple[bytes, bytes]:
+    """Generate a raw 32-byte (public_key, private_seed) Ed25519 pair without external Python deps."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
+
+        sk = Ed25519PrivateKey.generate()
+        pub = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        seed = sk.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
+        return pub, seed
+    except ImportError:
+        return _openssl_genpkey("ED25519")
+
+
+def _gen_x25519_keypair() -> Tuple[bytes, bytes]:
+    """Generate a raw 32-byte (public_key, private_key) X25519 pair without external Python deps."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
+
+        sk = X25519PrivateKey.generate()
+        pub = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        priv = sk.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
+        return pub, priv
+    except ImportError:
+        return _openssl_genpkey("X25519")
 
 
 DEFAULT_UDP_POOL_START = 24000
@@ -98,11 +149,8 @@ def generate_zone_authority_keypair() -> Tuple[str, str]:
     The NS expects a 64-character lowercase hex public key (Ed25519 verifying key).
     The private seed is 32 bytes (64 hex chars); the public key is derived from it.
     """
-    sk = SigningKey.generate()
-    pk_hex = bytes(sk.verify_key).hex()
-    # nacl SigningKey.encode() returns the 32-byte seed as raw bytes
-    sk_hex = sk.encode().hex()
-    return pk_hex, sk_hex
+    pub, seed = _gen_ed25519_keypair()
+    return pub.hex(), seed.hex()
 
 
 def ensure_zone_authority(instance_dir: str, zone: str) -> str:
@@ -589,17 +637,15 @@ def write_tenant_stack(
             # Generate a fresh NodeIdentity matching proto/src/identity.rs:
             # node_id (16 bytes hex), X25519 static keypair (Noise handshake),
             # and Ed25519 signing key seed (NS registration signatures).
-            x_sk = PrivateKey.generate()
-            x_pk = x_sk.public_key
-            sk = SigningKey.generate()
-            signing_pub = bytes(sk.verify_key)
+            x_pk, x_sk = _gen_x25519_keypair()
+            signing_pub, signing_seed = _gen_ed25519_keypair()
             node_id = hashlib.sha256(signing_pub).digest()[:16]
 
             identity = {
                 "node_id": node_id.hex(),
-                "static_private_key": bytes(x_sk).hex(),
-                "static_public_key": bytes(x_pk).hex(),
-                "signing_key_seed": bytes(sk).hex(),
+                "static_private_key": x_sk.hex(),
+                "static_public_key": x_pk.hex(),
+                "signing_key_seed": signing_seed.hex(),
             }
 
             with open(identity_path, "w", encoding="utf-8") as fh:

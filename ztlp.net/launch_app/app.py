@@ -1974,27 +1974,6 @@ class LaunchApp:
                     return (True, "")
                 return (False, "admin pubkey already bound (first-bind gate)")
 
-        # Rewrite ZTLP_ADMIN_PUBKEY_HEX in-place. Preserve all other lines
-        # exactly so we don't disturb other operator-set keys.
-        new_lines = []
-        saw_key = False
-        for line in lines:
-            if line.startswith("ZTLP_ADMIN_PUBKEY_HEX="):
-                new_lines.append(f"ZTLP_ADMIN_PUBKEY_HEX={pubkey_hex}\n")
-                saw_key = True
-            else:
-                new_lines.append(line)
-        if not saw_key:
-            # Older instances provisioned before this key existed — append.
-            if new_lines and not new_lines[-1].endswith("\n"):
-                new_lines[-1] += "\n"
-            new_lines.append(f"ZTLP_ADMIN_PUBKEY_HEX={pubkey_hex}\n")
-        try:
-            with open(instance_env_path, "w", encoding="utf-8") as fh:
-                fh.writelines(new_lines)
-        except OSError as exc:
-            return (False, f"could not update instance.env: {exc}")
-
         # Per-tenant hosted stack: update admin-devices.txt, re-render compose,
         # and recreate admin-gateway (not the legacy 'gateway' service).
         is_per_tenant = _is_per_tenant_mode() or os.path.isdir(
@@ -2022,16 +2001,22 @@ class LaunchApp:
             mapping = f"{pubkey_hex.lower()}={admin_user}"
             if mapping not in admin_devices:
                 admin_devices.append(mapping)
-            _write_admin_devices(instance_dir, admin_devices)
 
-            compose_yaml = render_tenant_compose(
-                slug=slug,
-                zone=zone,
-                public_ip=public_ip,
-                ports=TenantPorts(slug=slug, ns_port=ns_port, relay_port=relay_port),
-                zone_authority_pubkey=zauth,
-                admin_devices=admin_devices,
-            )
+            # Resolve and validate zone authority, then render compose BEFORE
+            # persisting ZTLP_ADMIN_PUBKEY_HEX to instance.env. The renderer is
+            # fail-closed: if it raises ValueError, we abort before any write.
+            try:
+                compose_yaml = render_tenant_compose(
+                    slug=slug,
+                    zone=zone,
+                    public_ip=public_ip,
+                    ports=TenantPorts(slug=slug, ns_port=ns_port, relay_port=relay_port),
+                    zone_authority_pubkey=zauth,
+                    admin_devices=admin_devices,
+                )
+            except ValueError as e:
+                return (False, f"render_tenant_compose failed: {e}")
+
             # [9] render_tenant_compose emits ${VAR} placeholders that Docker
             # Compose would resolve from shell/.env/--env-file — none of which
             # this path supplies. Materialize the tenant's secrets.env values
@@ -2045,6 +2030,32 @@ class LaunchApp:
             target_service = "admin-gateway"
         else:
             target_service = "gateway"
+
+        # NOW persist ZTLP_ADMIN_PUBKEY_HEX to instance.env AFTER render_tenant_compose succeeds.
+        new_lines = []
+        saw_key = False
+        for line in lines:
+            if line.startswith("ZTLP_ADMIN_PUBKEY_HEX="):
+                new_lines.append(f"ZTLP_ADMIN_PUBKEY_HEX={pubkey_hex}\n")
+                saw_key = True
+            else:
+                new_lines.append(line)
+        if not saw_key:
+            # Older instances provisioned before this key existed — append.
+            if new_lines and not new_lines[-1].endswith("\n"):
+                new_lines[-1] += "\n"
+            new_lines.append(f"ZTLP_ADMIN_PUBKEY_HEX={pubkey_hex}\n")
+        try:
+            with open(instance_env_path, "w", encoding="utf-8") as fh:
+                fh.writelines(new_lines)
+        except OSError as exc:
+            return (False, f"could not update instance.env: {exc}")
+
+        if is_per_tenant:
+            # Write admin-devices.txt only after instance.env succeeds.
+            # admin_devices is guaranteed bound here because is_per_tenant was True
+            # and the block above set it; the guard satisfies static analysis.
+            _write_admin_devices(instance_dir, admin_devices)  # type: ignore[possibly-undefined]
 
         # Re-create the gateway container so the new env var / mapping is picked up.
         # --force-recreate is required: `up -d` alone is a no-op when the
@@ -2438,8 +2449,9 @@ class LaunchApp:
         base = ascii_raw.strip("-")
         # Hard cap: the allocator accepts at most 63 chars total. Reserve 7
         # chars ("-<6hex>") for the disambiguation suffix when we truncate.
-        max_base = 56
-        if len(base) > max_base:
+        # Preserve existing valid slugs <= 63 chars (e.g., 57 chars).
+        if len(base) > 63:
+            max_base = 56
             digest = hashlib.sha256(base.encode("utf-8")).hexdigest()[:6]
             base = base[:max_base].rstrip("-")
             if not base:

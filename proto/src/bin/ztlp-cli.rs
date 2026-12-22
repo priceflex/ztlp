@@ -5631,6 +5631,9 @@ async fn cmd_listen(
         server.inner.local_addr().unwrap()
     );
 
+    // Get listener socket IP family for relay address selection
+    let listener_addr = server.inner.local_addr().unwrap();
+
     // ── Start the PunchAgent keepalive + dispatcher (if --punch) ──
     // We hold the JoinHandles in a Vec so they live as long as cmd_listen
     // does — dropping them earlier would cancel the tasks. The dispatcher
@@ -5695,7 +5698,22 @@ async fn cmd_listen(
                 if let Some((host, port_str)) = r_addr.rsplit_once(':') {
                     match port_str.parse::<u16>() {
                         Ok(port) => match tokio::net::lookup_host((host, port)).await {
-                            Ok(mut iter) => iter.next(),
+                            Ok(mut iter) => {
+                                // Select an address compatible with the listener socket's IP family
+                                // to avoid IPv6-before-IPv4 ordering causing registration failures.
+                                let listener_family =
+                                    listener_addr.is_ipv4().then_some(4).unwrap_or(6);
+                                let mut chosen: Option<SocketAddr> = None;
+                                for sa in iter.by_ref() {
+                                    if (listener_family == 4 && sa.is_ipv4())
+                                        || (listener_family == 6 && sa.is_ipv6())
+                                    {
+                                        chosen = Some(sa);
+                                        break;
+                                    }
+                                }
+                                chosen.or_else(|| iter.next())
+                            }
                             Err(_) => {
                                 eprintln!("Failed to resolve relay address: {}", r_addr);
                                 None

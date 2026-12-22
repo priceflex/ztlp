@@ -172,13 +172,16 @@ def ensure_zone_authority(instance_dir: str, zone: str) -> str:
     pk_hex, sk_hex = generate_zone_authority_keypair()
 
     # Persist both keys (private key for signing, public key for NS configuration)
-    with open(auth_priv_path, "w", encoding="utf-8") as fh:
+    # Create private key file with mode 0600 BEFORE writing content to avoid umask exposure.
+    priv_fd = os.open(auth_priv_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(priv_fd, 0o600)
+    with os.fdopen(priv_fd, "w", encoding="utf-8") as fh:
         fh.write(sk_hex + "\n")
-    os.chmod(auth_priv_path, 0o600)
 
-    with open(auth_pub_path, "w", encoding="utf-8") as fh:
+    pub_fd = os.open(auth_pub_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(pub_fd, 0o600)
+    with os.fdopen(pub_fd, "w", encoding="utf-8") as fh:
         fh.write(pk_hex + "\n")
-    os.chmod(auth_pub_path, 0o600)
 
     return pk_hex
 
@@ -648,9 +651,11 @@ def write_tenant_stack(
                 "signing_key_seed": signing_seed.hex(),
             }
 
-            with open(identity_path, "w", encoding="utf-8") as fh:
+            # Create identity file with mode 0600 BEFORE writing content to avoid umask exposure.
+            id_fd = os.open(identity_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.fchmod(id_fd, 0o600)
+            with os.fdopen(id_fd, "w", encoding="utf-8") as fh:
                 json.dump(identity, fh, indent=2)
-            os.chmod(identity_path, 0o600)
             _chown_recursive(gw_path, 1000, 1000)
 
     # [16] MAJOR SECURITY: Replace wildcard allow=["*"] with explicit per-gateway FQDN

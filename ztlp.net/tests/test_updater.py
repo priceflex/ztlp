@@ -408,8 +408,33 @@ class TenantUpdaterTest(unittest.TestCase):
 
     def test_fleet_failure_restores_upgraded_tenants(self) -> None:
         """[26]: When fleet-wide failure occurs, already-upgraded tenants are restored."""
+        # Record ADMIN_IMAGE selected at each Compose up call for recovery assertion.
+        compose_calls: list[tuple[str, str]] = []  # (slug, admin_image_from_env_file)
+
         def fake_runner(cmd, cwd=None, **kwargs):
             if "up" in cmd:
+                # Determine slug from cwd
+                slug = "unknown"
+                if cwd and "acme" in cwd:
+                    slug = "acme"
+                elif cwd and "bravo" in cwd:
+                    slug = "bravo"
+
+                # Read ADMIN_IMAGE from --env-file to simulate Compose image selection
+                env_idx = cmd.index("--env-file") if "--env-file" in cmd else None
+                if env_idx is not None and env_idx + 1 < len(cmd):
+                    env_file = cmd[env_idx + 1]
+                    admin_image = "ztlp-admin:v1"  # default
+                    try:
+                        with open(env_file, "r", encoding="utf-8") as fh:
+                            for line in fh:
+                                if line.startswith("ADMIN_IMAGE="):
+                                    admin_image = line.split("=", 1)[1].strip()
+                                    break
+                    except (OSError, IOError):
+                        pass
+                    compose_calls.append((slug, admin_image))
+
                 # Check if this is the second tenant (bravo)
                 if cwd and "bravo" in cwd:
                     return mock.Mock(returncode=1, stdout="", stderr="compose up failed")
@@ -444,6 +469,14 @@ class TenantUpdaterTest(unittest.TestCase):
         self.assertEqual(statuses["acme"], "restored_previous_release")
         # Bravo's up failed, so it goes to rollback path; rollback also fails -> rollback_failed
         self.assertEqual(statuses["bravo"], "rollback_failed")
+
+        # Assert that Acme's recovery compose up selected the ORIGINAL image (2026.12.08), not the failed release (v2).
+        # This verifies the fix for [20]: manifest restored BEFORE recovery deployment.
+        acme_recovery_calls = [(slug, img) for (slug, img) in compose_calls if slug == "acme"]
+        self.assertGreater(len(acme_recovery_calls), 0, "Acme should have at least one compose up call")
+        # The last call for Acme is the recovery; assert it uses the original image from setUp().
+        last_acme_call = acme_recovery_calls[-1]
+        self.assertEqual(last_acme_call[1], "ztlp-admin:2026.12.08", "Acme recovery should restore original image 2026.12.08, not failed release v2")
 
 
 if __name__ == "__main__":

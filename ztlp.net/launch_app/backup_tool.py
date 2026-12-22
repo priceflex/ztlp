@@ -73,6 +73,18 @@ def backup_tenant(
                     os.chmod(dst, 0o600)
                 except OSError:
                     pass
+
+    # 1b. Zone authority keypair files (must be included in backup to preserve provisioning identity)
+    for keyfile in ("zone-authority-priv.txt", "zone-authority-pub.txt"):
+        src = os.path.join(tenant_dir, keyfile)
+        if os.path.exists(src):
+            dst = os.path.join(bdir, keyfile)
+            shutil.copy2(src, dst)
+            if keyfile == "zone-authority-priv.txt":
+                try:
+                    os.chmod(dst, 0o600)
+                except OSError:
+                    pass
     results["config"] = "ok"
 
     # 2. NS Mnesia (DNS records, registrations)

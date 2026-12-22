@@ -125,7 +125,7 @@ Tables:
 
 **Connect:**
 ```bash
-ssh ubuntu@203.0.113.10 'cd /opt/ztlp-net/launch/instances/e2e-smoke && sudo docker compose exec db mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" ztlp_admin'
+ssh ubuntu@203.0.113.10 'cd /opt/ztlp-net/launch/instances/e2e-smoke && sudo docker compose exec db sh -c '\''mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" ztlp_admin'\'''
 ```
 
 ---
@@ -159,9 +159,7 @@ ssh ubuntu@203.0.113.10 'sudo /opt/ztlp-net/ztlp-net-backup --all --dest /opt/zt
 
 **Restore MariaDB:**
 ```bash
-ssh ubuntu@203.0.113.10 'cd /opt/ztlp-net/launch/instances/e2e-smoke && \
-  sudo gunzip < /opt/ztlp-net/backups/e2e-smoke/20261217-171010/db.sql.gz | \
-  sudo docker compose exec -T db mariadb -uroot -p"$MARIADB_ROOT_PASSWORD"'
+ssh ubuntu@203.0.113.10 'cd /opt/ztlp-net/launch/instances/e2e-smoke && sudo gunzip -c /opt/ztlp-net/backups/e2e-smoke/20261217-171010/db.sql.gz | sudo docker compose exec -T db sh -c '\''mariadb -uroot -p"$MARIADB_ROOT_PASSWORD"'\'''
 ```
 
 **Restore NS Mnesia:**

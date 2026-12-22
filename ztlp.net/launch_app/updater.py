@@ -365,16 +365,23 @@ def roll_fleet_update(
                 "tenants": [{"slug": slug, "status": "would_upgrade"} for slug, _ in tenants],
             }
 
-        write_releases_env(releases_env_path, updates)
-
-        results: List[Dict[str, object]] = []
-        halted = False
         # Per-tenant snapshots of the effective release manifest ([26]). A shared
         # manifest cannot represent tenants that were not yet upgraded: if tenant B
         # is still on v1 and the fleet moves to v2, B's rollback must restore v1,
         # not the shared v2 value.
+        # Snapshot tenant manifests BEFORE write_releases_env() writes new tags.
         tenant_snapshots: Dict[str, Optional[str]] = {}
         processed: List[Tuple[str, str]] = []
+
+        # Pre-populate snapshots with the previous manifest state BEFORE write_releases_env()
+        # so per-tenant rollback can restore the exact pre-run state.
+        for slug, tenant_dir in tenants:
+            tenant_snapshots[slug] = previous_content
+
+        write_releases_env(releases_env_path, updates)
+
+        results: List[Dict[str, object]] = []
+        halted = False
 
         for idx, (slug, tenant_dir) in enumerate(tenants):
             if halted:
@@ -383,7 +390,7 @@ def roll_fleet_update(
                 results.append({"slug": slug, "status": "skipped", "detail": "previous tenant failed"})
                 continue
 
-            tenant_snapshots[slug] = _read_file_or_none(releases_env_path)
+            # tenant_snapshots already populated from previous_content above.
 
             secrets_path = os.path.join(tenant_dir, "secrets.env")
             secrets_sha_before = _sha256_file(secrets_path)
@@ -485,6 +492,9 @@ def roll_fleet_update(
         # its pre-run value; a tenant's pre-run value equals the shared value
         # because the manifest is shared fleet-wide.
         if halted:
+            # Restore the previous manifest BEFORE running recovery compose up commands.
+            _restore_releases_env_exact(releases_env_path, previous_content)
+
             for slug, tenant_dir in processed:
                 up_cmd = [
                     "docker",
@@ -496,8 +506,16 @@ def roll_fleet_update(
                     "--no-deps",
                     *ROLLING_SERVICES,
                 ]
-                runner(up_cmd, cwd=tenant_dir, capture_output=True, text=True, check=False)
-            _restore_releases_env_exact(releases_env_path, previous_content)
+                up_res = runner(up_cmd, cwd=tenant_dir, capture_output=True, text=True, check=False)
+                if up_res.returncode != 0:
+                    # Recovery compose up failed for this tenant; report distinct status.
+                    detail = f"recovery compose up failed (rc={up_res.returncode})"
+                    for entry in results:
+                        if entry.get("slug") == slug and entry.get("status") == "upgraded":
+                            entry["status"] = "recovery_failed"
+                            entry["detail"] = detail
+                            break
+
             for entry in results:
                 if entry.get("status") == "upgraded":
                     entry["status"] = "restored_previous_release"

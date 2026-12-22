@@ -20,9 +20,13 @@ defmodule ZtlpNs.Federation do
 
   - **Bounded verified-record cache** — verified foreign records are cached
     in `:ztlp_ns_federation_cache` keyed by `{fqsn, record_type}` with an
-    effective TTL of `min(record.ttl, 60)` seconds. Pausing, revoking, or
-    deleting a trust PURGES that domain's cached entries immediately, so
-    instant-revocation never waits out a stale cache entry.
+    effective TTL of `min(record.ttl, 60)` seconds. Each entry is fenced on
+    `{ns_pubkey, generation}` — a cache hit is only served while the pinned
+    pubkey AND the trust generation both match the current trust, so a
+    pause/resume cycle, key re-pin, or trust replacement can never serve a
+    stale verified record. Pausing, revoking, or deleting a trust also
+    PURGES that domain's cached entries immediately, so instant-revocation
+    never waits out a stale cache entry.
 
   - **Inbound lookup authorization** — `authorize_inbound_secret/2`
     constant-time-compares a provided secret (via `:crypto.hash_equals/2`,
@@ -73,6 +77,13 @@ defmodule ZtlpNs.Federation do
       query them), or `:mutual`.
     - `status` — `:active`, `:paused`, or `:revoked`. Only `:active`
       trusts are usable; paused/revoked are inert and purge the cache.
+    - `generation` — monotonic integer bumped on every `put_trust` and
+      `set_status`. Cached records fence on it: an entry verified under a
+      previous generation (pause+resume, key re-pin, replacement) is never
+      served, closing the race where a paused-and-resumed trust would
+      otherwise keep serving the pre-pause cached record after the purge.
+      (`delete_trust` purges the cache instead — the row is gone, so no
+      generation can be observed.)
     """
     @enforce_keys [:domain, :ns_endpoints, :ns_pubkey]
     defstruct [
@@ -81,7 +92,8 @@ defmodule ZtlpNs.Federation do
       :ns_pubkey,
       :lookup_secret,
       direction: :mutual,
-      status: :active
+      status: :active,
+      generation: 0
     ]
 
     @type t :: %__MODULE__{
@@ -90,7 +102,8 @@ defmodule ZtlpNs.Federation do
             ns_pubkey: binary(),
             lookup_secret: binary() | nil,
             direction: :inbound | :outbound | :mutual,
-            status: :active | :paused | :revoked
+            status: :active | :paused | :revoked,
+            generation: pos_integer()
           }
   end
 
@@ -170,6 +183,10 @@ defmodule ZtlpNs.Federation do
       # (DNS-aligned, same convention as ZtlpNs.NameValidator.canonicalize/1).
       domain = canonical_domain(peer.domain)
       peer = %{peer | domain: domain}
+      # Bump generation on every put_trust: any cached entry verified under
+      # the old configuration (different pubkey, different endpoints, etc.)
+      # is now stale and must not be served.
+      peer = %{peer | generation: :erlang.unique_integer([:monotonic, :positive])}
       :ets.insert(@trust_table, {domain, peer})
       purge_cache_for_domain(domain)
       :ok
@@ -201,6 +218,9 @@ defmodule ZtlpNs.Federation do
   @spec delete_trust(String.t()) :: :ok
   def delete_trust(domain) when is_binary(domain) do
     ensure_table()
+    # No generation bump needed here: the row is removed immediately, so no
+    # reader can observe the bumped value; the purge below plus the
+    # :no_trusted_domain path in fetch_active_outbound_trust cover deletion.
     :ets.delete(@trust_table, canonical_domain(domain))
     purge_cache_for_domain(domain)
     :ok
@@ -211,7 +231,8 @@ defmodule ZtlpNs.Federation do
 
   Pausing or revoking PURGES the domain's cached entries immediately —
   instant revocation must not wait out a cached TTL (design doc §4.5).
-  Resuming to `:active` keeps the cache empty; entries refill on demand.
+  Resuming to `:active` bumps the generation so that any cached entry
+  from before the pause is fenced out, even if the purge race misses it.
   """
   @spec set_status(String.t(), :active | :paused | :revoked) :: :ok | {:error, atom()}
   def set_status(domain, status) when is_binary(domain) and status in @statuses do
@@ -219,7 +240,10 @@ defmodule ZtlpNs.Federation do
 
     case :ets.lookup(@trust_table, canonical_domain(domain)) do
       [{key, peer}] ->
-        :ets.insert(@trust_table, {key, %{peer | status: status}})
+        # Bump generation on every status change so cached entries from the
+        # previous generation are fenced out (pause+resume race protection).
+        peer = %{peer | status: status, generation: :erlang.unique_integer([:monotonic, :positive])}
+        :ets.insert(@trust_table, {key, peer})
 
         if status != :active do
           purge_cache_for_domain(domain)
@@ -274,7 +298,7 @@ defmodule ZtlpNs.Federation do
   """
   @spec match_outbound_domain(String.t()) :: String.t() | nil
   def match_outbound_domain(fqsn) when is_binary(fqsn) do
-    canonical = NameValidator.canonicalize(fqsn)
+    canonical = canonicalize_query_name(fqsn)
 
     list_trusts()
     |> Enum.filter(fn peer ->
@@ -363,6 +387,11 @@ defmodule ZtlpNs.Federation do
   @spec resolve_federated(String.t(), Record.record_type(), keyword()) ::
           {:ok, Record.t()} | {:error, atom()}
   def resolve_federated(fqsn, record_type, opts \\ []) when is_binary(fqsn) do
+    # Canonicalize the query name (shorthand -> dotted form) before any
+    # trust matching, caching, or peer query so all three use the same
+    # canonical FQSN the peer's NS will recognize.
+    fqsn = canonicalize_query_name(fqsn)
+
     query_fn =
       case Keyword.fetch(opts, :query_fn) do
         {:ok, fun} when is_function(fun, 3) -> fun
@@ -424,11 +453,18 @@ defmodule ZtlpNs.Federation do
   # The record itself expires at created_at+1 (which is the same moment if
   # the record was just signed). After both have expired, a re-query happens
   # and verification rejects the (now expired) record with :expired.
+  #
+  # Generation fence: the 4th tuple element is {ns_pubkey, generation} —
+  # a cache entry is only served when BOTH the pinned pubkey AND the trust
+  # generation match the current trust. This closes the pause+resume race
+  # where a cached entry from before the pause could be served after the
+  # resume (the purge may miss a concurrent in-flight write, but the
+  # generation check always catches it).
   defp fetch_cached(cache_key, peer) do
     ensure_cache_table()
 
     case :ets.lookup(@cache_table, cache_key) do
-      [{^cache_key, record, expires_at, cached_pubkey}] ->
+      [{^cache_key, record, expires_at, {cached_pubkey, cached_gen}}] ->
         now = System.system_time(:second)
 
         cond do
@@ -439,9 +475,11 @@ defmodule ZtlpNs.Federation do
           peer.status != :active ->
             :miss
 
-          # CRITICAL: Only return cache hit if the verifying pubkey matches the current trust
-          cached_pubkey != peer.ns_pubkey ->
-            # Trust was rotated - old record verified under different key
+          # CRITICAL: Only return cache hit if BOTH the verifying pubkey AND
+          # the trust generation match the current trust. A generation bump
+          # (put_trust or set_status) fences out every entry verified under
+          # the previous configuration.
+          cached_pubkey != peer.ns_pubkey or cached_gen != peer.generation ->
             :miss
 
           Record.expired?(record) ->
@@ -457,7 +495,9 @@ defmodule ZtlpNs.Federation do
     end
   end
 
-  # Cache write with the bounded effective TTL and an entry cap.
+  # Cache write with the bounded effective TTL and an entry cap. The 4th
+  # element is {ns_pubkey, generation} — the fence pair that binds this
+  # entry to the exact trust configuration that verified it.
   defp cache_verified_record(cache_key, %Record{} = record, peer) do
     ensure_cache_table()
 
@@ -472,8 +512,10 @@ defmodule ZtlpNs.Federation do
       evict_one_cache_entry()
     end
 
-    # Store 4-tuple with verifying pubkey to bind cache hits to the key that verified them
-    :ets.insert(@cache_table, {cache_key, record, now + effective_ttl, peer.ns_pubkey})
+    # Fence on BOTH the pinned pubkey and the trust generation: a cache hit
+    # is only served when both match the current trust.
+    fence = {peer.ns_pubkey, peer.generation}
+    :ets.insert(@cache_table, {cache_key, record, now + effective_ttl, fence})
     :ok
   end
 
@@ -514,7 +556,7 @@ defmodule ZtlpNs.Federation do
   end
 
   defp under_domain?(fqsn, domain) do
-    canonical = NameValidator.canonicalize(fqsn)
+    canonical = canonicalize_query_name(fqsn)
     canonical == domain or String.ends_with?(canonical, "." <> domain)
   end
 
@@ -524,9 +566,12 @@ defmodule ZtlpNs.Federation do
   # embedded signer_public_key is IRRELEVANT for trust — it is attacker
   # controlled; only the pinned ns_pubkey decides.
   defp verify_federated_record(%Record{} = record, fqsn, record_type, pinned_pubkey) do
-    # Compare canonical (lowercased) names - DNS-aligned, case-insensitive
-    canonical_record_name = NameValidator.canonicalize(record.name)
-    canonical_fqsn = NameValidator.canonicalize(fqsn)
+    # Compare canonical (lowercased) names - DNS-aligned, case-insensitive.
+    # Both sides go through canonicalize_query_name so shorthand identity
+    # names (user@domain, domain:group, group:group@domain) resolve to the
+    # same dotted form the peer's NS stores the record under.
+    canonical_record_name = canonicalize_query_name(record.name)
+    canonical_fqsn = canonicalize_query_name(fqsn)
 
     cond do
       canonical_record_name != canonical_fqsn ->
@@ -623,11 +668,14 @@ defmodule ZtlpNs.Federation do
     type_byte = Record.type_to_byte(record_type)
     name_len = byte_size(fqsn)
 
-    # Pad outbound queries to at least 256 bytes so real peer NS instances
-    # with the default 8x UDP amplification limiter (256 * 8 = 2048 bytes)
-    # do not truncate valid signed-record responses (matches proto/src/gateway_ns_verify.rs).
+    # Pad outbound queries to at least 512 bytes so real peer NS instances
+    # with the default 8x UDP amplification limiter (512 * 8 = 4096 bytes)
+    # do not truncate valid signed-record responses. A signed GROUP record
+    # with many members can exceed 2048 bytes; 4096 gives headroom while
+    # staying well under the MTU. Matches the gateway/agent/CLI convention
+    # (proto/src/gateway_ns_verify.rs NS_QUERY_PAD_BYTES).
     base_request = <<0x01, name_len::16, fqsn::binary, type_byte::8>>
-    pad_len = max(0, 256 - byte_size(base_request))
+    pad_len = max(0, 512 - byte_size(base_request))
     request = base_request <> :binary.copy(<<0>>, pad_len)
 
     case resolve_host(host) do
@@ -722,6 +770,74 @@ defmodule ZtlpNs.Federation do
   end
 
   # ── Helpers ──────────────────────────────────────────────────────────
+
+  # Canonicalize a query name for trust matching and peer forwarding.
+  #
+  # ZTLP identity names have three interchangeable spellings (see
+  # docs/admin-panel/specification.md F4): the dotted canonical form
+  # `<group>.groups.<zone>` / `<user>.users.<zone>` (what the peer's NS
+  # actually stores records under), plus two shorthand forms that appear in
+  # policy files and client queries:
+  #
+  #   - `group:<group>@<domain>`  -> `<group>.groups.<domain>`
+  #   - `<user>@<domain>`         -> `<user>.users.<domain>`
+  #   - `<domain>:<group>`        -> `<group>.groups.<domain>`
+  #
+  # Normalizing here means trust matching, the peer UDP query, the cache
+  # key, and record-name verification all operate on the SAME canonical
+  # FQSN — a shorthand query can never miss a trust or a cache entry that
+  # its dotted twin would hit. Anything that is not one of the shorthand
+  # shapes falls through to plain `NameValidator.canonicalize/1`
+  # (ASCII-lowercase), so ordinary FQSNs are untouched.
+  @doc false
+  def canonicalize_query_name(name) when is_binary(name) do
+    cond do
+      # `group:<group>@<domain>` — policy allowlist spelling.
+      String.starts_with?(name, "group:") and String.contains?(name, "@") ->
+        case String.split(name, ":", parts: 2) do
+          ["group", rest] ->
+            case String.split(rest, "@", parts: 2) do
+              [group, domain] when group != "" and domain != "" ->
+                NameValidator.canonicalize("#{group}.groups.#{domain}")
+
+              _ ->
+                NameValidator.canonicalize(name)
+            end
+
+          _ ->
+            NameValidator.canonicalize(name)
+        end
+
+      # `<user>@<domain>` — bare identity shorthand (exactly one @, no
+      # colon, both sides non-empty). Note the "group:" branch above is
+      # checked first so `group:x@y` never lands here.
+      not String.contains?(name, ":") and
+          name != "" and
+          length(String.split(name, "@")) == 2 ->
+        case String.split(name, "@", parts: 2) do
+          [user, domain] when user != "" and domain != "" ->
+            NameValidator.canonicalize("#{user}.users.#{domain}")
+
+          _ ->
+            NameValidator.canonicalize(name)
+        end
+
+      # `<domain>:<group>` — zone-qualified group shorthand (exactly one
+      # colon, both sides non-empty).
+      String.contains?(name, ":") and length(String.split(name, ":")) == 2 ->
+        case String.split(name, ":", parts: 2) do
+          [domain, group] when domain != "" and group != "" ->
+            NameValidator.canonicalize("#{group}.groups.#{domain}")
+
+          _ ->
+            NameValidator.canonicalize(name)
+        end
+
+      # Plain FQSN (or anything unrecognized): lowercase only.
+      true ->
+        NameValidator.canonicalize(name)
+    end
+  end
 
   defp canonical_domain(domain) when is_binary(domain),
     do: NameValidator.canonicalize(domain)

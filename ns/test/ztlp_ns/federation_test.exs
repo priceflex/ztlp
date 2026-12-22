@@ -615,12 +615,13 @@ defmodule ZtlpNs.FederationTest do
       # Manually expire the cache entry by setting expires_at to a past timestamp.
       # Keep the row in ETS (don't delete it) to test the expires_at check.
       cache_key = {"powerbooks.company-a.example.ztlp", :svc}
-      [{^cache_key, cached_record, _old_expires_at, pubkey}] = 
+      [{^cache_key, cached_record, _old_expires_at, fence}] =
         :ets.lookup(:ztlp_ns_federation_cache, cache_key)
-      
-      # Update with a past expires_at (1 second ago)
+
+      # Update with a past expires_at (1 second ago), keeping the fence pair
+      # ({ns_pubkey, generation}) so the entry is still generation-valid.
       past_expires_at = System.system_time(:second) - 1
-      :ets.insert(:ztlp_ns_federation_cache, {cache_key, cached_record, past_expires_at, pubkey})
+      :ets.insert(:ztlp_ns_federation_cache, {cache_key, cached_record, past_expires_at, fence})
 
       # Second query: cache entry is expired, so re-query happens; the record is
       # still valid (ttl=30, created just now), so it succeeds and re-caches.
@@ -684,6 +685,234 @@ defmodule ZtlpNs.FederationTest do
     end
   end
 
+  # ── Shorthand identity name canonicalization ────────────────────────
+
+  describe "shorthand identity name canonicalization" do
+    test "resolves <user>@<domain> via <user>.users.<domain>" do
+      {_pub, priv} = Crypto.generate_keypair()
+      put_trust(ns_pubkey: Crypto.public_key_from_private(priv))
+
+      # The peer's NS stores the record under the dotted canonical form.
+      record = sign_record("alice.users.company-a.example.ztlp", :user, priv, ttl: 30)
+
+      test_pid = self()
+
+      query_fn = fn _endpoint, fqsn, type ->
+        send(test_pid, {:queried, {fqsn, type}})
+        {:ok, record}
+      end
+
+      # Query with the shorthand spelling.
+      assert {:ok, resolved} =
+               Federation.resolve_federated("alice@company-a.example.ztlp", :user,
+                 query_fn: query_fn
+               )
+
+      assert resolved.name == "alice.users.company-a.example.ztlp"
+
+      # The peer query must carry the CANONICAL dotted name, not the shorthand.
+      assert_received {:queried, {"alice.users.company-a.example.ztlp", :user}}
+    end
+
+    test "resolves <domain>:<group> via <group>.groups.<domain>" do
+      {_pub, priv} = Crypto.generate_keypair()
+      put_trust(ns_pubkey: Crypto.public_key_from_private(priv))
+
+      record = sign_record("bookkeepers.groups.company-a.example.ztlp", :group, priv, ttl: 30)
+
+      test_pid = self()
+
+      query_fn = fn _endpoint, fqsn, type ->
+        send(test_pid, {:queried, {fqsn, type}})
+        {:ok, record}
+      end
+
+      # Query with the zone-qualified group shorthand.
+      assert {:ok, resolved} =
+               Federation.resolve_federated("company-a.example.ztlp:bookkeepers", :group,
+                 query_fn: query_fn
+               )
+
+      assert resolved.name == "bookkeepers.groups.company-a.example.ztlp"
+      assert_received {:queried, {"bookkeepers.groups.company-a.example.ztlp", :group}}
+    end
+
+    test "resolves group:<group>@<domain> via <group>.groups.<domain>" do
+      {_pub, priv} = Crypto.generate_keypair()
+      put_trust(ns_pubkey: Crypto.public_key_from_private(priv))
+
+      record = sign_record("bookkeepers.groups.company-a.example.ztlp", :group, priv, ttl: 30)
+
+      test_pid = self()
+
+      query_fn = fn _endpoint, fqsn, type ->
+        send(test_pid, {:queried, {fqsn, type}})
+        {:ok, record}
+      end
+
+      # Query with the policy-allowlist group shorthand.
+      assert {:ok, resolved} =
+               Federation.resolve_federated("group:bookkeepers@company-a.example.ztlp", :group,
+                 query_fn: query_fn
+               )
+
+      assert resolved.name == "bookkeepers.groups.company-a.example.ztlp"
+      assert_received {:queried, {"bookkeepers.groups.company-a.example.ztlp", :group}}
+    end
+
+    test "shorthand and dotted spellings share one cache entry" do
+      {_pub, priv} = Crypto.generate_keypair()
+      put_trust(ns_pubkey: Crypto.public_key_from_private(priv))
+
+      record = sign_record("alice.users.company-a.example.ztlp", :user, priv, ttl: 30)
+      test_pid = self()
+
+      query_fn = fn _endpoint, fqsn, type ->
+        send(test_pid, {:queried, {fqsn, type}})
+        {:ok, record}
+      end
+
+      # First query via shorthand populates the cache under the canonical key.
+      assert {:ok, _} =
+               Federation.resolve_federated("alice@company-a.example.ztlp", :user,
+                 query_fn: query_fn
+               )
+
+      assert_received {:queried, _}
+
+      # Second query via the dotted form must hit the SAME cache entry —
+      # no re-query, because both canonicalize to the same FQSN.
+      assert {:ok, _} =
+               Federation.resolve_federated("alice.users.company-a.example.ztlp", :user,
+                 query_fn: query_fn
+               )
+
+      refute_received {:queried, _}
+    end
+
+    test "match_outbound_domain matches shorthand identity names" do
+      put_trust(direction: :outbound)
+
+      assert Federation.match_outbound_domain("alice@company-a.example.ztlp") == @company_a
+      assert Federation.match_outbound_domain("company-a.example.ztlp:bookkeepers") == @company_a
+
+      assert Federation.match_outbound_domain(
+               "group:bookkeepers@company-a.example.ztlp"
+             ) == @company_a
+    end
+  end
+
+  # ── Generation-fenced cache ──────────────────────────────────────────
+
+  describe "generation-fenced cache" do
+    test "pause + resume bumps generation so a stale cache entry is not served" do
+      {_pub, priv} = Crypto.generate_keypair()
+      put_trust(ns_pubkey: Crypto.public_key_from_private(priv))
+
+      {:ok, peer_v1} = Federation.get_trust(@company_a)
+      assert peer_v1.generation > 0
+
+      record = sign_record("powerbooks.company-a.example.ztlp", :svc, priv, ttl: 300)
+
+      # Populate the cache under generation 1.
+      assert {:ok, _} =
+               Federation.resolve_federated("powerbooks.company-a.example.ztlp", :svc,
+                 query_fn: fn _endpoint, _fqsn, _type -> {:ok, record} end
+               )
+
+      # Simulate the purge race: re-insert the entry with the OLD generation
+      # fence AFTER the pause purged it, as if an in-flight cache write had
+      # landed just after the purge. The generation fence must reject it.
+      cache_key = {"powerbooks.company-a.example.ztlp", :svc}
+
+      :ok = Federation.set_status(@company_a, :paused)
+
+      stale_fence = {peer_v1.ns_pubkey, peer_v1.generation}
+      past_expires = System.system_time(:second) + 300
+
+      :ets.insert(:ztlp_ns_federation_cache, {cache_key, record, past_expires, stale_fence})
+
+      # Resume: generation bumps again, cache is NOT purged on resume.
+      :ok = Federation.set_status(@company_a, :active)
+
+      {:ok, peer_v2} = Federation.get_trust(@company_a)
+      assert peer_v2.generation != peer_v1.generation
+
+      test_pid = self()
+
+      query_fn = fn _endpoint, fqsn, type ->
+        send(test_pid, {:queried, {fqsn, type}})
+        {:ok, record}
+      end
+
+      # The stale entry (old generation) must NOT be served: a re-query
+      # happens instead, proving the generation fence works even when the
+      # purge race misses.
+      assert {:ok, _} =
+               Federation.resolve_federated("powerbooks.company-a.example.ztlp", :svc,
+                 query_fn: query_fn
+               )
+
+      assert_received {:queried, _}
+    end
+
+    test "trust replacement (new pubkey) fences out the old cache entry" do
+      {_pub, priv_old} = Crypto.generate_keypair()
+      {_pub2, priv_new} = Crypto.generate_keypair()
+
+      put_trust(ns_pubkey: Crypto.public_key_from_private(priv_old))
+
+      record = sign_record("powerbooks.company-a.example.ztlp", :svc, priv_old, ttl: 300)
+
+      assert {:ok, _} =
+               Federation.resolve_federated("powerbooks.company-a.example.ztlp", :svc,
+                 query_fn: fn _endpoint, _fqsn, _type -> {:ok, record} end
+               )
+
+      # Re-pin the trust with a NEW key. Even if the purge raced, the pubkey
+      # fence rejects the old entry.
+      put_trust(ns_pubkey: Crypto.public_key_from_private(priv_new))
+
+      test_pid = self()
+
+      query_fn = fn _endpoint, fqsn, type ->
+        send(test_pid, {:queried, {fqsn, type}})
+
+        # The peer now answers with a record signed by the NEW key.
+        {:ok, sign_record(fqsn, type, priv_new, ttl: 300)}
+      end
+
+      assert {:ok, resolved} =
+               Federation.resolve_federated("powerbooks.company-a.example.ztlp", :svc,
+                 query_fn: query_fn
+               )
+
+      assert_received {:queried, _}
+      assert resolved.signer_public_key == Crypto.public_key_from_private(priv_new)
+    end
+
+    test "every put_trust / set_status bumps the generation" do
+      put_trust([])
+      {:ok, peer0} = Federation.get_trust(@company_a)
+      assert peer0.generation > 0
+
+      :ok = Federation.set_status(@company_a, :paused)
+      {:ok, peer1} = Federation.get_trust(@company_a)
+      # unique_integer is a global monotonic counter — consecutive bumps are
+      # always distinct values (never equal), though the ordering across
+      # processes is not guaranteed to be strictly sequential.
+      assert peer1.generation != peer0.generation
+
+      :ok = Federation.set_status(@company_a, :active)
+      {:ok, peer2} = Federation.get_trust(@company_a)
+      assert peer2.generation != peer1.generation
+
+      put_trust([])
+      {:ok, peer3} = Federation.get_trust(@company_a)
+      assert peer3.generation != peer2.generation
+    end
+  end
+
   # ── Real UDP loopback forwarding ─────────────────────────────────────
 
   describe "real UDP query_fn (loopback peer NS)" do
@@ -709,7 +938,7 @@ defmodule ZtlpNs.FederationTest do
         Task.async(fn ->
           case :gen_udp.recv(peer_socket, 0, 10_000) do
             {:ok, {client_ip, client_port, <<0x01, name_len::16, name::binary-size(name_len), type_byte::8, _pad::binary>> = pkt}} ->
-              assert byte_size(pkt) >= 256
+              assert byte_size(pkt) >= 512
               if name == record.name and type_byte == Record.type_to_byte(record.type) do
                 :gen_udp.send(peer_socket, client_ip, client_port,
                   <<0x02, Record.encode(record)::binary>>
@@ -764,7 +993,7 @@ defmodule ZtlpNs.FederationTest do
         Task.async(fn ->
           case :gen_udp.recv(peer_socket, 0, 10_000) do
             {:ok, {client_ip, client_port, <<0x01, name_len::16, name::binary-size(name_len), type_byte::8, _pad::binary>> = pkt}} ->
-              assert byte_size(pkt) >= 256
+              assert byte_size(pkt) >= 512
               if name == record.name and type_byte == Record.type_to_byte(record.type) do
                 :gen_udp.send(peer_socket, client_ip, client_port,
                   <<0x02, Record.encode(record)::binary>>

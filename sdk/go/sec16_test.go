@@ -3,6 +3,7 @@ package ztlp
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -11,6 +12,9 @@ import (
 // strict 0600 perms so private keys are never exposed to other local users.
 // This fixes SEC-16 (CWE-732).
 func TestIdentitySaveOverwritePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file permissions are not enforced on Windows")
+	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "identity.json")
 

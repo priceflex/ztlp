@@ -612,10 +612,17 @@ defmodule ZtlpNs.FederationTest do
 
       assert_received {:queried, _}
 
-      # Manually expire the cache entry by deleting it (simulates TTL expiry).
-      :ets.delete(:ztlp_ns_federation_cache, {"powerbooks.company-a.example.ztlp", :svc})
+      # Manually expire the cache entry by setting expires_at to a past timestamp.
+      # Keep the row in ETS (don't delete it) to test the expires_at check.
+      cache_key = {"powerbooks.company-a.example.ztlp", :svc}
+      [{^cache_key, cached_record, _old_expires_at, pubkey}] = 
+        :ets.lookup(:ztlp_ns_federation_cache, cache_key)
+      
+      # Update with a past expires_at (1 second ago)
+      past_expires_at = System.system_time(:second) - 1
+      :ets.insert(:ztlp_ns_federation_cache, {cache_key, cached_record, past_expires_at, pubkey})
 
-      # Second query: cache is empty, so re-query happens; the record is
+      # Second query: cache entry is expired, so re-query happens; the record is
       # still valid (ttl=30, created just now), so it succeeds and re-caches.
       assert {:ok, _} =
                Federation.resolve_federated("powerbooks.company-a.example.ztlp", :svc,
@@ -701,7 +708,8 @@ defmodule ZtlpNs.FederationTest do
       peer_task =
         Task.async(fn ->
           case :gen_udp.recv(peer_socket, 0, 10_000) do
-            {:ok, {client_ip, client_port, <<0x01, name_len::16, name::binary-size(name_len), type_byte::8>>}} ->
+            {:ok, {client_ip, client_port, <<0x01, name_len::16, name::binary-size(name_len), type_byte::8, _pad::binary>> = pkt}} ->
+              assert byte_size(pkt) >= 256
               if name == record.name and type_byte == Record.type_to_byte(record.type) do
                 :gen_udp.send(peer_socket, client_ip, client_port,
                   <<0x02, Record.encode(record)::binary>>
@@ -755,7 +763,8 @@ defmodule ZtlpNs.FederationTest do
       peer_task =
         Task.async(fn ->
           case :gen_udp.recv(peer_socket, 0, 10_000) do
-            {:ok, {client_ip, client_port, <<0x01, name_len::16, name::binary-size(name_len), type_byte::8>>}} ->
+            {:ok, {client_ip, client_port, <<0x01, name_len::16, name::binary-size(name_len), type_byte::8, _pad::binary>> = pkt}} ->
+              assert byte_size(pkt) >= 256
               if name == record.name and type_byte == Record.type_to_byte(record.type) do
                 :gen_udp.send(peer_socket, client_ip, client_port,
                   <<0x02, Record.encode(record)::binary>>

@@ -27,7 +27,10 @@ defmodule ZtlpNs.Federation do
   - **Inbound lookup authorization** — `authorize_inbound_secret/2`
     constant-time-compares a provided secret (via `:crypto.hash_equals/2`,
     OTP 25+) against the `lookup_secret` of `:active` `:inbound`/`:mutual`
-    peers, so only trusted peers may drive federated lookups at this NS.
+    peers for authenticated peer-to-peer federation endpoints. Local
+    home-NS clients resolving names under an active `:outbound`/`:mutual`
+    trust trigger home-NS forwarding automatically without per-client
+    re-enrollment.
 
   The store is ETS-only by design (like `ZtlpNs.TrustAnchor`): trust
   configuration is deployment state, re-applied by the operator/admin
@@ -386,7 +389,8 @@ defmodule ZtlpNs.Federation do
   end
 
   defp cached_or_queried(fqsn, record_type, peer, query_fn) do
-    cache_key = {fqsn, record_type}
+    canonical_fqsn = NameValidator.canonicalize(fqsn)
+    cache_key = {canonical_fqsn, record_type}
 
     case fetch_cached(cache_key, peer) do
       {:ok, record} ->
@@ -397,7 +401,7 @@ defmodule ZtlpNs.Federation do
           {:ok, record} ->
             case verify_federated_record(record, fqsn, record_type, peer.ns_pubkey) do
               {:ok, verified} ->
-                cache_verified_record(cache_key, verified)
+                cache_verified_record(cache_key, verified, peer)
                 {:ok, verified}
 
               {:error, reason} ->
@@ -424,7 +428,7 @@ defmodule ZtlpNs.Federation do
     ensure_cache_table()
 
     case :ets.lookup(@cache_table, cache_key) do
-      [{^cache_key, record, expires_at}] ->
+      [{^cache_key, record, expires_at, cached_pubkey}] ->
         now = System.system_time(:second)
 
         cond do
@@ -433,6 +437,11 @@ defmodule ZtlpNs.Federation do
             :miss
 
           peer.status != :active ->
+            :miss
+
+          # CRITICAL: Only return cache hit if the verifying pubkey matches the current trust
+          cached_pubkey != peer.ns_pubkey ->
+            # Trust was rotated - old record verified under different key
             :miss
 
           Record.expired?(record) ->
@@ -449,7 +458,7 @@ defmodule ZtlpNs.Federation do
   end
 
   # Cache write with the bounded effective TTL and an entry cap.
-  defp cache_verified_record(cache_key, %Record{} = record) do
+  defp cache_verified_record(cache_key, %Record{} = record, peer) do
     ensure_cache_table()
 
     now = System.system_time(:second)
@@ -463,14 +472,15 @@ defmodule ZtlpNs.Federation do
       evict_one_cache_entry()
     end
 
-    :ets.insert(@cache_table, {cache_key, record, now + effective_ttl})
+    # Store 4-tuple with verifying pubkey to bind cache hits to the key that verified them
+    :ets.insert(@cache_table, {cache_key, record, now + effective_ttl, peer.ns_pubkey})
     :ok
   end
 
   defp evict_one_cache_entry do
     victim =
       @cache_table
-      |> :ets.select([{{:"$1", :_, :"$2"}, [], [{{:"$1", :"$2"}}]}])
+      |> :ets.select([{{:"$1", :_, :"$2", :_}, [], [{{:"$1", :"$2"}}]}])
       |> Enum.min_by(fn {_key, expires_at} -> expires_at end, fn -> nil end)
 
     case victim do
@@ -488,7 +498,7 @@ defmodule ZtlpNs.Federation do
     domain = canonical_domain(domain)
 
     :ets.foldl(
-      fn {{fqsn, _type}, _record, _expires}, acc ->
+      fn {{fqsn, _type}, _record, _expires, _pubkey}, acc ->
         if under_domain?(fqsn, domain), do: [fqsn | acc], else: acc
       end,
       [],
@@ -497,7 +507,7 @@ defmodule ZtlpNs.Federation do
     |> Enum.uniq()
     |> Enum.each(fn fqsn ->
       # Delete every type entry cached for this fqsn under the domain.
-      :ets.select_delete(@cache_table, [{{{fqsn, :"$1"}, :"$2", :"$3"}, [], [true]}])
+      :ets.select_delete(@cache_table, [{{{fqsn, :"$1"}, :"$2", :"$3", :"$4"}, [], [true]}])
     end)
 
     :ok
@@ -514,8 +524,12 @@ defmodule ZtlpNs.Federation do
   # embedded signer_public_key is IRRELEVANT for trust — it is attacker
   # controlled; only the pinned ns_pubkey decides.
   defp verify_federated_record(%Record{} = record, fqsn, record_type, pinned_pubkey) do
+    # Compare canonical (lowercased) names - DNS-aligned, case-insensitive
+    canonical_record_name = NameValidator.canonicalize(record.name)
+    canonical_fqsn = NameValidator.canonicalize(fqsn)
+
     cond do
-      record.name != fqsn ->
+      canonical_record_name != canonical_fqsn ->
         {:error, :name_mismatch}
 
       record.type != record_type ->
@@ -557,8 +571,16 @@ defmodule ZtlpNs.Federation do
       {:ok, _other} ->
         {:error, :invalid_record}
 
+      # CRITICAL: Authoritative negative responses are TERMINAL, not transport failures.
+      # Do NOT failover to another endpoint for these.
+      {:error, :revoked} = terminal ->
+        terminal
+
+      {:error, :not_found} = terminal ->
+        terminal
+
       {:error, _reason} ->
-        # Fail over to the next endpoint.
+        # Fail over to the next endpoint for transport/timeout/unreachable errors.
         query_endpoints(rest, fqsn, record_type, query_fn)
     end
   end
@@ -601,7 +623,12 @@ defmodule ZtlpNs.Federation do
     type_byte = Record.type_to_byte(record_type)
     name_len = byte_size(fqsn)
 
-    request = <<0x01, name_len::16, fqsn::binary, type_byte::8>>
+    # Pad outbound queries to at least 256 bytes so real peer NS instances
+    # with the default 8x UDP amplification limiter (256 * 8 = 2048 bytes)
+    # do not truncate valid signed-record responses (matches proto/src/gateway_ns_verify.rs).
+    base_request = <<0x01, name_len::16, fqsn::binary, type_byte::8>>
+    pad_len = max(0, 256 - byte_size(base_request))
+    request = base_request <> :binary.copy(<<0>>, pad_len)
 
     case resolve_host(host) do
       {:ok, ip} ->
@@ -618,7 +645,7 @@ defmodule ZtlpNs.Federation do
   # TERMINAL result, not a transport failure — the caller must not fail
   # over to another endpoint for it.
   defp do_udp_query(ip, port, request, timeout_ms) do
-    case open_query_socket() do
+    case open_query_socket(ip) do
       {:ok, socket} ->
         result =
           case :gen_udp.send(socket, ip, port, request) do
@@ -688,8 +715,10 @@ defmodule ZtlpNs.Federation do
     end
   end
 
-  defp open_query_socket do
-    :gen_udp.open(0, [:binary, {:active, false}])
+  defp open_query_socket(ip) do
+    # Select address family based on IP tuple size: 8-tuple = IPv6, 4-tuple = IPv4
+    family = if tuple_size(ip) == 8, do: :inet6, else: :inet
+    :gen_udp.open(0, [:binary, {:active, false}, family])
   end
 
   # ── Helpers ──────────────────────────────────────────────────────────

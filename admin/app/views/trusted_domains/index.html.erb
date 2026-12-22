@@ -1,7 +1,12 @@
 <% content_for :title, "Trusted Domains - ZTLP Directory" %>
 <div class="page-head">
   <div><h1>Trusted Domains</h1><p class="lede">Federated domains that can authenticate users and groups across zone boundaries.</p></div>
-  <% if operator? %><div class="actions"><%= link_to "New trusted domain", new_trusted_domain_path, class: "btn primary" %></div><% end %>
+  <% if operator? %>
+    <div class="actions">
+      <%= button_to "Export My Trust Bundle", export_bundle_trusted_domains_path, method: :post, class: "btn", form_class: "inline" %>
+      <%= link_to "New trusted domain", new_trusted_domain_path, class: "btn primary" %>
+    </div>
+  <% end %>
 </div>
 
 <div class="table-wrap">
@@ -33,7 +38,6 @@
             <% if operator? %>
               <%= link_to "Edit", edit_trusted_domain_path(td), class: "btn sm" %>
               <%= button_to "Test", test_trust_trusted_domain_path(td), method: :post, class: "btn sm", form_class: "inline" %>
-              <%= button_to "Export", export_bundle_trusted_domains_path, method: :post, class: "btn sm", form_class: "inline" %>
             <% end %>
           </td>
         </tr>

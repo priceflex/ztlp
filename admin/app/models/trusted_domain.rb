@@ -7,7 +7,7 @@ class TrustedDomain < ApplicationRecord
   validates :domain, presence: true,
                      format: { with: /\A[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+\z/,
                                message: "must be a lowercase dotted DNS name" }
-  validates :ns_pubkey_hex, format: { with: /\A\h{64}\z/ }, allow_nil: true
+  validates :ns_pubkey_hex, presence: true, format: { with: /\A\h{64}\z/ }
   validates :direction, inclusion: { in: %w[inbound outbound mutual] }
   validates :status, inclusion: { in: %w[active paused revoked] }
   validates :ns_endpoints, presence: true

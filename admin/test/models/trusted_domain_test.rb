@@ -41,6 +41,12 @@ class TrustedDomainTest < ActiveSupport::TestCase
     assert_includes @trusted_domain.errors[:ns_pubkey_hex], "is invalid"
   end
 
+  test "requires ns_pubkey_hex" do
+    @trusted_domain.ns_pubkey_hex = nil
+    assert_not @trusted_domain.valid?
+    assert_includes @trusted_domain.errors[:ns_pubkey_hex], "can't be blank"
+  end
+
   test "validates ns_endpoints format" do
     @trusted_domain.ns_endpoints = "not-a-valid-endpoint"
     assert_not @trusted_domain.valid?
@@ -137,16 +143,10 @@ class TrustedDomainTest < ActiveSupport::TestCase
   end
 
   test "default direction is mutual" do
-    @trusted_domain.direction = nil
-    @trusted_domain.valid?
-    # Direction defaults to "mutual" in the DB schema, not in the model validation.
-    assert_nil @trusted_domain.direction # Model validation doesn't set defaults
+    assert_equal "mutual", TrustedDomain.new.direction
   end
 
   test "default status is active" do
-    @trusted_domain.status = nil
-    @trusted_domain.valid?
-    # Status defaults to "active" in the DB schema, not in the model validation.
-    assert_nil @trusted_domain.status # Model validation doesn't set defaults
+    assert_equal "active", TrustedDomain.new.status
   end
 end

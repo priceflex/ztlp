@@ -18,6 +18,10 @@ func TestIdentitySaveOverwritePermissions(t *testing.T) {
 	if err := os.WriteFile(path, []byte("dummy"), 0644); err != nil {
 		t.Fatalf("pre-create: %v", err)
 	}
+	// Explicitly chmod to 0644 so restrictive process umasks (e.g. 0077) do not mask the fixture.
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatalf("chmod fixture: %v", err)
+	}
 
 	// Verify it started at 0644.
 	info, err := os.Stat(path)

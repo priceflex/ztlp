@@ -309,12 +309,21 @@ def ensure_tenant_secrets(instance_dir: str, zone: str) -> str:
 
     if changed:
         lines = [f"{k}={v}" for k, v in merged.items()]
-        with open(secrets_path, "w", encoding="utf-8") as fh:
-            fh.write("\n".join(lines) + "\n")
+        payload = "\n".join(lines) + "\n"
+        fd = os.open(secrets_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.chmod(secrets_path, 0o600)
-        except OSError:
-            pass
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
 
     return merged
 

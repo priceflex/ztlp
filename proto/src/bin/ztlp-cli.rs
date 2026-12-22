@@ -5698,21 +5698,17 @@ async fn cmd_listen(
                 if let Some((host, port_str)) = r_addr.rsplit_once(':') {
                     match port_str.parse::<u16>() {
                         Ok(port) => match tokio::net::lookup_host((host, port)).await {
-                            Ok(mut iter) => {
+                            Ok(iter) => {
                                 // Select an address compatible with the listener socket's IP family
-                                // to avoid IPv6-before-IPv4 ordering causing registration failures.
-                                let listener_family =
-                                    listener_addr.is_ipv4().then_some(4).unwrap_or(6);
-                                let mut chosen: Option<SocketAddr> = None;
-                                for sa in iter.by_ref() {
-                                    if (listener_family == 4 && sa.is_ipv4())
-                                        || (listener_family == 6 && sa.is_ipv6())
-                                    {
-                                        chosen = Some(sa);
-                                        break;
-                                    }
-                                }
-                                chosen.or_else(|| iter.next())
+                                // to avoid IPv6-before-IPv4 ordering causing registration failures,
+                                // falling back to the first resolved address if no family matches.
+                                let want_v4 = listener_addr.is_ipv4();
+                                let addrs: Vec<SocketAddr> = iter.collect();
+                                addrs
+                                    .iter()
+                                    .copied()
+                                    .find(|sa| sa.is_ipv4() == want_v4)
+                                    .or_else(|| addrs.first().copied())
                             }
                             Err(_) => {
                                 eprintln!("Failed to resolve relay address: {}", r_addr);

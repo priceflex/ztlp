@@ -606,11 +606,12 @@ fn parse_proc_net_tcp_uid(
             continue;
         }
 
-        // Match: local_address == local_addr AND rem_address == peer_addr
-        // From the server's perspective in /proc/net/tcp:
-        // - local_address is the server's local address
-        // - rem_address is the client's (peer's) address
-        if local == local_hex && rem == peer_hex {
+        // Match the CLIENT socket row: local_address == peer_addr AND rem_address == local_addr.
+        // In /proc/net/tcp a loopback connection has TWO rows:
+        // - server row: local=server, rem=client, uid=daemon_owner (always matches us!)
+        // - client row: local=client (peer_addr), rem=server (local_addr), uid=connecting_user
+        // We MUST read the client row so cross-user connections report the attacker's UID.
+        if local == peer_hex && rem == local_hex {
             if let Ok(uid) = uid_str.parse::<u32>() {
                 return Some(uid);
             }
@@ -621,42 +622,22 @@ fn parse_proc_net_tcp_uid(
 }
 
 #[cfg(target_os = "linux")]
-/// Format a SocketAddr for comparison with /proc/net/tcp entries.
-/// /proc/net/tcp format: IP:PORT where:
-/// - IP is 8 hex digits (IPv4) or 32 hex digits (IPv6)
-/// - PORT is 4 hex digits
-/// - IPv4 addresses are in network byte order (little endian on little-endian systems)
-#[cfg(target_os = "linux")]
+/// Format a SocketAddr for comparison with /proc/net/tcp and /proc/net/tcp6 entries.
+/// Linux prints IPv4 as a single host-byte-order u32 and IPv6 as four host-byte-order
+/// u32 words (`s6_addr32[0..4]`), followed by `:PORT` (uppercase 4-digit hex).
 fn format_socket_addr_for_proc(addr: &SocketAddr) -> String {
     match addr {
         SocketAddr::V4(v4) => {
-            let octets = v4.ip().octets();
-            // /proc/net/tcp uses network byte order, which on little-endian systems
-            // means we reverse the octets
-            let ip_hex = format!(
-                "{:02X}{:02X}{:02X}{:02X}",
-                octets[3], octets[2], octets[1], octets[0]
-            );
-            let port_hex = format!("{:04X}", v4.port());
-            format!("{}:{}", ip_hex, port_hex)
+            let word = u32::from_ne_bytes(v4.ip().octets());
+            format!("{:08X}:{:04X}", word, v4.port())
         }
         SocketAddr::V6(v6) => {
-            // IPv6 is more complex: 32 hex digits in a specific byte order
-            // For simplicity, we'll use the std::net::Ipv6Addr::segments() method
-            let segments = v6.ip().segments();
-            let ip_hex = format!(
-                "{:04X}{:04X}{:04X}{:04X}{:04X}{:04X}{:04X}{:04X}",
-                segments[0],
-                segments[1],
-                segments[2],
-                segments[3],
-                segments[4],
-                segments[5],
-                segments[6],
-                segments[7]
-            );
-            let port_hex = format!("{:04X}", v6.port());
-            format!("{}:{}", ip_hex, port_hex)
+            let o = v6.ip().octets();
+            let w0 = u32::from_ne_bytes([o[0], o[1], o[2], o[3]]);
+            let w1 = u32::from_ne_bytes([o[4], o[5], o[6], o[7]]);
+            let w2 = u32::from_ne_bytes([o[8], o[9], o[10], o[11]]);
+            let w3 = u32::from_ne_bytes([o[12], o[13], o[14], o[15]]);
+            format!("{:08X}{:08X}{:08X}{:08X}:{:04X}", w0, w1, w2, w3, v6.port())
         }
     }
 }
@@ -5005,25 +4986,25 @@ mod tests {
     fn parse_proc_net_tcp_uid_ipv4_established_match() {
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-        // Synthetic /proc/net/tcp table with one ESTABLISHED connection (state 01)
-        // Format: sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-        // 127.0.0.1:8080 (0x1F90) connected to 127.0.0.1:49328 (0xC0B0)
-        let table = "\
-  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 0100007F:1F90 0100007F:C0B0 01 00000000:00000000 00:00000000 00000000     1000        0 12345 1 0000000000000000 100 0 0 10 0
-";
-
-        // Client connects from 127.0.0.1:49328 to server at 127.0.0.1:8080
-        // In /proc/net/tcp: local_address is the CLIENT's local, rem_address is the SERVER's
-        // So we match: local == peer_addr (client side) and rem == local_addr (server side)
+        // Synthetic /proc/net/tcp table with BOTH halves of a loopback connection:
+        // - row 0 (server side, uid 1000): local=127.0.0.1:8080 (1F90), rem=127.0.0.1:49328 (C0B0)
+        // - row 1 (client side, uid 2000): local=127.0.0.1:49328 (C0B0), rem=127.0.0.1:8080 (1F90)
+        // Parser MUST return the client row's UID (2000), NOT the server row's UID (1000).
         let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 49328);
         let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080);
+        let peer_hex = super::format_socket_addr_for_proc(&peer_addr);
+        let local_hex = super::format_socket_addr_for_proc(&local_addr);
+        let table = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+                0: {local_hex} {peer_hex} 01 00000000:00000000 00:00000000 00000000     1000        0 12345 1 0000000000000000 100 0 0 10 0\n\
+                1: {peer_hex} {local_hex} 01 00000000:00000000 00:00000000 00000000     2000        0 12346 1 0000000000000000 100 0 0 10 0\n"
+        );
 
-        let uid = super::parse_proc_net_tcp_uid(table, peer_addr, local_addr);
+        let uid = super::parse_proc_net_tcp_uid(&table, peer_addr, local_addr);
         assert_eq!(
             uid,
-            Some(1000),
-            "Should extract UID 1000 from ESTABLISHED IPv4 connection"
+            Some(2000),
+            "Should extract CLIENT UID 2000 (not server UID 1000) from ESTABLISHED IPv4 connection"
         );
     }
 
@@ -5032,24 +5013,22 @@ mod tests {
     fn parse_proc_net_tcp_uid_ipv6_established_match() {
         use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
-        // Synthetic /proc/net/tcp6 table with one ESTABLISHED connection (state 01)
-        // IPv6 loopback ::1 in /proc/net/tcp6 format: the address is stored in a specific byte order
-        // For ::1, the format in /proc/net/tcp6 is: 00000000000000000000000000000001
-        // But we need to check the actual byte order used by the kernel
-        // Based on testing, it appears to use the octets directly
-        let table = "\
-  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 00000000000000000000000000000001:1F90 00000000000000000000000000000001:C0B0 01 00000000:00000000 00:00000000 00000000     1001        0 54321 1 0000000000000000 100 0 0 10 0
-";
-
+        // Synthetic /proc/net/tcp6 table with BOTH server (uid 1000) and client (uid 1001) rows.
         let peer_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)), 49328);
         let local_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)), 8080);
+        let peer_hex = super::format_socket_addr_for_proc(&peer_addr);
+        let local_hex = super::format_socket_addr_for_proc(&local_addr);
+        let table = format!(
+            "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+                0: {local_hex} {peer_hex} 01 00000000:00000000 00:00000000 00000000     1000        0 54320 1 0000000000000000 100 0 0 10 0\n\
+                1: {peer_hex} {local_hex} 01 00000000:00000000 00:00000000 00000000     1001        0 54321 1 0000000000000000 100 0 0 10 0\n"
+        );
 
-        let uid = super::parse_proc_net_tcp_uid(table, peer_addr, local_addr);
+        let uid = super::parse_proc_net_tcp_uid(&table, peer_addr, local_addr);
         assert_eq!(
             uid,
             Some(1001),
-            "Should extract UID 1001 from ESTABLISHED IPv6 connection"
+            "Should extract CLIENT UID 1001 (not server UID 1000) from ESTABLISHED IPv6 connection"
         );
     }
 

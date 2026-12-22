@@ -612,6 +612,20 @@ fn parse_proc_net_tcp_uid(
             continue;
         }
 
+        // Skip orphaned socket rows.  When a client calls close() before
+        // verify_local_peer reads /proc/net/tcp, the socket's file descriptor
+        // is released, so sock_i_ino() returns 0.  On kernels < 6.16,
+        // sock_i_uid() for such a socket returns GLOBAL_ROOT_UID (0), allowing
+        // an attacker to spoof root by closing their socket in FIN_WAIT1/2.
+        // Requiring at least 10 columns also guards against index errors on
+        // truncated /proc lines.
+        if cols.len() < 10 {
+            continue;
+        }
+        if cols[9] == "0" {
+            continue;
+        }
+
         // Match the CLIENT socket row: local_address == peer_addr AND rem_address == local_addr.
         // In /proc/net/tcp a loopback connection has TWO rows:
         // - server row: local=server, rem=client, uid=daemon_owner (always matches us!)
@@ -972,10 +986,16 @@ fn get_allowed_peer_uids(daemon_uid: u32) -> Vec<u32> {
     // Root daemon: allow root + resolve identity owner UID
     let mut allowed = vec![0u32]; // Always allow root
 
-    // Try ZTLP_ALLOWED_PEER_UID environment variable first
+    // Try ZTLP_ALLOWED_PEER_UID environment variable first.  An explicit
+    // value of 0 is meaningful — it means "root-only", so honor it by
+    // returning immediately without consulting lower-priority sources.
     if let Ok(uid_str) = std::env::var("ZTLP_ALLOWED_PEER_UID") {
         if let Ok(uid) = uid_str.parse::<u32>() {
-            if uid != 0 && !allowed.contains(&uid) {
+            if uid == 0 {
+                // Explicit override to root-only; stop here.
+                return vec![0];
+            }
+            if !allowed.contains(&uid) {
                 allowed.push(uid);
                 return allowed;
             }
@@ -5321,6 +5341,96 @@ mod tests {
 
         let uid = super::parse_proc_net_tcp_uid(table, peer_addr, local_addr);
         assert_eq!(uid, None, "Should skip malformed lines gracefully");
+    }
+
+    // ── SEC-15: Orphaned socket (inode == 0) spoofing prevention ──────────
+    //
+    // When a client closes its socket fd before verify_local_peer reads
+    // /proc/net/tcp, the socket becomes orphaned.  On kernels < 6.16,
+    // sock_i_uid() returns GLOBAL_ROOT_UID (0) for orphaned sockets,
+    // allowing an attacker to spoof root by closing their connection.
+    // The inode column (index 9) is 0 for orphaned sockets, so we skip
+    // those rows entirely.
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_proc_net_tcp_uid_rejects_orphaned_socket_inode_zero() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 49328);
+        let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080);
+        let peer_hex = super::format_socket_addr_for_proc(&peer_addr);
+        let local_hex = super::format_socket_addr_for_proc(&local_addr);
+
+        // Orphaned socket in FIN_WAIT1 (state 04) with inode == 0.
+        // On kernels < 6.16, sock_i_uid() returns 0 (GLOBAL_ROOT_UID).
+        // The parser MUST reject this row and return None.
+        let table_orphaned_fin_wait1 = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+             0: {peer_hex} {local_hex} 04 00000000:00000000 00:00000000 00000000     0        0 0 1 0000000000000000 100 0 0 10 0\n"
+        );
+        let uid = super::parse_proc_net_tcp_uid(&table_orphaned_fin_wait1, peer_addr, local_addr);
+        assert_eq!(
+            uid,
+            None,
+            "Should reject orphaned socket (inode==0, uid==0) in FIN_WAIT1 to prevent root spoofing"
+        );
+
+        // Orphaned socket in FIN_WAIT2 (state 05) with inode == 0.
+        let table_orphaned_fin_wait2 = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+             0: {peer_hex} {local_hex} 05 00000000:00000000 00:00000000 00000000     0        0 0 1 0000000000000000 100 0 0 10 0\n"
+        );
+        let uid = super::parse_proc_net_tcp_uid(&table_orphaned_fin_wait2, peer_addr, local_addr);
+        assert_eq!(
+            uid,
+            None,
+            "Should reject orphaned socket (inode==0, uid==0) in FIN_WAIT2 to prevent root spoofing"
+        );
+
+        // Live socket with non-zero inode should still be accepted.
+        let table_live = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+             0: {peer_hex} {local_hex} 04 00000000:00000000 00:00000000 00000000     2000        0 12345 1 0000000000000000 100 0 0 10 0\n"
+        );
+        let uid = super::parse_proc_net_tcp_uid(&table_live, peer_addr, local_addr);
+        assert_eq!(
+            uid,
+            Some(2000),
+            "Should accept live socket (inode != 0) in FIN_WAIT1"
+        );
+    }
+
+    // ── SEC-15: Explicit ZTLP_ALLOWED_PEER_UID=0 honored ──────────────────
+    //
+    // When the operator sets ZTLP_ALLOWED_PEER_UID=0, it means "root-only" —
+    // the daemon must NOT fall through to SUDO_UID or identity-file owner.
+    // This test verifies that an explicit 0 returns strictly [0].
+
+    #[test]
+    #[allow(unsafe_code)] // env::set_var/remove_var are unsafe in 2021 edition; benign in single-threaded test
+    fn sec15_explicit_ztlp_allowed_peer_uid_zero_returns_root_only() {
+        use std::env;
+
+        // Set ZTLP_ALLOWED_PEER_UID=0 and SUDO_UID=1000 to prove that the
+        // explicit override to 0 prevents fallthrough to SUDO_UID.
+        unsafe {
+            env::set_var("ZTLP_ALLOWED_PEER_UID", "0");
+            env::set_var("SUDO_UID", "1000");
+        }
+
+        let allowed = super::get_allowed_peer_uids(0);
+        assert_eq!(
+            allowed,
+            vec![0],
+            "Explicit ZTLP_ALLOWED_PEER_UID=0 must return strictly [0] (root-only), not [0, 1000]"
+        );
+
+        // Clean up environment variables
+        unsafe {
+            env::remove_var("ZTLP_ALLOWED_PEER_UID");
+            env::remove_var("SUDO_UID");
+        }
     }
 
     // ── verify_local_peer SO_PEERCRED-on-TCP regression (2026-08-30) ──────

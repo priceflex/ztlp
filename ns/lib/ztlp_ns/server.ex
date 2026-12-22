@@ -82,6 +82,13 @@ defmodule ZtlpNs.Server do
     ensure_registration_key()
     log_registration_public_key()
 
+    # FED-3: Create ETS counter for federated concurrency limit.
+    # This prevents unreachable peers from exhausting the shared query worker pool.
+    if :ets.whereis(:ztlp_ns_federated_concurrency) == :undefined do
+      :ets.new(:ztlp_ns_federated_concurrency, [:named_table, :set, :public, write_concurrency: true])
+    end
+    :ets.insert(:ztlp_ns_federated_concurrency, {:count, 0})
+
     # Read port at runtime (not compile time) so config changes take effect
     listen_port = ZtlpNs.Config.port()
 
@@ -186,7 +193,25 @@ defmodule ZtlpNs.Server do
           <<0x02, record_bin::binary>>
 
         :not_found ->
-          <<0x03, name_len::16, name::binary, type_byte::8>>
+          # FED-3: on local miss, try federated lookup for outbound/mutual
+          # trusted domains before returning not-found.
+          # Use bounded concurrency to prevent pool exhaustion from unreachable peers.
+          federated_result = with_concurrency_limit(fn ->
+            ZtlpNs.Federation.resolve_federated(name, type)
+          end)
+
+          case federated_result do
+            {:ok, federated_record} ->
+              record_bin = Record.encode(federated_record)
+              <<0x02, record_bin::binary>>
+
+            {:error, :concurrency_limit} ->
+              # Concurrency limit hit - return not-found immediately without waiting
+              <<0x03, name_len::16, name::binary, type_byte::8>>
+
+            {:error, _} ->
+              <<0x03, name_len::16, name::binary, type_byte::8>>
+          end
 
         {:error, :revoked} ->
           <<0x04, name_len::16, name::binary>>
@@ -803,6 +828,34 @@ defmodule ZtlpNs.Server do
   defp truncate_reply(reply, _max_size), do: reply
 
   # ── Helpers ────────────────────────────────────────────────────────
+
+  # FED-3: Bounded concurrency for federated lookups.
+  # Uses an ETS counter to track in-flight federated queries and returns
+  # {:error, :concurrency_limit} immediately if the limit is reached.
+  # Default limit: 50 concurrent federated lookups (below QuerySupervisor's 100 workers).
+  @federated_max_concurrency 50
+
+  defp with_concurrency_limit(fun) do
+    table = :ztlp_ns_federated_concurrency
+
+    if :ets.whereis(table) == :undefined do
+      fun.()
+    else
+      # Atomically increment first so concurrent callers cannot race past the cap.
+      new_count = :ets.update_counter(table, :count, {2, 1}, {:count, 0})
+
+      if new_count > @federated_max_concurrency do
+        :ets.update_counter(table, :count, {2, -1}, {:count, 0})
+        {:error, :concurrency_limit}
+      else
+        try do
+          fun.()
+        after
+          :ets.update_counter(table, :count, {2, -1}, {:count, 0})
+        end
+      end
+    end
+  end
 
   # Fallback pubkey scan for records not yet in the index
   defp fallback_pubkey_scan(pk_hex_lower, pk_hex_len, pk_hex) do

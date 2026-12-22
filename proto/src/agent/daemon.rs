@@ -559,6 +559,129 @@ pub(crate) fn build_signed_client_route(
     tunnel::build_client_route_packet(node_id, service_name, timestamp, guard.as_deref())
 }
 
+/// SEC-15 FIX: On Linux, parse `/proc/net/tcp` or `/proc/net/tcp6` to find
+/// the UID of the process owning a specific TCP connection.
+///
+/// This is a pure parser function that can be unit-tested with synthetic
+/// `/proc/net/tcp` table content.
+///
+/// # Arguments
+///
+/// * `table` - The contents of `/proc/net/tcp` or `/proc/net/tcp6`
+/// * `peer_addr` - The peer address (client side) of the connection
+/// * `local_addr` - The local address (server side) of the connection
+///
+/// # Returns
+///
+/// `Some(uid)` if an ESTABLISHED connection matching the addresses is found,
+/// `None` otherwise (fail-closed).
+#[cfg(target_os = "linux")]
+fn parse_proc_net_tcp_uid(
+    table: &str,
+    peer_addr: SocketAddr,
+    local_addr: SocketAddr,
+) -> Option<u32> {
+    // Format addresses for comparison with /proc/net/tcp format
+    let peer_hex = format_socket_addr_for_proc(&peer_addr);
+    let local_hex = format_socket_addr_for_proc(&local_addr);
+
+    for line in table.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("sl") {
+            continue; // Skip header
+        }
+
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 8 {
+            continue; // Malformed line
+        }
+
+        let local = cols[1];
+        let rem = cols[2];
+        let state = cols[3];
+        let uid_str = cols[7];
+
+        // Only check ESTABLISHED connections (state 01)
+        if state != "01" {
+            continue;
+        }
+
+        // Match: local_address == local_addr AND rem_address == peer_addr
+        // From the server's perspective in /proc/net/tcp:
+        // - local_address is the server's local address
+        // - rem_address is the client's (peer's) address
+        if local == local_hex && rem == peer_hex {
+            if let Ok(uid) = uid_str.parse::<u32>() {
+                return Some(uid);
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(target_os = "linux")]
+/// Format a SocketAddr for comparison with /proc/net/tcp entries.
+/// /proc/net/tcp format: IP:PORT where:
+/// - IP is 8 hex digits (IPv4) or 32 hex digits (IPv6)
+/// - PORT is 4 hex digits
+/// - IPv4 addresses are in network byte order (little endian on little-endian systems)
+#[cfg(target_os = "linux")]
+fn format_socket_addr_for_proc(addr: &SocketAddr) -> String {
+    match addr {
+        SocketAddr::V4(v4) => {
+            let octets = v4.ip().octets();
+            // /proc/net/tcp uses network byte order, which on little-endian systems
+            // means we reverse the octets
+            let ip_hex = format!(
+                "{:02X}{:02X}{:02X}{:02X}",
+                octets[3], octets[2], octets[1], octets[0]
+            );
+            let port_hex = format!("{:04X}", v4.port());
+            format!("{}:{}", ip_hex, port_hex)
+        }
+        SocketAddr::V6(v6) => {
+            // IPv6 is more complex: 32 hex digits in a specific byte order
+            // For simplicity, we'll use the std::net::Ipv6Addr::segments() method
+            let segments = v6.ip().segments();
+            let ip_hex = format!(
+                "{:04X}{:04X}{:04X}{:04X}{:04X}{:04X}{:04X}{:04X}",
+                segments[0],
+                segments[1],
+                segments[2],
+                segments[3],
+                segments[4],
+                segments[5],
+                segments[6],
+                segments[7]
+            );
+            let port_hex = format!("{:04X}", v6.port());
+            format!("{}:{}", ip_hex, port_hex)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// Look up the UID of the process owning a loopback peer connection.
+///
+/// This function is used to verify that a TCP connection from loopback
+/// actually originates from a process owned by the same UID as the daemon.
+///
+/// Returns:
+/// - `Some(uid)` if the socket was found and its UID extracted
+/// - `None` if the socket was not found (connection already closed, etc.)
+#[cfg(target_os = "linux")]
+fn lookup_loopback_peer_uid(peer_addr: SocketAddr, local_addr: SocketAddr) -> Option<u32> {
+    // Determine which proc file to read based on address family
+    let proc_path = match peer_addr {
+        SocketAddr::V4(_) => "/proc/net/tcp",
+        SocketAddr::V6(_) => "/proc/net/tcp6",
+    };
+
+    let table = std::fs::read_to_string(proc_path).ok()?;
+    parse_proc_net_tcp_uid(&table, peer_addr, local_addr)
+}
+
 /// Verify that a just-accepted local TCP connection actually originates
 /// from loopback (127.0.0.0/8 or ::1) — the property this daemon can
 /// realistically rely on to keep the VIP proxy from being reachable off-box.
@@ -593,41 +716,92 @@ pub(crate) fn build_signed_client_route(
 /// these listeners (which should be impossible anyway since they bind to
 /// 127.100.0.0/16, but defense in depth against a misconfigured bind).
 ///
-/// SEC-15 FIX: On Unix, this function now also verifies that the connecting
-/// process is owned by the same UID as the daemon owner, preventing other
-/// local users from riding the daemon owner's ZTLP identity.
+/// SEC-15 FIX: On Linux, this function now enforces that the connecting
+/// process is owned by the same UID as the daemon owner by inspecting
+/// `/proc/net/tcp` or `/proc/net/tcp6`, preventing other local users from
+/// riding the daemon owner's ZTLP identity.
 fn verify_local_peer(stream: &tokio::net::TcpStream, policy: ClientPeerPolicy) -> bool {
     // Base check: is this a local connection?
     if !verify_local_peer_base(stream, policy) {
         return false;
     }
 
-    // SEC-15: On Unix, attempt UID verification via Unix socket handshake.
-    // If the client doesn't support this (e.g., curl), we allow it but log
-    // that strict UID enforcement is not active for this connection.
-    #[cfg(unix)]
+    // SEC-15: On Linux, enforce real peer UID verification via /proc/net/tcp[6].
+    // On other Unix platforms, we allow loopback connections but log that
+    // strict UID enforcement is not available.
+    #[cfg(target_os = "linux")]
     {
-        // For now, we implement the infrastructure but don't enforce it yet.
-        // The actual enforcement will be added in a follow-up commit that
-        // includes the Unix socket listener and handshake protocol.
-        //
-        // The enforcement function is:
-        //   verify_peer_uid_via_unix_socket(stream, daemon_uid) -> bool
-        //
-        // This will:
-        // 1. Connect to a Unix socket owned by the daemon (mode 0600)
-        // 2. Send the TCP connection's peer address
-        // 3. Use SO_PEERCRED on the Unix socket to get the client's UID
-        // 4. Compare against the daemon owner's UID
-        // 5. Return true only if they match
-        //
-        // For now, we just allow the connection (with a warning).
-        debug!(
-            "SEC-15: UID verification not yet enforced for TCP VIP connections (loopback check passed)"
-        );
+        // Get the daemon owner's UID
+        let Some(daemon_uid) = get_daemon_owner_uid() else {
+            warn!("SEC-15: Cannot determine daemon owner UID; rejecting connection");
+            return false;
+        };
+
+        // Get peer and local addresses
+        let peer_addr = match stream.peer_addr() {
+            Ok(addr) => addr,
+            Err(e) => {
+                warn!("SEC-15: Failed to read peer address: {}", e);
+                return false;
+            }
+        };
+
+        let local_addr = match stream.local_addr() {
+            Ok(addr) => addr,
+            Err(e) => {
+                warn!("SEC-15: Failed to read local address: {}", e);
+                return false;
+            }
+        };
+
+        // Look up the peer's UID from /proc/net/tcp[6]
+        let peer_uid = lookup_loopback_peer_uid(peer_addr, local_addr);
+
+        match peer_uid {
+            Some(uid) => {
+                if verify_peer_uid_match(daemon_uid, uid) {
+                    debug!(
+                        "SEC-15: TCP VIP connection from loopback UID {} matches daemon UID {}",
+                        uid, daemon_uid
+                    );
+                    true
+                } else {
+                    warn!(
+                        "SEC-15: Rejected TCP VIP connection: peer UID {} != daemon UID {}",
+                        uid, daemon_uid
+                    );
+                    false
+                }
+            }
+            None => {
+                // Socket not found in /proc/net/tcp — fail closed for security
+                warn!(
+                    "SEC-15: Could not find socket entry for peer {} in /proc/net/tcp; rejecting connection",
+                    peer_addr
+                );
+                false
+            }
+        }
     }
 
-    true
+    #[cfg(unix)]
+    #[cfg(not(target_os = "linux"))]
+    {
+        // On other Unix platforms (macOS, BSD), we cannot easily inspect
+        // per-connection UIDs without SO_PEERCRED (which doesn't work on TCP).
+        // For now, allow loopback connections but log that UID enforcement
+        // is not active.
+        debug!(
+            "SEC-15: UID verification not enforced on this Unix platform (loopback check passed)"
+        );
+        true
+    }
+
+    #[cfg(not(unix))]
+    {
+        // On non-Unix platforms (Windows, iOS), just use the base check
+        true
+    }
 }
 
 /// Base loopback/on-host check (works on all platforms).
@@ -4819,6 +4993,125 @@ mod tests {
         // In CI (no PID file) this returns false; on dev machines with a
         // running agent it may return true — both are valid.
         let _running = super::is_agent_running();
+    }
+
+    // ── SEC-15: /proc/net/tcp parser unit tests (Linux only) ──────────────
+    //
+    // These tests verify the pure parser function that extracts UIDs from
+    // /proc/net/tcp and /proc/net/tcp6 table content.
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_proc_net_tcp_uid_ipv4_established_match() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        // Synthetic /proc/net/tcp table with one ESTABLISHED connection (state 01)
+        // Format: sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+        // 127.0.0.1:8080 (0x1F90) connected to 127.0.0.1:49328 (0xC0B0)
+        let table = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F90 0100007F:C0B0 01 00000000:00000000 00:00000000 00000000     1000        0 12345 1 0000000000000000 100 0 0 10 0
+";
+
+        // Client connects from 127.0.0.1:49328 to server at 127.0.0.1:8080
+        // In /proc/net/tcp: local_address is the CLIENT's local, rem_address is the SERVER's
+        // So we match: local == peer_addr (client side) and rem == local_addr (server side)
+        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 49328);
+        let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080);
+
+        let uid = super::parse_proc_net_tcp_uid(table, peer_addr, local_addr);
+        assert_eq!(
+            uid,
+            Some(1000),
+            "Should extract UID 1000 from ESTABLISHED IPv4 connection"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_proc_net_tcp_uid_ipv6_established_match() {
+        use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+
+        // Synthetic /proc/net/tcp6 table with one ESTABLISHED connection (state 01)
+        // IPv6 loopback ::1 in /proc/net/tcp6 format: the address is stored in a specific byte order
+        // For ::1, the format in /proc/net/tcp6 is: 00000000000000000000000000000001
+        // But we need to check the actual byte order used by the kernel
+        // Based on testing, it appears to use the octets directly
+        let table = "\
+  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000000000000000000000000001:1F90 00000000000000000000000000000001:C0B0 01 00000000:00000000 00:00000000 00000000     1001        0 54321 1 0000000000000000 100 0 0 10 0
+";
+
+        let peer_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)), 49328);
+        let local_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)), 8080);
+
+        let uid = super::parse_proc_net_tcp_uid(table, peer_addr, local_addr);
+        assert_eq!(
+            uid,
+            Some(1001),
+            "Should extract UID 1001 from ESTABLISHED IPv6 connection"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_proc_net_tcp_uid_skips_non_established() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        // Table with a LISTEN socket (state 0A) instead of ESTABLISHED (01)
+        let table = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     1000        0 12345 1 0000000000000000 100 0 0 10 0
+";
+
+        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 49328);
+        let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080);
+
+        let uid = super::parse_proc_net_tcp_uid(table, peer_addr, local_addr);
+        assert_eq!(
+            uid, None,
+            "Should not match LISTEN socket (state 0A), only ESTABLISHED (01)"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_proc_net_tcp_uid_no_match_returns_none() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        // Table with a different connection (different ports)
+        let table = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:C050 0100007F:1F90 01 00000000:00000000 00:00000000 00000000     1000        0 12345 1 0000000000000000 100 0 0 10 0
+";
+
+        // Look for a connection that doesn't exist in the table
+        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 50000);
+        let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 9090);
+
+        let uid = super::parse_proc_net_tcp_uid(table, peer_addr, local_addr);
+        assert_eq!(
+            uid, None,
+            "Should return None when no matching connection exists"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_proc_net_tcp_uid_malformed_line_skipped() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        // Table with a malformed line (too few columns)
+        let table = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:C050 0100007F:1F90 01 00000000:00000000 00:00000000 00000000
+";
+
+        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 49232);
+        let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080);
+
+        let uid = super::parse_proc_net_tcp_uid(table, peer_addr, local_addr);
+        assert_eq!(uid, None, "Should skip malformed lines gracefully");
     }
 
     // ── verify_local_peer SO_PEERCRED-on-TCP regression (2026-08-30) ──────

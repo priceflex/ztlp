@@ -3,6 +3,11 @@
 class ZtlpUsersController < ApplicationController
   before_action :set_network
   before_action :set_user, only: [:show, :destroy, :suspend, :reactivate, :cascade_revoke, :update_role]
+  # Prevent read_only users from creating network identities or changing
+  # their roles/lifecycle (SEC-11 / CWE-862). Both `super_admin` and
+  # `admin` roles may perform these actions; `read_only` is blocked by
+  # this guard.
+  before_action :require_write_access, only: [:create, :destroy, :suspend, :reactivate, :cascade_revoke, :update_role]
 
   def index
     @users = @network.ztlp_users.includes(:ztlp_devices, :ztlp_groups).order(:name)
@@ -96,6 +101,17 @@ class ZtlpUsersController < ApplicationController
   end
 
   private
+
+  # Deny write access to read_only users. Matches the pattern in
+  # MachinesController, PoliciesController, TokensController, and
+  # CertificatesController: super_admin and admin roles are allowed
+  # through, read_only is redirected with an alert.
+  def require_write_access
+    if current_admin&.read_only?
+      redirect_to network_ztlp_users_path(@network),
+        alert: "You don't have permission to manage users."
+    end
+  end
 
   def set_network
     @network = Network.find(params[:network_id])

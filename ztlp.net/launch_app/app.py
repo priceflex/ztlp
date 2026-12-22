@@ -469,6 +469,22 @@ class LaunchApp:
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_autobind_audit_token_time ON autobind_audit(token_id, occurred_at)")
+            # SEC-18 (CWE-863): immutable tenant ownership binding. Maps a
+            # tenant slug to the single onboarding_requests row that owns the
+            # instance directory, its keys, and its stack. Written exactly
+            # once per slug (INSERT OR IGNORE) so a later onboarding row whose
+            # org name normalizes to the same slug can NEVER take over an
+            # existing tenant's resources — collisions are disambiguated at
+            # slug-derivation time instead (see _slug_for_row).
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tenant_ownership (
+                    slug TEXT PRIMARY KEY,
+                    onboarding_id INTEGER NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
 
     def render_landing(self) -> Tuple[HTTPStatus, str, str]:
         body = """
@@ -846,6 +862,18 @@ class LaunchApp:
             print("_provision_per_tenant_stack: empty slug, skipping", file=sys.stderr)
             return None
 
+        # SEC-18 (CWE-863): bind this slug to the authenticated onboarding row
+        # BEFORE provisioning. If the slug is already owned by a different row
+        # (a collision the disambiguation above somehow missed, or a direct
+        # takeover attempt), refuse to provision into another tenant's dir.
+        if not self._claim_slug_ownership(slug, row["id"]):
+            print(
+                f"_provision_per_tenant_stack: slug {slug!r} is owned by another "
+                f"onboarding request; refusing tenant key takeover",
+                file=sys.stderr,
+            )
+            return None
+
         zone = row["zone"] or ""
         org_name = row["organization_name"] or ""
         admin_email = row["admin_email"] or ""
@@ -987,6 +1015,17 @@ class LaunchApp:
             slug = self._slug_for_row(row)
             if not slug:
                 print("_provision_zone_dockers: empty slug, skipping", file=sys.stderr)
+                return None
+
+            # SEC-18 (CWE-863): bind this slug to the authenticated onboarding
+            # row before provisioning. Refuse to provision into a directory
+            # owned by a different onboarding request (tenant key takeover).
+            if not self._claim_slug_ownership(slug, row["id"]):
+                print(
+                    f"_provision_zone_dockers: slug {slug!r} is owned by another "
+                    f"onboarding request; refusing tenant key takeover",
+                    file=sys.stderr,
+                )
                 return None
 
             base_port = int(os.environ.get("LAUNCH_INSTANCE_BASE_PORT", "39000"))
@@ -1663,6 +1702,41 @@ class LaunchApp:
                     "no onboarding row matches that token_id\n",
                 )
             now_iso = self.now().replace(microsecond=0).isoformat()
+
+            # SEC-17 (CWE-287): Enforce enrollment expiry BEFORE any status
+            # mutation or admin-pubkey binding. An expired enrollment ID is a
+            # revoked credential and must NOT authorize admin bindings.
+            # Fail-closed: a missing or unparseable expiry is treated as
+            # expired, so a corrupt row can never grant binding authority.
+            enrollment_expires_raw = row["enrollment_expires_at"] if "enrollment_expires_at" in row.keys() else None
+            if not enrollment_expires_raw:
+                return (
+                    HTTPStatus.FORBIDDEN,
+                    "text/plain; charset=utf-8",
+                    "enrollment token has expired (no expiry recorded)\n",
+                )
+            try:
+                enrollment_expires = parse_iso(enrollment_expires_raw)
+            except ValueError:
+                return (
+                    HTTPStatus.FORBIDDEN,
+                    "text/plain; charset=utf-8",
+                    "enrollment token has expired (invalid expiry field)\n",
+                )
+            if enrollment_expires.tzinfo is None:
+                enrollment_expires = enrollment_expires.replace(tzinfo=dt.timezone.utc)
+            now_cmp = self.now()
+            if now_cmp.tzinfo is None:
+                now_cmp = now_cmp.replace(tzinfo=dt.timezone.utc)
+            if enrollment_expires < now_cmp:
+                # Expired — reject with 403 Forbidden. Do NOT flip status,
+                # reserve a binding, or touch instance.env / gateway config.
+                return (
+                    HTTPStatus.FORBIDDEN,
+                    "text/plain; charset=utf-8",
+                    "enrollment token has expired\n",
+                )
+
             conn.execute(
                 """
                 UPDATE onboarding_requests
@@ -2436,8 +2510,20 @@ class LaunchApp:
         Truncate on ASCII alphanumerics only, keep the slug deterministic for
         a given name, and append a short stable hash suffix when truncation
         collapses distinct names onto the same prefix.
+
+        SEC-18 (CWE-863): collision-aware disambiguation. The org name alone
+        is NOT a safe authority for selecting a tenant's instance directory:
+        two distinct onboarding rows whose names normalize to the same slug
+        (e.g. "Acme Corp" and "Acme-Corp") used to share one directory, so
+        the second caller could overwrite the first tenant's keys/stack.
+        The slug stays stable for the first owner of a base slug; a later row
+        whose base slug is already bound to a DIFFERENT onboarding request is
+        disambiguated with a short deterministic suffix derived from the row's
+        (unique) zone. Ownership is recorded in the immutable
+        ``tenant_ownership`` table (see _claim_slug_ownership).
         """
         org_name = row["organization_name"] or ""
+        zone = (row["zone"] or "").strip()
         # [6] Keep only ASCII alphanumerics; every other character (including
         # non-ASCII letters that pass Python's isalnum()) becomes a hyphen.
         ascii_raw = "".join(
@@ -2457,7 +2543,79 @@ class LaunchApp:
             if not base:
                 base = "tenant"
             base = f"{base}-{digest}"
+        if not base:
+            return ""
+
+        # SEC-18: collision-aware disambiguation. Keep the plain org slug for
+        # the first owner of a base slug (stable for existing tenants); when
+        # the base slug is already bound to a DIFFERENT onboarding request,
+        # append a deterministic short suffix derived from this row's zone so
+        # the two tenants get distinct instance directories instead of sharing
+        # (and potentially overwriting each other's) keys/stack.
+        row_id = row["id"] if "id" in row.keys() else None
+        if row_id is not None:
+            try:
+                with self.connect() as conn:
+                    owner = conn.execute(
+                        "SELECT onboarding_id FROM tenant_ownership WHERE slug = ?",
+                        (base,),
+                    ).fetchone()
+            except sqlite3.Error:
+                # DB unavailable — fall through with the plain slug rather
+                # than failing provisioning entirely.
+                owner = None
+            if owner is not None and int(owner[0]) != int(row_id):
+                # Base slug belongs to another tenant. Disambiguate with a
+                # stable suffix derived from the zone (unique per onboarding
+                # request) — or the row id when the zone is empty.
+                seed = zone if zone else f"row-{row_id}"
+                suffix = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:6]
+                max_base = 63 - 7  # Reserve "-<6hex>"
+                if len(base) > max_base:
+                    base = base[:max_base].rstrip("-")
+                    if not base:
+                        base = "tenant"
+                base = f"{base}-{suffix}"
         return base
+
+    def _claim_slug_ownership(self, slug: str, row_id: int) -> bool:
+        """SEC-18 (CWE-863): bind a tenant slug to its owning onboarding row.
+
+        Records the immutable slug -> onboarding_requests.id ownership in the
+        ``tenant_ownership`` table. INSERT OR IGNORE means the FIRST caller to
+        claim a slug owns it; a later row whose derived slug differs (because
+        _slug_for_row disambiguated the collision) claims its own
+        disambiguated slug instead. Returns True when this row owns ``slug``
+        (either it just claimed it, or it already owned it).
+
+        This is the durable ownership binding the SEC-18 recommendation asks
+        for: instance directories, keys, and stack resources are selected from
+        an immutable tenant identifier rather than a user-controlled display
+        name that any later caller could re-supply.
+        """
+        if not slug:
+            return False
+        now_iso = self.now().replace(microsecond=0).isoformat()
+        try:
+            with self.connect() as conn:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO tenant_ownership (slug, onboarding_id, created_at) "
+                    "VALUES (?, ?, ?)",
+                    (slug, int(row_id), now_iso),
+                )
+                conn.commit()
+                if cur.rowcount > 0:
+                    return True
+                # Slug already exists — verify it belongs to THIS row.
+                owner = conn.execute(
+                    "SELECT onboarding_id FROM tenant_ownership WHERE slug = ?",
+                    (slug,),
+                ).fetchone()
+                return owner is not None and int(owner[0]) == int(row_id)
+        except sqlite3.Error:
+            # Fail closed: without a usable ownership table we cannot prove
+            # this row owns the slug, so provisioning must not proceed.
+            return False
 
     def _instance_dir_for_slug(self, slug: str) -> str:
         instance_root = os.environ.get(

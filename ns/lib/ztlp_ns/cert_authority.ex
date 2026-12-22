@@ -24,7 +24,10 @@ defmodule ZtlpNs.CertAuthority do
 
   ## Key Types
 
-  Supports Ed25519 (preferred) and RSA-4096 (for maximum client compatibility).
+  Supports ECDSA P-256 (preferred), RSA-4096, and RSA-2048.
+
+  The default is ECDSA P-256 for maximum security and performance.
+  RSA-4096 is available for compatibility with older clients.
   """
 
   use GenServer
@@ -44,19 +47,24 @@ defmodule ZtlpNs.CertAuthority do
 
   ## Options
   - `:org` — organization name (default: "ZTLP")
-  - `:key_type` — `:ed25519` or `:rsa4096` (default: `:rsa4096`)
+  - `:key_type` — `:ecdsa_p256` (default), `:rsa4096`, or `:rsa2048`
   - `:passphrase` — passphrase for encrypting root key (default: derived from zone secret)
   - `:ca_dir` — directory to store CA files (default: `~/.ztlp/ca`)
 
   Returns `{:ok, %{root_cert: pem, intermediate_cert: pem, chain: pem}}` or `{:error, reason}`.
 
-  Raises `ArgumentError` if no `:passphrase` option is given and
-  `ZTLP_CA_PASSPHRASE` is not set — checked here in the caller's process
+  Raises `ArgumentError` for unknown `:key_type` values, or if no `:passphrase` option is
+  given and `ZTLP_CA_PASSPHRASE` is not set — checked here in the caller's process
   (not inside the GenServer callback) so the exception actually propagates
   to the caller instead of crashing the CertAuthority server.
   """
   @spec init_ca(keyword()) :: {:ok, map()} | {:error, term()}
   def init_ca(opts \\ []) do
+    # Validate key_type in the caller's process so ArgumentError propagates
+    # to the caller instead of crashing the GenServer.
+    key_type = Keyword.get(opts, :key_type, :ecdsa_p256)
+    ZtlpNs.CertAuthority.validate_key_type!(key_type)
+
     opts =
       if Keyword.has_key?(opts, :passphrase) do
         opts
@@ -256,7 +264,12 @@ defmodule ZtlpNs.CertAuthority do
 
   defp do_init_ca(state, opts) do
     org = Keyword.get(opts, :org, "ZTLP")
-    key_type = Keyword.get(opts, :key_type, :rsa4096)
+    key_type = Keyword.get(opts, :key_type, :ecdsa_p256)
+
+    # Validate key_type BEFORE the rescue below can swallow it — unknown
+    # key types must raise ArgumentError, not return {:error, :init_failed}.
+    validate_key_type!(key_type)
+
     passphrase = Keyword.get(opts, :passphrase) || default_passphrase()
     ca_dir = state.ca_dir
 
@@ -341,7 +354,7 @@ defmodule ZtlpNs.CertAuthority do
       _ -> "ZTLP"
     end
 
-    key_type = state.key_type || :rsa4096
+    key_type = state.key_type || :ecdsa_p256
     {inter_pub, inter_priv} = generate_keypair(key_type)
     inter_subject = %{cn: "ZTLP Intermediate CA", o: org}
 
@@ -523,9 +536,36 @@ defmodule ZtlpNs.CertAuthority do
 
   # ── Internal: Utilities ────────────────────────────────────────────
 
+  @doc false
+  def validate_key_type!(key_type) when key_type in [:ecdsa_p256, :rsa4096, :rsa2048], do: :ok
+  def validate_key_type!(other) do
+    raise ArgumentError, """
+    Unknown key_type: #{inspect(other)}
+
+    Supported key types:
+      * :ecdsa_p256 — ECDSA with P-256 curve (default, recommended)
+      * :rsa4096 — RSA 4096-bit (legacy, slower but maximum compatibility)
+      * :rsa2048 — RSA 2048-bit (legacy, for tests)
+
+    No silent fallback: this must be explicit.
+    """
+  end
+
+  defp generate_keypair(:ecdsa_p256), do: ZtlpNs.X509.generate_ecdsa_p256_keypair()
   defp generate_keypair(:rsa4096), do: ZtlpNs.X509.generate_rsa_keypair()
   defp generate_keypair(:rsa2048), do: ZtlpNs.X509.generate_rsa_keypair(2048)
-  defp generate_keypair(_), do: ZtlpNs.X509.generate_rsa_keypair()
+  defp generate_keypair(other) do
+    raise ArgumentError, """
+    Unknown key_type: #{inspect(other)}
+
+    Supported key types:
+      * :ecdsa_p256 — ECDSA with P-256 curve (default, recommended)
+      * :rsa4096 — RSA 4096-bit (legacy, slower but maximum compatibility)
+      * :rsa2048 — RSA 2048-bit (legacy, for tests)
+
+    No silent fallback: this must be explicit.
+    """
+  end
 
   defp default_ca_dir do
     # Check legacy ZTLP_CA_DIR env var first for backward compatibility,

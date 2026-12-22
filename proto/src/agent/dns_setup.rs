@@ -404,7 +404,27 @@ fn teardown_macos_resolver() -> Result<Vec<PathBuf>, Box<dyn std::error::Error>>
 const SYSTEMD_UNIT_PATH: &str = "/etc/systemd/system/ztlp-agent.service";
 
 /// Generate a systemd unit file for the ZTLP agent.
+///
+/// When installed via `sudo ztlp agent install` by a desktop user (`SUDO_UID`
+/// set), provisions `Environment=ZTLP_ALLOWED_PEER_UID=<uid>` so the root
+/// systemd service authorizes that desktop user's local VIP proxy connections
+/// while still rejecting unrelated local users (SEC-15).
 pub fn generate_systemd_unit(ztlp_binary: &str) -> String {
+    let allowed_uid = std::env::var("SUDO_UID")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok());
+    generate_systemd_unit_with_peer_uid(ztlp_binary, allowed_uid)
+}
+
+/// Generate a systemd unit file with an explicit optional `ZTLP_ALLOWED_PEER_UID`.
+pub fn generate_systemd_unit_with_peer_uid(
+    ztlp_binary: &str,
+    allowed_peer_uid: Option<u32>,
+) -> String {
+    let peer_uid_line = match allowed_peer_uid {
+        Some(uid) => format!("Environment=ZTLP_ALLOWED_PEER_UID={}\n", uid),
+        None => String::new(),
+    };
     format!(
         r#"# ZTLP Agent — Encrypted Network Overlay
 # Installed by: ztlp agent install
@@ -419,7 +439,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 Environment=HOME=/var/lib/ztlp
-ExecStart={binary} agent start --foreground
+{peer_uid_line}ExecStart={binary} agent start --foreground
 ExecStop={binary} agent stop
 Restart=always
 RestartSec=5
@@ -441,7 +461,8 @@ WatchdogSec=60
 [Install]
 WantedBy=multi-user.target
 "#,
-        binary = ztlp_binary
+        binary = ztlp_binary,
+        peer_uid_line = peer_uid_line
     )
 }
 

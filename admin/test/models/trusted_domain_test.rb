@@ -65,6 +65,20 @@ class TrustedDomainTest < ActiveSupport::TestCase
     assert_includes @trusted_domain.errors[:ns_endpoints], "cannot be empty"
   end
 
+  test "caps ns_endpoints at MAX_ENDPOINTS" do
+    @trusted_domain.ns_endpoints = (1..9).map { |i| "203.0.113.#{i}:23096" }.join(",")
+    assert_not @trusted_domain.valid?
+    assert_includes @trusted_domain.errors[:ns_endpoints], "too many endpoints (max 8)"
+  end
+
+  test "accepts exactly MAX_ENDPOINTS endpoints" do
+    @trusted_domain.ns_endpoints = (1..Ztlp::TrustedDomainVerifier::MAX_ENDPOINTS).map { |i|
+      "203.0.113.#{i}:23096"
+    }.join(",")
+    assert @trusted_domain.valid?, @trusted_domain.errors.full_messages.to_sentence
+    assert_equal Ztlp::TrustedDomainVerifier::MAX_ENDPOINTS, @trusted_domain.ns_endpoints_list.size
+  end
+
   test "enforces unique domain per zone" do
     @trusted_domain.save!
     duplicate = TrustedDomain.new(

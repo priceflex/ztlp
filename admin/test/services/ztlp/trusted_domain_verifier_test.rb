@@ -88,4 +88,37 @@ class Ztlp::TrustedDomainVerifierTest < ActiveSupport::TestCase
 
     assert_operator @trusted_domain.reload.last_verified_at, :>=, before
   end
+
+  test "truncates beyond MAX_ENDPOINTS and reports partial instead of verified" do
+    endpoints = (1..(Ztlp::TrustedDomainVerifier::MAX_ENDPOINTS + 2)).map { |i| "203.0.113.#{i}:23096" }
+    # The model validation caps stored endpoints at MAX_ENDPOINTS (8), so a row with >8
+    # endpoints cannot be persisted. Stub the attribute and the update path to prove the
+    # verifier still truncates and reports "partial" instead of "verified" when fed >8
+    # endpoints (the model cap keeps that state unreachable in production).
+    @trusted_domain.stubs(:ns_endpoints_list).returns(endpoints)
+    @trusted_domain.stubs(:update!).returns(true)
+
+    probe = ->(endpoint, pubkey, timeout) { { status: "verified", detail: "ok" } }
+
+    result = Ztlp::TrustedDomainVerifier.new(@trusted_domain, probe: probe).call
+
+    assert_equal "partial", result[:status], "truncated probe must not report plain verified"
+    assert_match(/truncated at 8 endpoints/, result[:detail])
+    # 8 of the stored 10 endpoints probed: total is 8 (post-truncation), not 10.
+    assert_match(%r{8/8 NS reachable and verified}, result[:detail])
+  end
+
+  test "returns skipped hash when configuration changed during probe" do
+    td = @trusted_domain
+    probe = lambda do |endpoint, pubkey, timeout|
+      # Simulate a concurrent edit while the probe is running.
+      td.update_column(:ns_pubkey_hex, "b" * 64)
+      { status: "verified", detail: "ok" }
+    end
+
+    result = Ztlp::TrustedDomainVerifier.new(@trusted_domain, probe: probe).call
+
+    assert_equal "skipped", result[:status]
+    assert_nil @trusted_domain.reload.last_verify_status, "skipped probe must not persist last_verify_*"
+  end
 end

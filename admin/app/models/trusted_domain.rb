@@ -1,6 +1,10 @@
 # frozen_string_literal: true
 
 class TrustedDomain < ApplicationRecord
+  # Bound the NS endpoint list at the model level too (Ztlp::TrustedDomainVerifier::MAX_ENDPOINTS):
+  # a domain must never store more endpoints than the verifier will probe.
+  MAX_ENDPOINTS = Ztlp::TrustedDomainVerifier::MAX_ENDPOINTS
+
   belongs_to :zone
   encrypts :lookup_secret_ct
 
@@ -61,6 +65,11 @@ class TrustedDomain < ApplicationRecord
     endpoints = ns_endpoints_list
     if endpoints.empty?
       errors.add(:ns_endpoints, "cannot be empty")
+      return
+    end
+
+    if endpoints.size > MAX_ENDPOINTS
+      errors.add(:ns_endpoints, "too many endpoints (max #{MAX_ENDPOINTS})")
       return
     end
 

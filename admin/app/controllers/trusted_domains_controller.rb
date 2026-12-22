@@ -64,10 +64,16 @@ class TrustedDomainsController < ApplicationController
   end
 
   def test_trust
-    Ztlp::TrustedDomainVerifier.new(@trusted_domain).call
-    audit!("trusted_domain.test_trust", target: @trusted_domain,
-                                       details: { status: @trusted_domain.last_verify_status })
-    redirect_to trusted_domains_path, notice: "Trust test complete: #{@trusted_domain.last_verify_detail}"
+    result = Ztlp::TrustedDomainVerifier.new(@trusted_domain).call
+    if result[:status] == "skipped"
+      # The domain's configuration changed during the probe: last_verify_* is stale,
+      # so do not audit it and do not display it.
+      redirect_to trusted_domains_path, alert: "Trust test skipped: domain configuration changed while probing."
+    else
+      audit!("trusted_domain.test_trust", target: @trusted_domain,
+                                         details: { status: result[:status] })
+      redirect_to trusted_domains_path, notice: "Trust test complete: #{result[:detail]}"
+    end
   end
 
   def rotate_secret
@@ -113,13 +119,14 @@ class TrustedDomainsController < ApplicationController
 
   # Publish signed TRUST configuration to NS for all trusted domains in this zone.
   # Per FED-2 spec: publish on create, update, destroy, rotate_secret, toggle_status.
+  # Enqueued (not run inline) so a slow/failed NS write cannot block the HTTP request;
+  # the failure surfaces on the next redirect (the 6-hourly republish retries).
   def publish_trust_to_ns
-    # For now, trigger a republish cycle to synchronize NS with current trusted_domains state.
-    # This ensures NS is aware of all active/paused/revoked trust relationships.
-    Ztlp::Republisher.run(@zone, admin: current_admin)
+    RepublishNsJob.perform_later(zone_id: @zone.id)
   rescue StandardError => e
-    # Surface publication failures rather than reporting success.
-    Rails.logger.warn("Failed to publish trust config to NS: #{e.message}")
-    flash.now[:alert] = "Trust configuration saved, but NS publication failed. The republish cycle will retry."
+    # Enqueue failure is the only thing that can surface here; the recurring job still retries.
+    # Every caller of publish_trust_to_ns redirects, so flash[:alert] (not flash.now) survives it.
+    Rails.logger.warn("Failed to enqueue NS trust publication: #{e.message}")
+    flash[:alert] = "Trust configuration saved, but NS publication could not be queued. The republish cycle will retry."
   end
 end

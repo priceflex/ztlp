@@ -12,11 +12,17 @@ module Ztlp
       @probe = probe || method(:default_probe)
     end
 
+    # Returns a Hash: { status: "verified"|"partial"|"untrusted"|"unreachable"|"skipped",
+    #   detail: String }. `skipped` means the domain's configuration changed during the probe
+    # (the TOCTOU guard below), so the result was NOT persisted — callers must not display
+    # last_verify_status after a skip.
     def call
       endpoints = @trusted_domain.ns_endpoints_list
       return update!("unreachable", "no endpoints configured") if endpoints.empty?
 
-      # Bound probe duration: cap endpoints
+      # Bound probe duration: cap endpoints. Anything beyond the cap is truncated, and the
+      # stored status says so ("partial") instead of a plain "verified".
+      truncated = endpoints.size > MAX_ENDPOINTS
       endpoints = endpoints.first(MAX_ENDPOINTS)
 
       # Capture configuration for TOCTOU guard
@@ -39,21 +45,29 @@ module Ztlp
       } : nil
 
       if current_config.nil? || config_snapshot != current_config
-        return "skipped: configuration changed during probe"
+        # Do NOT persist last_verify_* — the probe ran against a stale configuration.
+        return { status: "skipped",
+                 detail: "skipped: configuration changed during probe" }
       end
 
+      # Truncation beyond MAX_ENDPOINTS means we never probed every endpoint: report
+      # partial/truncated rather than a plain "verified" even when all probed endpoints pass.
       if verified_count == total
-        update!("verified", "#{verified_count}/#{total} NS reachable and verified")
+        status = truncated ? "partial" : "verified"
+        note = truncated ? " (truncated at #{MAX_ENDPOINTS} endpoints)" : ""
+        detail = update!(status, "#{verified_count}/#{total} NS reachable and verified#{note}")
       elsif verified_count.positive?
         # Preserve per-endpoint details in partial branch
         detail_parts = results.map { |r| "#{r[:endpoint]}: #{r[:status]}" }
-        update!("partial", "#{verified_count}/#{total} NS verified (#{detail_parts.join('; ')})")
+        detail = update!("partial", "#{verified_count}/#{total} NS verified (#{detail_parts.join('; ')})")
       else
         untrusted = results.any? { |r| r[:status] == "untrusted" }
         status = untrusted ? "untrusted" : "unreachable"
         detail_parts = results.map { |r| "#{r[:endpoint]}: #{r[:status]}" }
-        update!(status, detail_parts.join("; "))
+        detail = update!(status, detail_parts.join("; "))
       end
+
+      { status: status, detail: detail }
     end
 
     private
@@ -101,6 +115,7 @@ module Ztlp
         last_verify_status: status,
         last_verify_detail: detail
       )
+      detail
     end
   end
 end

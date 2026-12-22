@@ -70,6 +70,43 @@ class TrustedDomainsControllerTest < ActionDispatch::IntegrationTest
     assert_equal "203.0.113.30:23096,203.0.113.31:23096", @trusted_domain.reload.ns_endpoints
   end
 
+  test "create enqueues RepublishNsJob for the zone" do
+    assert_difference "ActiveJob::Base.queue_adapter.enqueued_jobs.size", 1 do
+      post trusted_domains_path, params: {
+        trusted_domain: {
+          domain: "newpartner.example.ztlp",
+          ns_endpoints_text: "203.0.113.20:23096",
+          ns_pubkey_hex: "b" * 64,
+          direction: "outbound"
+        }
+      }
+    end
+    assert_redirected_to trusted_domains_path
+    job = ActiveJob::Base.queue_adapter.enqueued_jobs.last
+    assert_equal "RepublishNsJob", job["job_class"]
+    # The test adapter serializes kwargs as {"arguments" => [...], "argument_keys" => [...]}.
+    assert_equal @zone.id, job.fetch("arguments").first.fetch("zone_id")
+  end
+
+  test "publish failure sets flash alert (not flash.now) across the redirect" do
+    # Enqueue failure is the only path that can raise here; prove the alert survives the redirect.
+    RepublishNsJob.stubs(:perform_later).raises(ActiveJob::EnqueueError.new("queue unavailable"))
+
+    assert_difference("TrustedDomain.count", 1) do
+      post trusted_domains_path, params: {
+        trusted_domain: {
+          domain: "newpartner.example.ztlp",
+          ns_endpoints_text: "203.0.113.20:23096",
+          ns_pubkey_hex: "b" * 64,
+          direction: "outbound"
+        }
+      }
+    end
+
+    assert_redirected_to trusted_domains_path
+    assert_match(/NS publication could not be queued/, flash[:alert])
+  end
+
   test "destroy removes trusted domain" do
     assert_difference("TrustedDomain.count", -1) do
       delete trusted_domain_path(@trusted_domain)
@@ -79,11 +116,22 @@ class TrustedDomainsControllerTest < ActionDispatch::IntegrationTest
 
   test "test_trust triggers verifier" do
     # Use mocha to stub the verifier.
-    Ztlp::TrustedDomainVerifier.any_instance.stubs(:call).returns(nil)
+    Ztlp::TrustedDomainVerifier.any_instance.stubs(:call).returns({ status: "verified", detail: "2/2 NS reachable and verified" })
 
     post test_trust_trusted_domain_path(@trusted_domain)
 
     assert_redirected_to trusted_domains_path
+    assert_match(/Trust test complete: 2\/2 NS reachable and verified/, flash[:notice])
+  end
+
+  test "test_trust with skipped verification shows alert" do
+    # Simulate a concurrent config change during the probe.
+    Ztlp::TrustedDomainVerifier.any_instance.stubs(:call).returns({ status: "skipped", detail: "skipped: configuration changed during probe" })
+
+    post test_trust_trusted_domain_path(@trusted_domain)
+
+    assert_redirected_to trusted_domains_path
+    assert_match(/Trust test skipped: domain configuration changed while probing/, flash[:alert])
   end
 
   test "rotate_secret updates secret" do

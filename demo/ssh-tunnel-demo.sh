@@ -47,6 +47,11 @@ DEMO_DIR=$(mktemp -d)
 chmod 700 "$DEMO_DIR"
 echo "✓ Demo workspace: $DEMO_DIR (private)"
 
+# Initialize cleanup state BEFORE installing trap (CodeRabbit remark #4/#6)
+TCPDUMP_CAP_SET=false
+TCPDUMP_PATH=""
+PIDS=()
+
 if [[ -n "${ZTLP_BIN:-}" ]]; then
     ZTLP="$ZTLP_BIN"
 elif command -v ztlp >/dev/null 2>&1; then
@@ -79,7 +84,11 @@ cleanup() {
         echo "✓ Cleaned up private demo workspace: $DEMO_DIR"
     fi
 }
-trap cleanup EXIT INT TERM
+
+# Fix signal handlers to actually exit after cleanup (CodeRabbit remark #3/#10)
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap cleanup EXIT
 
 # -------------------------------------------------------------------
 # Argument handling
@@ -102,6 +111,13 @@ for arg in "$@"; do
             if [[ -n "${DEMO_DIR:-}" && -d "$DEMO_DIR" ]]; then
                 rm -rf "$DEMO_DIR"
                 echo "✓ Cleaned up private demo workspace: $DEMO_DIR"
+            fi
+            # Fix: Let --cleanup target an abandoned workspace (CodeRabbit remark #7)
+            if [[ -n "${ZTLP_DEMO_WORKSPACE:-}" && -d "$ZTLP_DEMO_WORKSPACE" ]]; then
+                echo "Cleaning up abandoned workspace from previous run..."
+                rm -rf "$ZTLP_DEMO_WORKSPACE"
+                rm -f "$HOME/.config/ztlp/demo-workspace-path"
+                echo "✓ Removed abandoned workspace: $ZTLP_DEMO_WORKSPACE"
             fi
             exit 0 ;;
         --help|-h)
@@ -199,6 +215,15 @@ cleanup() {
     if [[ -n "${DEMO_DIR:-}" && -d "$DEMO_DIR" ]]; then
         rm -rf "$DEMO_DIR"
         echo -e "  ${GREEN}✓${RESET} Cleaned up private demo workspace: $DEMO_DIR"
+    fi
+    # Clean up abandoned workspace from previous run if one exists
+    if [[ -f "$HOME/.config/ztlp/demo-workspace-path" ]]; then
+        ABANDONED=$(cat "$HOME/.config/ztlp/demo-workspace-path" 2>/dev/null || true)
+        if [[ -n "$ABANDONED" && -d "$ABANDONED" ]]; then
+            rm -rf "$ABANDONED"
+            rm -f "$HOME/.config/ztlp/demo-workspace-path"
+            echo -e "  ${GREEN}✓${RESET} Removed abandoned workspace: $ABANDONED"
+        fi
     fi
     echo -e "${GREEN}✓${RESET} Demo processes stopped."
 }
@@ -311,12 +336,15 @@ mkdir -p "$HOME/.ssh"
 chmod 700 "$HOME/.ssh"
 touch "$HOME/.ssh/authorized_keys"
 chmod 600 "$HOME/.ssh/authorized_keys"
-if ! grep -qF "ztlp-demo-temp" "$HOME/.ssh/authorized_keys" 2>/dev/null; then
-    echo "$DEMO_SSH_PUBKEY" >> "$HOME/.ssh/authorized_keys"
-    success "Added demo key to ~/.ssh/authorized_keys"
-else
-    success "Demo key already in ~/.ssh/authorized_keys"
+
+# Fix: Remove old key entry if it exists before appending new pubkey (CodeRabbit remark #1/#8)
+if grep -qF "ztlp-demo-temp" "$HOME/.ssh/authorized_keys" 2>/dev/null; then
+    grep -v "ztlp-demo-temp" "$HOME/.ssh/authorized_keys" > "$HOME/.ssh/authorized_keys.tmp" 2>/dev/null || true
+    mv "$HOME/.ssh/authorized_keys.tmp" "$HOME/.ssh/authorized_keys" 2>/dev/null || true
 fi
+
+echo "$DEMO_SSH_PUBKEY" >> "$HOME/.ssh/authorized_keys"
+success "Added demo key to ~/.ssh/authorized_keys"
 
 # ⚠ Security warning — the demo key grants SSH access to this machine.
 # The EXIT trap removes it automatically, but if the script is killed
@@ -722,7 +750,8 @@ banner "Act 9 — Throughput Saturation Test"
 
 if [[ "$HAS_SCP" == "true" ]]; then
     TEST_FILE="$DEMO_DIR/throughput_test.bin"
-    SCP_OPTS="-i $DEMO_SSH_KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+    # Fix: Build SCP options as array to preserve paths with spaces (CodeRabbit remark #9)
+    SCP_OPTS=(-i "$DEMO_SSH_KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 
     # Generate test files of increasing size
     for SIZE_MB in 10 50 100; do
@@ -734,7 +763,7 @@ if [[ "$HAS_SCP" == "true" ]]; then
         step "SCP ${SIZE_MB}MB through ZTLP tunnel (port $TUNNEL_LOCAL_PORT)"
         ZTLP_START=$(date +%s%N)
         # shellcheck disable=SC2086
-        scp -P "$TUNNEL_LOCAL_PORT" $SCP_OPTS "$TEST_FILE" "$SSH_USER@127.0.0.1:/dev/null" 2>/dev/null
+        scp -P "$TUNNEL_LOCAL_PORT" "${SCP_OPTS[@]}" "$TEST_FILE" "$SSH_USER@127.0.0.1:/dev/null" 2>/dev/null
         ZTLP_END=$(date +%s%N)
         ZTLP_MS=$(( (ZTLP_END - ZTLP_START) / 1000000 ))
         if [[ "$ZTLP_MS" -gt 0 ]]; then
@@ -747,7 +776,7 @@ if [[ "$HAS_SCP" == "true" ]]; then
         step "SCP ${SIZE_MB}MB direct SSH (port $SSH_PORT) — baseline"
         DIRECT_START=$(date +%s%N)
         # shellcheck disable=SC2086
-        scp -P "$SSH_PORT" $SCP_OPTS "$TEST_FILE" "$SSH_USER@127.0.0.1:/dev/null" 2>/dev/null
+        scp -P "$SSH_PORT" "${SCP_OPTS[@]}" "$TEST_FILE" "$SSH_USER@127.0.0.1:/dev/null" 2>/dev/null
         DIRECT_END=$(date +%s%N)
         DIRECT_MS=$(( (DIRECT_END - DIRECT_START) / 1000000 ))
         if [[ "$DIRECT_MS" -gt 0 ]]; then
@@ -1118,5 +1147,6 @@ What you saw:
  14. Three-layer pipeline costs nothing to defend, everything to attack
 EOF
 
-echo -e "\n  ${DIM}Demo artifacts stored in $DEMO_DIR${RESET}"
-echo -e "  ${DIM}Run with --cleanup to remove${RESET}\n"
+# Fix: Update closing message to reflect auto-deletion (CodeRabbit remark #5)
+echo -e "\n  ${DIM}Demo artifacts in $DEMO_DIR will be automatically removed when demo exits.${RESET}"
+echo -e "  ${DIM}If script crashes, run: $0 --cleanup${RESET}\n"

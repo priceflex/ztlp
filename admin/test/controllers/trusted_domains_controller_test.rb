@@ -104,6 +104,7 @@ class TrustedDomainsControllerTest < ActionDispatch::IntegrationTest
     end
 
     assert_redirected_to trusted_domains_path
+    follow_redirect!
     assert_match(/NS publication could not be queued/, flash[:alert])
   end
 

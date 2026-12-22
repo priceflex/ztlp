@@ -58,8 +58,9 @@ module Ztlp
         detail = update!(status, "#{verified_count}/#{total} NS reachable and verified#{note}")
       elsif verified_count.positive?
         # Preserve per-endpoint details in partial branch
+        status = "partial"
         detail_parts = results.map { |r| "#{r[:endpoint]}: #{r[:status]}" }
-        detail = update!("partial", "#{verified_count}/#{total} NS verified (#{detail_parts.join('; ')})")
+        detail = update!(status, "#{verified_count}/#{total} NS verified (#{detail_parts.join('; ')})")
       else
         untrusted = results.any? { |r| r[:status] == "untrusted" }
         status = untrusted ? "untrusted" : "unreachable"

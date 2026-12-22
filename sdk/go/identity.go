@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/flynn/noise"
 )
@@ -157,6 +158,10 @@ func LoadIdentity(path string) (*Identity, error) {
 
 // Save writes the identity to a JSON file in the same format as the Rust
 // implementation (hex-encoded byte fields).
+// It writes to a temporary file first, then atomically renames it to the
+// destination path. The temporary file is created with 0600 permissions
+// (owner read/write only), ensuring private keys are never readable by
+// other local users even if the destination already exists with weaker perms.
 func (id *Identity) Save(path string) error {
 	raw := struct {
 		NodeID           string `json:"node_id"`
@@ -173,8 +178,51 @@ func (id *Identity) Save(path string) error {
 		return fmt.Errorf("ztlp: marshal identity: %w", err)
 	}
 
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		return fmt.Errorf("ztlp: save identity: %w", err)
+	// Ensure parent directory exists with 0700 perms (if it doesn't already).
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("ztlp: create identity directory: %w", err)
 	}
+
+	// Create temp file in the same directory so rename is atomic.
+	tmp, err := os.CreateTemp(dir, "identity.json.*")
+	if err != nil {
+		return fmt.Errorf("ztlp: create temp identity: %w", err)
+	}
+	tmpName := tmp.Name()
+
+	// Ensure cleanup on any error.
+	defer func() {
+		if tmp != nil {
+			tmp.Close()
+			os.Remove(tmpName)
+		}
+	}()
+
+	// Write bytes, sync, and close BEFORE rename.
+	if _, err := tmp.Write(data); err != nil {
+		return fmt.Errorf("ztlp: write identity data: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fmt.Errorf("ztlp: sync identity: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("ztlp: close identity file: %w", err)
+	}
+
+	// Set strict permissions BEFORE the rename so that no intermediate state
+	// exposes the private key.
+	if err := os.Chmod(tmpName, 0600); err != nil {
+		return fmt.Errorf("ztlp: set identity permissions: %w", err)
+	}
+
+	// Atomically replace destination. On Unix this is safe even if dest exists
+	// with different permissions/owner (as long as we own it or have write access).
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("ztlp: rename identity: %w", err)
+	}
+
+	// Rename succeeded: prevent deferred cleanup from removing the real file.
+	tmp = nil
 	return nil
 }

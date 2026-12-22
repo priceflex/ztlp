@@ -56,6 +56,10 @@ pub mod h10_defaults;
 pub mod handshake;
 pub mod http_injector;
 pub mod identity;
+// GH-143 Part A: signed-knock admission control (Ed25519-signed UDP
+// pre-auth before QUIC). KnockGate + KnockFrame are always available;
+// KnockFilterSocket (the quinn AsyncUdpSocket wrapper) is gated on
+// `quic-transport` inside the module.
 /// C interface for the iOS native agent (`include/ztlp_ios.h`): the desktop
 /// agent hosted inside the iOS app and Network Extension. Compiled on every
 /// target that has the agent, so it is unit-tested on Linux.
@@ -64,6 +68,7 @@ pub mod identity;
 pub mod ios_agent;
 #[cfg(any(target_os = "ios", feature = "ios-sync"))]
 pub mod ios_tunnel_engine;
+pub mod knock;
 /// v0.32 multi-candidate discovery (M1): enumerate the gateway's local
 /// non-loopback NIC addresses for advertising as host candidates in
 /// PUNCH_REPORT. Pure-fn module; wiring lands in M2.

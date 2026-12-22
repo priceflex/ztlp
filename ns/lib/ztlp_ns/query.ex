@@ -60,7 +60,9 @@ defmodule ZtlpNs.Query do
   4. Repeat until we reach a trusted root anchor
 
   Returns `{:error, :untrusted_chain}` if the chain doesn't terminate
-  at a known root anchor.
+  at a known root anchor, `{:error, :delegation_expired}` if a delegation
+  relied upon by the chain has expired, and `{:error, :delegation_revoked}`
+  if a delegation relied upon by the chain has been revoked.
   """
   @spec lookup_verified(String.t(), Record.record_type()) ::
           {:ok, Record.t()} | :not_found | {:error, atom()}
@@ -131,6 +133,14 @@ defmodule ZtlpNs.Query do
 
   # Search for a ZTLP_KEY delegation record that certifies this public key.
   # If found, recurse upward to verify the delegation's signer.
+  #
+  # SEC-14: a delegation is only honored while it is CURRENTLY valid.
+  # Before following its signer we check:
+  #   1. the delegation record has not expired (created_at + ttl), and
+  #   2. neither the delegation's zone name nor the certified key has been
+  #      revoked via any ZTLP_REVOKE record.
+  # A retired delegation must not keep authenticating records that are
+  # still live in the store — the chain is rejected instead.
   defp find_delegation(public_key) do
     pub_hex = Base.encode16(public_key, case: :lower)
 
@@ -144,11 +154,39 @@ defmodule ZtlpNs.Query do
     end)
     |> case do
       {_name, _type, delegation} ->
-        # Found a valid delegation — continue up the chain
-        verify_chain(delegation.signer_public_key, delegation.name, 1)
+        # SEC-14: validate the delegation's current lifecycle state before
+        # its signer's authority is followed any further.
+        cond do
+          Record.expired?(delegation) ->
+            {:error, :delegation_expired}
+
+          delegation_revoked?(delegation) ->
+            {:error, :delegation_revoked}
+
+          true ->
+            # Found a valid delegation — continue up the chain
+            verify_chain(delegation.signer_public_key, delegation.name, 1)
+        end
 
       nil ->
         {:error, :untrusted_chain}
     end
+  end
+
+  # SEC-14: has this delegation lost its authority?
+  #
+  # A delegation is revoked when either:
+  #   - its own name (the child zone name it certifies) appears in any
+  #     ZTLP_REVOKE record's revoked_ids, or
+  #   - the public key it certifies appears in any ZTLP_REVOKE record's
+  #     revoked_ids (key-level revocation, e.g. compromised authority key).
+  #
+  # Uses the store's revocation index, which is maintained for every
+  # inserted ZTLP_REVOKE record (see Store, index_revocations/1).
+  defp delegation_revoked?(delegation) do
+    certified_key_hex = Map.get(delegation.data, :public_key) || ""
+
+    Store.revoked?(delegation.name) or
+      (certified_key_hex != "" and Store.revoked?(certified_key_hex))
   end
 end

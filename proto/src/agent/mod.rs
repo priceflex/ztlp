@@ -77,12 +77,13 @@ pub mod vip_pool;
 pub mod windows_daemon;
 pub mod windows_service_install;
 
-/// Install `ring` as the process-level rustls `CryptoProvider` if none is
-/// installed yet. Safe to call any number of times from any host binary.
-/// Returns `true` once a provider is in place (either just installed or
-/// already present).
+/// Install `aws-lc-rs` (with hybrid post-quantum `X25519MLKEM768` preferred
+/// first and classical `X25519` fallback) as the process-level rustls
+/// `CryptoProvider` if none is installed yet. Safe to call any number of times
+/// from any host binary. Returns `true` once a provider is in place (either
+/// just installed or already present).
 pub fn ensure_rustls_crypto_provider() -> bool {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     rustls::crypto::CryptoProvider::get_default().is_some()
 }
 

@@ -15068,10 +15068,9 @@ fn format_duration(secs: u64) -> String {
 
 #[tokio::main]
 async fn main() {
-    // Install ring as the process-level rustls CryptoProvider before any TLS
-    // code runs. Both ring and aws-lc-rs are in the dep tree, so rustls cannot
-    // auto-select one — without this, agent/local-TLS paths panic at runtime.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Install aws-lc-rs (hybrid PQ X25519MLKEM768 + classical fallback) as the
+    // process-level rustls CryptoProvider before any TLS code runs.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let cli = Cli::parse();
 

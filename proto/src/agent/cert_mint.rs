@@ -295,7 +295,7 @@ impl MintedLeaf {
         let key_der_item = rustls_pemfile::private_key(&mut self.key_pem.as_bytes())
             .map_err(|e| CertMintError::Pem(format!("leaf key: {}", e)))?
             .ok_or_else(|| CertMintError::Pem("no private key found in key_pem".into()))?;
-        let signing_key = rustls::crypto::ring::sign::any_supported_type(&key_der_item)
+        let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key_der_item)
             .map_err(|e| CertMintError::Pem(format!("signing key from der: {}", e)))?;
 
         Ok(Arc::new(rustls::sign::CertifiedKey::new(

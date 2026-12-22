@@ -45,6 +45,11 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 umask 077
 DEMO_DIR=$(mktemp -d)
 chmod 700 "$DEMO_DIR"
+# SEC-12: workspace marker — proves this directory was created by this script.
+# The cleanup guard refuses to rm -rf any directory without this marker.
+DEMO_WORKSPACE_MARKER=".ztlp-demo-workspace"
+: > "$DEMO_DIR/$DEMO_WORKSPACE_MARKER"
+chmod 600 "$DEMO_DIR/$DEMO_WORKSPACE_MARKER"
 echo "✓ Demo workspace: $DEMO_DIR (private)"
 
 # Initialize cleanup state BEFORE installing trap (CodeRabbit remark #4/#6)
@@ -91,6 +96,56 @@ trap 'cleanup; exit 143' TERM
 trap cleanup EXIT
 
 # -------------------------------------------------------------------
+# Safe workspace deletion (CodeRabbit remark: validate workspace before rm -rf)
+# -------------------------------------------------------------------
+# A nonempty directory is not proof of an abandoned workspace. Before any
+# `rm -rf` of a workspace path (DEMO_DIR, ZTLP_DEMO_WORKSPACE, or a path read
+# from demo-workspace-path), require that it is:
+#   - a real directory (not a symlink, -d only, ! -L)
+#   - owned by the current user (-O)
+#   - NOT $HOME and NOT /
+#   - containing the script-created marker file (.ztlp-demo-workspace)
+# Anything else is refused — the directory is left in place.
+assert_safe_workspace() {
+    local ws="$1" label="$2"
+    # Real directory, not a symlink
+    if [[ ! -d "$ws" || -L "$ws" ]]; then
+        echo "✗ Refusing to delete $label '$ws': not a real directory (or is a symlink)" >&2
+        return 1
+    fi
+    # Owned by the current user
+    if [[ ! -O "$ws" ]]; then
+        echo "✗ Refusing to delete $label '$ws': not owned by the current user" >&2
+        return 1
+    fi
+    # Never target $HOME, /, or the workspace marker itself as a parent path
+    if [[ "$ws" == "$HOME" || "$ws" == "/" ]]; then
+        echo "✗ Refusing to delete $label '$ws': protected path" >&2
+        return 1
+    fi
+    # Script-created workspace marker must be present
+    if [[ ! -f "$ws/$DEMO_WORKSPACE_MARKER" ]]; then
+        echo "✗ Refusing to delete $label '$ws': missing $DEMO_WORKSPACE_MARKER marker (not a script-created workspace)" >&2
+        return 1
+    fi
+    return 0
+}
+
+remove_workspace() {
+    local ws="$1" label="$2"
+    if [[ -z "${ws:-}" ]]; then
+        return 0
+    fi
+    if assert_safe_workspace "$ws" "$label"; then
+        rm -rf "$ws"
+        echo "✓ Removed $label: $ws"
+    else
+        warn "Left $label in place: $ws (failed safety checks)"
+        return 1
+    fi
+}
+
+# -------------------------------------------------------------------
 # Argument handling
 # -------------------------------------------------------------------
 for arg in "$@"; do
@@ -109,15 +164,25 @@ for arg in "$@"; do
             fi
             # SEC-12: Clean up private demo workspace
             if [[ -n "${DEMO_DIR:-}" && -d "$DEMO_DIR" ]]; then
-                rm -rf "$DEMO_DIR"
-                echo "✓ Cleaned up private demo workspace: $DEMO_DIR"
+                if assert_safe_workspace "$DEMO_DIR" "private demo workspace"; then
+                    rm -rf "$DEMO_DIR"
+                    echo "✓ Cleaned up private demo workspace: $DEMO_DIR"
+                else
+                    warn "Left private demo workspace in place: $DEMO_DIR"
+                fi
             fi
             # Fix: Let --cleanup target an abandoned workspace (CodeRabbit remark #7)
+            # Validate marker + ownership + not-$HOME before deleting.
             if [[ -n "${ZTLP_DEMO_WORKSPACE:-}" && -d "$ZTLP_DEMO_WORKSPACE" ]]; then
                 echo "Cleaning up abandoned workspace from previous run..."
-                rm -rf "$ZTLP_DEMO_WORKSPACE"
-                rm -f "$HOME/.config/ztlp/demo-workspace-path"
-                echo "✓ Removed abandoned workspace: $ZTLP_DEMO_WORKSPACE"
+                if assert_safe_workspace "$ZTLP_DEMO_WORKSPACE" "abandoned workspace"; then
+                    rm -rf "$ZTLP_DEMO_WORKSPACE"
+                    rm -f "$HOME/.config/ztlp/demo-workspace-path"
+                    echo "✓ Removed abandoned workspace: $ZTLP_DEMO_WORKSPACE"
+                else
+                    warn "Left abandoned workspace in place: $ZTLP_DEMO_WORKSPACE (failed safety checks)"
+                    warn "If this is a real previous demo workspace, inspect it manually and remove the marker file if needed."
+                fi
             fi
             exit 0 ;;
         --help|-h)
@@ -211,20 +276,29 @@ cleanup() {
         rm -rf "$HOME/.ztlp/users"
         echo -e "  ${GREEN}✓${RESET} Cleaned up ~/.ztlp/users"
     fi
-    # SEC-12: Clean up private demo workspace
-    if [[ -n "${DEMO_DIR:-}" && -d "$DEMO_DIR" ]]; then
+# SEC-12: Clean up private demo workspace (validated: real dir, owned, not $HOME//, has marker)
+if [[ -n "${DEMO_DIR:-}" && -d "$DEMO_DIR" ]]; then
+    if assert_safe_workspace "$DEMO_DIR" "private demo workspace"; then
         rm -rf "$DEMO_DIR"
         echo -e "  ${GREEN}✓${RESET} Cleaned up private demo workspace: $DEMO_DIR"
+    else
+        warn "Left private demo workspace in place: $DEMO_DIR"
     fi
-    # Clean up abandoned workspace from previous run if one exists
-    if [[ -f "$HOME/.config/ztlp/demo-workspace-path" ]]; then
-        ABANDONED=$(cat "$HOME/.config/ztlp/demo-workspace-path" 2>/dev/null || true)
-        if [[ -n "$ABANDONED" && -d "$ABANDONED" ]]; then
+fi
+# Clean up abandoned workspace from previous run if one exists
+# Validate marker + ownership + not-$HOME// before deleting.
+if [[ -f "$HOME/.config/ztlp/demo-workspace-path" ]]; then
+    ABANDONED=$(cat "$HOME/.config/ztlp/demo-workspace-path" 2>/dev/null || true)
+    if [[ -n "$ABANDONED" && -d "$ABANDONED" ]]; then
+        if assert_safe_workspace "$ABANDONED" "abandoned workspace"; then
             rm -rf "$ABANDONED"
             rm -f "$HOME/.config/ztlp/demo-workspace-path"
             echo -e "  ${GREEN}✓${RESET} Removed abandoned workspace: $ABANDONED"
+        else
+            warn "Left abandoned workspace in place: $ABANDONED (failed safety checks)"
         fi
     fi
+fi
     echo -e "${GREEN}✓${RESET} Demo processes stopped."
 }
 trap cleanup EXIT

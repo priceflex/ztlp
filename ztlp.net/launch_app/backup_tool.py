@@ -20,6 +20,7 @@ import datetime as dt
 import gzip
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -51,8 +52,13 @@ def backup_tenant(
 ) -> Dict[str, str]:
     """Create timestamped backup of all persistent tenant data."""
     ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
-    bdir = os.path.join(backup_root, slug, ts)
-    os.makedirs(bdir, exist_ok=True)
+    bdir_base = os.path.join(backup_root, slug)
+    os.makedirs(bdir_base, exist_ok=True)
+
+    # Create a unique directory atomically with timestamp and random suffix
+    unique_suffix = f"{ts}_{os.getpid()}_{secrets.token_hex(4)}"
+    bdir = os.path.join(bdir_base, unique_suffix)
+    os.makedirs(bdir, mode=0o700, exist_ok=False)
 
     results: Dict[str, str] = {"backup_dir": bdir}
 
@@ -62,7 +68,7 @@ def backup_tenant(
         if os.path.exists(src):
             dst = os.path.join(bdir, fname)
             shutil.copy2(src, dst)
-            if fname == "secrets.env":
+            if fname in ("secrets.env", "docker-compose.yml", ".env"):
                 try:
                     os.chmod(dst, 0o600)
                 except OSError:
@@ -78,6 +84,25 @@ def backup_tenant(
         results["ns_mnesia"] = "ok"
     else:
         results["ns_mnesia"] = "empty"
+
+    # 2b. Gateway persistent volumes (identities, certs, policies)
+    gw_data_dir = os.path.join(tenant_dir, "admin-gw-data")
+    gw_tar = os.path.join(bdir, "admin-gw-data.tar.gz")
+    if os.path.isdir(gw_data_dir):
+        with tarfile.open(gw_tar, "w:gz") as tar:
+            tar.add(gw_data_dir, arcname="admin-gw-data")
+        results["admin_gw"] = "ok"
+    else:
+        results["admin_gw"] = "empty"
+
+    whoami_gw_data_dir = os.path.join(tenant_dir, "whoami-gw-data")
+    whoami_gw_tar = os.path.join(bdir, "whoami-gw-data.tar.gz")
+    if os.path.isdir(whoami_gw_data_dir):
+        with tarfile.open(whoami_gw_tar, "w:gz") as tar:
+            tar.add(whoami_gw_data_dir, arcname="whoami-gw-data")
+        results["whoami_gw"] = "ok"
+    else:
+        results["whoami_gw"] = "empty"
 
     # 3. MariaDB logical dump
     dump_cmd = [
@@ -169,7 +194,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 args.dest,
                 include_rails_uploads=not args.no_rails_uploads,
             )
-            results.append({"slug": slug, "ok": True, **backup_result})
+            # Propagate MariaDB dump failure: check if any component failed
+            component_failed = any(
+                v.startswith("failed") for k, v in backup_result.items() if k != "backup_dir" and not k.startswith("_")
+            )
+            results.append({"slug": slug, "ok": not component_failed, **backup_result})
         except Exception as e:
             results.append({"slug": slug, "ok": False, "error": str(e)})
 

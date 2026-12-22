@@ -22,14 +22,21 @@ rewriting secrets or rotating QUIC certificates.
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
+import hashlib
+import json
 import os
 import re
 import secrets
 import sqlite3
 import string
+import tempfile
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Tuple
+
+from nacl.public import PrivateKey
+from nacl.signing import SigningKey
 
 
 DEFAULT_UDP_POOL_START = 24000
@@ -82,6 +89,50 @@ def generate_non_hex_alnum48() -> str:
         candidate = "".join(secrets.choice(_ALNUM) for _ in range(48))
         if re.search(r"[g-zG-Z]", candidate):
             return candidate
+
+
+def generate_zone_authority_keypair() -> Tuple[str, str]:
+    """Generate an Ed25519 keypair for tenant zone authority.
+
+    Returns (public_key_hex, private_seed_hex) for NS zone authority configuration.
+    The NS expects a 64-character lowercase hex public key (Ed25519 verifying key).
+    The private seed is 32 bytes (64 hex chars); the public key is derived from it.
+    """
+    sk = SigningKey.generate()
+    pk_hex = bytes(sk.verify_key).hex()
+    # nacl SigningKey.encode() returns the 32-byte seed as raw bytes
+    sk_hex = sk.encode().hex()
+    return pk_hex, sk_hex
+
+
+def ensure_zone_authority(instance_dir: str, zone: str) -> str:
+    """Create or preserve tenant zone authority keypair and return the public key hex.
+
+    Each tenant needs a persistent zone authority to govern tenant NAME registration
+    in closed-registration mode. If missing, generate a new keypair and persist it.
+    Returns the 64-char lowercase hex Ed25519 public key that NS pins for the zone.
+    """
+    auth_priv_path = os.path.join(instance_dir, "zone-authority-priv.txt")
+    auth_pub_path = os.path.join(instance_dir, "zone-authority-pub.txt")
+
+    if os.path.exists(auth_priv_path) and os.path.exists(auth_pub_path):
+        # Preserve existing authority
+        with open(auth_pub_path, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+
+    # Generate new Ed25519 authority keypair
+    pk_hex, sk_hex = generate_zone_authority_keypair()
+
+    # Persist both keys (private key for signing, public key for NS configuration)
+    with open(auth_priv_path, "w", encoding="utf-8") as fh:
+        fh.write(sk_hex + "\n")
+    os.chmod(auth_priv_path, 0o600)
+
+    with open(auth_pub_path, "w", encoding="utf-8") as fh:
+        fh.write(pk_hex + "\n")
+    os.chmod(auth_pub_path, 0o600)
+
+    return pk_hex
 
 
 def ensure_port_pool_schema(conn: sqlite3.Connection) -> None:
@@ -252,8 +303,11 @@ def render_tenant_compose(
             f'      ZTLP_NS_ZONE_AUTHORITY: {_yaml_quote(f"{zone}={zone_authority_pubkey.strip()}")}\n'
         )
     else:
-        ns_authority_line = (
-            '      ZTLP_NS_ZONE_AUTHORITY: "${ZTLP_NS_ZONE_AUTHORITY:-}"\n'
+        # Fail-closed: a fresh tenant stack must carry a pinned zone authority pubkey.
+        # An empty authority leaves tenant names ungoverned on a fresh closed NS.
+        raise ValueError(
+            "zone_authority_pubkey is required: render_tenant_compose must not fall back "
+            "to an unpinned or empty ZTLP_NS_ZONE_AUTHORITY (tenant_zone_authority must be generated first)"
         )
 
     return f"""# Auto-generated per-tenant ZTLP stack for {zone} (slug: {slug})
@@ -403,6 +457,8 @@ services:
       - "admin"
       - "--zone"
       - "{zone}"
+      - "--zone-hmac-secret-env"
+      - "{hmac_var}"
       - "--ns-register-name"
       - "{admin_fqdn}"
       - "--max-sessions"
@@ -464,6 +520,10 @@ services:
       - "whoami"
       - "--zone"
       - "{zone}"
+      # [14] Pass the exact generated HMAC env var name so relay and gateways
+      # agree on the variable name even for zones with double hyphens.
+      - "--zone-hmac-secret-env"
+      - "{hmac_var}"
       - "--ns-register-name"
       - "{whoami_fqdn}"
       - "--max-sessions"
@@ -514,17 +574,65 @@ def write_tenant_stack(
         elif sub in ("admin-gw-data", "whoami-gw-data"):
             _chown_recursive(sub_path, 1000, 1000)
 
-    # Default fail-open-within-zone policy files for initial gateway boot until admin panel pushes updates
-    for gw_sub, svc_name in (("admin-gw-data", "admin"), ("whoami-gw-data", "whoami")):
+    # [13] MAJOR SECURITY: Initialize and pin the tenant zone authority pubkey.
+    # Generate a persistent authority keypair if not provided, so closed NS
+    # registration is properly governed from day one (not left unpinned).
+    if not zone_authority_pubkey.strip():
+        zone_authority_pubkey = ensure_zone_authority(instance_dir, zone)
+
+    # [15] MAJOR STABILITY: Create both gateway identities before starting Compose.
+    # Gateways need identity.json files in their data dirs; generate if missing.
+    for gw_sub in ("admin-gw-data", "whoami-gw-data"):
+        gw_path = os.path.join(instance_dir, gw_sub)
+        identity_path = os.path.join(gw_path, "identity.json")
+        if not os.path.exists(identity_path):
+            # Generate a fresh NodeIdentity matching proto/src/identity.rs:
+            # node_id (16 bytes hex), X25519 static keypair (Noise handshake),
+            # and Ed25519 signing key seed (NS registration signatures).
+            x_sk = PrivateKey.generate()
+            x_pk = x_sk.public_key
+            sk = SigningKey.generate()
+            signing_pub = bytes(sk.verify_key)
+            node_id = hashlib.sha256(signing_pub).digest()[:16]
+
+            identity = {
+                "node_id": node_id.hex(),
+                "static_private_key": bytes(x_sk).hex(),
+                "static_public_key": bytes(x_pk).hex(),
+                "signing_key_seed": bytes(sk).hex(),
+            }
+
+            with open(identity_path, "w", encoding="utf-8") as fh:
+                json.dump(identity, fh, indent=2)
+            os.chmod(identity_path, 0o600)
+            _chown_recursive(gw_path, 1000, 1000)
+
+    # [16] MAJOR SECURITY: Replace wildcard allow=["*"] with explicit per-gateway FQDN
+    # and zone-scoped wildcard for enrolled devices.
+    # Raw fallback keys (pubkey hex when NS has no name) must NOT match wildcards,
+    # but legitimate enrolled devices within the tenant zone are allowed.
+    admin_fqdn = f"admin.{zone}"
+    whoami_fqdn = f"whoami.{zone}"
+    zone_wildcard = f"*.{zone}"
+    policy_templates = {
+        "admin-gw-data": (
+            f'default = "deny"\n\n'
+            f'[[services]]\n'
+            f'name = "admin"\n'
+            f'allow = ["{admin_fqdn}", "{zone_wildcard}"]\n'
+        ),
+        "whoami-gw-data": (
+            f'default = "deny"\n\n'
+            f'[[services]]\n'
+            f'name = "whoami"\n'
+            f'allow = ["{whoami_fqdn}", "{zone_wildcard}"]\n'
+        ),
+    }
+    for gw_sub, policy_text in policy_templates.items():
         policy_path = os.path.join(instance_dir, gw_sub, "policy.toml")
         if not os.path.exists(policy_path):
             with open(policy_path, "w", encoding="utf-8") as fh:
-                fh.write(
-                    f'default = "allow"\n\n'
-                    f'[[services]]\n'
-                    f'name = "{svc_name}"\n'
-                    f'allow = ["*"]\n'
-                )
+                fh.write(policy_text)
 
     ensure_tenant_secrets(instance_dir, zone)
 
@@ -559,12 +667,13 @@ def write_tenant_stack(
         admin_devices=admin_devices,
     )
 
-    # Resolve secrets.env variables inline into compose YAML to avoid docker compose interpolation warnings
-    # Pattern: ${{VAR}} in Python f-string -> ${VAR} in rendered YAML -> need to substitute before docker compose sees it
+    # [17] MAJOR SECURITY: Restrict permissions on the generated docker-compose.yml
+    # that contains tenant secrets (HMAC keys, DB passwords, enrollment tokens).
+    # With umask 022, ordinary file creation produces mode 0644 (world-readable).
+    # Create with mode 0600 atomically via os.open/os.chmod before writing secrets.
     secrets_path = os.path.join(instance_dir, "secrets.env")
     if os.path.exists(secrets_path):
         secrets = _parse_env_file(secrets_path)
-        import re
 
         def replace_var(match):
             var_name = match.group(1)
@@ -573,8 +682,31 @@ def write_tenant_stack(
         # Docker compose uses ${VAR} syntax after Python .format() turns ${{ }} into ${}
         compose_yaml = re.sub(r"\$\{(\w+)\}", replace_var, compose_yaml)
 
-    with open(compose_path, "w", encoding="utf-8") as fh:
-        fh.write(compose_yaml)
+    # Write compose file with restrictive permissions (0600) atomically
+    import tempfile
+
+    fd = tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=instance_dir,
+        prefix=".docker-compose-",
+        suffix=".tmp",
+        delete=False,
+    )
+    try:
+        fd.write(compose_yaml)
+        fd.flush()
+        os.fsync(fd.fileno())
+        fd.close()
+        os.chmod(fd.name, 0o600)
+        os.replace(fd.name, compose_path)
+    except Exception:
+        fd.close()
+        try:
+            os.unlink(fd.name)
+        except OSError:
+            pass
+        raise
 
     return TenantStackResult(
         slug=slug,

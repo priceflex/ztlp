@@ -726,9 +726,18 @@ class LaunchApp:
             if not row:
                 return self.invalid_token()
             note = (
-                "Per-tenant NS, Relay, Admin Panel, and Whoami stack is provisioning. Passwordless admin sign-in is enabled for your device."
+                "Per-tenant NS, Relay, Admin Panel, and Whoami stack is provisioning. "
+                "A fresh tenant has no passwords: sign in runs through ZTLP-native "
+                "passwordless gateway auth once your device pubkey is bound. Run the "
+                "setup command below with the tenant enrollment token shown on this "
+                "page, then bind your device pubkey via /api/admin-pubkey (or paste "
+                "it in the claim form) to enable passwordless sign-in on this device."
                 if pubkey_hex
-                else "Per-tenant NS, Relay, Admin Panel, and Whoami stack is provisioning. Run ztlp setup with your enrollment token, then bind your device pubkey via /api/admin-pubkey."
+                else "Per-tenant NS, Relay, Admin Panel, and Whoami stack is provisioning. "
+                "A fresh tenant has no passwords yet: sign-in is ZTLP-native passwordless "
+                "gateway auth. Run the setup command below with the tenant enrollment "
+                "token shown on this page, then bind your device pubkey via "
+                "/api/admin-pubkey to enable passwordless sign-in on this device."
             )
             return (HTTPStatus.OK, "text/html; charset=utf-8", self.render_claim_page(row, token=token, note=note))
 
@@ -875,6 +884,7 @@ class LaunchApp:
 
         tenant_secrets = _parse_env_file(stack.secrets_path)
         tenant_enroll_secret = tenant_secrets.get("ZTLP_ENROLLMENT_SECRET", "")
+        tenant_relay_secret = tenant_secrets.get("RELAY_REGISTRATION_SECRET", "")
 
         now = self.now().replace(microsecond=0)
         expires = now + dt.timedelta(seconds=LAUNCH_ENROLLMENT_TTL_SECONDS)
@@ -891,6 +901,7 @@ class LaunchApp:
             secret_hex="",
             enrollment_secret_hex=tenant_enroll_secret,
             relay_addr=relay_addr,
+            relay_secret=tenant_relay_secret,
             callback_url=callback_url,
         )
 
@@ -1392,6 +1403,21 @@ class LaunchApp:
             f"--service {gw_service} -L 18080:127.0.0.1:3000"
         )
         note_html = f"<p class='notice'>{esc(note)}</p>" if note else ""
+        # [5] Show the tenant's own setup command. Before provisioning the
+        # stored enrollment_token_uri is the shared-NS placeholder minted by
+        # ensure_enrollment_metadata; only after _provision_per_tenant_stack
+        # replaces it does this row's URI carry the tenant's NS/relay/secret.
+        # Render the setup command whenever a token exists — on subsequent
+        # authenticated claim visits the stored URI IS the tenant token.
+        enrollment_token = row["enrollment_token_uri"] or ""
+        setup_html = ""
+        if enrollment_token:
+            setup_command = f'ztlp setup --token "{enrollment_token}" -y'
+            setup_html = (
+                "\n          <dt>Setup command</dt><dd><code>"
+                + esc(setup_command)
+                + "</code></dd>"
+            )
         whoami_row = ""
         if _is_per_tenant_mode() or service.startswith("admin."):
             relay_addr = row["bootstrap_listener_addr"] or ""
@@ -1410,7 +1436,7 @@ class LaunchApp:
           <dt>NS server</dt><dd><code>{esc(ns_server)}</code></dd>
           <dt>Enrollment status</dt><dd>{esc(row['enrollment_status'] or 'pending')}</dd>
           <dt>Enrollment expires</dt><dd>{esc(row['enrollment_expires_at'] or '')}</dd>
-          <dt>ZTLP service</dt><dd><code>{esc(service)}</code></dd>{whoami_row}
+          <dt>ZTLP service</dt><dd><code>{esc(service)}</code></dd>{whoami_row}{setup_html}
           <dt>Connect command</dt><dd><code>{esc(connect_command)}</code></dd>
         </dl>
         <form method="post" action="/claim/launch">
@@ -2006,6 +2032,13 @@ class LaunchApp:
                 zone_authority_pubkey=zauth,
                 admin_devices=admin_devices,
             )
+            # [9] render_tenant_compose emits ${VAR} placeholders that Docker
+            # Compose would resolve from shell/.env/--env-file — none of which
+            # this path supplies. Materialize the tenant's secrets.env values
+            # into the YAML before writing, exactly like write_tenant_stack
+            # does at provision time, so the rewritten compose never carries
+            # blank DB_PASSWORD / header-HMAC / enrollment secrets.
+            compose_yaml = _resolve_tenant_secret_placeholders(instance_dir, compose_yaml)
             with open(os.path.join(instance_dir, "docker-compose.yml"), "w", encoding="utf-8") as fh:
                 fh.write(compose_yaml)
 
@@ -2017,11 +2050,24 @@ class LaunchApp:
         # --force-recreate is required: `up -d` alone is a no-op when the
         # image+config hash is unchanged and a new env_file value alone does
         # not bust that hash for already-running containers.
+        #
+        # [10] Pass the same release manifest (LAUNCH_RELEASES_ENV) the
+        # provisioning path uses, so binding a device does not recreate the
+        # gateway with the Compose-file default image tag when the tenant has
+        # selected a newer release. The compose rewrite above preserves the
+        # ${GATEWAY_IMAGE:-...} placeholder, so the manifest must travel with
+        # the command or the tag silently reverts to the default.
+        cmd = ["docker", "compose"]
+        releases_env = os.environ.get("LAUNCH_RELEASES_ENV", "").strip()
+        if releases_env and os.path.exists(releases_env):
+            cmd.extend(["--env-file", releases_env])
+        if is_per_tenant:
+            cmd.extend(["up", "-d", "--no-deps", "--force-recreate", target_service])
+        else:
+            cmd.extend(["up", "-d", "--force-recreate", target_service])
         try:
             result = subprocess.run(
-                ["docker", "compose", "up", "-d", "--no-deps", "--force-recreate", target_service]
-                if is_per_tenant
-                else ["docker", "compose", "up", "-d", "--force-recreate", target_service],
+                cmd,
                 cwd=instance_dir,
                 capture_output=True,
                 text=True,
@@ -2370,12 +2416,36 @@ class LaunchApp:
         Same algorithm as _provision_zone_dockers — extracted into a helper so
         post-claim endpoints (e.g. POST /api/admin-pubkey) can locate the
         instance directory without re-implementing the rules.
+
+        [6] The result must satisfy ``allocate_tenant_ports``'s slug contract
+        (``[a-z0-9][a-z0-9-]{0,62}``): lowercase ASCII, 1-63 chars, no leading
+        or trailing hyphen, no doubled hyphens. Org names up to 200 chars and
+        non-ASCII names (``isalnum()`` is True for e.g. 'é', which the
+        allocator would reject) used to produce over-long or invalid slugs.
+        Truncate on ASCII alphanumerics only, keep the slug deterministic for
+        a given name, and append a short stable hash suffix when truncation
+        collapses distinct names onto the same prefix.
         """
         org_name = row["organization_name"] or ""
-        slug_raw = "".join(c if c.isalnum() else "-" for c in org_name.lower())
-        while "--" in slug_raw:
-            slug_raw = slug_raw.replace("--", "-")
-        return slug_raw.strip("-")
+        # [6] Keep only ASCII alphanumerics; every other character (including
+        # non-ASCII letters that pass Python's isalnum()) becomes a hyphen.
+        ascii_raw = "".join(
+            c if ("a" <= c <= "z" or "0" <= c <= "9") else "-"
+            for c in org_name.lower()
+        )
+        while "--" in ascii_raw:
+            ascii_raw = ascii_raw.replace("--", "-")
+        base = ascii_raw.strip("-")
+        # Hard cap: the allocator accepts at most 63 chars total. Reserve 7
+        # chars ("-<6hex>") for the disambiguation suffix when we truncate.
+        max_base = 56
+        if len(base) > max_base:
+            digest = hashlib.sha256(base.encode("utf-8")).hexdigest()[:6]
+            base = base[:max_base].rstrip("-")
+            if not base:
+                base = "tenant"
+            base = f"{base}-{digest}"
+        return base
 
     def _instance_dir_for_slug(self, slug: str) -> str:
         instance_root = os.environ.get(
@@ -2523,6 +2593,36 @@ def _write_admin_devices(instance_dir: str, devices: list[str]) -> None:
         fh.write("\n".join(devices) + ("\n" if devices else ""))
 
 
+def _resolve_tenant_secret_placeholders(instance_dir: str, compose_yaml: str) -> str:
+    """Substitute ``${VAR}`` placeholders in rendered tenant Compose YAML.
+
+    ``render_tenant_compose`` emits ``${ADMIN_GATEWAY_HEADER_SECRET}``,
+    ``${DB_PASSWORD}``-style placeholders that only Docker Compose resolves
+    from the shell, a project ``.env``, or ``--env-file``. Launch passes none
+    of those, so without this substitution the written compose file carries
+    empty strings and a recreate starts e.g. admin-gateway with an empty
+    ``--header-hmac-secret`` while admin-web keeps its original secret.
+
+    This is the secret-materialization step: read the instance's
+    ``secrets.env`` (the same file ``write_tenant_stack`` materializes into
+    the initial compose) and inline every ``${VAR}`` occurrence. Placeholders
+    with no matching key are left untouched rather than silently blanked.
+    """
+    from launch_app.tenant_stack import _parse_env_file
+
+    secrets_map = _parse_env_file(os.path.join(instance_dir, "secrets.env"))
+    if not secrets_map:
+        return compose_yaml
+
+    def _replace(match: "re.Match[str]") -> str:
+        var_name = match.group(1)
+        if var_name in secrets_map:
+            return secrets_map[var_name]
+        return match.group(0)
+
+    return re.sub(r"\$\{(\w+)\}", _replace, compose_yaml)
+
+
 def generate_enrollment_token_uri(
     *,
     zone: str,
@@ -2531,6 +2631,7 @@ def generate_enrollment_token_uri(
     secret_hex: str,
     enrollment_secret_hex: str = "",
     relay_addr: str = "",
+    relay_secret: str = "",
     gateway_addr: str = "",
     callback_url: str = "",
 ) -> str:
@@ -2562,6 +2663,13 @@ def generate_enrollment_token_uri(
             ``ZTLP_ENROLLMENT_SECRET`` env when present. Future PRs may
             remove this argument once all callers stop passing it.
         relay_addr: Optional relay address as ``host:port``.
+        relay_secret: Optional relay registration credential (ZT-01) the
+            device must sign ``CLIENT_ROUTE`` frames with. When the tenant
+            relay runs ``ZTLP_RELAY_HMAC_MODE=prod`` a token without it
+            leaves the enrolled client with no ``relay_secret`` in
+            ``agent.toml`` and every relayed route is rejected. It is
+            covered by the MAC (flag 0x08 in the binary wire format) so a
+            MITM cannot swap in an attacker-chosen secret.
         gateway_addr: Optional gateway address as ``host:port``. When set,
             the canonical-form flag byte is 0x01 and the gateway string
             is part of the MAC input.
@@ -2627,6 +2735,10 @@ def generate_enrollment_token_uri(
 
     if relay_addr:
         qs += f"&relay={relay_addr}"
+    if relay_secret:
+        # Percent-encode so a secret containing & or = cannot corrupt the
+        # query string; the CLI/NS percent-decode this param.
+        qs += f"&relay_secret={urllib.parse.quote(relay_secret)}"
     if gateway_addr:
         qs += f"&gateway={gateway_addr}"
     if callback_url:
@@ -2645,6 +2757,7 @@ def generate_enrollment_token_uri(
             max_uses=1,
             expires_at=expires_unix,
             nonce=nonce,
+            relay_secret=relay_secret or None,
         )
         mac = hmac.new(signing_key, canonical, hashlib.blake2s).digest()
         qs += f"&nonce={nonce.hex()}&mac={mac.hex()}"
@@ -2661,6 +2774,7 @@ def _serialize_enrollment_token_for_signing(
     max_uses: int,
     expires_at: int,
     nonce: bytes,
+    relay_secret: str | None = None,
 ) -> bytes:
     """Byte-for-byte port of ``serialize_without_mac()`` from
     ``proto/src/enrollment.rs``.
@@ -2673,11 +2787,15 @@ def _serialize_enrollment_token_for_signing(
 
         version u8     = 0x01
         flags u8       = 0x01 if gateway_addr else 0x00
+                            | 0x02 if callback_url else 0x00
+                            | 0x08 if relay_secret else 0x00
         zone           : u16 length + UTF-8 bytes
         ns_addr        : u16 length + UTF-8 bytes
         relay_count u8
         relay_addr[]   : (u16 length + UTF-8 bytes) * relay_count
         gateway_addr   : u16 length + UTF-8 bytes  [ONLY when flags & 0x01]
+        callback_url   : u16 length + UTF-8 bytes  [ONLY when flags & 0x02]
+        relay_secret   : u16 length + UTF-8 bytes  [ONLY when flags & 0x08]
         max_uses u16
         expires_at u64
         nonce          : 16 raw bytes
@@ -2687,7 +2805,12 @@ def _serialize_enrollment_token_for_signing(
     """
     buf = bytearray()
     buf.append(0x01)  # version
-    buf.append(0x01 if gateway_addr else 0x00)  # flags
+    flags = 0
+    if gateway_addr:
+        flags |= 0x01
+    if relay_secret:
+        flags |= 0x08
+    buf.append(flags)
 
     def _write_len_prefixed(s: str) -> None:
         s_bytes = s.encode("utf-8")
@@ -2703,6 +2826,11 @@ def _serialize_enrollment_token_for_signing(
 
     if gateway_addr:
         _write_len_prefixed(gateway_addr)
+
+    # Relay registration secret (flag 0x08, ZT-01) — written after the
+    # gateway address and before max_uses, matching enrollment.rs.
+    if relay_secret:
+        _write_len_prefixed(relay_secret)
 
     buf.extend(max_uses.to_bytes(2, "big"))
     buf.extend(expires_at.to_bytes(8, "big"))

@@ -13,7 +13,9 @@ import unittest
 from launch_app.tenant_stack import (
     allocate_tenant_ports,
     ensure_tenant_secrets,
+    ensure_zone_authority,
     generate_non_hex_alnum48,
+    generate_zone_authority_keypair,
     write_tenant_stack,
     zone_env_slug,
 )
@@ -71,6 +73,46 @@ class TenantSecretsTest(unittest.TestCase):
             self.assertEqual(mode, 0o600)
 
 
+class TenantZoneAuthorityTest(unittest.TestCase):
+    """Tests for [13] tenant zone authority initialization."""
+
+    def test_generate_keypair_returns_hex_format(self) -> None:
+        """Keypair generation returns 64-char hex public key and 64-char hex private seed."""
+        pk_hex, sk_hex = generate_zone_authority_keypair()
+        self.assertEqual(len(pk_hex), 64)
+        self.assertEqual(len(sk_hex), 64)
+        self.assertTrue(all(c in "0123456789abcdef" for c in pk_hex))
+        self.assertTrue(all(c in "0123456789abcdef" for c in sk_hex))
+        # Public and private must differ
+        self.assertNotEqual(pk_hex, sk_hex)
+
+    def test_ensure_zone_authority_creates_files(self) -> None:
+        """ensure_zone_authority creates persistent key files with 0600 permissions."""
+        with tempfile.TemporaryDirectory() as tmp:
+            pk_hex = ensure_zone_authority(tmp, "test.example")
+            
+            # Verify files exist
+            priv_path = os.path.join(tmp, "zone-authority-priv.txt")
+            pub_path = os.path.join(tmp, "zone-authority-pub.txt")
+            self.assertTrue(os.path.exists(priv_path))
+            self.assertTrue(os.path.exists(pub_path))
+            
+            # Verify permissions are restrictive
+            self.assertEqual(os.stat(priv_path).st_mode & 0o777, 0o600)
+            self.assertEqual(os.stat(pub_path).st_mode & 0o777, 0o600)
+            
+            # Verify returned pubkey matches file content
+            with open(pub_path, "r") as f:
+                self.assertEqual(f.read().strip(), pk_hex)
+
+    def test_ensure_zone_authority_is_idempotent(self) -> None:
+        """Repeated calls preserve the same authority keypair."""
+        with tempfile.TemporaryDirectory() as tmp:
+            pk1 = ensure_zone_authority(tmp, "test.example")
+            pk2 = ensure_zone_authority(tmp, "test.example")
+            self.assertEqual(pk1, pk2)
+
+
 class TenantStackComposeTest(unittest.TestCase):
     def test_zone_env_slug(self) -> None:
         self.assertEqual(zone_env_slug("acme-corp.ztlp"), "ACME_CORP_ZTLP")
@@ -118,6 +160,37 @@ class TenantStackComposeTest(unittest.TestCase):
                 self.assertIn('ZTLP_NS_PUBLISH_ADDR: "ns:23096"', content)
                 self.assertIn('ZTLP_NS_ADMIN_BASE_URL: "http://ns:9103"', content)
                 self.assertIn('ZTLP_GATEWAY_AUDIENCE: "whoami"', content)
+
+                # [13] Verify zone authority is pinned (not empty fallback)
+                self.assertIn("ZTLP_NS_ZONE_AUTHORITY:", content)
+                self.assertNotIn('ZTLP_NS_ZONE_AUTHORITY: ""', content)
+                self.assertNotIn('ZTLP_NS_ZONE_AUTHORITY: "${', content)
+
+                # [14] Verify both gateways pass explicit HMAC env var name
+                self.assertIn('"--zone-hmac-secret-env"', content)
+                self.assertIn('"ZTLP_HMAC_SECRET_ACME_ZTLP"', content)
+
+                # [15] Verify gateway identities are created before Compose starts
+                admin_gw_data = os.path.join(res.instance_dir, "admin-gw-data")
+                whoami_gw_data = os.path.join(res.instance_dir, "whoami-gw-data")
+                self.assertTrue(os.path.exists(os.path.join(admin_gw_data, "identity.json")))
+                self.assertTrue(os.path.exists(os.path.join(whoami_gw_data, "identity.json")))
+
+                # [16] Verify policy.toml uses explicit FQDN + zone wildcard, not "*"
+                admin_policy = os.path.join(admin_gw_data, "policy.toml")
+                whoami_policy = os.path.join(whoami_gw_data, "policy.toml")
+                self.assertTrue(os.path.exists(admin_policy))
+                self.assertTrue(os.path.exists(whoami_policy))
+                with open(admin_policy, "r") as f:
+                    admin_content = f.read()
+                self.assertIn('default = "deny"', admin_content)
+                self.assertIn('"admin.acme.ztlp"', admin_content)
+                self.assertIn('"*.acme.ztlp"', admin_content)
+                self.assertNotIn('"*"', admin_content)
+
+                # [17] Verify docker-compose.yml has restrictive permissions
+                compose_mode = os.stat(res.compose_path).st_mode & 0o777
+                self.assertEqual(compose_mode, 0o600)
 
                 # Validate with real `docker compose config` when docker is available
                 if shutil.which("docker"):

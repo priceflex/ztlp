@@ -15,7 +15,7 @@ Each tenant gets an isolated Docker Compose stack with 8 services:
 7. **ztlp-whoami** — Whoami identity demo (Python)
 8. **ztlp-whoami-gw** — Gateway (Rust) — whoami.e2e-smoke.ztlp ingress
 
-**Host:** EC2 `c6a.large` @ `35.166.179.6` (us-west-2b)  
+**Host:** EC2 `c6a.large` @ `203.0.113.10` (us-west-2b)  
 **Image:** `ztlp-net-launch:hosted-v1` (Python WSGI + per-tenant orchestrator)  
 **Storage:** `/opt/ztlp-net/launch/instances/<slug>/` (bind-mounted volumes)
 
@@ -25,7 +25,7 @@ Each tenant gets an isolated Docker Compose stack with 8 services:
 
 ### 1. Public Signup
 
-**URL:** `http://35.166.179.6:8080/start`
+**URL:** `http://203.0.113.10:8080/start`
 
 Form fields:
 - Organization name
@@ -59,8 +59,10 @@ User clicks claim link from email → launches `ztlp setup` CLI with enrollment 
 
 After claim, user runs:
 ```bash
-ztlp setup --ns-server 35.166.179.6:24000 --relay 35.166.179.6:24001
+ztlp setup --token 'ztlp-ns://?host=203.0.113.10&port=24000&...' --yes
 ```
+
+The enrollment URI is provided during the claim flow and contains the signed authorization required by the tenant NS. Do not pass `--ns-server` or `--relay` manually; `ztlp setup` has no such options.
 
 CLI:
 1. Generates device keypair (Ed25519)
@@ -90,7 +92,7 @@ CREATE TABLE onboarding_requests (
   enrollment_expires_at TEXT,
   enrollment_status TEXT,                -- pending | redeemed | failed
   bootstrap_service_name TEXT,
-  ns_server TEXT,                        -- 35.166.179.6:24000
+  ns_server TEXT,                        -- 203.0.113.10:24000
   bootstrap_listener_addr TEXT,
   referral_code TEXT,
   enrollment_redeemed_at TEXT,
@@ -102,7 +104,7 @@ CREATE TABLE onboarding_requests (
 
 **Query all tenants:**
 ```bash
-ssh ubuntu@35.166.179.6 'sudo docker exec ztlp-net-launch python3 -c "
+ssh ubuntu@203.0.113.10 'sudo docker exec ztlp-net-launch python3 -c "
 import sqlite3
 conn = sqlite3.connect(\"/opt/ztlp-net/launch/data/launch.sqlite3\")
 conn.row_factory = sqlite3.Row
@@ -123,7 +125,7 @@ Tables:
 
 **Connect:**
 ```bash
-ssh ubuntu@35.166.179.6 'cd /opt/ztlp-net/launch/instances/e2e-smoke && sudo docker compose exec db mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" ztlp_admin'
+ssh ubuntu@203.0.113.10 'cd /opt/ztlp-net/launch/instances/e2e-smoke && sudo docker compose exec db mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" ztlp_admin'
 ```
 
 ---
@@ -136,12 +138,12 @@ ssh ubuntu@35.166.179.6 'cd /opt/ztlp-net/launch/instances/e2e-smoke && sudo doc
 
 **Backup one tenant:**
 ```bash
-ssh ubuntu@35.166.179.6 'sudo /opt/ztlp-net/ztlp-net-backup --slug e2e-smoke --dest /opt/ztlp-net/backups'
+ssh ubuntu@203.0.113.10 'sudo /opt/ztlp-net/ztlp-net-backup --slug e2e-smoke --dest /opt/ztlp-net/backups'
 ```
 
 **Backup all tenants:**
 ```bash
-ssh ubuntu@35.166.179.6 'sudo /opt/ztlp-net/ztlp-net-backup --all --dest /opt/ztlp-net/backups'
+ssh ubuntu@203.0.113.10 'sudo /opt/ztlp-net/ztlp-net-backup --all --dest /opt/ztlp-net/backups'
 ```
 
 **Output structure:**
@@ -157,13 +159,14 @@ ssh ubuntu@35.166.179.6 'sudo /opt/ztlp-net/ztlp-net-backup --all --dest /opt/zt
 
 **Restore MariaDB:**
 ```bash
-ssh ubuntu@35.166.179.6 'cd /opt/ztlp-net/launch/instances/e2e-smoke && \
-  sudo docker compose exec -T db sh -c "gunzip < /opt/ztlp-net/backups/e2e-smoke/20261217-171010/db.sql.gz | mariadb -uroot -p\"\$MARIADB_ROOT_PASSWORD\""'
+ssh ubuntu@203.0.113.10 'cd /opt/ztlp-net/launch/instances/e2e-smoke && \
+  sudo gunzip < /opt/ztlp-net/backups/e2e-smoke/20261217-171010/db.sql.gz | \
+  sudo docker compose exec -T db mariadb -uroot -p"$MARIADB_ROOT_PASSWORD"'
 ```
 
 **Restore NS Mnesia:**
 ```bash
-ssh ubuntu@35.166.179.6 'cd /opt/ztlp-net/launch/instances/e2e-smoke && \
+ssh ubuntu@203.0.113.10 'cd /opt/ztlp-net/launch/instances/e2e-smoke && \
   sudo tar -xzf /opt/ztlp-net/backups/e2e-smoke/20261217-171010/ns-data.tar.gz -C /tmp/ && \
   sudo cp -r /tmp/ns-data/* ns-data/ && \
   sudo chown -R 999:999 ns-data && \
@@ -180,19 +183,19 @@ ssh ubuntu@35.166.179.6 'cd /opt/ztlp-net/launch/instances/e2e-smoke && \
 
 **Update all tenants:**
 ```bash
-ssh ubuntu@35.166.179.6 'cd /opt/ztlp-net && \
+ssh ubuntu@203.0.113.10 'cd /opt/ztlp-net && \
   sudo python3 launch_app/updater.py --set GATEWAY_IMAGE=ztlp-gateway:v0.38.0'
 ```
 
 **Update one tenant:**
 ```bash
-ssh ubuntu@35.166.179.6 'cd /opt/ztlp-net && \
+ssh ubuntu@203.0.113.10 'cd /opt/ztlp-net && \
   sudo python3 launch_app/updater.py --tenant e2e-smoke --set GATEWAY_IMAGE=ztlp-gateway:v0.38.0'
 ```
 
 **Dry run:**
 ```bash
-ssh ubuntu@35.166.179.6 'cd /opt/ztlp-net && \
+ssh ubuntu@203.0.113.10 'cd /opt/ztlp-net && \
   sudo python3 launch_app/updater.py --dry-run --set GATEWAY_IMAGE=ztlp-gateway:v0.38.0'
 ```
 
@@ -207,10 +210,19 @@ ssh ubuntu@35.166.179.6 'cd /opt/ztlp-net && \
 
 **Rollback manually:**
 ```bash
-ssh ubuntu@35.166.179.6 'cd /opt/ztlp-net/launch/instances/e2e-smoke && \
+# Option 1: Restart with current Compose file (restarts services, does not roll back images)
+ssh ubuntu@203.0.113.10 'cd /opt/ztlp-net/launch/instances/e2e-smoke && \
+  sudo docker compose down && \
+  sudo docker compose up -d'
+
+# Option 2: Roll back to previous release by restoring the release manifest
+ssh ubuntu@203.0.113.10 'cp /opt/ztlp-net/releases.env.previous /opt/ztlp-net/releases.env && \
+  cd /opt/ztlp-net/launch/instances/e2e-smoke && \
   sudo docker compose down && \
   sudo docker compose up -d'
 ```
+
+`docker compose down && up -d` alone restarts the stack with whatever images the current `docker-compose.yml` selects; it does not restore the tenant's previous release. To roll back a tenant to its prior images, restore the release manifest (e.g., `/opt/ztlp-net/releases.env.previous`) before running Compose, or update the image tags explicitly with `updater.py --tenant e2e-smoke --set GATEWAY_IMAGE=...` using the previous version.
 
 ---
 
@@ -219,49 +231,49 @@ ssh ubuntu@35.166.179.6 'cd /opt/ztlp-net/launch/instances/e2e-smoke && \
 ### List All Tenants
 
 ```bash
-ssh ubuntu@35.166.179.6 'sudo docker ps --filter "label=com.docker.compose.project" --format "table {{.Names}}\t{{.Status}}"'
+ssh ubuntu@203.0.113.10 'sudo docker ps --filter "label=com.docker.compose.project" --format "table {{.Names}}\t{{.Status}}"'
 ```
 
 ### Filter by Tenant
 
 ```bash
-ssh ubuntu@35.166.179.6 'sudo docker ps --filter "name=e2e-smoke" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"'
+ssh ubuntu@203.0.113.10 'sudo docker ps --filter "name=e2e-smoke" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"'
 ```
 
 ### View Logs
 
 ```bash
 # All logs for tenant
-ssh ubuntu@35.166.179.6 'cd /opt/ztlp-net/launch/instances/e2e-smoke && sudo docker compose logs --tail=100'
+ssh ubuntu@203.0.113.10 'cd /opt/ztlp-net/launch/instances/e2e-smoke && sudo docker compose logs --tail=100'
 
 # Specific service
-ssh ubuntu@35.166.179.6 'sudo docker logs ztlp-admin-gw-e2e-smoke --tail 50'
+ssh ubuntu@203.0.113.10 'sudo docker logs ztlp-admin-gw-e2e-smoke --tail 50'
 
 # Follow logs
-ssh ubuntu@35.166.179.6 'sudo docker logs -f ztlp-ns-e2e-smoke'
+ssh ubuntu@203.0.113.10 'sudo docker logs -f ztlp-ns-e2e-smoke'
 ```
 
 ### Restart Services
 
 ```bash
 # Restart one service
-ssh ubuntu@35.166.179.6 'cd /opt/ztlp-net/launch/instances/e2e-smoke && sudo docker compose restart ns'
+ssh ubuntu@203.0.113.10 'cd /opt/ztlp-net/launch/instances/e2e-smoke && sudo docker compose restart ns'
 
 # Restart all
-ssh ubuntu@35.166.179.6 'cd /opt/ztlp-net/launch/instances/e2e-smoke && sudo docker compose restart'
+ssh ubuntu@203.0.113.10 'cd /opt/ztlp-net/launch/instances/e2e-smoke && sudo docker compose restart'
 
 # Recreate (pull new images)
-ssh ubuntu@35.166.179.6 'cd /opt/ztlp-net/launch/instances/e2e-smoke && sudo docker compose up -d'
+ssh ubuntu@203.0.113.10 'cd /opt/ztlp-net/launch/instances/e2e-smoke && sudo docker compose up -d'
 ```
 
 ### Stop & Remove
 
 ```bash
 # Stop (keep data)
-ssh ubuntu@35.166.179.6 'cd /opt/ztlp-net/launch/instances/e2e-smoke && sudo docker compose down'
+ssh ubuntu@203.0.113.10 'cd /opt/ztlp-net/launch/instances/e2e-smoke && sudo docker compose down'
 
 # Stop + remove volumes (DESTRUCTIVE)
-ssh ubuntu@35.166.179.6 'cd /opt/ztlp-net/launch/instances/e2e-smoke && sudo docker compose down -v'
+ssh ubuntu@203.0.113.10 'cd /opt/ztlp-net/launch/instances/e2e-smoke && sudo docker compose down -v'
 ```
 
 ---
@@ -272,14 +284,14 @@ ssh ubuntu@35.166.179.6 'cd /opt/ztlp-net/launch/instances/e2e-smoke && sudo doc
 
 **Check logs:**
 ```bash
-ssh ubuntu@35.166.179.6 'sudo docker logs ztlp-ns-e2e-smoke --tail 50'
+ssh ubuntu@203.0.113.10 'sudo docker logs ztlp-ns-e2e-smoke --tail 50'
 ```
 
 **Common issues:**
 
 1. **NS EACCES on Mnesia:**
    ```bash
-   ssh ubuntu@35.166.179.6 'cd /opt/ztlp-net/launch/instances/e2e-smoke && \
+   ssh ubuntu@203.0.113.10 'cd /opt/ztlp-net/launch/instances/e2e-smoke && \
      sudo chown -R 999:999 ns-data && \
      sudo docker compose restart ns'
    ```
@@ -297,34 +309,37 @@ ssh ubuntu@35.166.179.6 'sudo docker logs ztlp-ns-e2e-smoke --tail 50'
 
 **Manual health checks:**
 ```bash
-# Admin web
-ssh ubuntu@35.166.179.6 'curl -sf http://localhost:3000/up'
+# Admin web (check inside the container — port 3000 is not published to host)
+ssh ubuntu@203.0.113.10 'cd /opt/ztlp-net/launch/instances/e2e-smoke && \
+  sudo docker compose exec -T admin-web curl -sf http://127.0.0.1:3000/up'
 
-# Whoami
-ssh ubuntu@35.166.179.6 'curl -sf http://localhost:8080/up'
+# Whoami (check inside the container — port 8080 on host reaches Launch, not Whoami)
+ssh ubuntu@203.0.113.10 'cd /opt/ztlp-net/launch/instances/e2e-smoke && \
+  sudo docker compose exec -T whoami wget -qO- http://127.0.0.1:8080/up'
 
-# NS metrics
-ssh ubuntu@35.166.179.6 'curl -sf http://localhost:9103/metrics'
+# NS metrics (check inside the container — port 9103 is not published)
+ssh ubuntu@203.0.113.10 'cd /opt/ztlp-net/launch/instances/e2e-smoke && \
+  sudo docker compose exec -T ns curl -sf http://127.0.0.1:9103/metrics'
 ```
 
 ### Port Conflicts
 
 **Check allocated ports:**
 ```bash
-ssh ubuntu@35.166.179.6 'sudo docker exec ztlp-net-launch python3 -c "
+ssh ubuntu@203.0.113.10 'sudo docker exec ztlp-net-launch python3 -c "
 import sqlite3
 conn = sqlite3.connect(\"/opt/ztlp-net/launch/data/launch.sqlite3\")
-for row in conn.execute(\"SELECT zone, ns_port, relay_port FROM tenant_ports ORDER BY ns_port\"):
+for row in conn.execute(\"SELECT slug, ns_port, relay_port FROM tenant_ports ORDER BY ns_port\"):
     print(row)
 "'
 ```
 
 **Release stuck ports:**
 ```bash
-ssh ubuntu@35.166.179.6 'sudo docker exec ztlp-net-launch python3 -c "
+ssh ubuntu@203.0.113.10 'sudo docker exec ztlp-net-launch python3 -c "
 import sqlite3
 conn = sqlite3.connect(\"/opt/ztlp-net/launch/data/launch.sqlite3\")
-conn.execute(\"DELETE FROM tenant_ports WHERE zone = ?\", (\"stale-zone.ztlp\",))
+conn.execute(\"DELETE FROM tenant_ports WHERE slug = ?\", (\"stale-slug\",))
 conn.commit()
 "'
 ```
@@ -351,7 +366,7 @@ conn.commit()
 
 ### TLS / Ingress
 
-- **Current:** Direct IP `35.166.179.6:8080` (HTTP only)
+- **Current:** Direct IP `203.0.113.10:8080` (HTTP only)
 - **Future:** ngrok authtoken pending (Q-1 on Blitz #2930)
 - **Plan:** `www.ztlp.net` CNAME → ngrok → EC2 port 8080
 
@@ -404,7 +419,7 @@ git push origin feat/ztlp-net-hosted-tenants
 - `F-1` [done] — Per-tenant Docker stack generator
 - `F-2` [done] — Launch signup/claim/enrollment
 - `F-3` [done] — Rolling update manager
-- `T-4` [done] — EC2 provisioned `c6a.large` @ `35.166.179.6`
+- `T-4` [done] — EC2 provisioned `c6a.large` @ `203.0.113.10`
 - `T-2` [doing] — Ship images, E2E signup test (95% complete)
 - `T-3` [blocked] — Public ingress (ngrok) — waiting on Q-1 authtoken
 
@@ -425,7 +440,7 @@ sf --item 2930 ask "question"  # Ask Steven
 - Type: `c6a.large` (2 vCPU, 4 GiB RAM)
 - AMI: `ami-07c8d811e6ed3823c` (Ubuntu 24.04)
 - Region: `us-west-2b`
-- EIP: `35.166.179.6` (`eipalloc-044ecd7a7c247ba14`)
+- EIP: `203.0.113.10` (`eipalloc-044ecd7a7c247ba14`)
 
 **Security Group:** `sg-0653f81d5648027c1`
 - Ingress: 22 (SSH), 80 (HTTP), 443 (HTTPS), 8080 (Launch), 24000-24999/udp (ZTLP NS/relay)
@@ -435,7 +450,7 @@ sf --item 2930 ask "question"  # Ask Steven
 
 **SSH:**
 ```bash
-ssh -i /home/trs/.ssh/ztlp-primary-ns.pem ubuntu@35.166.179.6
+ssh -i ~/.ssh/ztlp-host.pem ubuntu@203.0.113.10
 ```
 
 **Lightsail (legacy):**
@@ -472,5 +487,5 @@ ssh -i /home/trs/.ssh/ztlp-primary-ns.pem ubuntu@35.166.179.6
 
 **Last updated:** 2026-12-17  
 **Branch:** `feat/ztlp-net-hosted-tenants`  
-**Host:** `35.166.179.6` (EC2 `c6a.large`)  
+**Host:** `203.0.113.10` (EC2 `c6a.large`)  
 **Blitz:** #2930

@@ -5528,7 +5528,17 @@ async fn cmd_listen(
                 match tokio::net::lookup_host((host, port.parse::<u16>().unwrap_or(0))).await {
                     Ok(mut iter) => {
                         if let Some(addr) = iter.next() {
-                            out.push(format!("{}:{}:{}", name, addr.ip(), port));
+                            // Preserve IPv6 brackets so the downstream parser sees [::1]:3000, not ::1:3000.
+                            out.push(format!(
+                                "{}:{}:{}",
+                                name,
+                                if addr.ip().is_ipv6() {
+                                    format!("[{}]", addr.ip())
+                                } else {
+                                    addr.ip().to_string()
+                                },
+                                port
+                            ));
                         } else {
                             out.push(f.clone());
                         }
@@ -5542,7 +5552,16 @@ async fn cmd_listen(
                 match tokio::net::lookup_host((host, port.parse::<u16>().unwrap_or(0))).await {
                     Ok(mut iter) => {
                         if let Some(addr) = iter.next() {
-                            out.push(format!("{}:{}", addr.ip(), port));
+                            // Preserve IPv6 brackets so the downstream parser sees [::1]:3000, not ::1:3000.
+                            out.push(format!(
+                                "{}:{}",
+                                if addr.ip().is_ipv6() {
+                                    format!("[{}]", addr.ip())
+                                } else {
+                                    addr.ip().to_string()
+                                },
+                                port
+                            ));
                         } else {
                             out.push(f.clone());
                         }
@@ -5675,15 +5694,13 @@ async fn cmd_listen(
                 // Try to resolve hostname:port via DNS
                 if let Some((host, port_str)) = r_addr.rsplit_once(':') {
                     match port_str.parse::<u16>() {
-                        Ok(port) => {
-                            match tokio::net::lookup_host((host, port)).await {
-                                Ok(mut iter) => iter.next(),
-                                Err(_) => {
-                                    eprintln!("Failed to resolve relay address: {}", r_addr);
-                                    None
-                                }
+                        Ok(port) => match tokio::net::lookup_host((host, port)).await {
+                            Ok(mut iter) => iter.next(),
+                            Err(_) => {
+                                eprintln!("Failed to resolve relay address: {}", r_addr);
+                                None
                             }
-                        }
+                        },
                         Err(_) => {
                             eprintln!("Invalid relay port in: {}", r_addr);
                             None
@@ -5907,8 +5924,7 @@ async fn cmd_listen(
         // <relay>` Chef hack for NAT'd boxes: the heartbeat republishes the
         // relay candidate every cycle, so the SVC never expires between
         // converges.
-        let relay_advertise: Option<SocketAddr> =
-            relay_addr.and_then(|r| r.parse::<SocketAddr>().ok());
+        let relay_advertise: Option<SocketAddr> = relay_addr_resolved;
         let (mut advertise_addr, advertise_addresses) = compute_advertised_svc(
             listener_port,
             relay_advertise,
@@ -6012,16 +6028,17 @@ async fn cmd_listen(
         ));
     }
 
-    let service_registry = match ztlp_proto::tunnel::ServiceRegistry::from_forward_args(&resolved_forward) {
-        Ok(reg) => std::sync::Arc::new(reg),
-        Err(e) => {
-            eprintln!("Failed to parse --forward arguments: {}", e);
-            return Err(Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                e,
-            )));
-        }
-    };
+    let service_registry =
+        match ztlp_proto::tunnel::ServiceRegistry::from_forward_args(&resolved_forward) {
+            Ok(reg) => std::sync::Arc::new(reg),
+            Err(e) => {
+                eprintln!("Failed to parse --forward arguments: {}", e);
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    e,
+                )));
+            }
+        };
     loop {
         let conn: ztlp_proto::quic_transport::tokio_endpoint::QuicConnection =
             match server.accept().await {

@@ -14544,14 +14544,60 @@ fn cmd_agent_machine(setup: bool, boot: bool) -> Result<(), Box<dyn std::error::
                     "{} port broker listening on {BROKER_SOCKET_PATH}",
                     c_green("✓")
                 );
+                // GH-133 FIX 3: load the intermediate CA so the broker can
+                // serve `MINT <fqsn>` requests. The broker (root) holds the
+                // key inside this process; the per-user agent never reads it.
+                let ca_dir = ztlp_proto::agent::machine_setup::macos_machine_ca_dir();
+                let mint_ca =
+                    match ztlp_proto::agent::cert_mint::IntermediateCa::load_from_dir(&ca_dir) {
+                        Ok(ca) => {
+                            eprintln!(
+                                "{} broker MINT enabled (intermediate at {})",
+                                c_green("✓"),
+                                ca_dir.display()
+                            );
+                            Some(std::sync::Arc::new(ca))
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "{} broker MINT disabled (could not load intermediate from {}: {})",
+                                c_red("!"),
+                                ca_dir.display(),
+                                e
+                            );
+                            None
+                        }
+                    };
+                // GH-133 Round 2 (CodeRabbit #3): build a MINT authorizer that
+                // checks the caller's enrolled zone names. For now, allow root
+                // (uid 0) and deny all other local uids — the per-user agent
+                // runs as root on macOS, so this is the right default. A
+                // future enhancement can read the caller's per-user ZTLP state
+                // (e.g. ~/.ztlp/agent.toml zone) to authorize non-root uids.
+                let authorizer = ztlp_proto::agent::port_broker::default_enrolled_authorizer();
                 run_broker_with(
                     std::path::Path::new(BROKER_SOCKET_PATH),
                     |req| {
                         ztlp_proto::agent::macos_daemon::ensure_vip_alias(req.ip);
                     },
-                    // Upgrades from the root agent: hand its enrollment to
-                    // the (administrator) user's agent that asks for it.
-                    ztlp_proto::agent::legacy_migrate::broker_hook,
+                    // Compose the legacy-migrate hook with the GH-133 MINT
+                    // hook: MINT first (it only claims `MINT ...` lines), then
+                    // MIGRATE, else None (fall through to BIND).
+                    // GH-133 Round 2 (CodeRabbit #3): authorize each MINT
+                    // request against the caller's enrolled zone names.
+                    move |uid: u32, line: &str| {
+                        if let Some(ca) = &mint_ca {
+                            if let Some(answer) = ztlp_proto::agent::port_broker::mint_hook(
+                                uid,
+                                line,
+                                ca,
+                                &authorizer,
+                            ) {
+                                return Some(answer);
+                            }
+                        }
+                        ztlp_proto::agent::legacy_migrate::broker_hook(uid, line)
+                    },
                 )?;
                 return Err("port broker stopped".into());
             }

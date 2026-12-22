@@ -1674,13 +1674,52 @@ pub async fn run_daemon_with_hooks(
                         ))
                     }
                     Err(e) => {
-                        warn!(
-                            "local TLS: intermediate CA present at {} but failed to load: {} \
-                         — on-demand minting disabled",
-                            intermediate_pem.display(),
-                            e
-                        );
-                        Arc::new(SniCertResolver::new(cert_dir.clone()))
+                        // GH-133: on the per-user model the intermediate.key is
+                        // root-only (0600) and load_from_dir fails with a
+                        // permission error. Fall back to broker mode: ask the
+                        // root broker (which holds the key inside its process)
+                        // to mint leaves via the MINT verb. The intermediate
+                        // key NEVER leaves the broker.
+                        #[cfg(unix)]
+                        {
+                            let broker_socket =
+                                std::path::Path::new(crate::agent::port_broker::BROKER_SOCKET_PATH);
+                            match crate::agent::cert_mint::IntermediateCa::from_broker(
+                                &ca_dir,
+                                broker_socket,
+                            ) {
+                                Ok(ca) => {
+                                    info!(
+                                        "local TLS: on-demand cert minting via broker MINT \
+                                         (intermediate at {}, key is root-only per GH-133)",
+                                        intermediate_pem.display()
+                                    );
+                                    Arc::new(SniCertResolver::with_mint_ca(cert_dir.clone(), ca))
+                                }
+                                Err(be) => {
+                                    warn!(
+                                        "local TLS: intermediate CA present at {} but failed \
+                                         to load ({}), and broker fallback failed ({}) — \
+                                         on-demand minting disabled",
+                                        intermediate_pem.display(),
+                                        e,
+                                        be
+                                    );
+                                    Arc::new(SniCertResolver::new(cert_dir.clone()))
+                                }
+                            }
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let _ = e;
+                            warn!(
+                                "local TLS: intermediate CA present at {} but failed to load: {} \
+                             — on-demand minting disabled",
+                                intermediate_pem.display(),
+                                e
+                            );
+                            Arc::new(SniCertResolver::new(cert_dir.clone()))
+                        }
                     }
                 }
             } else {

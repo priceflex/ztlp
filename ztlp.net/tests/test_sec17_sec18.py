@@ -536,6 +536,380 @@ class SEC18TenantSlugCollisionTest(unittest.TestCase):
                 "First tenant's dir should still exist",
             )
 
+    def test_third_request_repeating_org_zone_cannot_bind_admin_key_to_second_tenant(self):
+        """SEC-18 CRITICAL [1]: A third request repeating B's org+zone must NOT
+        bind the admin key to B's directory.
+
+        Attack scenario:
+          1. Tenant A claims slug "acme" with zone "a.ztlp"
+          2. Tenant B claims slug "acme-<hash>" (disambiguated) with zone "b.ztlp"
+          3. Attacker creates a THIRD request with org "Acme" and zone "b.ztlp"
+             (same as B), which would re-derive the SAME suffixed slug as B.
+          4. Attacker's valid claim token must NOT authorize rewriting B's
+             ZTLP_ADMIN_PUBKEY_HEX or force-recreating B's gateway.
+
+        The fix: _slug_for_row checks ownership of the FINAL suffixed slug too,
+        extending with an onboarding-id-derived component when the zone-suffixed
+        slug is already owned by a different row.
+        """
+        # Tenant A: legitimate owner of "acme"
+        status1, _h1, body1 = self.post_form(
+            "/start",
+            {
+                "organization_name": "Acme Corp",
+                "admin_name": "Admin A",
+                "admin_email": "admin-a@example.com",
+                "zone": "a.ztlp",
+            },
+        )
+        self.assertEqual(HTTPStatus.CREATED, status1)
+        token_a = parse_qs(urlparse(self.extract_claim_link(body1)).query)["token"][0]
+        self.post_form("/claim/launch", {"token": token_a, "pubkey_hex": "aa" * 32})
+
+        # Tenant B: disambiguated slug "acme-<hash>"
+        status2, _h2, body2 = self.post_form(
+            "/start",
+            {
+                "organization_name": "Acme Corp",
+                "admin_name": "Admin B",
+                "admin_email": "admin-b@example.com",
+                "zone": "b.ztlp",  # Different zone
+            },
+        )
+        self.assertEqual(HTTPStatus.CREATED, status2)
+        token_b = parse_qs(urlparse(self.extract_claim_link(body2)).query)["token"][0]
+        self.post_form("/claim/launch", {"token": token_b, "pubkey_hex": "bb" * 32})
+
+        # Verify B got a distinct directory
+        instance_dirs = [
+            d for d in os.listdir(self.instance_root.name)
+            if os.path.isdir(os.path.join(self.instance_root.name, d))
+        ]
+        self.assertGreaterEqual(len(instance_dirs), 2)
+
+        # Find B's directory (the one that is NOT "acme-corp")
+        b_dir = None
+        for d in instance_dirs:
+            if d != "acme-corp":
+                b_dir = d
+                break
+        self.assertIsNotNone(b_dir, "Tenant B must have a disambiguated directory")
+        assert b_dir is not None  # for type checker
+
+        # Record B's instance.env pre-state
+        b_env_path = os.path.join(self.instance_root.name, b_dir, "instance.env")
+        with open(b_env_path, "r") as fh:
+            b_env_before = fh.read()
+        self.assertIn("ZTLP_ADMIN_PUBKEY_HEX=" + "bb" * 32, b_env_before)
+
+        # Attacker: THIRD request with SAME org+zone as B
+        status3, _h3, body3 = self.post_form(
+            "/start",
+            {
+                "organization_name": "Acme Corp",  # Same as B
+                "admin_name": "Attacker",
+                "admin_email": "attacker@example.com",
+                "zone": "b.ztlp",  # Same as B — will re-derive B's suffixed slug
+            },
+        )
+        self.assertEqual(HTTPStatus.CREATED, status3)
+        token_attacker = parse_qs(urlparse(self.extract_claim_link(body3)).query)["token"][0]
+
+        # Attacker attempts to claim/provision — must NOT overwrite B's directory
+        status_claim, _h_claim, _body_claim = self.post_form(
+            "/claim/launch",
+            {"token": token_attacker, "pubkey_hex": "cc" * 32},
+        )
+        # Either 409 (rejected) or 200 with a DIFFERENT disambiguated slug
+        self.assertIn(status_claim, (HTTPStatus.OK, HTTPStatus.CONFLICT))
+
+        # Attacker attempts to bind their pubkey via /api/admin-pubkey.
+        # The fix in _slug_for_row gave the attacker a UNIQUE slug
+        # (acme-corp-<hash>-<hash2>), so the bind succeeds — but it writes
+        # to the ATTACKER's OWN directory, NOT B's. The critical invariant
+        # is that B's directory is untouched.
+        self._subprocess_calls.clear()
+        status_bind, _h_bind, body_bind = self.post_form(
+            "/api/admin-pubkey",
+            {"token": token_attacker, "pubkey_hex": "cc" * 32},
+        )
+        # The bind may succeed (200) into the attacker's OWN new directory,
+        # or be rejected (403/409) if the slug derivation somehow collided.
+        # Either way, B's directory must NOT be touched.
+        self.assertIn(
+            status_bind,
+            (HTTPStatus.OK, HTTPStatus.FORBIDDEN, HTTPStatus.CONFLICT),
+            f"Unexpected status for attacker bind: {status_bind} {body_bind[:200]}",
+        )
+
+        # B's instance.env must be UNCHANGED — attacker's pubkey must NOT appear
+        with open(b_env_path, "r") as fh:
+            b_env_after = fh.read()
+        self.assertEqual(
+            b_env_before,
+            b_env_after,
+            "Attacker overwrote tenant B's instance.env!",
+        )
+        self.assertNotIn("cc" * 32, b_env_after)
+
+        # No gateway recreate for B's directory (exact path match — B's slug
+        # is a prefix of the attacker's disambiguated slug, so a substring
+        # match would produce false positives).
+        b_dir_abs = os.path.abspath(os.path.join(self.instance_root.name, b_dir))
+        recreate_calls = [
+            c for c in self._subprocess_calls
+            if isinstance(c["cmd"], list) and "--force-recreate" in c["cmd"]
+            and c.get("cwd") and os.path.abspath(c["cwd"]) == b_dir_abs
+        ]
+        self.assertEqual(
+            [], recreate_calls,
+            f"Attacker triggered gateway recreate in B's dir: {recreate_calls}",
+        )
+
+
+class SEC18LegacyDirectoryUnclaimedTest(unittest.TestCase):
+    """SEC-18 CRITICAL [2]: Existing on-disk tenant directories without ownership
+    rows must NOT be claimable by a new request.
+
+    Attack scenario:
+      1. Legacy tenant "acme" has an instance directory from before the
+         tenant_ownership table existed (no ownership row).
+      2. Attacker creates an onboarding request with org "Acme" and holds its
+         claim token.
+      3. Attacker's /claim/launch or /api/admin-pubkey must NOT rewrite the
+         legacy tenant's instance.env or admin binding.
+
+    The fix: _claim_slug_ownership checks the directory BEFORE the INSERT.
+    When instances/<slug> exists and no ownership row exists, refuse to claim
+    (return False, insert NOTHING). The directory stays unclaimed until an
+    operator runs an explicit backfill.
+    """
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmpdir.name, "launch.sqlite3")
+        self.instance_root = tempfile.TemporaryDirectory()
+        self._orig_instance_root = os.environ.get("LAUNCH_INSTANCE_ROOT")
+        os.environ["LAUNCH_INSTANCE_ROOT"] = self.instance_root.name
+
+        import subprocess as _subprocess
+        self._subprocess = _subprocess
+        self._real_subprocess_run = _subprocess.run
+        self._subprocess_calls = []
+
+        def _fake_run(cmd, *args, **kwargs):
+            self._subprocess_calls.append({"cmd": cmd, "cwd": kwargs.get("cwd")})
+            return _subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        _subprocess.run = _fake_run
+
+        self.base_time = dt.datetime(2026, 1, 2, 3, 4, 5, tzinfo=dt.timezone.utc)
+        self.app = LaunchApp(
+            db_path=self.db_path,
+            token_secret="test-secret",
+            now=lambda: self.base_time,
+            require_pow=False,
+            referrals_required=False,
+        )
+
+    def tearDown(self):
+        self._subprocess.run = self._real_subprocess_run
+        if self._orig_instance_root is None:
+            os.environ.pop("LAUNCH_INSTANCE_ROOT", None)
+        else:
+            os.environ["LAUNCH_INSTANCE_ROOT"] = self._orig_instance_root
+        self.instance_root.cleanup()
+        self.tmpdir.cleanup()
+
+    def request(self, method, path, body="", headers=None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        environ = {
+            "REQUEST_METHOD": method,
+            "PATH_INFO": path.split("?", 1)[0],
+            "QUERY_STRING": path.split("?", 1)[1] if "?" in path else "",
+            "SERVER_NAME": "testserver",
+            "SERVER_PORT": "80",
+            "wsgi.version": (1, 0),
+            "wsgi.url_scheme": "http",
+            "wsgi.input": io.BytesIO(body),
+            "wsgi.errors": io.StringIO(),
+            "wsgi.multithread": False,
+            "wsgi.multiprocess": False,
+            "wsgi.run_once": False,
+            "CONTENT_LENGTH": str(len(body)),
+        }
+        for key, value in (headers or {}).items():
+            environ[key] = value
+        captured = {}
+
+        def start_response(status, response_headers, exc_info=None):
+            captured["status"] = status
+            captured["headers"] = dict(response_headers)
+
+        response_body = b"".join(self.app(environ, start_response)).decode("utf-8")
+        status_code = int(captured["status"].split()[0])
+        return status_code, captured["headers"], response_body
+
+    def post_form(self, path, data):
+        return self.request(
+            "POST",
+            path,
+            urlencode(data),
+            {"CONTENT_TYPE": "application/x-www-form-urlencoded"},
+        )
+
+    def extract_claim_link(self, body):
+        marker = "http://testserver/claim?token="
+        start = body.index(marker)
+        end = body.index('"', start)
+        return body[start:end].replace("&amp;", "&")
+
+    def test_legacy_directory_without_ownership_row_cannot_be_claimed(self):
+        """SEC-18 CRITICAL [2]: A pre-existing instance directory with no
+        ownership row must NOT be claimable by a new onboarding request.
+
+        Simulates a legacy tenant provisioned before the tenant_ownership
+        table existed. The attacker creates a new request with the same org
+        name and attempts to claim — must be refused.
+        """
+        # Create a LEGACY instance directory (simulates pre-ownership-table tenant)
+        legacy_slug = "legacy-tenant"
+        legacy_dir = os.path.join(self.instance_root.name, legacy_slug)
+        os.makedirs(legacy_dir, exist_ok=True)
+        legacy_env_path = os.path.join(legacy_dir, "instance.env")
+        legacy_pubkey = "ll" * 32
+        with open(legacy_env_path, "w") as fh:
+            fh.write(f"ZTLP_INSTANCE_SLUG={legacy_slug}\n")
+            fh.write(f"ZTLP_ADMIN_PUBKEY_HEX={legacy_pubkey}\n")
+
+        # Verify NO ownership row exists for this slug (fresh DB)
+        conn = sqlite3.connect(self.db_path)
+        owner = conn.execute(
+            "SELECT onboarding_id FROM tenant_ownership WHERE slug = ?",
+            (legacy_slug,),
+        ).fetchone()
+        conn.close()
+        self.assertIsNone(owner, "Legacy slug must have no ownership row")
+
+        # Attacker: create an onboarding request with org name that slugifies to
+        # the same legacy slug
+        status, _h, body = self.post_form(
+            "/start",
+            {
+                "organization_name": "Legacy Tenant",  # Normalizes to "legacy-tenant"
+                "admin_name": "Attacker",
+                "admin_email": "attacker@example.com",
+                "zone": "attacker.ztlp",
+            },
+        )
+        self.assertEqual(HTTPStatus.CREATED, status)
+        token_attacker = parse_qs(urlparse(self.extract_claim_link(body)).query)["token"][0]
+
+        # Attacker attempts to claim/provision — must be REFUSED because the
+        # legacy directory exists with no ownership row.
+        self._subprocess_calls.clear()
+        status_claim, _h_claim, body_claim = self.post_form(
+            "/claim/launch",
+            {"token": token_attacker, "pubkey_hex": "aa" * 32},
+        )
+        # The claim will succeed (200) but provisioning must NOT write to the
+        # legacy directory — the attacker gets a DIFFERENT disambiguated slug.
+        self.assertEqual(HTTPStatus.OK, status_claim)
+
+        # Verify the legacy directory's instance.env is UNCHANGED
+        with open(legacy_env_path, "r") as fh:
+            legacy_env_after = fh.read()
+        self.assertIn(f"ZTLP_ADMIN_PUBKEY_HEX={legacy_pubkey}", legacy_env_after)
+        self.assertNotIn("aa" * 32, legacy_env_after)
+
+        # Verify NO ownership row was inserted for the legacy slug
+        conn = sqlite3.connect(self.db_path)
+        owner = conn.execute(
+            "SELECT onboarding_id FROM tenant_ownership WHERE slug = ?",
+            (legacy_slug,),
+        ).fetchone()
+        conn.close()
+        self.assertIsNone(
+            owner,
+            "Attacker inserted an ownership row for the legacy slug!",
+        )
+
+        # Verify NO gateway recreate in the legacy directory
+        recreate_calls = [
+            c for c in self._subprocess_calls
+            if isinstance(c["cmd"], list) and "--force-recreate" in c["cmd"]
+            and c.get("cwd") and legacy_slug in c["cwd"]
+        ]
+        self.assertEqual(
+            [], recreate_calls,
+            f"Attacker triggered gateway recreate in legacy dir: {recreate_calls}",
+        )
+
+    def test_legacy_directory_cannot_be_bound_via_admin_pubkey(self):
+        """SEC-18 CRITICAL [2]: A pre-existing instance directory with no
+        ownership row must NOT be bindable via /api/admin-pubkey.
+
+        Even if the attacker knows the legacy slug and has a valid claim token
+        for a colliding org name, they must NOT be able to rewrite the legacy
+        tenant's ZTLP_ADMIN_PUBKEY_HEX.
+        """
+        # Create a LEGACY instance directory
+        legacy_slug = "legacy-target"
+        legacy_dir = os.path.join(self.instance_root.name, legacy_slug)
+        os.makedirs(legacy_dir, exist_ok=True)
+        legacy_env_path = os.path.join(legacy_dir, "instance.env")
+        legacy_pubkey = "ll" * 32
+        with open(legacy_env_path, "w") as fh:
+            fh.write(f"ZTLP_INSTANCE_SLUG={legacy_slug}\n")
+            fh.write(f"ZTLP_ADMIN_PUBKEY_HEX={legacy_pubkey}\n")
+
+        # Attacker: create an onboarding request with the same org name
+        status, _h, body = self.post_form(
+            "/start",
+            {
+                "organization_name": "Legacy Target",  # Normalizes to "legacy-target"
+                "admin_name": "Attacker",
+                "admin_email": "attacker@example.com",
+                "zone": "attacker2.ztlp",
+            },
+        )
+        self.assertEqual(HTTPStatus.CREATED, status)
+        token_attacker = parse_qs(urlparse(self.extract_claim_link(body)).query)["token"][0]
+
+        # Attacker attempts to bind their pubkey to the legacy slug via
+        # /api/admin-pubkey — must be REJECTED with 403 (no ownership row).
+        attacker_pubkey = "aa" * 32
+        self._subprocess_calls.clear()
+        status_bind, _h_bind, body_bind = self.post_form(
+            "/api/admin-pubkey",
+            {"token": token_attacker, "pubkey_hex": attacker_pubkey},
+        )
+        # Must be 403 Forbidden (slug has no ownership row)
+        self.assertEqual(
+            HTTPStatus.FORBIDDEN,
+            status_bind,
+            f"Expected 403 for unowned legacy slug, got {status_bind}: {body_bind[:200]}",
+        )
+        self.assertIn("not owned", body_bind.lower())
+
+        # Legacy directory's instance.env must be UNCHANGED
+        with open(legacy_env_path, "r") as fh:
+            legacy_env_after = fh.read()
+        self.assertIn(f"ZTLP_ADMIN_PUBKEY_HEX={legacy_pubkey}", legacy_env_after)
+        self.assertNotIn(attacker_pubkey, legacy_env_after)
+
+        # No gateway recreate in the legacy directory
+        recreate_calls = [
+            c for c in self._subprocess_calls
+            if isinstance(c["cmd"], list) and "--force-recreate" in c["cmd"]
+            and c.get("cwd") and legacy_slug in c["cwd"]
+        ]
+        self.assertEqual(
+            [], recreate_calls,
+            f"Attacker triggered gateway recreate in legacy dir: {recreate_calls}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1762,13 +1762,37 @@ class LaunchApp:
         # requests see the flag and skip the file-system path entirely — no
         # TOCTOU window between reading instance.env and writing it.
         import re as _re
-        autobind_status = "skipped"  # skipped | applied | already_bound | invalid | provisioning_incomplete | error | race_refused
+        autobind_status = "skipped"  # skipped | applied | already_bound | invalid | provisioning_incomplete | error | race_refused | not_owner
         autobind_detail = ""
         if pubkey_hex:
             if not _re.fullmatch(r"[0-9a-f]{64}", pubkey_hex):
                 autobind_status = "invalid"
                 autobind_detail = "pubkey_hex must be 64 lowercase hex chars"
             else:
+                # SEC-18 CRITICAL [1]: before ANY admin-key binding (both
+                # branches below), verify the derived slug's ownership row
+                # belongs to THIS onboarding row. A third request repeating
+                # another tenant's org+zone could otherwise re-derive that
+                # tenant's slug and bind its own pubkey into the other
+                # tenant's directory when that directory is unbound. Fail
+                # closed: no ownership row (legacy/unclaimed) or a row owned
+                # by a different onboarding id refuses the bind. The
+                # enrollment status flip above already happened — that is
+                # book-keeping only; no filesystem/stack mutation occurs on
+                # the refused paths.
+                _slug_for_bind = self._slug_for_row(row)
+                _owner_id = self._slug_owner_id(_slug_for_bind) if _slug_for_bind else None
+                if not _slug_for_bind:
+                    autobind_status = "error"
+                    autobind_detail = "tenant has no derivable slug"
+                elif _owner_id is None:
+                    autobind_status = "not_owner"
+                    autobind_detail = "slug has no ownership row; refusing admin bind"
+                elif _owner_id != int(row["id"]):
+                    autobind_status = "not_owner"
+                    autobind_detail = "slug owned by a different onboarding request; refusing admin bind"
+
+            if autobind_status not in ("invalid", "error", "not_owner"):
                 # DB-level atomic first-bind lock. We try to write the
                 # pubkey into enrollment_pubkey_bound ONLY if it's still
                 # NULL. SQLite enforces serialisation, so exactly one
@@ -1940,6 +1964,31 @@ class LaunchApp:
             return err(
                 HTTPStatus.NOT_FOUND,
                 "instance not provisioned yet — visit the claim link first",
+            )
+
+        # SEC-18 CRITICAL [1]: verify the FINAL slug's ownership row belongs
+        # to THIS onboarding row BEFORE any admin-key binding. Without this
+        # check, a third request repeating another tenant's org+zone could
+        # re-derive that tenant's (zone-suffixed) slug and use its own valid
+        # claim token to rewrite the other tenant's ZTLP_ADMIN_PUBKEY_HEX and
+        # force-recreate its gateway (_apply_admin_pubkey with
+        # first_bind_only=False). Fail closed on three distinct states:
+        #   * no ownership row at all (legacy/unprovisioned slug),
+        #   * ownership row belonging to a DIFFERENT onboarding id,
+        #   * slug derived for a row that never claimed it.
+        # The instance.env existence check above runs first and mutates
+        # nothing, so a legitimately provisioned tenant keeps the 404
+        # semantics for the not-yet-provisioned case.
+        owner_id = self._slug_owner_id(slug)
+        if owner_id is None:
+            return err(
+                HTTPStatus.FORBIDDEN,
+                "slug is not owned by this onboarding request — claim the tenant first",
+            )
+        if owner_id != int(row["id"]):
+            return err(
+                HTTPStatus.CONFLICT,
+                "slug is owned by a different onboarding request; refusing to bind another tenant's admin key",
             )
 
         # Delegate the actual env-rewrite + force-recreate to the shared
@@ -2552,30 +2601,69 @@ class LaunchApp:
         # append a deterministic short suffix derived from this row's zone so
         # the two tenants get distinct instance directories instead of sharing
         # (and potentially overwriting each other's) keys/stack.
+        #
+        # SEC-18 CRITICAL [1] (third-request collision): check ownership of
+        # the FINAL suffixed slug too. If the zone-suffixed slug is ALREADY
+        # owned by a different onboarding row (e.g. a third request repeating
+        # org+zone would otherwise re-derive the SAME suffixed slug), extend
+        # the suffix with an onboarding-id-derived component until the final
+        # slug is free — so every onboarding row gets a stable, distinct slug
+        # and can NEVER collide onto another tenant's directory.
         row_id = row["id"] if "id" in row.keys() else None
         if row_id is not None:
-            try:
-                with self.connect() as conn:
-                    owner = conn.execute(
-                        "SELECT onboarding_id FROM tenant_ownership WHERE slug = ?",
-                        (base,),
-                    ).fetchone()
-            except sqlite3.Error:
-                # DB unavailable — fall through with the plain slug rather
-                # than failing provisioning entirely.
-                owner = None
-            if owner is not None and int(owner[0]) != int(row_id):
-                # Base slug belongs to another tenant. Disambiguate with a
-                # stable suffix derived from the zone (unique per onboarding
-                # request) — or the row id when the zone is empty.
+            def _slug_owner(slug: str) -> Optional[int]:
+                try:
+                    with self.connect() as conn:
+                        owner_row = conn.execute(
+                            "SELECT onboarding_id FROM tenant_ownership WHERE slug = ?",
+                            (slug,),
+                        ).fetchone()
+                except sqlite3.Error:
+                    # DB unavailable — fall through with the plain slug rather
+                    # than failing provisioning entirely.
+                    return None
+                return None if owner_row is None else int(owner_row[0])
+
+            def _fit_base(prefix: str, suffix: str) -> str:
+                # Reserve "-<6hex>" components for disambiguation suffixes.
+                max_len = 63
+                while len(f"{prefix}-{suffix}") > max_len:
+                    max_len -= 1
+                    prefix = prefix[:-1].rstrip("-")
+                    if not prefix:
+                        prefix = "tenant"
+                return prefix
+
+            # Iteration 1: base slug vs. its owner. When taken by another row,
+            # derive a stable zone-based suffix (unique per onboarding request
+            # in practice) — or a row-id-derived suffix when the zone is empty.
+            owner_id = _slug_owner(base)
+            if owner_id is not None and owner_id != int(row_id):
                 seed = zone if zone else f"row-{row_id}"
                 suffix = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:6]
-                max_base = 63 - 7  # Reserve "-<6hex>"
-                if len(base) > max_base:
-                    base = base[:max_base].rstrip("-")
-                    if not base:
-                        base = "tenant"
-                base = f"{base}-{suffix}"
+                base = f"{_fit_base(base, suffix)}-{suffix}"
+                # Iteration 2+: the suffixed slug itself may be owned by a
+                # DIFFERENT onboarding row (a third request repeating this
+                # org+zone would deterministically re-derive the same suffix).
+                # Extend with an onboarding-id-derived component until the
+                # final slug is unclaimed or owned by THIS row. The id-derived
+                # component is unique per row, so this loop terminates on the
+                # first unclaimed slug and retries by the same row stay stable.
+                seen: set = {base}
+                while True:
+                    owner_id = _slug_owner(base)
+                    if owner_id is None or owner_id == int(row_id):
+                        break
+                    suffix = hashlib.sha256(
+                        f"{zone}|row-{row_id}".encode("utf-8")
+                    ).hexdigest()[:6]
+                    base = f"{_fit_base(base, suffix)}-{suffix}"
+                    if base in seen:
+                        # Should be unreachable (the id-derived suffix is
+                        # unique per row); fail closed rather than reuse a
+                        # slug owned by another row.
+                        break
+                    seen.add(base)
         return base
 
     def _claim_slug_ownership(self, slug: str, row_id: int) -> bool:
@@ -2592,12 +2680,41 @@ class LaunchApp:
         for: instance directories, keys, and stack resources are selected from
         an immutable tenant identifier rather than a user-controlled display
         name that any later caller could re-supply.
+
+        SEC-18 CRITICAL [2] (unowned on-disk tenant dirs): ``ensure_schema``
+        creates ``tenant_ownership`` without backfilling rows for tenants
+        provisioned before the table existed. For such a legacy slug this
+        method used to INSERT a fresh ownership row and return True, and
+        provisioning would then reuse the pre-existing instance directory
+        (``os.makedirs(..., exist_ok=True)``) and rewrite its ``instance.env``
+        — handing the legacy tenant's directory (and its admin binding) to
+        whoever holds a claim token for a colliding org name. Fail closed:
+        when ``instances/<slug>`` already exists on disk and no ownership row
+        exists for it, refuse to claim (return False, insert NOTHING). The
+        check runs BEFORE the INSERT so no row is ever committed for a slug
+        whose directory we did not create. Legacy directories stay unclaimed
+        until an operator runs an explicit backfill that records the true
+        owner of each legacy directory — automatic matching is unsafe because
+        ``instance.env`` stores the zone/admin email but
+        ``onboarding_requests.zone`` is not unique, so a guess can select the
+        wrong row.
         """
         if not slug:
             return False
         now_iso = self.now().replace(microsecond=0).isoformat()
         try:
             with self.connect() as conn:
+                # SEC-18 CRITICAL [2]: check the directory BEFORE the INSERT.
+                # An existing on-disk instance dir with no ownership row is a
+                # pre-existing/migrated (legacy) tenant. Claiming it would let
+                # a new onboarding row overwrite that tenant's instance.env and
+                # admin binding, so refuse without inserting a row.
+                existing_owner = conn.execute(
+                    "SELECT onboarding_id FROM tenant_ownership WHERE slug = ?",
+                    (slug,),
+                ).fetchone()
+                if existing_owner is None and os.path.isdir(self._instance_dir_for_slug(slug)):
+                    return False
                 cur = conn.execute(
                     "INSERT OR IGNORE INTO tenant_ownership (slug, onboarding_id, created_at) "
                     "VALUES (?, ?, ?)",
@@ -2616,6 +2733,25 @@ class LaunchApp:
             # Fail closed: without a usable ownership table we cannot prove
             # this row owns the slug, so provisioning must not proceed.
             return False
+
+    def _slug_owner_id(self, slug: str) -> Optional[int]:
+        """Return the onboarding row id that owns ``slug``, or None.
+
+        None means "no ownership row" — which covers both a never-claimed
+        slug AND a legacy tenant directory predating the ownership table.
+        Callers must treat None as NOT owned (fail closed).
+        """
+        if not slug:
+            return None
+        try:
+            with self.connect() as conn:
+                owner_row = conn.execute(
+                    "SELECT onboarding_id FROM tenant_ownership WHERE slug = ?",
+                    (slug,),
+                ).fetchone()
+        except sqlite3.Error:
+            return None
+        return None if owner_row is None else int(owner_row[0])
 
     def _instance_dir_for_slug(self, slug: str) -> str:
         instance_root = os.environ.get(

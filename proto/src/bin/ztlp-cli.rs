@@ -5014,6 +5014,46 @@ fn resolve_v2_config(
     Some((zone_str.to_string(), secret_bytes))
 }
 
+/// Resolve a `--relay` target ("IP:PORT" or "hostname:PORT") to a concrete
+/// SocketAddr, preferring an address whose IP family matches the listener
+/// socket (avoids IPv6-before-IPv4 DNS ordering breaking registration on
+/// v4-only listeners) and falling back to the first resolved address.
+///
+/// CodeRabbit PR#164 [2]: the periodic registration loop calls this on every
+/// tick with the ORIGINAL hostname string, so a relay container that gets a
+/// new IP (relay-only update, Compose leaves gateways running) is recovered
+/// automatically instead of staying pinned to the startup-resolved address.
+/// Numeric targets short-circuit to the parsed address (no DNS per tick).
+async fn resolve_relay_target(relay: Option<&str>, want_v4: bool) -> Option<SocketAddr> {
+    let r_addr = relay?;
+    if let Ok(addr) = r_addr.parse::<SocketAddr>() {
+        return Some(addr);
+    }
+    // Try to resolve hostname:port via DNS
+    let (host, port_str) = r_addr.rsplit_once(':')?;
+    let port: u16 = match port_str.parse() {
+        Ok(p) => p,
+        Err(_) => {
+            eprintln!("Invalid relay port in: {}", r_addr);
+            return None;
+        }
+    };
+    match tokio::net::lookup_host((host, port)).await {
+        Ok(iter) => {
+            let addrs: Vec<SocketAddr> = iter.collect();
+            addrs
+                .iter()
+                .copied()
+                .find(|sa| sa.is_ipv4() == want_v4)
+                .or_else(|| addrs.first().copied())
+        }
+        Err(_) => {
+            eprintln!("Failed to resolve relay address: {}", r_addr);
+            None
+        }
+    }
+}
+
 /// Build a GATEWAY_REGISTER_V2 packet (type byte `0x0E`) for collision-safe
 /// zone-keyed relay routing.
 ///
@@ -5513,8 +5553,17 @@ async fn cmd_listen(
         None
     };
 
-    // Resolve --forward hostnames (e.g., "admin-web:3000") to IPs before parsing.
-    // Docker Compose service names don't resolve as SocketAddr, so we resolve them here.
+    // Parse --forward arguments. ServiceRegistry requires numeric SocketAddr
+    // targets, but Docker Compose service names ("admin-web:3000") are NOT
+    // numeric — so resolve hostnames HERE for the registry, and ALSO keep the
+    // original hostname strings in `forward_host_map` (keyed by service name).
+    // The per-connection backend dial re-resolves through that map on every
+    // connect, so a backend replaced by `docker compose up` (new container IP,
+    // gateway left running) is picked up by new streams instead of staying
+    // pinned to the startup IP. Both named (NAME:HOST:PORT) and unnamed
+    // (HOST:PORT) forward forms are covered.
+    let mut forward_host_map: std::collections::HashMap<String, (String, u16)> =
+        std::collections::HashMap::new();
     let resolved_forward: Vec<String> = {
         let mut out = Vec::new();
         for f in forward {
@@ -5524,21 +5573,20 @@ async fn cmd_listen(
                 // NAME:HOST:PORT — resolve HOST
                 let name = parts[0];
                 let host = parts[1];
-                let port = parts[2];
-                match tokio::net::lookup_host((host, port.parse::<u16>().unwrap_or(0))).await {
+                let port_str = parts[2];
+                let port_num = port_str.parse::<u16>().unwrap_or(0);
+                match tokio::net::lookup_host((host, port_num)).await {
                     Ok(mut iter) => {
                         if let Some(addr) = iter.next() {
                             // Preserve IPv6 brackets so the downstream parser sees [::1]:3000, not ::1:3000.
-                            out.push(format!(
-                                "{}:{}:{}",
-                                name,
-                                if addr.ip().is_ipv6() {
-                                    format!("[{}]", addr.ip())
-                                } else {
-                                    addr.ip().to_string()
-                                },
-                                port
-                            ));
+                            let host_part = if addr.ip().is_ipv6() {
+                                format!("[{}]", addr.ip())
+                            } else {
+                                addr.ip().to_string()
+                            };
+                            out.push(format!("{}:{}:{}", name, host_part, port_str));
+                            // Map service name -> raw hostname for per-connection re-resolution.
+                            forward_host_map.insert(name.to_string(), (host.to_string(), port_num));
                         } else {
                             out.push(f.clone());
                         }
@@ -5546,22 +5594,25 @@ async fn cmd_listen(
                     Err(_) => out.push(f.clone()),
                 }
             } else if parts.len() == 2 {
-                // HOST:PORT — resolve HOST
+                // HOST:PORT — resolve HOST (unnamed default service)
                 let host = parts[0];
-                let port = parts[1];
-                match tokio::net::lookup_host((host, port.parse::<u16>().unwrap_or(0))).await {
+                let port_str = parts[1];
+                let port_num = port_str.parse::<u16>().unwrap_or(0);
+                match tokio::net::lookup_host((host, port_num)).await {
                     Ok(mut iter) => {
                         if let Some(addr) = iter.next() {
                             // Preserve IPv6 brackets so the downstream parser sees [::1]:3000, not ::1:3000.
-                            out.push(format!(
-                                "{}:{}",
-                                if addr.ip().is_ipv6() {
-                                    format!("[{}]", addr.ip())
-                                } else {
-                                    addr.ip().to_string()
-                                },
-                                port
-                            ));
+                            let host_part = if addr.ip().is_ipv6() {
+                                format!("[{}]", addr.ip())
+                            } else {
+                                addr.ip().to_string()
+                            };
+                            out.push(format!("{}:{}", host_part, port_str));
+                            // Map default service name -> raw hostname for re-resolution.
+                            forward_host_map.insert(
+                                ztlp_proto::tunnel::DEFAULT_SERVICE.to_string(),
+                                (host.to_string(), port_num),
+                            );
                         } else {
                             out.push(f.clone());
                         }
@@ -5574,6 +5625,7 @@ async fn cmd_listen(
         }
         out
     };
+    let forward_host_map = std::sync::Arc::new(forward_host_map);
 
     // Load gateway identity up front — we need its NodeId for the
     // PunchAgent if --punch is enabled.
@@ -5690,45 +5742,16 @@ async fn cmd_listen(
 
     // Relay address must be IP:PORT (not hostname) for SocketAddr parsing.
     // Resolve the hostname if needed (e.g., "relay" -> 172.18.0.2).
-    let relay_addr_resolved: Option<SocketAddr> = if let Some(ref r_addr) = relay_addr {
-        match r_addr.parse::<SocketAddr>() {
-            Ok(addr) => Some(addr),
-            Err(_) => {
-                // Try to resolve hostname:port via DNS
-                if let Some((host, port_str)) = r_addr.rsplit_once(':') {
-                    match port_str.parse::<u16>() {
-                        Ok(port) => match tokio::net::lookup_host((host, port)).await {
-                            Ok(iter) => {
-                                // Select an address compatible with the listener socket's IP family
-                                // to avoid IPv6-before-IPv4 ordering causing registration failures,
-                                // falling back to the first resolved address if no family matches.
-                                let want_v4 = listener_addr.is_ipv4();
-                                let addrs: Vec<SocketAddr> = iter.collect();
-                                addrs
-                                    .iter()
-                                    .copied()
-                                    .find(|sa| sa.is_ipv4() == want_v4)
-                                    .or_else(|| addrs.first().copied())
-                            }
-                            Err(_) => {
-                                eprintln!("Failed to resolve relay address: {}", r_addr);
-                                None
-                            }
-                        },
-                        Err(_) => {
-                            eprintln!("Invalid relay port in: {}", r_addr);
-                            None
-                        }
-                    }
-                } else {
-                    eprintln!("Invalid relay address format: {}", r_addr);
-                    None
-                }
-            }
-        }
-    } else {
-        None
-    };
+    //
+    // CodeRabbit PR#164 [2]: keep the ORIGINAL hostname string so the periodic
+    // registration loop can re-resolve on every tick. A relay-only container
+    // update (Compose leaves gateways running) gives the relay a new IP; with
+    // the hostname retained, registration recovers automatically instead of
+    // staying pinned to the startup-resolved address until gateway restart.
+    let relay_addr_resolved: Option<SocketAddr> =
+        resolve_relay_target(relay_addr, listener_addr.is_ipv4()).await;
+    // Original --relay string (hostname or numeric) for per-tick re-resolution.
+    let relay_target_original: Option<String> = relay_addr.map(|s| s.to_string());
 
     if let (Some(target), Some(reg_sock)) = (relay_addr_resolved, register_socket) {
         {
@@ -5785,8 +5808,14 @@ async fn cmd_listen(
 
             let identity_c = identity.clone();
             let svc = service_name.to_string();
+            // CodeRabbit PR#164 [2]: re-resolve the relay hostname on every
+            // registration tick so a relay container that gets a new IP
+            // (relay-only update) is recovered automatically. Numeric targets
+            // skip DNS (resolve_relay_target short-circuits on parse).
+            let relay_orig = relay_target_original.clone();
+            let listener_is_v4 = listener_addr.is_ipv4();
             tokio::spawn(async move {
-                let relay_addr = target;
+                let mut relay_addr = target;
                 let node_id = identity_c.node_id.0;
 
                 // Send initial registration immediately so the relay can
@@ -5848,8 +5877,32 @@ async fn cmd_listen(
 
                 // Periodic re-registration loop on the SAME shared socket.
                 // Emits V1 every tick, and V2 alongside V1 when v2_config is Some.
+                //
+                // CodeRabbit PR#164 [2]: re-resolve the relay destination on
+                // every tick from the ORIGINAL --relay string. A relay-only
+                // container update gives the relay a new IP; with the hostname
+                // retained here, registration recovers on the next tick
+                // instead of staying pinned to the startup-resolved address
+                // until the gateway is restarted. Numeric --relay targets
+                // short-circuit (no DNS), so this costs nothing for them.
                 loop {
                     tokio::time::sleep(RELAY_REREGISTER_INTERVAL).await;
+                    if let Some(ref orig) = relay_orig {
+                        if let Some(fresh) =
+                            resolve_relay_target(Some(orig.as_str()), listener_is_v4).await
+                        {
+                            if fresh != relay_addr {
+                                eprintln!(
+                                    "{} relay address changed: {} -> {} (re-resolved from {})",
+                                    c_green("✓"),
+                                    relay_addr,
+                                    fresh,
+                                    orig
+                                );
+                                relay_addr = fresh;
+                            }
+                        }
+                    }
                     let ts = std::time::SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
@@ -5938,7 +5991,14 @@ async fn cmd_listen(
         // <relay>` Chef hack for NAT'd boxes: the heartbeat republishes the
         // relay candidate every cycle, so the SVC never expires between
         // converges.
-        let relay_advertise: Option<SocketAddr> = relay_addr_resolved;
+        //
+        // Only advertise a GLOBALLY-ROUTABLE relay (CodeRabbit PR#164 [3]):
+        // hosted stacks pass `--relay relay:23095`, which resolves to a
+        // Docker-internal IP (10.x/172.16-31.x/192.168.x) that remote clients
+        // cannot reach. Publishing it wastes a candidate slot; internal
+        // registration still uses the resolved address unchanged.
+        let relay_advertise: Option<SocketAddr> = relay_addr_resolved
+            .filter(|a| ztlp_proto::svc_candidates::is_globally_routable_relay(*a));
         let (mut advertise_addr, advertise_addresses) = compute_advertised_svc(
             listener_port,
             relay_advertise,
@@ -6053,6 +6113,16 @@ async fn cmd_listen(
                 )));
             }
         };
+
+    // Clone the forward host map for the per-connection backend dial. When a
+    // service's backend was configured with a hostname (e.g. "admin-web"),
+    // re-resolve it on EVERY connect instead of reusing the startup-resolved
+    // IP — a backend replaced by `docker compose up` gets a new container IP,
+    // and new streams must pick it up instead of dialing a dead address.
+    // Falls back to the registry's (startup-resolved) addr when the hostname
+    // no longer resolves or the target was numeric to begin with.
+    let backend_host_map = std::sync::Arc::clone(&forward_host_map);
+
     loop {
         let conn: ztlp_proto::quic_transport::tokio_endpoint::QuicConnection =
             match server.accept().await {
@@ -6070,6 +6140,7 @@ async fn cmd_listen(
                 }
             };
         let service_registry_clone = service_registry.clone();
+        let backend_host_map_clone = std::sync::Arc::clone(&backend_host_map);
 
         let identity_clone = identity.clone();
 
@@ -6140,6 +6211,25 @@ async fn cmd_listen(
                 }
             };
             let (audience, backend_addr) = target_clone;
+
+            // Re-resolve the backend hostname at connect time when the service
+            // was configured with a Docker Compose service name (e.g.
+            // "admin-web"). If the backend container was replaced (new IP),
+            // this picks up the new address instead of dialing the stale
+            // startup-resolved IP. Falls back to the registry addr when the
+            // hostname no longer resolves or was numeric to begin with.
+            let backend_addr_resolved =
+                if let Some((host, port)) = backend_host_map_clone.get(&audience).cloned() {
+                    match tokio::net::lookup_host((host.as_str(), port)).await {
+                        Ok(mut iter) => iter
+                            .next()
+                            .map(|sa| sa.to_string())
+                            .unwrap_or_else(|| backend_addr.clone()),
+                        Err(_) => backend_addr.clone(),
+                    }
+                } else {
+                    backend_addr.clone()
+                };
 
             // Admission: the same decision the legacy UDP path makes in
             // handle_new_session. Before this, the QUIC path loaded --policy but
@@ -6234,7 +6324,22 @@ async fn cmd_listen(
             tokio::spawn(async move {
                 loop {
                     if let Ok((mut q_send, mut q_recv)) = conn.accept_bi().await {
-                        let tcp = tokio::net::TcpStream::connect(&backend_addr).await.unwrap();
+                        // Use the freshly-resolved backend address (re-resolved
+                        // per tunnel above) so a replaced backend container's
+                        // new IP is picked up instead of the stale startup IP.
+                        let tcp = match tokio::net::TcpStream::connect(&backend_addr_resolved).await
+                        {
+                            Ok(s) => s,
+                            Err(e) => {
+                                eprintln!(
+                                    "{} backend connect to {} failed: {}",
+                                    c_red("✗"),
+                                    backend_addr_resolved,
+                                    e
+                                );
+                                return;
+                            }
+                        };
                         let (mut t_read, mut t_write) = tcp.into_split();
 
                         let hmac = hmac_secret.clone();

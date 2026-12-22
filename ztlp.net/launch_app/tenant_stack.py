@@ -23,6 +23,7 @@ rewriting secrets or rotating QUIC certificates.
 from __future__ import annotations
 
 import base64
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -312,18 +313,25 @@ def ensure_tenant_secrets(instance_dir: str, zone: str) -> str:
         payload = "\n".join(lines) + "\n"
         fd = os.open(secrets_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        # fdopen takes ownership of fd on success (the file object's
+        # context manager closes it); if fdopen itself raises, we still
+        # own the raw fd and must close it. NEVER close the raw fd after
+        # fdopen succeeded — a write/close error there finds the
+        # descriptor already closed, and another thread may have reused
+        # that fd number in between.
+        with contextlib.ExitStack() as stack:
             try:
-                os.fchmod(fd, 0o600)
-            except OSError:
-                pass
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-        except Exception:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            raise
+                fh = os.fdopen(fd, "w", encoding="utf-8")
+            except Exception:
+                # fdopen failed — fd still open, we own it.
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                raise
+            stack.enter_context(fh)
+            fh.write(payload)
 
     return merged
 

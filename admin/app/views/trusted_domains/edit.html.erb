@@ -1,0 +1,27 @@
+<% content_for :title, "Edit Trusted Domain - ZTLP Directory" %>
+<div class="page-head"><div><h1>Edit trusted domain</h1><p class="lede">Update the peer NS endpoints or public key. Domain name cannot be changed after creation.</p></div></div>
+<%= render "form" %>
+
+<% if operator? %>
+  <div class="panel" style="margin-top: 2rem;">
+    <div class="panel-h"><h3>Status & Secret Management</h3></div>
+    <div class="panel-b form-grid">
+      <div class="field">
+        <%= form_with url: toggle_status_trusted_domain_path(@trusted_domain), method: :post, class: "inline" do %>
+          <%= hidden_field_tag :status, @trusted_domain.active? ? "paused" : "active" %>
+          <%= submit_tag @trusted_domain.active? ? "Pause trust" : "Resume trust", class: "btn" %>
+        <% end %>
+        <%= form_with url: toggle_status_trusted_domain_path(@trusted_domain), method: :post, class: "inline" do %>
+          <%= hidden_field_tag :status, "revoked" %>
+          <%= submit_tag "Revoke trust", class: "btn danger", data: { confirm: "Are you sure? This immediately cuts off all federated access." } %>
+        <% end %>
+      </div>
+      <div class="field">
+        <%= form_with url: rotate_secret_trusted_domain_path(@trusted_domain), method: :post, class: "inline" do %>
+          <%= submit_tag "Rotate lookup secret", class: "btn", data: { confirm: "Generate a new 256-bit lookup secret? Existing tokens will be invalidated." } %>
+        <% end %>
+        <p class="hint">The lookup secret authenticates cross-NS queries. Rotating it invalidates any stale credentials.</p>
+      </div>
+    </div>
+  </div>
+<% end %>

@@ -1,0 +1,33 @@
+<%= form_with model: @trusted_domain, url: @trusted_domain.persisted? ? trusted_domain_path(@trusted_domain) : trusted_domains_path, method: @trusted_domain.persisted? ? :patch : :post, class: "stack" do |f| %>
+  <% if @trusted_domain.errors.any? %>
+    <div class="notice"><span class="err"><%= @trusted_domain.errors.full_messages.to_sentence %></span></div>
+  <% end %>
+  <div class="panel">
+    <div class="panel-b form-grid">
+      <div class="field">
+        <%= f.label :domain %>
+        <%= f.text_field :domain, required: true, readonly: @trusted_domain.persisted?, class: "mono" %>
+        <p class="hint">Foreign zone name (e.g. <span class="mono">partner.example.ztlp</span>).</p>
+      </div>
+      <div class="field">
+        <%= f.label :ns_endpoints_text, "NS Endpoints (host:port)" %>
+        <%= f.text_area :ns_endpoints_text, rows: 3, class: "mono", required: true %>
+        <p class="hint">Comma-separated list of NS addresses (e.g. <span class="mono">192.168.1.10:23096, 192.168.1.11:23096</span>).</p>
+      </div>
+      <div class="field">
+        <%= f.label :ns_pubkey_hex, "NS Public Key (64 hex)" %>
+        <%= f.text_field :ns_pubkey_hex, required: true, pattern: "[a-f0-9]{64}", class: "mono" %>
+        <p class="hint">The peer NS's Ed25519 public key, used to verify signed NS responses.</p>
+      </div>
+      <div class="field">
+        <%= f.label :direction %>
+        <%= f.select :direction, [["Inbound", "inbound"], ["Outbound", "outbound"], ["Mutual", "mutual"]], {}, required: true %>
+        <p class="hint">Inbound: they access our services. Outbound: our users access their services. Mutual: two-way.</p>
+      </div>
+      <div class="actions">
+        <%= f.submit @trusted_domain.persisted? ? "Save" : "Create trusted domain", class: "btn primary" %>
+        <%= link_to "Cancel", trusted_domains_path, class: "btn" %>
+      </div>
+    </div>
+  </div>
+<% end %>

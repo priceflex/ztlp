@@ -3,7 +3,7 @@ FROM python:3.12-alpine
 # Install docker CLI + compose plugin so the launch app can provision per-zone
 # bootstrap stacks via docker-in-docker (host socket mounted in docker-compose.yml).
 # We do NOT install the docker daemon — only the client tools.
-RUN apk add --no-cache docker-cli docker-cli-compose
+RUN apk add --no-cache docker-cli docker-cli-compose openssl
 
 RUN addgroup -S launch && adduser -S -G launch -h /app launch
 

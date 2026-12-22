@@ -161,12 +161,13 @@ class LaunchAppTest(unittest.TestCase):
         self.assertEqual(HTTPStatus.OK, status)
         self.assertIn("Status:", claim_body)
         self.assertIn("bootstrap.example.ztlp", claim_body)
-        # v0.29.1: the Setup command (ztlp setup --token ztlp://enroll/...) was
-        # moved off the claim status page (it was shown on the prior enrollment
-        # page already). The enrollment_token_uri is still stored in the DB —
-        # asserted on `row[2]` below — it's just not displayed twice.
-        self.assertNotIn("ztlp setup --token", claim_body)
-        self.assertNotIn("ztlp://enroll/", claim_body)
+        # PR #164 [5]: the claim status page now shows the setup command so
+        # the admin can actually obtain the tenant's enrollment token (the
+        # confirm form is pre-provision; this page is post-provision and on
+        # every subsequent authenticated visit). The token URI is still
+        # stored in the DB — asserted on `row[2]` below.
+        self.assertIn("ztlp setup --token", claim_body)
+        self.assertIn("ztlp://enroll/", claim_body)
         self.assertIn("44.230.7.100:23096", claim_body)
         # v0.30.5: connect command uses the V2 routing key `gw:<zone>` so the
         # relay routes by zone (collision-safe) instead of by V1 truncated org
@@ -213,10 +214,10 @@ class LaunchAppTest(unittest.TestCase):
         self.assertEqual(HTTPStatus.OK, status)
         self.assertIn("Status: launch_requested", launch_body)
         self.assertIn("bootstrap.launch.ztlp", launch_body)
-        # v0.29.1: setup command moved off the claim status page; the
-        # enrollment_token_uri must still be persisted in the DB (asserted
-        # below via the SQL row) but should not be displayed here.
-        self.assertNotIn("ztlp://enroll/", launch_body)
+        # PR #164 [5]: the claim status page now shows the tenant's setup
+        # command (post-provision the stored URI IS the tenant token).
+        self.assertIn("ztlp setup --token", launch_body)
+        self.assertIn("ztlp://enroll/", launch_body)
         # v0.30.5: connect command uses the V2 routing key `gw:<zone>`
         # so the relay routes by zone (collision-safe). Tenant "Launch Co"
         # has zone "launch.ztlp" so the gateway service is "gw:launch.ztlp".

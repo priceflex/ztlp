@@ -27,12 +27,81 @@
 //! unit-testable; the gateway-publish and client-resolve call sites in
 //! `ztlp-cli.rs` wire them into the live NS heartbeat / connect paths.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 /// Hard cap on advertised candidates (mirrors `local_candidates::MAX_CANDIDATES`
 /// plus one slot for the relay backstop). Keeps the SVC CBOR comfortably under
 /// the NS UDP response budget even with long IPv6 literals.
 pub const MAX_ADVERTISED: usize = 9;
+
+/// Whether a relay SocketAddr is a publicly reachable endpoint worth
+/// advertising in the SVC record (CodeRabbit PR#164 [3]).
+///
+/// Hosted stacks pass `--relay relay:23095`; resolving that name yields a
+/// Docker-internal (RFC1918 / link-local / loopback) address that works for
+/// in-network registration but is UNREACHABLE for remote clients. Advertising
+/// it wastes a candidate slot and forces clients to fall through to other
+/// candidates. Only globally-routable addresses (or an explicit numeric
+/// `--relay` IP) belong in the public SVC record.
+///
+/// Excludes: loopback (127.0.0.0/8, ::1), private RFC1918 (10.0.0.0/8,
+/// 172.16.0.0/12, 192.168.0.0/16), link-local (169.254.0.0/16, fe80::/10),
+/// unique-local IPv6 (fc00::/7), unspecified (0.0.0.0, ::), and multicast.
+pub fn is_globally_routable_relay(addr: SocketAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            !v4.is_loopback()
+                && !v4.is_private()
+                && !v4.is_link_local()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                // 100.64.0.0/10 (CGNAT) and 192.0.0.0/24 etc. are also
+                // non-globally-routable; treat anything in shared/common
+                // local space as unreachable.
+                && !is_shared_address_space_v4(&v4)
+        }
+        IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                // Unique-local fc00::/7 — first 7 bits are 1111110/1111111.
+                && (v6.octets()[0] & 0xFE) != 0xFC
+                // Link-local fe80::/10 — top 10 bits are 111110.
+                && !(v6.octets()[0] == 0xFE && (v6.octets()[1] & 0xC0) == 0x80)
+        }
+    }
+}
+
+/// IPv4 shared/common address space beyond the classic RFC1918 ranges:
+/// 100.64.0.0/10 (CGNAT), 192.0.2.0/24 (TEST-NET-1), 198.51.100.0/24
+/// (TEST-NET-2), 203.0.113.0/24 (TEST-NET-3), 192.0.0.0/24 (IETF protocol
+/// assignments), 198.18.0.0/15 (benchmarking), 240.0.0.0/4 (reserved).
+fn is_shared_address_space_v4(v4: &std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    // 100.64.0.0/10
+    if o[0] == 100 && (64..=127).contains(&o[1]) {
+        return true;
+    }
+    // 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24 (documentation)
+    if o[0] == 192 && o[1] == 0 && o[2] == 2 {
+        return true;
+    }
+    if o[0] == 198 && o[1] == 51 && o[2] == 100 {
+        return true;
+    }
+    if o[0] == 203 && o[1] == 0 && o[2] == 113 {
+        return true;
+    }
+    // 198.18.0.0/15 (benchmarking)
+    if o[0] == 198 && (18..=19).contains(&o[1]) {
+        return true;
+    }
+    // 240.0.0.0/4 (reserved for future use)
+    if o[0] >= 240 {
+        return true;
+    }
+    false
+}
 
 /// Assemble the ordered advertised-candidate set a gateway publishes in its
 /// SVC record.
@@ -136,10 +205,86 @@ pub fn rank_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
     fn sa(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddr {
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), port))
+    }
+
+    // ── is_globally_routable_relay (CodeRabbit PR#164 [3]) ──────────
+
+    #[test]
+    fn relay_private_ipv4_ranges_are_not_globally_routable() {
+        // RFC1918 private space — Docker-internal relay addresses.
+        assert!(!is_globally_routable_relay(sa(10, 0, 0, 5, 23095)));
+        assert!(!is_globally_routable_relay(sa(172, 16, 0, 5, 23095)));
+        assert!(!is_globally_routable_relay(sa(172, 31, 255, 254, 23095)));
+        assert!(!is_globally_routable_relay(sa(192, 168, 1, 50, 23095)));
+        // Loopback.
+        assert!(!is_globally_routable_relay(sa(127, 0, 0, 1, 23095)));
+        // Link-local.
+        assert!(!is_globally_routable_relay(sa(169, 254, 1, 1, 23095)));
+        // Unspecified.
+        assert!(!is_globally_routable_relay(sa(0, 0, 0, 0, 23095)));
+        // CGNAT shared space.
+        assert!(!is_globally_routable_relay(sa(100, 64, 0, 1, 23095)));
+        assert!(!is_globally_routable_relay(sa(100, 127, 255, 254, 23095)));
+        // Documentation / benchmark / reserved.
+        assert!(!is_globally_routable_relay(sa(192, 0, 2, 1, 23095)));
+        assert!(!is_globally_routable_relay(sa(198, 51, 100, 1, 23095)));
+        assert!(!is_globally_routable_relay(sa(203, 0, 113, 1, 23095)));
+        assert!(!is_globally_routable_relay(sa(198, 18, 0, 1, 23095)));
+        assert!(!is_globally_routable_relay(sa(240, 0, 0, 1, 23095)));
+    }
+
+    #[test]
+    fn relay_public_ipv4_is_globally_routable() {
+        assert!(is_globally_routable_relay(sa(44, 230, 7, 100, 23095)));
+        assert!(is_globally_routable_relay(sa(8, 8, 8, 8, 23095)));
+        // 172.32.x is OUTSIDE the RFC1918 172.16/12 block.
+        assert!(is_globally_routable_relay(sa(172, 32, 0, 1, 23095)));
+        // 100.63.x is OUTSIDE CGNAT 100.64/10.
+        assert!(is_globally_routable_relay(sa(100, 63, 255, 255, 23095)));
+    }
+
+    #[test]
+    fn relay_private_ipv6_ranges_are_not_globally_routable() {
+        fn sa6(octets: [u8; 16], port: u16) -> SocketAddr {
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(octets), port, 0, 0))
+        }
+        // Loopback ::1
+        let mut lo = [0u8; 16];
+        lo[15] = 1;
+        assert!(!is_globally_routable_relay(sa6(lo, 23095)));
+        // Unique-local fc00::/7 and fd00::/8.
+        let mut ul = [0u8; 16];
+        ul[0] = 0xfc;
+        assert!(!is_globally_routable_relay(sa6(ul, 23095)));
+        ul[0] = 0xfd;
+        assert!(!is_globally_routable_relay(sa6(ul, 23095)));
+        // Link-local fe80::/10.
+        let mut ll = [0u8; 16];
+        ll[0] = 0xfe;
+        ll[1] = 0x80;
+        assert!(!is_globally_routable_relay(sa6(ll, 23095)));
+        // Unspecified ::
+        assert!(!is_globally_routable_relay(sa6([0u8; 16], 23095)));
+    }
+
+    #[test]
+    fn relay_public_ipv6_is_globally_routable() {
+        fn sa6(octets: [u8; 16], port: u16) -> SocketAddr {
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(octets), port, 0, 0))
+        }
+        // 2001:db8::/32 documentation is technically non-globally-routable
+        // per RFC3849, but we only filter the private/link-local/ULA spaces
+        // called out by the remark; a public GUA passes.
+        let mut gua = [0u8; 16];
+        gua[0] = 0x20;
+        gua[1] = 0x01;
+        gua[2] = 0x0d;
+        gua[3] = 0xb8;
+        assert!(is_globally_routable_relay(sa6(gua, 23095)));
     }
 
     // ── assemble_advertised ──────────────────────────────────────────

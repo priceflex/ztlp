@@ -2039,7 +2039,7 @@ allow = ["bookkeepers.groups.company-b.example.ztlp"]
             vec!["alice.users.company-b.example.ztlp".to_string()],
         );
 
-        // FIX #2: Empty canonical group MUST NOT fall back to legacy
+        // FIX #2: Empty canonical group MUST NOT fall back to legacy across all 3 group syntaxes
         assert!(
             !engine
                 .authorize_async(
@@ -2050,6 +2050,25 @@ allow = ["bookkeepers.groups.company-b.example.ztlp"]
                 .await,
             "FIX #2: Empty canonical group should NOT fall back to stale legacy members"
         );
+        for pattern in [
+            "group:bookkeepers@company-b.example.ztlp",
+            "company-b.example.ztlp:bookkeepers",
+        ] {
+            let case_toml = format!(
+                "default = \"deny\"\n\n[[services]]\nname = \"powerbooks\"\nallow = [\"{pattern}\"]\n"
+            );
+            let case_engine = PolicyEngine::from_toml(&case_toml).unwrap();
+            assert!(
+                !case_engine
+                    .authorize_async(
+                        "alice.users.company-b.example.ztlp",
+                        "powerbooks",
+                        &resolver
+                    )
+                    .await,
+                "pattern {pattern} must not fall back to stale legacy entry when canonical group is empty"
+            );
+        }
     }
 
     #[test]

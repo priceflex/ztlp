@@ -12,8 +12,8 @@
 #   ./tunnel-stress-test.sh --cleanup          # Remove artifacts
 #
 # Output:
-#   /tmp/ztlp-stress/logs/              — per-iteration debug logs
-#   /tmp/ztlp-stress/logs/summary.txt   — pass/fail/stall summary
+#   Per-iteration debug logs and summary written to a private workspace
+#   (auto-removed on exit).
 #
 # Requires: ztlp binary in PATH or $ZTLP_BIN
 # ─────────────────────────────────────────────────────────────────────
@@ -23,8 +23,6 @@ set -euo pipefail
 ITERATIONS=20
 FILE_SIZE_MB=10
 TIMEOUT_SECS=60          # per-SCP timeout — anything over this = stall
-STRESS_DIR="/tmp/ztlp-stress"
-LOG_DIR="$STRESS_DIR/logs"
 ZTLP_PORT=23095
 TUNNEL_LOCAL_PORT=2222
 SSH_PORT=22
@@ -43,6 +41,15 @@ info()    { echo -e "  ${CYAN}ℹ${RESET} $1"; }
 success() { echo -e "  ${GREEN}✓${RESET} $1"; }
 warn()    { echo -e "  ${YELLOW}⚠${RESET} $1"; }
 fail()    { echo -e "  ${RED}✗${RESET} $1"; }
+
+# SEC-13: Create a private per-run workspace instead of predictable /tmp paths
+umask 077
+STRESS_DIR=$(mktemp -d)
+chmod 700 "$STRESS_DIR"
+LOG_DIR="$STRESS_DIR/logs"
+mkdir -p "$LOG_DIR"
+info "Stress test workspace: $STRESS_DIR (private)"
+trap cleanup EXIT INT TERM
 
 # ── Parse arguments ──────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
@@ -84,6 +91,11 @@ cleanup() {
         mv "$HOME/.ssh/authorized_keys.tmp" "$HOME/.ssh/authorized_keys" 2>/dev/null || true
         echo -e "  ${GREEN}✓${RESET} Removed stress-test SSH key from authorized_keys"
     fi
+    # SEC-13: Clean up private stress test workspace
+    if [[ -n "${STRESS_DIR:-}" && -d "$STRESS_DIR" ]]; then
+        rm -rf "$STRESS_DIR"
+        echo -e "  ${GREEN}✓${RESET} Cleaned up private stress test workspace: $STRESS_DIR"
+    fi
     echo -e "${GREEN}✓${RESET} Cleanup done."
 }
 trap cleanup EXIT
@@ -95,14 +107,17 @@ echo -e "${DIM}Iterations: $ITERATIONS | File size: ${FILE_SIZE_MB}MB | Timeout:
 command -v "$ZTLP_BIN" >/dev/null 2>&1 || { fail "ztlp binary not found (set ZTLP_BIN)"; exit 1; }
 info "Using: $($ZTLP_BIN --version 2>&1 || echo 'unknown version')"
 
-mkdir -p "$STRESS_DIR" "$LOG_DIR"
+# SEC-13: Private workspace already created with proper permissions
+# No need for mkdir -p since mktemp -d created it
 
 # ── Generate SSH keypair ─────────────────────────────────────────────
 SSH_KEY="$STRESS_DIR/stress_ssh_key"
-if [[ ! -f "$SSH_KEY" ]]; then
-    ssh-keygen -t ed25519 -f "$SSH_KEY" -N "" -q -C "ztlp-stress-temp"
-    success "Generated temporary SSH keypair"
-fi
+# SEC-13: Generate fresh keypair in private workspace with proper permissions
+chmod 700 "$STRESS_DIR"
+ssh-keygen -t ed25519 -f "$SSH_KEY" -N "" -q -C "ztlp-stress-temp"
+chmod 600 "$SSH_KEY"
+chmod 644 "${SSH_KEY}.pub"
+success "Generated temporary SSH keypair"
 
 mkdir -p "$HOME/.ssh"
 chmod 700 "$HOME/.ssh"

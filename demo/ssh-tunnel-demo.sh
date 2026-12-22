@@ -41,6 +41,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+# SEC-12: Create a private per-run workspace instead of predictable /tmp paths
+umask 077
+DEMO_DIR=$(mktemp -d)
+chmod 700 "$DEMO_DIR"
+echo "✓ Demo workspace: $DEMO_DIR (private)"
+
 if [[ -n "${ZTLP_BIN:-}" ]]; then
     ZTLP="$ZTLP_BIN"
 elif command -v ztlp >/dev/null 2>&1; then
@@ -55,7 +61,6 @@ else
     ZTLP="ztlp"  # fall through — will fail at the pre-flight check with a clear error
 fi
 
-DEMO_DIR="${DEMO_DIR:-/tmp/ztlp-demo}"
 NS_SERVER="${NS_SERVER:-127.0.0.1:23096}"
 LISTEN_PORT="${LISTEN_PORT:-23095}"
 TUNNEL_LOCAL_PORT="${TUNNEL_LOCAL_PORT:-2222}"
@@ -66,6 +71,15 @@ DEMO_CLIENT="${DEMO_CLIENT:-alice.tunnel.ztlp}"
 DEMO_EVE="${DEMO_EVE:-eve.tunnel.ztlp}"
 DEMO_ZONE="${DEMO_ZONE:-tunnel.ztlp}"
 SKIP_NS="${SKIP_NS:-false}"
+
+# SEC-12: cleanup function to remove private workspace on exit/interrupt/term
+cleanup() {
+    if [[ -n "${DEMO_DIR:-}" && -d "$DEMO_DIR" ]]; then
+        rm -rf "$DEMO_DIR"
+        echo "✓ Cleaned up private demo workspace: $DEMO_DIR"
+    fi
+}
+trap cleanup EXIT INT TERM
 
 # -------------------------------------------------------------------
 # Argument handling
@@ -84,7 +98,12 @@ for arg in "$@"; do
                 rm -rf "$HOME/.ztlp/users"
                 echo "✓ Cleaned up $HOME/.ztlp/users"
             fi
-            rm -rf "$DEMO_DIR" && echo "✓ Cleaned up $DEMO_DIR" && exit 0 ;;
+            # SEC-12: Clean up private demo workspace
+            if [[ -n "${DEMO_DIR:-}" && -d "$DEMO_DIR" ]]; then
+                rm -rf "$DEMO_DIR"
+                echo "✓ Cleaned up private demo workspace: $DEMO_DIR"
+            fi
+            exit 0 ;;
         --help|-h)
             sed -n '2,/^# ==/p' "$0" | head -n -1 | sed 's/^# //'
             exit 0 ;;
@@ -175,6 +194,11 @@ cleanup() {
     if [[ -d "$HOME/.ztlp/users" ]]; then
         rm -rf "$HOME/.ztlp/users"
         echo -e "  ${GREEN}✓${RESET} Cleaned up ~/.ztlp/users"
+    fi
+    # SEC-12: Clean up private demo workspace
+    if [[ -n "${DEMO_DIR:-}" && -d "$DEMO_DIR" ]]; then
+        rm -rf "$DEMO_DIR"
+        echo -e "  ${GREEN}✓${RESET} Cleaned up private demo workspace: $DEMO_DIR"
     fi
     echo -e "${GREEN}✓${RESET} Demo processes stopped."
 }
@@ -268,16 +292,18 @@ if [[ "$SKIP_NS" != "true" ]]; then
     fi
 fi
 
-mkdir -p "$DEMO_DIR"
-success "Demo directory: $DEMO_DIR"
+# SEC-12: Private workspace already created at script start (see top)
+# No need for mkdir -p since mktemp -d created it with proper permissions
 
 # Generate a temporary SSH keypair for the demo so tunnel SSH/SCP works
 # without requiring pre-existing key auth or password prompts.
 DEMO_SSH_KEY="$DEMO_DIR/demo_ssh_key"
-if [[ ! -f "$DEMO_SSH_KEY" ]]; then
-    ssh-keygen -t ed25519 -f "$DEMO_SSH_KEY" -N "" -q -C "ztlp-demo-temp"
-    success "Generated temporary SSH keypair for demo"
-fi
+# SEC-12: Generate fresh keypair in private workspace with proper permissions
+chmod 700 "$DEMO_DIR"
+ssh-keygen -t ed25519 -f "$DEMO_SSH_KEY" -N "" -q -C "ztlp-demo-temp"
+chmod 600 "$DEMO_SSH_KEY"
+chmod 644 "${DEMO_SSH_KEY}.pub"
+success "Generated temporary SSH keypair for demo"
 
 # Add the demo key to authorized_keys (idempotent — skip if already present)
 DEMO_SSH_PUBKEY=$(cat "$DEMO_SSH_KEY.pub")
@@ -834,7 +860,7 @@ print(f'SENT {count} {elapsed:.3f} {rate:.0f} {atk_total:.3f}')
 " 2>&1 | while read -r line; do
         if [[ "$line" == SENT* ]]; then
             read -r _ SENT_COUNT ELAPSED RATE ATK_CPU <<< "$line"
-            echo "$SENT_COUNT $ELAPSED $RATE $ATK_CPU" > /tmp/ztlp-flood-result
+            echo "$SENT_COUNT $ELAPSED $RATE $ATK_CPU" > "$DEMO_DIR/flood-result"
             info "  Sent $(printf "%'d" "$SENT_COUNT") packets in ${ELAPSED}s ($(printf "%'d" "$RATE") pkt/s)"
         else
             echo "  $line"
@@ -846,9 +872,9 @@ print(f'SENT {count} {elapsed:.3f} {rate:.0f} {atk_total:.3f}')
 
     # Read attacker CPU from Python's resource.getrusage
     ATK_CPU="N/A"
-    if [[ -f /tmp/ztlp-flood-result ]]; then
-        ATK_CPU=$(awk '{print $4}' /tmp/ztlp-flood-result)
-        rm -f /tmp/ztlp-flood-result
+    if [[ -f "$DEMO_DIR/flood-result" ]]; then
+        ATK_CPU=$(awk '{print $4}' "$DEMO_DIR/flood-result")
+        rm -f "$DEMO_DIR/flood-result"
     fi
 
     # Capture listener CPU ticks after and compute delta
@@ -936,7 +962,7 @@ print(f'SENT {count} {elapsed:.3f} {rate:.0f} {atk_total:.3f}')
 " 2>&1 | while read -r line; do
         if [[ "$line" == SENT* ]]; then
             read -r _ SENT_COUNT ELAPSED RATE ATK_CPU <<< "$line"
-            echo "$SENT_COUNT $ELAPSED $RATE $ATK_CPU" > /tmp/ztlp-flood-result
+            echo "$SENT_COUNT $ELAPSED $RATE $ATK_CPU" > "$DEMO_DIR/flood-result"
             info "  Sent $(printf "%'d" "$SENT_COUNT") packets in ${ELAPSED}s ($(printf "%'d" "$RATE") pkt/s)"
         else
             echo "  $line"
@@ -948,9 +974,9 @@ print(f'SENT {count} {elapsed:.3f} {rate:.0f} {atk_total:.3f}')
 
     # Read attacker CPU from Python's resource.getrusage
     ATK_CPU="N/A"
-    if [[ -f /tmp/ztlp-flood-result ]]; then
-        ATK_CPU=$(awk '{print $4}' /tmp/ztlp-flood-result)
-        rm -f /tmp/ztlp-flood-result
+    if [[ -f "$DEMO_DIR/flood-result" ]]; then
+        ATK_CPU=$(awk '{print $4}' "$DEMO_DIR/flood-result")
+        rm -f "$DEMO_DIR/flood-result"
     fi
 
     # Capture listener CPU ticks after and compute delta

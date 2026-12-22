@@ -115,33 +115,33 @@ pub fn write_ca_chain(
     // so a run that died half-way (disk full, AV) is simply redone.
     std::fs::write(dir.join("root.pem"), &chain.root_cert)?;
     std::fs::write(dir.join("intermediate.pem"), &chain.intermediate_cert)?;
+    // GH-133: the public chain files stay world-readable (clients and any
+    // local account may inspect root.pem / intermediate.pem; only the
+    // PRIVATE keys are locked down below).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for cert in ["root.pem", "intermediate.pem"] {
+            let _ =
+                std::fs::set_permissions(dir.join(cert), std::fs::Permissions::from_mode(0o644));
+        }
+    }
     std::fs::write(dir.join("intermediate.key"), &chain.intermediate_key)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // The intermediate key signs LEAF certs. On the per-user model the
-        // data-plane agent runs as the logged-in user (a `staff` member),
-        // not root, so it must be able to READ this key to mint on demand.
-        // `0640` + `chgrp staff` makes it group-readable to every local
-        // account (matching the agent-token 0640-staff trust model). The
-        // ROOT key (written below) stays 0600 root-only: the agent never
-        // needs the root key — only the intermediate mints leaves.
+        // GH-133 FIX 1: intermediate.key must be 0600 root-only.
+        // The per-user agent CANNOT read this key directly (per-user mode);
+        // it must request leaf certs via the broker's MINT command instead.
+        // This prevents any local account from reading the CA private key.
+        //
+        // OLD (broken): 0640 + chgrp staff made it readable by all staff users
+        // NEW (GH-133): 0600 root-only — only the broker (root) can sign leaves
         std::fs::set_permissions(
             dir.join("intermediate.key"),
-            std::fs::Permissions::from_mode(0o640),
+            std::fs::Permissions::from_mode(0o600),
         )?;
-        // Best-effort `chgrp staff` so the group bit is meaningful. If
-        // `chgrp` is unavailable (shouldn't be on macOS) the mode bits
-        // alone still leave the key owner-readable to root, which is the
-        // minimum; the per-user agent's mint load will log clearly if it
-        // still can't read it.
-        #[cfg(target_os = "macos")]
-        {
-            let _ = std::process::Command::new("chgrp")
-                .arg("staff")
-                .arg(dir.join("intermediate.key"))
-                .status();
-        }
+        // No chgrp — the key is root-only, not group-readable.
     }
     let meta = serde_json::json!({
         "scope": "machine",
@@ -277,10 +277,12 @@ const SID_USERS: &str = "*S-1-5-32-545";
 
 /// `icacls` argv lists that lock the machine CA down:
 /// directory (inherited by every file) = Admins+SYSTEM full, Users read;
-/// `root.key` = Admins+SYSTEM only (inheritance removed).
+/// `root.key` = Admins+SYSTEM only (inheritance removed);
+/// `intermediate.key` = Admins+SYSTEM only (GH-133: per-user agents can't read).
 pub fn ca_acl_commands(dir: &Path) -> Vec<Vec<String>> {
     let d = dir.to_string_lossy().into_owned();
     let root_key = dir.join("root.key").to_string_lossy().into_owned();
+    let int_key = dir.join("intermediate.key").to_string_lossy().into_owned();
     vec![
         vec![
             "icacls".into(),
@@ -299,6 +301,22 @@ pub fn ca_acl_commands(dir: &Path) -> Vec<Vec<String>> {
         vec![
             "icacls".into(),
             root_key,
+            "/inheritance:r".into(),
+            "/remove:g".into(),
+            SID_USERS.into(),
+            "/grant:r".into(),
+            format!("{SID_ADMINISTRATORS}:F"),
+            format!("{SID_SYSTEM}:F"),
+            "/C".into(),
+            "/Q".into(),
+        ],
+        // GH-133 FIX 1 (Windows): intermediate.key MUST be Admins+SYSTEM only.
+        // Old installs left it Users-readable via directory inheritance — any
+        // local account could read the CA key and sign leaves for any name.
+        // Drop the inherited Users ACE explicitly and grant only the two.
+        vec![
+            "icacls".into(),
+            int_key,
             "/inheritance:r".into(),
             "/remove:g".into(),
             SID_USERS.into(),
@@ -527,12 +545,13 @@ pub fn execute(action: &MachineAction) -> Result<String, String> {
         }
         MachineAction::LockDownCaAcl => {
             // macOS has no icacls/ACLs: the "lockdown" is the Unix mode bits.
-            // root.key stays 0600 root-only (the agent never needs the root
-            // key). intermediate.key is 0640 + `chgrp staff`: the per-user
-            // data-plane agent (a `staff` member) must READ it to mint leaf
-            // certs on demand, so it cannot be root-only. `write_ca_chain`
-            // already sets both; re-assert here so a hand-loosened mode is
-            // repaired idempotently.
+            // GH-133: BOTH private keys (root.key AND intermediate.key) are
+            // 0600 root-only. The per-user data-plane agent (not root) can no
+            // longer read intermediate.key directly; it requests leaf certs
+            // via the broker's MINT command instead (the broker runs as root
+            // and holds the key inside its own process). The public chain
+            // files (root.pem, intermediate.pem) stay 0644 so clients can
+            // inspect them.
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -546,22 +565,21 @@ pub fn execute(action: &MachineAction) -> Result<String, String> {
                 if dir.join("intermediate.key").exists() {
                     std::fs::set_permissions(
                         dir.join("intermediate.key"),
-                        std::fs::Permissions::from_mode(0o640),
+                        std::fs::Permissions::from_mode(0o600),
                     )
-                    .map_err(|e| format!("setting intermediate.key 0640 failed: {e}"))?;
-                    // `chgrp staff` so the group bit grants read to the
-                    // per-user agent's account (best-effort; log on failure
-                    // rather than hard-fail the setup).
-                    let out = std::process::Command::new("chgrp")
-                        .arg("staff")
-                        .arg(dir.join("intermediate.key"))
-                        .output();
-                    if let Err(e) = out {
-                        eprintln!("chgrp staff on intermediate.key failed (non-fatal): {e}");
+                    .map_err(|e| format!("setting intermediate.key 0600 failed: {e}"))?;
+                }
+                // Public chain files: 0644 so any local account can read them.
+                for cert in ["root.pem", "intermediate.pem"] {
+                    if dir.join(cert).exists() {
+                        let _ = std::fs::set_permissions(
+                            dir.join(cert),
+                            std::fs::Permissions::from_mode(0o644),
+                        );
                     }
                 }
             }
-            Ok("machine CA permissions set (root key: root only; intermediate key: staff-readable for the per-user agent to mint)".into())
+            Ok("machine CA permissions set (root.key + intermediate.key: root only; per-user agents mint via the broker MINT verb)".into())
         }
         MachineAction::TrustCa => {
             crate::agent::ca_trust::install_ca_cert_with_scope(
@@ -707,7 +725,7 @@ mod tests {
     #[test]
     fn acl_commands_use_sids_and_lock_root_key() {
         let cmds = ca_acl_commands(Path::new(r"C:\ProgramData\ZTLP\ca"));
-        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds.len(), 3);
         let dir = cmds[0].join(" ");
         assert!(dir.contains("/inheritance:r"));
         assert!(
@@ -727,6 +745,49 @@ mod tests {
             "Users must not be granted the root key: {key}"
         );
         assert!(!dir.contains("/T"), "no explicit per-file grants: {dir}");
+    }
+
+    /// GH-133 (Issue #133): the Windows ACL for `intermediate.key` must
+    /// grant ONLY SYSTEM + Administrators — the `BUILTIN\Users` read grant
+    /// (inherited from the CA directory) is explicitly removed, so no local
+    /// account can read the CA private key. The public certs keep Users:R
+    /// via the directory ACL (command 0).
+    #[test]
+    fn acl_commands_lock_intermediate_key_to_admins_and_system() {
+        let cmds = ca_acl_commands(Path::new(r"C:\ProgramData\ZTLP\ca"));
+        assert_eq!(cmds.len(), 3, "dir + root.key + intermediate.key");
+        let int_key = cmds[2].join(" ");
+        assert!(
+            int_key.contains("intermediate.key"),
+            "third command must target intermediate.key: {int_key}"
+        );
+        assert!(
+            int_key.contains("/inheritance:r"),
+            "drop inherited ACEs (which grant Users:RX): {int_key}"
+        );
+        assert!(
+            int_key.contains("/remove:g *S-1-5-32-545"),
+            "an explicit Users grant must be removed: {int_key}"
+        );
+        assert!(
+            int_key.contains("*S-1-5-32-544:F"),
+            "Administrators keep full control: {int_key}"
+        );
+        assert!(
+            int_key.contains("*S-1-5-18:F"),
+            "SYSTEM keeps full control: {int_key}"
+        );
+        assert!(
+            !int_key.contains("*S-1-5-32-545:"),
+            "Users must NOT be granted the intermediate key: {int_key}"
+        );
+        // The public chain files stay readable: the directory ACL (command 0)
+        // still grants Users (OI)(CI)RX, inherited by *.pem.
+        let dir = cmds[0].join(" ");
+        assert!(
+            dir.contains("*S-1-5-32-545:(OI)(CI)RX"),
+            "Users keep read on the CA directory (public certs): {dir}"
+        );
     }
 
     #[test]
@@ -795,13 +856,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The per-user data-plane agent (running as the logged-in `staff`
-    /// account, NOT root) must be able to READ the intermediate key to mint
-    /// leaf certs on demand. So the machine-setup must NOT lock it to
-    /// root-only (0600) — it must be group-readable (0640, `chgrp staff`).
-    /// The ROOT key stays 0600 root-only (the agent never needs the root
-    /// key). This is the bug that made the macOS HTTPS row stay red: the
-    /// agent got "Permission denied" loading a root-only intermediate key.
+    /// GH-133 (Issue #133): the intermediate key signs LEAF certs and must
+    /// NOT be readable by any local account — it is root-only (0600). The
+    /// per-user agent mints via the broker's `MINT` verb (the broker runs as
+    /// root and holds the key inside its own process), never by reading the
+    /// key file. The ROOT key stays 0600 root-only as well; the PUBLIC chain
+    /// files (root.pem / intermediate.pem) stay 0644 so clients can inspect
+    /// them. This replaces the old broken model (0640 + chgrp staff), which
+    /// let every local `staff` account read the CA key and mint certs for any
+    /// `.ztlp` name.
     #[cfg(unix)]
     #[test]
     fn ca_key_permissions_match_the_per_user_model() {
@@ -818,12 +881,11 @@ mod tests {
             .permissions()
             .mode()
             & 0o7777;
-        // Group-readable (0640): the per-user agent's account is in `staff`,
-        // so the group bit grants it read access to mint.
+        // GH-133: root-only (0600), NOT group-readable. The per-user agent
+        // must go through the broker (root) to mint, never read this key.
         assert_eq!(
-            int_mode,
-            0o640,
-            "intermediate.key must be group-readable (0640) so the per-user agent can mint; got {int_mode:o}"
+            int_mode, 0o600,
+            "intermediate.key must be root-only (0600) per GH-133; got {int_mode:o}"
         );
         // The ROOT key is the top secret — root only (0600).
         let root_mode = std::fs::metadata(dir.join("root.key"))
@@ -835,6 +897,16 @@ mod tests {
             root_mode, 0o600,
             "root.key must be root-only (0600); got {root_mode:o}"
         );
+        // The PUBLIC chain files stay world-readable (0644) so clients can
+        // inspect root.pem / intermediate.pem without the private keys.
+        for cert in ["root.pem", "intermediate.pem"] {
+            let m = std::fs::metadata(dir.join(cert))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(m, 0o644, "{cert} must be world-readable (0644); got {m:o}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

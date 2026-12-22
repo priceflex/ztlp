@@ -227,7 +227,8 @@ class ServicesController < ApplicationController
   end
 
   def setup_params
-    params.require(:setup).permit(*ServiceSetup.attribute_names.map(&:to_sym))
+    # F-6: permit the new group suggestion fields (opt-in only, never auto-created)
+    params.require(:setup).permit(*ServiceSetup.attribute_names.map(&:to_sym), new_group_names: [])
   end
 
   # One shared toggle so enable/disable can't drift apart. A no-op toggle

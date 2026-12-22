@@ -106,15 +106,35 @@ pub const LEAF_VALIDITY_DAYS: i64 = 90;
 ///
 /// Construct via [`IntermediateCa::load_from_dir`] (production) or
 /// [`IntermediateCa::generate_for_test`] (tests).
+///
+/// GH-133: in broker mode (per-user agent, root-only intermediate key) the
+/// `issuer_key` is `None` and mints go through the broker's `MINT` verb via
+/// [`BrokerMinter`]. The direct-signing path (single-user / admin / test)
+/// keeps `issuer_key` as `Some`.
 pub struct IntermediateCa {
     /// rcgen Certificate that re-renders the intermediate. We need this
     /// (rather than just the parsed cert + keypair separately) because
     /// rcgen's `signed_by` API consumes a `&Certificate` issuer.
     issuer_cert: rcgen::Certificate,
-    issuer_key: KeyPair,
+    /// The intermediate private key. `None` in broker mode (the key never
+    /// leaves the root broker process); `Some` in direct mode.
+    issuer_key: Option<KeyPair>,
     /// PEM-encoded copy of the intermediate cert, so we can build the chain
     /// (`[leaf, intermediate]`) cheaply on every mint without re-serializing.
     issuer_pem: String,
+    /// GH-133: broker-backed minter (per-user mode). When `Some`, [`mint_leaf`]
+    /// asks the root broker to sign the leaf instead of using `issuer_key`.
+    broker: Option<BrokerMinter>,
+}
+
+/// GH-133: asks the root broker (which holds the intermediate key inside its
+/// own process) to mint a leaf for an FQSN via the `MINT <fqsn>` verb. The
+/// intermediate key NEVER leaves the broker; only the short-lived leaf key +
+/// cert PEM travel back over the Unix socket.
+pub struct BrokerMinter {
+    /// Path to the broker's Unix socket (production:
+    /// [`crate::agent::port_broker::BROKER_SOCKET_PATH`]).
+    socket: PathBuf,
 }
 
 impl std::fmt::Debug for IntermediateCa {
@@ -128,6 +148,13 @@ impl std::fmt::Debug for IntermediateCa {
 impl IntermediateCa {
     /// Load the intermediate CA from `<ca_dir>/intermediate.pem` +
     /// `<ca_dir>/intermediate.key`.
+    ///
+    /// GH-133: on the per-user model the `intermediate.key` is root-only
+    /// (0600) and this call FAILS with a permission error for a non-root
+    /// agent. Callers should fall back to [`IntermediateCa::from_broker`]
+    /// (which asks the root broker to mint leaves via the `MINT` verb) when
+    /// this returns a key-read error. The direct path still works for
+    /// single-user / admin / test / legacy setups where the key is readable.
     pub fn load_from_dir(ca_dir: &Path) -> Result<Self> {
         let cert_path = ca_dir.join("intermediate.pem");
         let key_path = ca_dir.join("intermediate.key");
@@ -140,6 +167,48 @@ impl IntermediateCa {
         let cert_pem = std::fs::read_to_string(&cert_path)?;
         let key_pem = std::fs::read_to_string(&key_path)?;
         Self::from_pem(&cert_pem, &key_pem)
+    }
+
+    /// GH-133: build a broker-backed minter. The agent (non-root, per-user
+    /// model) cannot read the root-only `intermediate.key`, so it asks the
+    /// root broker (which holds the key inside its own process) to mint each
+    /// leaf via the `MINT <fqsn>` verb. The intermediate key NEVER leaves the
+    /// broker.
+    ///
+    /// `broker_socket` is the path to the broker's Unix socket (production:
+    /// [`crate::agent::port_broker::BROKER_SOCKET_PATH`]). `ca_dir` supplies
+    /// the public `intermediate.pem` so the minted leaf chain can be built
+    /// locally (the broker returns only the leaf key + cert PEM).
+    pub fn from_broker(ca_dir: &Path, broker_socket: &Path) -> Result<Arc<Self>> {
+        let cert_path = ca_dir.join("intermediate.pem");
+        if !cert_path.exists() {
+            return Err(CertMintError::IntermediateCertNotFound(cert_path));
+        }
+        // We only need the PUBLIC intermediate cert here (to build the chain
+        // PEM locally); the private key stays inside the broker.
+        let cert_pem = std::fs::read_to_string(&cert_path)?;
+        let broker_socket = broker_socket.to_path_buf();
+        Ok(Arc::new(Self {
+            issuer_cert: Self::parse_public_cert(&cert_pem)?,
+            issuer_key: None, // never held by the agent in broker mode
+            issuer_pem: cert_pem,
+            broker: Some(BrokerMinter {
+                socket: broker_socket,
+            }),
+        }))
+    }
+
+    /// Parse just the public intermediate cert (no key) for chain building in
+    /// broker mode.
+    fn parse_public_cert(cert_pem: &str) -> Result<rcgen::Certificate> {
+        let params = CertificateParams::from_ca_cert_pem(cert_pem)
+            .map_err(|e| CertMintError::Pem(format!("intermediate cert: {e}")))?;
+        // A placeholder key is needed only to satisfy rcgen's self_signed;
+        // in broker mode we never sign with it locally — the broker does. We
+        // generate a throwaway key purely so the Certificate type exists for
+        // chain assembly. It is NEVER used to sign anything here.
+        let throwaway = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+        Ok(params.self_signed(&throwaway)?)
     }
 
     /// Parse the intermediate from PEM strings (cert + key).
@@ -163,8 +232,9 @@ impl IntermediateCa {
 
         Ok(Self {
             issuer_cert,
-            issuer_key,
+            issuer_key: Some(issuer_key),
             issuer_pem: cert_pem.to_string(),
+            broker: None,
         })
     }
 
@@ -187,8 +257,9 @@ impl IntermediateCa {
         let key_pem = issuer_key.serialize_pem();
         let ca = Self {
             issuer_cert,
-            issuer_key,
+            issuer_key: Some(issuer_key),
             issuer_pem: cert_pem.clone(),
+            broker: None,
         };
         Ok((ca, cert_pem, key_pem))
     }
@@ -199,8 +270,24 @@ impl IntermediateCa {
     /// Returns the leaf cert PEM, the leaf key PEM, and the full chain PEM
     /// (`<leaf>\n<intermediate>`). Callers persist whichever pieces they
     /// need.
+    ///
+    /// GH-133: in broker mode (`broker` is `Some`, `issuer_key` is `None`)
+    /// this asks the root broker to mint the leaf via the `MINT <fqsn>` verb
+    /// — the intermediate key never leaves the broker. In direct mode the
+    /// leaf is signed locally with `issuer_key` (single-user / admin / test).
     pub fn mint_leaf(&self, hostname: &str) -> Result<MintedLeaf> {
         validate_sni_hostname(hostname)?;
+
+        // GH-133 broker mode: ask the root broker to sign the leaf. The
+        // intermediate key stays inside the broker; only the leaf key + cert
+        // PEM come back.
+        if let Some(broker) = &self.broker {
+            return self.mint_via_broker(broker, hostname);
+        }
+
+        let issuer_key = self.issuer_key.as_ref().ok_or_else(|| {
+            CertMintError::Pem("no intermediate key (broker mode misconfigured)".into())
+        })?;
 
         let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 
@@ -225,7 +312,7 @@ impl IntermediateCa {
         params.not_before = now - time::Duration::hours(1); // tolerance for clock skew
         params.not_after = now + time::Duration::days(LEAF_VALIDITY_DAYS);
 
-        let leaf = params.signed_by(&leaf_key, &self.issuer_cert, &self.issuer_key)?;
+        let leaf = params.signed_by(&leaf_key, &self.issuer_cert, issuer_key)?;
 
         let leaf_pem = leaf.pem();
         let chain_pem = format!("{}{}", leaf_pem, self.issuer_pem);
@@ -237,6 +324,39 @@ impl IntermediateCa {
             chain_pem,
             key_pem,
         })
+    }
+
+    /// GH-133: mint a leaf through the root broker's `MINT <fqsn>` verb. The
+    /// broker signs with the intermediate key held inside its own process and
+    /// returns only the leaf key + cert PEM; the chain is assembled locally
+    /// from the public `intermediate.pem` we already hold.
+    #[cfg(unix)]
+    fn mint_via_broker(&self, broker: &BrokerMinter, hostname: &str) -> Result<MintedLeaf> {
+        // GH-133: the broker only mints `.ztlp` names (validate_fqsn). A
+        // non-.ztlp hostname cannot be minted through the broker.
+        if !hostname.to_ascii_lowercase().ends_with(".ztlp") {
+            return Err(CertMintError::InvalidHostname(format!(
+                "broker mint requires a .ztlp hostname, got: {hostname}"
+            )));
+        }
+        let (leaf_pem, key_pem) = crate::agent::port_broker::request_mint(&broker.socket, hostname)
+            .map_err(|e| CertMintError::Pem(format!("broker mint: {e}")))?;
+        let chain_pem = format!("{}{}", leaf_pem, self.issuer_pem);
+        Ok(MintedLeaf {
+            hostname: hostname.to_string(),
+            leaf_pem,
+            chain_pem,
+            key_pem,
+        })
+    }
+
+    /// GH-133 (non-Unix): broker minting is Unix-only (the broker socket is a
+    /// Unix domain socket). On other platforms, broker mode is unavailable.
+    #[cfg(not(unix))]
+    fn mint_via_broker(&self, _broker: &BrokerMinter, _hostname: &str) -> Result<MintedLeaf> {
+        Err(CertMintError::Pem(
+            "broker minting is Unix-only (no Unix domain sockets on this platform)".into(),
+        ))
     }
 }
 
@@ -295,7 +415,7 @@ impl MintedLeaf {
         let key_der_item = rustls_pemfile::private_key(&mut self.key_pem.as_bytes())
             .map_err(|e| CertMintError::Pem(format!("leaf key: {}", e)))?
             .ok_or_else(|| CertMintError::Pem("no private key found in key_pem".into()))?;
-        let signing_key = rustls::crypto::ring::sign::any_supported_type(&key_der_item)
+        let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key_der_item)
             .map_err(|e| CertMintError::Pem(format!("signing key from der: {}", e)))?;
 
         Ok(Arc::new(rustls::sign::CertifiedKey::new(

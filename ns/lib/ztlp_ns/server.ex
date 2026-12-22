@@ -82,6 +82,13 @@ defmodule ZtlpNs.Server do
     ensure_registration_key()
     log_registration_public_key()
 
+    # FED-3: Create ETS counter for federated concurrency limit.
+    # This prevents unreachable peers from exhausting the shared query worker pool.
+    if :ets.whereis(:ztlp_ns_federated_concurrency) == :undefined do
+      :ets.new(:ztlp_ns_federated_concurrency, [:named_table, :set, :public, write_concurrency: true])
+    end
+    :ets.insert(:ztlp_ns_federated_concurrency, {:count, 0})
+
     # Read port at runtime (not compile time) so config changes take effect
     listen_port = ZtlpNs.Config.port()
 
@@ -186,7 +193,25 @@ defmodule ZtlpNs.Server do
           <<0x02, record_bin::binary>>
 
         :not_found ->
-          <<0x03, name_len::16, name::binary, type_byte::8>>
+          # FED-3: on local miss, try federated lookup for outbound/mutual
+          # trusted domains before returning not-found.
+          # Use bounded concurrency to prevent pool exhaustion from unreachable peers.
+          federated_result = with_concurrency_limit(fn ->
+            ZtlpNs.Federation.resolve_federated(name, type)
+          end)
+
+          case federated_result do
+            {:ok, federated_record} ->
+              record_bin = Record.encode(federated_record)
+              <<0x02, record_bin::binary>>
+
+            {:error, :concurrency_limit} ->
+              # Concurrency limit hit - return not-found immediately without waiting
+              <<0x03, name_len::16, name::binary, type_byte::8>>
+
+            {:error, _} ->
+              <<0x03, name_len::16, name::binary, type_byte::8>>
+          end
 
         {:error, :revoked} ->
           <<0x04, name_len::16, name::binary>>
@@ -479,93 +504,26 @@ defmodule ZtlpNs.Server do
     end
   end
 
-  # 0x14 0x03 — Issue server certificate for a service hostname
+  # 0x14 0x03 — DISABLED: Plaintext private-key issuance over UDP.
   #
-  # [SAST: oql-hvmv fix] This opcode previously took an attacker-supplied
-  # hostname straight to CertIssuer.issue_server_cert/2 with ZERO auth —
-  # confirmed live: one UDP packet with an arbitrary hostname returned a
-  # valid CA-signed cert + private key. Now requires the request to be
-  # signed by an Ed25519 key on the gateway's component-auth allowlist,
-  # reusing the same ComponentAuth machinery already used for gateway<->NS
-  # mutual auth elsewhere (ns/lib/ztlp_ns/component_auth.ex,
-  # component_auth_enabled + component_auth_allowed_keys config). The
-  # signature covers the hostname bytes directly (single UDP round trip,
-  # no separate challenge needed since the caller already holds a
-  # long-lived identity key).
+  # [SEC-5] This opcode is permanently disabled. It previously returned CA-signed
+  # certificates along with RSA private key material over plaintext UDP. Even with
+  # component-auth gating (Ed25519 signatures + allowlist), the fundamental design
+  # flaw remains: private keys exposed on the wire to any authorized caller.
   #
-  # Request:  <<0x14, 0x03, hostname_len::16, hostname::binary,
-  #                          sig_len::16, signature::binary,
-  #                          pubkey_len::16, pubkey::binary>>
-  # Response: <<0x14, 0x03, 0x00, cert_len::32, cert_pem::binary,
-  #                                key_len::32, key_pem::binary,
-  #                                chain_len::32, chain_pem::binary>>
-  #           <<0x14, 0x03, 0x01>>  (CA not initialized)
-  #           <<0x14, 0x03, 0x02>>  (issuance failed)
-  #           <<0x14, 0x03, 0x03>>  (unauthorized — bad/missing signature, or key not allowlisted)
-  defp process_query(
-         <<0x14, 0x03, hostname_len::unsigned-big-16, hostname::binary-size(hostname_len),
-           sig_len::unsigned-big-16, signature::binary-size(sig_len),
-           pubkey_len::unsigned-big-16, pubkey::binary-size(pubkey_len)>>,
-         _source
-       ) do
-    case verify_cert_issuance_auth(hostname, signature, pubkey) do
-      :ok ->
-        Logger.info("[Server] Cert issuance request for #{hostname}")
-
-        case ZtlpNs.CertIssuer.issue_server_cert(hostname, san_dns: [hostname], key_type: :rsa2048) do
-          {:ok, %{cert_pem: cert_pem, key_pem: key_pem, chain_pem: chain_pem}} ->
-            Logger.info("[Server] Cert issued for #{hostname}")
-            <<0x14, 0x03, 0x00,
-              byte_size(cert_pem)::unsigned-big-32, cert_pem::binary,
-              byte_size(key_pem)::unsigned-big-32, key_pem::binary,
-              byte_size(chain_pem)::unsigned-big-32, chain_pem::binary>>
-
-          {:error, reason} ->
-            Logger.warning("[Server] Cert issuance failed for #{hostname}: #{inspect(reason)}")
-            <<0x14, 0x03, 0x02>>
-        end
-
-      {:error, reason} ->
-        Logger.warning("[Server] Cert issuance REJECTED for #{hostname}: unauthorized (#{inspect(reason)})")
-        <<0x14, 0x03, 0x03>>
-    end
-  end
-
-  # Unsigned/legacy-format cert issuance requests are always unauthorized now.
+  # Modern ZTLP deployments use short-lived, hardware-bound enrollment flows where
+  # private keys are generated on-endpoint and never transmitted. This opcode is
+  # retained for protocol compatibility but always refuses with 0x03.
+  #
+  # Request:  Any 0x14 0x03 packet (any format, any signature, any key)
+  # Response: <<0x14, 0x03, 0x03>>  (unauthorized/unsupported — always)
   defp process_query(<<0x14, 0x03, _rest::binary>>, _source) do
+    Logger.warning("[Server] Cert issuance request refused (SEC-5: plaintext key issuance disabled)")
     <<0x14, 0x03, 0x03>>
   end
 
   # Malformed query → invalid response
   defp process_query(_, _source), do: <<0xFF>>
-
-  # [SAST: oql-hvmv fix] Verify a cert-issuance request signature against
-  # the gateway component-auth allowlist. Reuses ZtlpNs.ComponentAuth's
-  # Ed25519 verify + allowlist check rather than a bespoke scheme — same
-  # trust model already governing gateway<->NS mutual auth.
-  defp verify_cert_issuance_auth(hostname, signature, pubkey) do
-    cond do
-      not ZtlpNs.ComponentAuth.auth_enabled?() ->
-        # Component auth not configured for this deployment — cert
-        # issuance is refused outright rather than silently allowed,
-        # since there's no allowlist to check against. Operators must
-        # opt in by configuring component_auth (enabled + allowed_keys)
-        # before this opcode will issue anything.
-        {:error, :component_auth_not_configured}
-
-      byte_size(pubkey) != 32 ->
-        {:error, :invalid_pubkey_length}
-
-      not :crypto.verify(:eddsa, :none, hostname, signature, [pubkey, :ed25519]) ->
-        {:error, :invalid_signature}
-
-      pubkey not in ZtlpNs.ComponentAuth.allowed_keys() ->
-        {:error, :unauthorized_key}
-
-      true ->
-        :ok
-    end
-  end
 
   # ── Authenticated Registration ─────────────────────────────────────
 
@@ -870,6 +828,34 @@ defmodule ZtlpNs.Server do
   defp truncate_reply(reply, _max_size), do: reply
 
   # ── Helpers ────────────────────────────────────────────────────────
+
+  # FED-3: Bounded concurrency for federated lookups.
+  # Uses an ETS counter to track in-flight federated queries and returns
+  # {:error, :concurrency_limit} immediately if the limit is reached.
+  # Default limit: 50 concurrent federated lookups (below QuerySupervisor's 100 workers).
+  @federated_max_concurrency 50
+
+  defp with_concurrency_limit(fun) do
+    table = :ztlp_ns_federated_concurrency
+
+    if :ets.whereis(table) == :undefined do
+      fun.()
+    else
+      # Atomically increment first so concurrent callers cannot race past the cap.
+      new_count = :ets.update_counter(table, :count, {2, 1}, {:count, 0})
+
+      if new_count > @federated_max_concurrency do
+        :ets.update_counter(table, :count, {2, -1}, {:count, 0})
+        {:error, :concurrency_limit}
+      else
+        try do
+          fun.()
+        after
+          :ets.update_counter(table, :count, {2, -1}, {:count, 0})
+        end
+      end
+    end
+  end
 
   # Fallback pubkey scan for records not yet in the index
   defp fallback_pubkey_scan(pk_hex_lower, pk_hex_len, pk_hex) do

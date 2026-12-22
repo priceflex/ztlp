@@ -28,7 +28,7 @@ module Ztlp
       secret = zone.ns_admin_secret
       return :not_configured if secret.blank?
 
-      svc_records(zone, secret, ns_client).find { |r| r[:name] == fqdn.to_s.strip.downcase }
+      records(zone, secret, "svc", ns_client).find { |r| r[:name] == fqdn.to_s.strip.downcase }
     end
 
     # KEY record at the name, or nil (no KEY: the name is not reserved). :not_configured without an NS
@@ -37,8 +37,21 @@ module Ztlp
       secret = zone.ns_admin_secret
       return :not_configured if secret.blank?
 
-      ns_client.list(Reconciler.ns_admin_port(zone), secret, type: "key", zone: zone.name)
-               .find { |r| r[:name] == fqdn.to_s.strip.downcase }
+      records(zone, secret, "key", ns_client).find { |r| r[:name] == fqdn.to_s.strip.downcase }
+    end
+
+    # Both record types for every gateway in a zone in TWO admin-API calls (one SVC list + one KEY
+    # list), keyed by name. Used by GatewayStatusJob so a zone with N gateways costs 2 requests
+    # instead of 2*N (B-1: 13 gateways used to fire 26 requests into the NS metrics accept loop's
+    # per-IP burst cap). Records are returned even when a name has no record (missing = not found).
+    def self.records_for_gateways(zone, ns_client: NsClient)
+      secret = zone.ns_admin_secret
+      return { svc: nil, key: nil } if secret.blank?
+
+      # SVC list first: when it raises, the zone aborts before spending a second request on KEY.
+      svc = records(zone, secret, "svc", ns_client).index_by { |r| r[:name] }
+      key = records(zone, secret, "key", ns_client).index_by { |r| r[:name] }
+      { svc: svc, key: key }
     end
 
     # Services on the NS (in configured zones) that have no gateway row yet.
@@ -50,7 +63,7 @@ module Ztlp
         secret = zone.ns_admin_secret
         next if secret.blank?
 
-        svc_records(zone, secret, ns_client).each do |r|
+        records(zone, secret, "svc", ns_client).each do |r|
           next unless zone_for(r[:name]) == zone && label_for(r[:name], zone)
           next if zone.gateways.exists?(ns_name: r[:name])
 
@@ -91,14 +104,14 @@ module Ztlp
     # The relay secret env var the Rust gateway reads for its zone (ztlp-cli.rs relay_hmac_env_var).
     def self.relay_env_var(zone) = "ZTLP_HMAC_SECRET_#{zone.name.upcase.gsub(/[^A-Z0-9]+/, '_')}"
 
-    def self.svc_records(zone, secret, ns_client)
-      ns_client.list(Reconciler.ns_admin_port(zone), secret, type: "svc", zone: zone.name)
+    def self.records(zone, secret, type, ns_client)
+      ns_client.list(Reconciler.ns_admin_port(zone), secret, type: type, zone: zone.name)
     end
 
     def self.addresses_of(data)
       list = data["addresses"].to_s.split(",").map(&:strip).reject(&:empty?)
       list.presence || [ data["address"] ].compact_blank
     end
-    private_class_method :svc_records
+    private_class_method :records
   end
 end

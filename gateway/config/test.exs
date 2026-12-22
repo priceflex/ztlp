@@ -5,6 +5,10 @@ import Config
 config :ztlp_gateway, :port, 0
 config :ztlp_gateway, :metrics_enabled, false
 
+# The legacy raw-UDP handshake path is refused by default in every other
+# environment; the existing session/integration tests exercise it.
+config :ztlp_gateway, :legacy_udp_handshakes, :allow
+
 # Short timeout for faster test teardown.
 config :ztlp_gateway, :session_timeout_ms, 5_000
 

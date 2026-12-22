@@ -104,6 +104,18 @@ Rails.application.routes.draw do
   post "zone/reconcile", to: "zone#reconcile", as: :zone_reconcile
   patch "zone/ns_key", to: "zone#update_ns_key", as: :zone_ns_key
 
+  # FED-2: Trusted Domains (cross-zone federation).
+  resources :trusted_domains do
+    member do
+      post :test_trust
+      post :rotate_secret
+      post :toggle_status
+    end
+    collection do
+      post :export_bundle
+    end
+  end
+
   # Slice 11a: Setup checklist break-glass acknowledgement (super_admin only).
   post "setup/acknowledge_breakglass", to: "setup#acknowledge_breakglass",
        as: :setup_acknowledge_breakglass

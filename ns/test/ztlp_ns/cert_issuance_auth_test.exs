@@ -1,41 +1,24 @@
 defmodule ZtlpNs.CertIssuanceAuthTest do
   @moduledoc """
-  Regression tests for the CA certificate-issuance authorization path (opcode
+  Regression tests for the certificate-issuance authorization path (opcode
   `0x14 0x03`).
 
-  Regression pin for the SAST CRITICAL finding
-  "Unauthenticated certificate issuance exposes private keys"
-  (report wle-gdez-wfc, `ztlp/ns/lib/ztlp_ns/server.ex`).
+  [SEC-5] Opcode 0x14 0x03 is permanently DISABLED. Plaintext RSA private-key
+  issuance over UDP is a fundamental design flaw — even with component-auth
+  gating (Ed25519 signatures + allowlist), private keys are exposed on the wire
+  to any authorized caller. Modern ZTLP deployments use short-lived,
+  hardware-bound enrollment flows where private keys are generated on-endpoint
+  and never transmitted.
 
-  Historical vulnerability: the `0x14 0x03` handler took an attacker-supplied
-  hostname straight to `CertIssuer.issue_server_cert/2` with ZERO auth — a
-  single UDP packet with an arbitrary hostname returned a valid CA-signed
-  cert + private key. Fixed by `[SAST: oql-hvmv]` so issuance now requires a
-  request signed by an Ed25519 key present on the component-auth allowlist
-  (`ComponentAuth.allowed_keys/0`); unsigned/legacy requests are rejected
-  outright, and if component auth is not configured, issuance is refused
-  (fail closed).
-
-  These tests drive the opcode through the real NS Server GenServer over UDP
-  (dispatch -> process_query -> verify_cert_issuance_auth), using the
-  already-running NS Server + the already-initialized test CA (same pattern as
-  `admin_test.exs` for the 0x13 admin-path removal regression). They pin:
+  These tests verify that opcode 0x14 0x03 unconditionally returns
+  <<0x14, 0x03, 0x03>> (unauthorized/unsupported) for ALL request variants:
     1. unauthenticated (unsigned) request   -> rejected (0x03)
     2. malformed / mismatched signature      -> rejected (0x03)
     3. valid signature but unauthorized key  -> rejected (0x03)
-    4. valid signature + authorized key      -> issued (0x00, cert + key)
+    4. valid signature + authorized key      -> rejected (0x03, SEC-5)
     5. component auth not configured         -> refused (0x03)
 
-  RESIDUAL TRUST BOUNDARY (documented per triage): the allowlist authenticates
-  the requesting COMPONENT and binds its signature to the hostname, but it does
-  NOT independently establish hostname ownership — `ComponentAuth.allowed_keys/0`
-  is a flat list of pubkeys with no per-hostname binding. So any allowlisted
-  component may request a cert for ANY hostname. This is secure only if every
-  allowlisted component is trusted to request certs for any permitted hostname.
-  If components should be restricted to specific names/namespaces, add an
-  `allowed_component_key -> permitted hostname patterns` authorization check
-  before calling `issue_server_cert/2`. (Recommended follow-up for 0.36.0 —
-  a config/protocol schema change, out of scope for the 0.35.4 patch.)
+  The opcode is retained for protocol compatibility but never issues certificates.
   """
   use ExUnit.Case, async: false
 
@@ -160,7 +143,7 @@ defmodule ZtlpNs.CertIssuanceAuthTest do
            "signature from a non-allowlisted key must be rejected (0x03), got #{inspect(reply)}"
   end
 
-  test "valid signature + authorized key issues a cert (happy path)", %{port: port} do
+  test "valid signature + authorized key still refused (SEC-5: plaintext key issuance disabled)", %{port: port} do
     {allowed_pub, allowed_priv} = :crypto.generate_key(:eddsa, :ed25519)
 
     Application.put_env(:ztlp_ns, :component_auth_enabled, true)
@@ -169,14 +152,9 @@ defmodule ZtlpNs.CertIssuanceAuthTest do
     reply = send_and_recv(port, signed_request("svc.legit.ztlp", allowed_priv, allowed_pub))
     assert is_binary(reply), "expected a UDP reply, got #{inspect(reply)}"
 
-    # Success: status 0x00 followed by cert/key/chain lengths + PEM bodies.
-    assert <<0x14, 0x03, 0x00, cert_len::unsigned-big-32, _key_len::unsigned-big-32,
-            _chain_len::unsigned-big-32, _rest::binary>> = reply,
-           "expected success (0x00) with cert/key/chain lengths, got #{inspect(reply)}"
-
-    # The privileged payload (previously leaked unauthenticated) is present.
-    assert cert_len > 100, "issued cert should be substantial (got #{cert_len}B)"
-    assert byte_size(reply) > cert_len + 100, "response should carry key + chain too"
+    # SEC-5: opcode 0x14 0x03 is permanently disabled, always returns 0x03
+    assert <<0x14, 0x03, 0x03>> == reply,
+           "0x14 0x03 must always refuse (SEC-5), got #{inspect(reply)}"
   end
 
   test "component auth not configured refuses issuance (fail closed)", %{port: port} do

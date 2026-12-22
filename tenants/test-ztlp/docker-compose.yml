@@ -33,8 +33,8 @@ services:
       ZTLP_GATEWAY_NS_PORT: "23096"
       ZTLP_HEADER_HMAC_SECRET: "${HMAC_SECRET}"
       ZTLP_GATEWAY_BACKENDS: "auth:bootstrap:3000"
-      ZTLP_GATEWAY_POLICIES: "*:auth" # Defaulting for the onboarding period
-      ZTLP_TRUST_ANCHOR: "pub_e8d3e27aace46acd908ea9deff4cf6f3"
+      ZTLP_GATEWAY_POLICIES: "*.test-ztlp.ztlp:auth" # Zone-scoped allowlist: only nodes in the test-ztlp.ztlp zone may reach the auth onboarding backend. Fail closed for everything else.
+      ZTLP_GATEWAY_TRUST_ANCHORS: "ns:${NS_SIGNING_PUBKEY_HEX}" # NS record-signing public key (64-char hex). Gateway uses this to verify NS-signed device records before accepting them.
     depends_on:
       - ns
       - bootstrap

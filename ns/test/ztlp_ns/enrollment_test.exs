@@ -539,7 +539,162 @@ defmodule ZtlpNs.EnrollmentTest do
     assert <<0x08, 0x00, _::binary>> = Enrollment.process_enroll(enroll_req(token1, pk, nid, name))
 
     token2 = create_token(s)
-    assert <<0x08, 0x00, _::binary>> = Enrollment.process_enroll(enroll_req(token2, pk, nid, name))
+    assert <<0x08, 0x05>> = Enrollment.process_enroll(enroll_req(token2, pk, nid, name))
+  end
+
+  # T-2: ENROLL for an already-claimed name must be refused even when the
+  # public tunnel key matches (an attacker who copied the key cannot take over).
+  describe "T-2: ENROLL refuses to rewrite claimed names (even with copied public key)" do
+    test "device ENROLL targeting a gateway reservation with TTL-0 is refused",
+         %{secret: s, pfx: p} do
+      gw_name = dev_name(p, "gw")
+      gw_pub = :crypto.strong_rand_bytes(32)
+      gw_nid = :crypto.strong_rand_bytes(16)
+
+      # First: create a gateway reservation (TTL-0) using a gateway token
+      gw_token = create_gateway_token(s, gw_name, max_uses: 1)
+      gw_signing = :crypto.strong_rand_bytes(32)
+
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(
+                 enroll_req_signed(gw_token, gw_pub, gw_nid, gw_name, gw_signing)
+               )
+
+      # Verify TTL-0 reservation exists
+      {:ok, gw_rec} = Store.lookup(gw_name, :key)
+      assert gw_rec.ttl == 0
+      assert gw_rec.data["registered_by"] == "gateway-token"
+
+      # Now: device ENROLL with the same public key tries to claim the name
+      # (this should be REFUSED, not downgrade to a finite-TTL device record).
+      # The gateway record stores its SIGNING key as the record's public_key,
+      # so the copied-key attempt must present gw_signing (same-key check is
+      # against the record's public_key), not the discarded gw_pub.
+      dev_token = create_token(s, max_uses: 1)
+      dev_node_id = :crypto.strong_rand_bytes(16)
+
+      assert <<0x08, 0x05>> =
+               Enrollment.process_enroll(enroll_req(dev_token, gw_signing, dev_node_id, gw_name))
+
+      # Verify the record is UNCHANGED: still TTL-0, still gateway-token
+      {:ok, rec} = Store.lookup(gw_name, :key)
+      assert rec.ttl == 0
+      assert rec.data["registered_by"] == "gateway-token"
+      # node_id did not change
+      assert rec.data["node_id"] == Base.encode16(gw_nid, case: :lower)
+    end
+
+    test "device ENROLL targeting an already-enrolled device is refused (even with same pubkey)",
+         %{secret: s, pfx: p} do
+      name = dev_name(p, "taken")
+      pk = :crypto.strong_rand_bytes(32)
+      nid1 = :crypto.strong_rand_bytes(16)
+
+      # First enrollment succeeds
+      token1 = create_token(s, max_uses: 1)
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(enroll_req(token1, pk, nid1, name))
+
+      {:ok, rec1} = Store.lookup(name, :key)
+      assert rec1.data["node_id"] == Base.encode16(nid1, case: :lower)
+
+      # Second enrollment: same pubkey, different token — must be refused
+      token2 = create_token(s, max_uses: 1)
+      nid2 = :crypto.strong_rand_bytes(16)
+
+      assert <<0x08, 0x05>> =
+               Enrollment.process_enroll(enroll_req(token2, pk, nid2, name))
+
+      # Record is unchanged: node_id still the first device's
+      {:ok, rec2} = Store.lookup(name, :key)
+      assert rec2.data["node_id"] == Base.encode16(nid1, case: :lower)
+    end
+
+    test "device ENROLL refusal does not burn a single-use token", %{secret: s, pfx: p} do
+      # Create an already-taken name
+      taken_name = dev_name(p, "taken2")
+      pk = :crypto.strong_rand_bytes(32)
+      nid = :crypto.strong_rand_bytes(16)
+
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(
+                 enroll_req(create_token(s), pk, nid, taken_name)
+               )
+
+      # Now: single-use token targeting the taken name (should fail but NOT spend the token)
+      token = create_token(s, max_uses: 1)
+
+      assert <<0x08, 0x05>> =
+               Enrollment.process_enroll(enroll_req(token, pk, nid, taken_name))
+
+      # Token should still have its use left: enroll a fresh name with it
+      fresh_name = dev_name(p, "after")
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(enroll_req(token, pk, nid, fresh_name))
+
+      assert {:ok, _} = Store.lookup(fresh_name, :key)
+    end
+
+    test "device ENROLL with copied pubkey cannot rewrite SVC record", %{secret: s, pfx: p} do
+      name = dev_name(p, "svc-taken")
+      pk = :crypto.strong_rand_bytes(32)
+      nid1 = :crypto.strong_rand_bytes(16)
+      addr1 = "10.0.0.100:23095"
+
+      # First enrollment with an SVC record
+      token1 = create_token(s, max_uses: 1)
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(enroll_req(token1, pk, nid1, name, addr1))
+
+      {:ok, svc1} = Store.lookup(name, :svc)
+      assert svc1.data["address"] == addr1
+      assert svc1.data["node_id"] == Base.encode16(nid1, case: :lower)
+
+      # Second enrollment with same pubkey but different SVC address
+      token2 = create_token(s, max_uses: 1)
+      nid2 = :crypto.strong_rand_bytes(16)
+      addr2 = "10.0.0.200:23095"
+
+      assert <<0x08, 0x05>> =
+               Enrollment.process_enroll(enroll_req(token2, pk, nid2, name, addr2))
+
+      # SVC record unchanged
+      {:ok, svc2} = Store.lookup(name, :svc)
+      assert svc2.data["address"] == addr1
+      assert svc2.data["node_id"] == Base.encode16(nid1, case: :lower)
+    end
+
+    test "fresh unclaimed name still works after fix", %{secret: s, pfx: p} do
+      name = dev_name(p, "fresh")
+      pk = :crypto.strong_rand_bytes(32)
+      nid = :crypto.strong_rand_bytes(16)
+      token = create_token(s, max_uses: 1)
+
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(enroll_req(token, pk, nid, name))
+
+      {:ok, rec} = Store.lookup(name, :key)
+      assert rec.data["public_key"] == Base.encode16(pk, case: :lower)
+      assert rec.data["node_id"] == Base.encode16(nid, case: :lower)
+    end
+
+    test "gateway ENROLL (flag 0x20) for a fresh name still works after fix",
+         %{secret: s, pfx: p} do
+      gw_name = dev_name(p, "gw2")
+      gw_token = create_gateway_token(s, gw_name, max_uses: 1)
+      gw_pub = :crypto.strong_rand_bytes(32)
+      gw_nid = :crypto.strong_rand_bytes(16)
+      gw_signing = :crypto.strong_rand_bytes(32)
+
+      assert <<0x08, 0x00, _::binary>> =
+               Enrollment.process_enroll(
+                 enroll_req_signed(gw_token, gw_pub, gw_nid, gw_name, gw_signing)
+               )
+
+      {:ok, rec} = Store.lookup(gw_name, :key)
+      assert rec.ttl == 0
+      assert rec.data["registered_by"] == "gateway-token"
+    end
   end
 
   # The ENROLL request carries no proof of the existing owner's keys (the
@@ -1264,7 +1419,7 @@ defmodule ZtlpNs.EnrollmentTest do
       assert :not_found = Store.lookup(name, :svc)
     end
 
-    test "3 same-second enrollments with address for the same device all succeed",
+    test "same-second re-enrollment of a claimed name is refused (T-2)",
          %{secret: s, pfx: p} do
       pk = :crypto.strong_rand_bytes(32)
       nid = :crypto.strong_rand_bytes(16)
@@ -1272,22 +1427,26 @@ defmodule ZtlpNs.EnrollmentTest do
       addr = "10.0.0.77:23095"
       token = create_token(s, max_uses: 3)
 
+      # First enrollment succeeds
       assert <<0x08, 0x00, _::binary>> =
                Enrollment.process_enroll(enroll_req(token, pk, nid, name, addr))
 
       assert {:ok, svc1} = Store.lookup(name, :svc)
 
-      assert <<0x08, 0x00, _::binary>> =
+      # Second enrollment with the same key: refused (T-2 fix — cannot rewrite claimed name)
+      assert <<0x08, 0x05>> =
                Enrollment.process_enroll(enroll_req(token, pk, nid, name, addr))
 
+      # SVC record unchanged (still the first one)
       assert {:ok, svc2} = Store.lookup(name, :svc)
-      assert svc2.serial > svc1.serial
+      assert svc2.serial == svc1.serial
 
-      assert <<0x08, 0x00, _::binary>> =
+      # Third attempt also refused
+      assert <<0x08, 0x05>> =
                Enrollment.process_enroll(enroll_req(token, pk, nid, name, addr))
 
       assert {:ok, svc3} = Store.lookup(name, :svc)
-      assert svc3.serial > svc2.serial
+      assert svc3.serial == svc1.serial
     end
 
     test "restore_env preserves a preset ZTLP_NS_MAX_RECORDS value" do

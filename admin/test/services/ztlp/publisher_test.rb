@@ -173,6 +173,71 @@ class PublisherTest < ActiveSupport::TestCase
     assert_empty @fake.calls
   end
 
+  # T-3: a generation-bearing publish that times out may still have COMMITTED on the NS and
+  # overwritten a newer DEVICE record. The row must be cleared for the minute retry
+  # (DevicePickup.publish_pending!), not skipped for the 6-hourly republish.
+  test "a timed-out publish clears ns_published_at so the minute retry repairs the device" do
+    enrolled = 10.minutes.ago
+    published = 9.minutes.ago # the PREVIOUS ACK stamped the current enrollment; this write carries no newer one
+    d = @zone.devices.create!(name: "timeout-pc", ns_name: "timeout-pc.test.ztlp",
+                              node_id_hex: "ef" * 16, noise_pubkey_hex: "12" * 32,
+                              status: "enrolled", user: @user, enrolled_at: enrolled, ns_published_at: published)
+    boom = Ztlp::NsClient::NsError.new(0x0C, "timeout") # the panel's own timeout code (NsClient REASON_CODES)
+
+    # Both attempts time out (NsClient retries the UDP exchange once), so the NS state is unknown.
+    assert_raises(Ztlp::NsClient::NsError) { publish_device(d, FakeNs.new(throw: boom)) }
+
+    row = audit_for(d).last # capture before the repair below writes its own audit rows
+    assert_equal "failed", row.status
+    assert_equal({ "name" => "timeout-pc.test.ztlp", "type" => "device", "result" => "0x0C timeout" }, row.details)
+
+    assert_nil d.reload.ns_published_at, "a stale/unacked write must not leave the marker current"
+    assert_includes Ztlp::DevicePickup.publish_pending!(ns_client: FakeNs.new).keys, d.ns_name,
+                    "the minute retry republishes the current enrollment"
+    assert_not_nil d.reload.ns_published_at
+  end
+
+  test "a timed-out publish clears a newer enrollment's marker too" do
+    # The harder race: the device was RE-ENROLLED while this older publication was in flight, and
+    # the newer record is already marked published on the row. The timed-out write may have
+    # overwritten it on the NS, so the newer marker must be cleared as well.
+    older_enrolled_at = 10.minutes.ago
+    newer_enrolled_at = 1.minute.ago
+    older_key = "fe" * 16
+    newer_key = "56" * 32
+
+    # Create the device with the OLDER generation, then persist the NEWER generation (both committed
+    # before the stale publish). Keep two instances: older for the stale write, newer to verify persistence.
+    d_older = @zone.devices.create!(name: "rekey-pc", ns_name: "rekey-pc.test.ztlp",
+                                    node_id_hex: "fe" * 16, noise_pubkey_hex: older_key,
+                                    status: "enrolled", user: @user, enrolled_at: older_enrolled_at, ns_published_at: nil)
+    d_older.update!(enrolled_at: newer_enrolled_at, noise_pubkey_hex: newer_key, ns_published_at: Time.current)
+    d_newer = d_older.reload
+
+    ns = FakeNs.new(throw: Ztlp::NsClient::NsError.new(0x0C, "timeout"))
+    assert_raises(Ztlp::NsClient::NsError) { publish_device(d_older, ns) }
+
+    assert_nil d_older.reload.ns_published_at, "the NS may hold the older record: not published"
+    # The newer enrollment (committed before the stale publish) remains intact.
+    assert_equal newer_enrolled_at.to_i, d_newer.reload.enrolled_at.to_i, "the newer enrolled_at remains"
+    assert_equal newer_key, d_newer.noise_pubkey_hex, "the newer key remains"
+    assert_includes Ztlp::DevicePickup.publish_pending!(ns_client: FakeNs.new).keys, d_older.ns_name,
+                    "the minute retry republishes the current enrollment"
+    assert_not_nil d_older.reload.ns_published_at
+  end
+
+  test "a timed-out publish on a marked device clears the marker (not the 6-hourly path)" do
+    boom = Ztlp::NsClient::NsError.new(0x0D, "refused")
+
+    # Device WITH a marker (was published before this timeout): the marker MUST be cleared.
+    @device.update_columns(ns_published_at: 5.minutes.ago, enrolled_at: 10.minutes.ago)
+    published = @device.reload.ns_published_at
+    assert_raises(Ztlp::NsClient::NsError) { publish_device(@device, FakeNs.new(throw: boom)) }
+    assert_nil @device.reload.ns_published_at, "an unacked write must clear the marker for the minute retry"
+    assert_includes Ztlp::DevicePickup.publish_pending!(ns_client: FakeNs.new).keys, @device.ns_name,
+                    "the minute retry republishes the current enrollment"
+  end
+
   # zone.ns_addr is the PUBLIC NS address (embedded in enrollment tokens for devices). The panel
   # itself may reach the NS on an internal address (prod: ztlp-ns:23096 on a docker network), set
   # by ZTLP_NS_PUBLISH_ADDR. Publishing must use that; tokens must keep the public one.

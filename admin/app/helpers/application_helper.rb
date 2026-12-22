@@ -13,7 +13,7 @@ module ApplicationHelper
     [
       "Access",
       [ [ "services", "Services", "app" ], [ "policies", "Policies", "shield" ],
-        [ "enrollments", "Enrollments", "key" ] ]
+        [ "enrollments", "Enrollments", "key" ], [ "trusted_domains", "Trusted Domains", "shield" ] ]
     ],
     [
       "Operations",
@@ -45,7 +45,7 @@ module ApplicationHelper
   def current_route
     case request.path
     when %r{\A/(?:services|applications|gateways)\b} then "services"
-    when %r{\A/(users|devices|groups|policies|enrollments|zone|admins|audit_logs)\b}
+    when %r{\A/(users|devices|groups|policies|enrollments|trusted_domains|zone|admins|audit_logs)\b}
       Regexp.last_match(1)
     else
       "root"
@@ -63,6 +63,7 @@ module ApplicationHelper
     when "services" then services_path
     when "policies" then "/policies"
     when "enrollments" then enrollments_path
+    when "trusted_domains" then trusted_domains_path
     when "zone" then "/zone"
     when "admins" then admins_path
     when "audit_logs" then audit_logs_path

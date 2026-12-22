@@ -252,7 +252,7 @@ impl Pipeline {
                 let auth_tag =
                     &data[packet::HANDSHAKE_HEADER_SIZE - 16..packet::HANDSHAKE_HEADER_SIZE];
 
-                if verify_header_auth_tag(&session.recv_key, aad, auth_tag, packet_seq) {
+                if verify_header_auth_tag(&session.recv_header_key, aad, auth_tag, packet_seq) {
                     AdmissionResult::Pass
                 } else {
                     AdmissionResult::Drop
@@ -271,20 +271,10 @@ impl Pipeline {
             let session_id = SessionId(sid);
 
             if let Some(session) = self.sessions.get(&session_id) {
-                // Extract PacketSeq from data header (offset 18..26, big-endian)
-                let packet_seq = u64::from_be_bytes({
-                    let mut buf = [0u8; 8];
-                    buf.copy_from_slice(&data[18..26]);
-                    buf
-                });
-                // Data header AAD is non-contiguous: bytes before AuthTag + bytes after AuthTag
-                // Layout: [0..26] pre-tag | [26..42] AuthTag | [42..46] ExtLen+PayloadLen
-                let mut aad = Vec::with_capacity(30);
-                aad.extend_from_slice(&data[..26]);
-                aad.extend_from_slice(&data[42..46]);
-                let auth_tag = &data[26..42];
-
-                if verify_header_auth_tag(&session.recv_key, &aad, auth_tag, packet_seq) {
+                // HeaderAuthTag over the tag-free header bytes ([0..26] ++
+                // [42..46]) under the session's header key; for v2 sessions
+                // also requires the v2 marker flag. See transport_keys.
+                if session.rx_keys().verify_header(data) {
                     AdmissionResult::Pass
                 } else {
                     AdmissionResult::Drop

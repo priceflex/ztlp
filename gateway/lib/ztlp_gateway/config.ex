@@ -141,6 +141,17 @@ defmodule ZtlpGateway.Config do
     end
   end
 
+  # Legacy raw-UDP (0x5A37) handshakes (deprecated in favour of QUIC); new
+  # HELLOs are refused unless explicitly allowed. Env ZTLP_GATEWAY_LEGACY_UDP_HANDSHAKES
+  # (allow|refuse) overrides the :legacy_udp_handshakes app env.
+  def get(:legacy_udp_handshakes) do
+    case System.get_env("ZTLP_GATEWAY_LEGACY_UDP_HANDSHAKES") do
+      v when v in ["allow", "ALLOW", "1", "true", "TRUE", "yes"] -> :allow
+      v when v in ["refuse", "REFUSE", "0", "false", "FALSE", "no"] -> :refuse
+      _ -> Application.get_env(:ztlp_gateway, :legacy_udp_handshakes, :refuse)
+    end
+  end
+
   def get(:max_sessions) do
     case System.get_env("ZTLP_GATEWAY_MAX_SESSIONS") do
       nil -> Application.get_env(:ztlp_gateway, :max_sessions, 10_000)

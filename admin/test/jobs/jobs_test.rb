@@ -19,11 +19,11 @@ class JobsTest < ActiveSupport::TestCase
                            role: "super_admin")
   end
 
-  def perform(klass, *args)
-    klass.perform_now(*args)
+  def perform(klass, *args, **kwargs)
+    klass.perform_now(*args, **kwargs)
   end
 
-  def test_republish_ns_job_delegates_to_republisher_for_primary_zone
+  test "republish_ns_job_republishes_every_zone" do
     # The job calls Ztlp::Republisher.run(zone, admin: nil) for every zone; result per zone name.
     Ztlp::Republisher.expects(:run).with(@zone, admin: nil).returns(:ok)
     # perform_now returns the job's return value directly (the service's
@@ -31,7 +31,16 @@ class JobsTest < ActiveSupport::TestCase
     assert_equal({ @zone.name => :ok }, perform(RepublishNsJob))
   end
 
-  def test_republish_ns_job_surfaces_ns_error_as_job_error
+  test "republish_ns_job_with_zone_id_only_republishes_that_zone" do
+    other = Zone.create!(name: "other.test", ns_addr: "203.0.113.20:23096")
+    # FED-2 trusted-domain mutations scope the republish to one zone.
+    Ztlp::Republisher.expects(:run).with(@zone, admin: nil).returns(:ok)
+    Ztlp::Republisher.expects(:run).with(other, admin: nil).never
+
+    assert_equal({ @zone.name => :ok }, perform(RepublishNsJob, zone_id: @zone.id))
+  end
+
+  test "republish_ns_job_surfaces_ns_error_as_job_error" do
     err = Ztlp::NsClient::NsError.new(0x0C, "timeout")
     Ztlp::Republisher.expects(:run).with(@zone, admin: nil).raises(err)
     assert_raises(Ztlp::NsClient::NsError) { perform(RepublishNsJob) }

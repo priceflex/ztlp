@@ -19,7 +19,8 @@ defmodule ZtlpRelay.Stats do
           passed: non_neg_integer(),
           forwarded: non_neg_integer(),
           vip_packets_processed: non_neg_integer(),
-          vip_connections_started: non_neg_integer()
+          vip_connections_started: non_neg_integer(),
+          zone_precheck_denials: non_neg_integer()
         }
 
   @doc """
@@ -43,7 +44,16 @@ defmodule ZtlpRelay.Stats do
   """
   @spec increment(atom()) :: :ok
   def increment(counter)
-      when counter in [:layer1_drops, :layer2_drops, :layer3_drops, :passed, :forwarded, :vip_packets_processed, :vip_connections_started] do
+      when counter in [
+             :layer1_drops,
+             :layer2_drops,
+             :layer3_drops,
+             :passed,
+             :forwarded,
+             :vip_packets_processed,
+             :vip_connections_started,
+             :zone_precheck_denials
+           ] do
     Agent.update(__MODULE__, fn stats ->
       Map.update!(stats, counter, &(&1 + 1))
     end)
@@ -54,7 +64,16 @@ defmodule ZtlpRelay.Stats do
   """
   @spec increment(atom(), non_neg_integer()) :: :ok
   def increment(counter, amount)
-      when counter in [:layer1_drops, :layer2_drops, :layer3_drops, :passed, :forwarded, :vip_packets_processed, :vip_connections_started] do
+      when counter in [
+             :layer1_drops,
+             :layer2_drops,
+             :layer3_drops,
+             :passed,
+             :forwarded,
+             :vip_packets_processed,
+             :vip_connections_started,
+             :zone_precheck_denials
+           ] do
     Agent.update(__MODULE__, fn stats ->
       Map.update!(stats, counter, &(&1 + amount))
     end)
@@ -77,7 +96,8 @@ defmodule ZtlpRelay.Stats do
       passed: 0,
       forwarded: 0,
       vip_packets_processed: 0,
-      vip_connections_started: 0
+      vip_connections_started: 0,
+      zone_precheck_denials: 0
     }
   end
 end

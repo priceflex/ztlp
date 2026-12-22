@@ -1,5 +1,96 @@
 # Changelog
 
+## v0.39.4 — 2026-12-20
+
+- **Admin Panel — Add Service opt-in group suggestions (#168):** operators can
+  now choose existing group(s) or opt into creating 1–2 suggested service-named
+  groups (e.g. `<service>-users`, `<service>-admins`) atomically inside the
+  Add Service transaction, with independent zone validation and duplicate-race
+  handling.
+- **Reliability — per-zone batched `GatewayStatusJob` and env-configurable NS
+  metrics burst cap (#166):** reduced `GatewayStatusJob` NS admin-API calls
+  from `2 * N` per gateway to 2 per zone (`svc` + `key`), made the NS metrics
+  accept-loop burst cap configurable via `ZTLP_NS_METRICS_MAX_REQUESTS_PER_IP`
+  / `ZTLP_NS_METRICS_RATE_WINDOW_SECONDS`, and fixed an atomic `:conns`
+  connection-slot leak on the per-IP 429 path.
+- **Operations — V2-only `GATEWAY_REGISTER` default when `--zone` is set and
+  quiet zero-HMAC V1 reject logs (#167):** `ztlp listen --zone` no longer
+  emits deprecated zero-HMAC V1 `0x0A` frames by default (explicit opt-in via
+  `--legacy-v1-register` / `ZTLP_LEGACY_V1_REGISTER=1`), and the relay logs
+  rejected zero-HMAC V1 frames from un-upgraded gateways at `debug` level while
+  preserving fail-closed rejection and `warning` logs on non-zero bad HMACs.
+- **macOS app 1.4.4 (build 39004):** bundles `ztlp` 0.39.4.
+
+## v0.39.3 — 2026-12-18
+
+- **Security — NS `:legacy` CIDR audit attribution and structured QUIC TOFU
+  fallback warnings (#165):**
+  - Hardened NS admin `:legacy` CIDR handling with explicit multi-tenant vs
+    single-tenant arms and `legacy_secret_configured: true` on rejected
+    union-gate 403 audit entries.
+  - Emitted structured `ztlp::quic_transport::tofu_fallback` warnings on every
+    non-NS-backed TOFU certificate accept (including persistent-client dials
+    with per-connection remote/SNI identity and accurate post-write
+    `pin_written` reporting) so TOFU fallback is never silent.
+- **macOS app 1.4.3 (build 39003):** bundles `ztlp` 0.39.3.
+
+## v0.39.2 — 2026-12-18
+
+- **Security — per-purpose session keys & versioned data header (#163):**
+  derived distinct per-purpose keys and introduced versioned data headers (v2
+  default; explicit opt-in required for v1) on the legacy UDP path to eliminate
+  Poly1305 one-time-key reuse, added RESET replay deduplication, and disabled
+  legacy raw-UDP handshakes in the Elixir gateway by default.
+- **Security — disable NS opcode `0x14 0x03` plaintext private-key issuance
+  (#161):** the name server unconditionally refuses `0x14 0x03` and the Elixir
+  gateway no longer sends or accepts plaintext TLS private keys over UDP.
+- **Security — scrub committed demo keys/secrets & add `gitleaks` CI (#162):**
+  removed committed demo key/log files, switched demo and full-stack compose
+  files to fail-closed required environment variable placeholders, and added a
+  pinned `gitleaks` secret-scanning job to CI.
+- **Security — relay sender/zone pre-check on `CLIENT_ROUTE` admission (#160):**
+  enforced zone isolation on V2 and per-zone-authenticated V1 admission
+  (including dual-registered legacy aliases and shared-address registrations)
+  with multi-zone denial tests.
+- **Security — replace wildcard onboarding gateway policies (#156):** removed
+  wildcard `*:auth` / `allow: :all` defaults in onboarding/test configs in
+  favor of fail-closed zone-scoped defaults.
+- **Security — refuse device `ENROLL` on claimed names & gateway reservations
+  (#157):** prevented `0x07` device `ENROLL` with a copied public key from
+  overwriting an already-claimed name or downgrading a TTL-0 gateway
+  reservation.
+- **Reliability — gateway NS lookup UDP retry & bounded positive TTL cache
+  (#155, #154):** added 3-attempt UDP retry and a shared bounded 15s positive
+  TTL cache (capped to remaining record lifetime) to eliminate false
+  `POLICY DENIED` failures under transient WAN loss or NS rate limiting.
+- **Reliability — listener startup on transient initial NS publish timeout
+  (#159, #140):** `ztlp listen` now starts serving on transient boot NS publish
+  errors and retries with bounded backoff in the background while failing fast
+  on permanent config/auth rejections.
+- **Reliability — Admin stale publish timeout recovery (#158):** clears
+  `ns_published_at` on timed-out/unacknowledged device publishes and serializes
+  minute retries with owner changes under row locks.
+- **macOS app 1.4.2 (build 39002):** bundles `ztlp` 0.39.2.
+
+## v0.39.1 — 2026-12-15
+
+- **Security — fail-closed HTTP identity header injection (#151):** both the
+  Rust and Elixir gateways now enforce streaming fail-closed HTTP/1.1 framing
+  and header stripping across plaintext mux, TLS-terminated mux, and legacy
+  streams, reject ambiguous `Content-Length`/`Transfer-Encoding` and malformed
+  chunked framing, and scope async checkout/TLS callbacks to prevent stream-ID
+  reuse races.
+- **Security — Rust dependency updates & `cargo-audit` CI (#152):** upgraded
+  vulnerable Rust transitive dependencies, committed `proto/Cargo.lock`, and
+  added `cargo-audit` to CI.
+- **Security — Name Server enrollment persistence & `register_device` hardening
+  (#153):** persisted enrollment token usage counts across restarts in Mnesia
+  with per-node G-Counter CRDT reconciliation across cluster joins/leaves,
+  enforced enrollment pause gates during transitions, and hardened
+  `register_device` validation.
+- **macOS app 1.4.1 (build 39001):** bundles `ztlp` 0.39.1 with the H1/H2
+  security fixes.
+
 ## v0.39.0 — 2026-12-08
 
 - **Gateways reserve their own name (gateway install tokens).** The admin

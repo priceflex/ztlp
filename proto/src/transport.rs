@@ -13,14 +13,9 @@ use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
-use chacha20poly1305::{
-    aead::{Aead, KeyInit},
-    ChaCha20Poly1305, Nonce,
-};
-
 use crate::error::TransportError;
-use crate::packet::{DataHeader, SessionId, ZtlpPacket};
-use crate::pipeline::{compute_header_auth_tag, AdmissionResult, Pipeline};
+use crate::packet::{DataHeader, SessionId};
+use crate::pipeline::{AdmissionResult, Pipeline};
 
 /// Maximum UDP datagram size we'll handle.
 /// iOS NE: 2048B to avoid memory pressure (15MB limit).
@@ -115,41 +110,20 @@ impl TransportNode {
         // can process incoming packets while ACKs/keepalives are being sent.
         // Without this, a flood of re-ACKs during duplicate storms holds the
         // pipeline lock continuously, blocking recv_data() and stalling the session.
-        let (seq, send_key) = {
+        let (seq, tx) = {
             let mut pipeline = self.pipeline.lock().await;
             let session = pipeline.get_session_mut(&session_id).ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "session not found")
             })?;
             let seq = session.next_send_seq();
-            let key = session.send_key;
-            (seq, key)
+            (seq, session.tx_keys())
         }; // pipeline lock released here
 
-        // Encrypt the payload (outside lock)
-        let cipher = ChaCha20Poly1305::new((&send_key).into());
-        // Use packet sequence as nonce (padded to 12 bytes)
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[4..12].copy_from_slice(&seq.to_le_bytes());
-        let nonce = Nonce::from_slice(&nonce_bytes);
-
-        let encrypted = cipher
-            .encrypt(nonce, plaintext)
+        // Encrypt + authenticate outside the lock (format-specific; see
+        // transport_keys). Refuses sequence numbers at the per-key limit.
+        let data = tx
+            .seal(session_id, seq, plaintext)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-
-        // Build the data header
-        let mut header = DataHeader::new(session_id, seq);
-        header.payload_len = encrypted.len() as u16;
-
-        // Compute HeaderAuthTag over the header AAD
-        let aad = header.aad_bytes();
-        header.header_auth_tag = compute_header_auth_tag(&send_key, &aad, seq);
-
-        // Assemble the packet
-        let packet = ZtlpPacket::Data {
-            header,
-            payload: encrypted,
-        };
-        let data = packet.serialize();
 
         self.send_raw(&data, dest).await?;
         Ok(seq)
@@ -167,35 +141,17 @@ impl TransportNode {
         session_id: SessionId,
         plaintext: &[u8],
     ) -> Result<Vec<u8>, TransportError> {
-        let (seq, send_key) = {
+        let (seq, tx) = {
             let mut pipeline = self.pipeline.lock().await;
             let session = pipeline.get_session_mut(&session_id).ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "session not found")
             })?;
             let seq = session.next_send_seq();
-            let key = session.send_key;
-            (seq, key)
+            (seq, session.tx_keys())
         };
-
-        let cipher = ChaCha20Poly1305::new((&send_key).into());
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[4..12].copy_from_slice(&seq.to_le_bytes());
-        let nonce = Nonce::from_slice(&nonce_bytes);
-
-        let encrypted = cipher
-            .encrypt(nonce, plaintext)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-
-        let mut header = DataHeader::new(session_id, seq);
-        header.payload_len = encrypted.len() as u16;
-        let aad = header.aad_bytes();
-        header.header_auth_tag = compute_header_auth_tag(&send_key, &aad, seq);
-
-        let packet = ZtlpPacket::Data {
-            header,
-            payload: encrypted,
-        };
-        Ok(packet.serialize())
+        Ok(tx
+            .seal(session_id, seq, plaintext)
+            .map_err(|e| std::io::Error::other(e.to_string()))?)
     }
 
     /// Send data using a specific (pre-assigned) sequence number.
@@ -219,30 +175,14 @@ impl TransportNode {
             std::io::Error::new(std::io::ErrorKind::NotFound, "session not found")
         })?;
 
-        let send_key = session.send_key;
-
-        // Encrypt with the original seq as nonce
-        let cipher = ChaCha20Poly1305::new((&send_key).into());
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[4..12].copy_from_slice(&seq.to_le_bytes());
-        let nonce = Nonce::from_slice(&nonce_bytes);
-
-        let encrypted = cipher
-            .encrypt(nonce, plaintext)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-
-        let mut header = DataHeader::new(session_id, seq);
-        header.payload_len = encrypted.len() as u16;
-        let aad = header.aad_bytes();
-        header.header_auth_tag = compute_header_auth_tag(&send_key, &aad, seq);
-
-        let packet = ZtlpPacket::Data {
-            header,
-            payload: encrypted,
-        };
-
-        let data = packet.serialize();
+        let tx = session.tx_keys();
         drop(pipeline);
+
+        // Re-seal with the original seq (deterministic for identical
+        // plaintext; the caller must pass the same plaintext).
+        let data = tx
+            .seal(session_id, seq, plaintext)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         self.send_raw(&data, dest).await?;
         Ok(())
     }
@@ -309,10 +249,7 @@ impl TransportNode {
                 AdmissionResult::Pass => {
                     if let Ok(header) = DataHeader::deserialize(&data) {
                         if let Some(session) = pipeline.get_session(&header.session_id) {
-                            let recv_key = session.recv_key;
-                            let encrypted_payload =
-                                data[crate::packet::DATA_HEADER_SIZE..].to_vec();
-                            Some((header, recv_key, encrypted_payload))
+                            Some((header, session.rx_keys()))
                         } else {
                             println!("[ZTLP-PIPELINE] session not found for sid={} (data packet passed pipeline but no session)", header.session_id);
                             None
@@ -334,35 +271,18 @@ impl TransportNode {
         }; // pipeline lock released HERE — before crypto
 
         // Decrypt OUTSIDE the pipeline lock
-        if let Some((header, recv_key, encrypted_payload)) = crypto_info {
-            // ── Layer 4: Anti-replay check ──
-            // Check the packet sequence against the replay window BEFORE
-            // returning plaintext. This must happen inside the pipeline lock
-            // because check_replay() mutates the session's replay_window bitmap.
-            //
-            // The check is performed AFTER decryption so that replayed packets
-            // with invalid ciphertext (wrong key / corrupted) fail at Layer 3
-            // (auth tag) before reaching the replay window — the replay window
-            // only tracks authenticated, valid packets.
-            //
-            // However, the replay check needs mutable access to the pipeline,
-            // so we re-acquire it here (briefly, after decryption).
-            let plaintext = {
-                let cipher = ChaCha20Poly1305::new((&recv_key).into());
-                let mut nonce_bytes = [0u8; 12];
-                nonce_bytes[4..12].copy_from_slice(&header.packet_seq.to_le_bytes());
-                let nonce = Nonce::from_slice(&nonce_bytes);
-
-                match cipher.decrypt(nonce, encrypted_payload.as_slice()) {
-                    Ok(plaintext) => plaintext,
-                    Err(e) => {
-                        println!(
-                            "[ZTLP-DECRYPT] FAILED seq={} session={} err={}",
-                            header.packet_seq, header.session_id, e
-                        );
-                        warn!("payload decryption failed: {}", e);
-                        return Ok(None);
-                    }
+        if let Some((header, rx)) = crypto_info {
+            // Anti-replay is checked AFTER authentication so the replay
+            // window only tracks authenticated packets.
+            let plaintext = match rx.open_payload(&data, &header) {
+                Ok(plaintext) => plaintext,
+                Err(e) => {
+                    println!(
+                        "[ZTLP-DECRYPT] FAILED seq={} session={} err={}",
+                        header.packet_seq, header.session_id, e
+                    );
+                    warn!("payload decryption failed: {}", e);
+                    return Ok(None);
                 }
             };
 

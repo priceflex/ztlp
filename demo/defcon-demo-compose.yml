@@ -29,7 +29,9 @@ services:
       ZTLP_NS_MAX_RECORDS: "10000"
       ZTLP_NS_STORAGE_MODE: "ram_copies"
       ZTLP_NS_REQUIRE_REGISTRATION_AUTH: "false"
-      ZTLP_ENROLLMENT_SECRET: "06984504bf07f1cd8462fd9909dcd39cd3e04beb96100a3bbe45eb6113025103"
+      # SEC-4: enrollment secret comes from the environment (required).
+      # Generate once per deployment: openssl rand -hex 32
+      ZTLP_ENROLLMENT_SECRET: "${ZTLP_ENROLLMENT_SECRET:?set ZTLP_ENROLLMENT_SECRET}"
       ZTLP_CA_DIR: "/data/ca"
       ZTLP_CA_AUTO_INIT: "true"
       # Demo CA passphrase — throwaway, safe to publish (demo stack).
@@ -37,11 +39,13 @@ services:
       ZTLP_GATEWAY_SERVICE_ZONE: "defcon.ztlp"
       ZTLP_LOG_FORMAT: "json"
       ZTLP_LOG_LEVEL: "info"
-      # Pinned NS registration-signing key (demo-only, safe to publish).
-      # NS signs every device KEY/SVC record with this key; the gateway's
-      # ZTLP_GATEWAY_TRUST_ANCHORS below MUST be its Ed25519 public key or
-      # identity lookups fail with :untrusted_signer ("unknown:<hex>" on
-      # the dashboard). Pinned by ns/test/ztlp_ns/demo_trust_anchor_consistency_test.exs.
+      # NS registration-signing key (SEC-4: no longer committed — generate
+      # locally per deployment, see demo/CLOUD-QUICKSTART.md "Secrets &
+      # keys"). NS signs every device KEY/SVC record with this key; the
+      # gateway's ZTLP_GATEWAY_TRUST_ANCHORS below MUST be its Ed25519
+      # public key or identity lookups fail with :untrusted_signer
+      # ("unknown:<hex>" on the dashboard). Pinned by
+      # ns/test/ztlp_ns/demo_trust_anchor_consistency_test.exs.
       ZTLP_NS_IDENTITY_KEY_FILE: "/data/ns-registration.key"
     volumes:
       - ~/.ztlp/ca:/data/ca
@@ -107,7 +111,10 @@ services:
       ZTLP_GATEWAY_POLICIES: "role:admin:admin-panel,*:tcp:443"
       ZTLP_GATEWAY_TRUST_ANCHORS: "defcon.ztlp:384c5f1d4c97fda1b760550152de3f8175db8293469e0a8e2cb6ee2451bee387"
       ZTLP_HEADER_SIGNING_ENABLED: "true"
-      ZTLP_HEADER_HMAC_SECRET: "supersecretkey"
+      # SEC-4: HMAC signing key comes from the environment (required).
+      # Generate once per deployment: openssl rand -hex 32
+      # This key MUST match the dashboard's ZTLP_DEMO_HMAC_KEY below.
+      ZTLP_HEADER_HMAC_SECRET: "${ZTLP_HEADER_HMAC_SECRET:?set ZTLP_HEADER_HMAC_SECRET}"
       ZTLP_LOG_FORMAT: "json"
       ZTLP_LOG_LEVEL: "info"
     depends_on:
@@ -127,4 +134,7 @@ services:
     ports:
       - "8420:8420"
     environment:
-      ZTLP_DEMO_HMAC_KEY: "supersecretkey"
+      # SEC-4: HMAC verification key comes from the environment (required).
+      # Generate once per deployment: openssl rand -hex 32
+      # This key MUST match the gateway's ZTLP_HEADER_HMAC_SECRET above.
+      ZTLP_DEMO_HMAC_KEY: "${ZTLP_HEADER_HMAC_SECRET:?set ZTLP_HEADER_HMAC_SECRET}"

@@ -33,9 +33,11 @@ defmodule ZtlpNs.CertIssuer do
   - `opts` — options:
     - `:san_dns` — additional DNS SANs
     - `:validity_days` — certificate validity (default: 7)
-    - `:key_type` — `:rsa4096` or `:ed25519` (default: `:rsa4096`)
+    - `:key_type` — `:ecdsa_p256` (default), `:rsa4096`, or `:rsa2048`
 
   Returns `{:ok, %{cert_pem: String.t(), key_pem: String.t(), chain_pem: String.t()}}` or `{:error, term()}`.
+
+  Raises `ArgumentError` for unknown `:key_type` values.
   """
   @spec issue_server_cert(String.t(), keyword()) :: {:ok, map()} | {:error, term()}
   def issue_server_cert(hostname, opts \\ []) do
@@ -44,8 +46,12 @@ defmodule ZtlpNs.CertIssuer do
 
       validity_days = Keyword.get(opts, :validity_days, @default_server_validity_days)
       san_dns = Keyword.get(opts, :san_dns, [])
-      key_type = Keyword.get(opts, :key_type, :rsa4096)
+      key_type = Keyword.get(opts, :key_type, :ecdsa_p256)
       serial = ZtlpNs.X509.generate_serial()
+
+      # Validate before generating so an unknown key_type raises
+      # ArgumentError instead of silently falling back to RSA.
+      validate_key_type!(key_type)
 
       # Generate service keypair
       {pub, priv} = generate_keypair(key_type)
@@ -91,7 +97,7 @@ defmodule ZtlpNs.CertIssuer do
   Issue a client certificate for mTLS with ZTLP assurance extensions.
 
   ## Parameters
-  - `node_name` — client's node name (e.g., "steve-laptop.corp.ztlp")
+  - `node_name` — client's node name (e.g., "node1.example.ztlp")
   - `node_id` — 16-byte NodeID binary
   - `opts` — options:
     - `:validity_days` — certificate validity (default: 30)
@@ -99,9 +105,11 @@ defmodule ZtlpNs.CertIssuer do
     - `:assurance` — assurance level (:hardware, :device_bound, :software, :unknown)
     - `:key_source` — key source string ("yubikey", "tpm", etc.)
     - `:attestation_verified` — boolean
-    - `:key_type` — `:rsa4096` or `:ed25519` (default: `:rsa4096`)
+    - `:key_type` — `:ecdsa_p256` (default), `:rsa4096`, or `:rsa2048`
 
   Returns `{:ok, %{cert_pem: String.t(), key_pem: String.t(), chain_pem: String.t()}}` or `{:error, term()}`.
+
+  Raises `ArgumentError` for unknown `:key_type` values.
   """
   @spec issue_client_cert(String.t(), binary(), keyword()) :: {:ok, map()} | {:error, term()}
   def issue_client_cert(node_name, node_id, opts \\ []) do
@@ -113,8 +121,12 @@ defmodule ZtlpNs.CertIssuer do
       assurance = Keyword.get(opts, :assurance, :software)
       key_source = Keyword.get(opts, :key_source, "file")
       attestation_verified = Keyword.get(opts, :attestation_verified, false)
-      key_type = Keyword.get(opts, :key_type, :rsa4096)
+      key_type = Keyword.get(opts, :key_type, :ecdsa_p256)
       serial = ZtlpNs.X509.generate_serial()
+
+      # Validate before generating so an unknown key_type raises
+      # ArgumentError instead of silently falling back to RSA.
+      validate_key_type!(key_type)
 
       {pub, priv} = generate_keypair(key_type)
 
@@ -240,9 +252,24 @@ defmodule ZtlpNs.CertIssuer do
 
   # ── Internal ───────────────────────────────────────────────────────
 
+  @doc false
+  defdelegate validate_key_type!(key_type), to: ZtlpNs.CertAuthority
+
+  defp generate_keypair(:ecdsa_p256), do: ZtlpNs.X509.generate_ecdsa_p256_keypair()
   defp generate_keypair(:rsa4096), do: ZtlpNs.X509.generate_rsa_keypair()
   defp generate_keypair(:rsa2048), do: ZtlpNs.X509.generate_rsa_keypair(2048)
-  defp generate_keypair(_), do: ZtlpNs.X509.generate_rsa_keypair()
+  defp generate_keypair(other) do
+    raise ArgumentError, """
+    Unknown key_type: #{inspect(other)}
+
+    Supported key types:
+      * :ecdsa_p256 — ECDSA with P-256 curve (default, recommended)
+      * :rsa4096 — RSA 4096-bit (legacy, slower but maximum compatibility)
+      * :rsa2048 — RSA 2048-bit (legacy, for tests)
+
+    No silent fallback: this must be explicit.
+    """
+  end
 
   defp track_certificate(name, cert_pem, metadata) do
     try do

@@ -30,6 +30,7 @@ use ztlp_proto::handshake::HandshakeContext;
 use ztlp_proto::identity::{NodeId, NodeIdentity};
 use ztlp_proto::packet::{HandshakeHeader, MsgType, SessionId, HANDSHAKE_HEADER_SIZE};
 use ztlp_proto::pipeline::Pipeline;
+use ztlp_proto::transport_keys::{self, FormatPolicy};
 use ztlp_proto::tunnel::{self, MAX_PLAINTEXT_PER_PACKET};
 
 // ─── CLI ────────────────────────────────────────────────────────────────────
@@ -163,7 +164,7 @@ async fn bench_ztlp_tunnel(
     let mut server_ctx = HandshakeContext::new_responder(&server_identity)?;
 
     // Message 1: HELLO
-    let msg1 = client_ctx.write_message(&[])?;
+    let msg1 = client_ctx.write_message(&transport_keys::initiator_offer())?;
     let mut hello_hdr = HandshakeHeader::new(MsgType::Hello);
     hello_hdr.session_id = session_id;
     hello_hdr.src_node_id = *client_identity.node_id.as_bytes();
@@ -176,10 +177,12 @@ async fn bench_ztlp_tunnel(
     let mut recv_buf = vec![0u8; 65535];
     let (n, client_addr) = server_udp.recv_from(&mut recv_buf).await?;
     let _recv1_hdr = HandshakeHeader::deserialize(&recv_buf[..n])?;
-    server_ctx.read_message(&recv_buf[HANDSHAKE_HEADER_SIZE..n])?;
+    let payload1 = server_ctx.read_message(&recv_buf[HANDSHAKE_HEADER_SIZE..n])?;
+    let (data_format, msg2_payload) =
+        transport_keys::responder_select(FormatPolicy::process_default(), &payload1)?;
 
     // Message 2: HELLO_ACK
-    let msg2 = server_ctx.write_message(&[])?;
+    let msg2 = server_ctx.write_message(&msg2_payload)?;
     let mut ack_hdr = HandshakeHeader::new(MsgType::HelloAck);
     ack_hdr.session_id = session_id;
     ack_hdr.src_node_id = *server_identity.node_id.as_bytes();
@@ -190,7 +193,13 @@ async fn bench_ztlp_tunnel(
 
     // Client receives HELLO_ACK
     let (n, _) = client_udp.recv_from(&mut recv_buf).await?;
-    client_ctx.read_message(&recv_buf[HANDSHAKE_HEADER_SIZE..n])?;
+    let payload2 = client_ctx.read_message(&recv_buf[HANDSHAKE_HEADER_SIZE..n])?;
+    let confirmed_format =
+        transport_keys::initiator_confirm(FormatPolicy::process_default(), &payload2)?;
+    assert_eq!(
+        confirmed_format, data_format,
+        "data format negotiation mismatch"
+    );
 
     // Message 3: Final
     let msg3 = client_ctx.write_message(&[])?;
@@ -213,8 +222,10 @@ async fn bench_ztlp_tunnel(
     let client_peer_id = NodeId::from_bytes(*server_identity.node_id.as_bytes());
     let server_peer_id = NodeId::from_bytes(*client_identity.node_id.as_bytes());
 
-    let (_, client_session) = client_ctx.finalize(client_peer_id, session_id)?;
-    let (_, server_session) = server_ctx.finalize(server_peer_id, session_id)?;
+    let (_, client_session) =
+        client_ctx.finalize_with_format(client_peer_id, session_id, data_format)?;
+    let (_, server_session) =
+        server_ctx.finalize_with_format(server_peer_id, session_id, data_format)?;
 
     // Register sessions
     {

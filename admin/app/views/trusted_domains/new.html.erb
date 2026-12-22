@@ -1,0 +1,19 @@
+<% content_for :title, "New Trusted Domain - ZTLP Directory" %>
+<div class="page-head"><div><h1>New trusted domain</h1><p class="lede">Import a peer trust bundle or enter the NS details manually.</p></div></div>
+
+<%= form_with url: trusted_domains_path, method: :post, class: "stack", id: "import-form" do %>
+  <div class="panel">
+    <div class="panel-b form-grid">
+      <div class="field">
+        <%= label_tag :bundle, "Paste Trust Bundle" %>
+        <%= text_area_tag :bundle, nil, rows: 4, class: "mono", placeholder: "ztlp-trust-v1:..." %>
+        <p class="hint">One-click import from a peer's exported trust bundle.</p>
+      </div>
+      <div class="actions">
+        <%= submit_tag "Import bundle", class: "btn" %>
+      </div>
+    </div>
+  </div>
+<% end %>
+
+<%= render "form" %>

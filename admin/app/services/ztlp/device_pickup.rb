@@ -107,7 +107,31 @@ module Ztlp
             .where.not(zones: { authority_seed_ct: [ nil, "" ] })
             .where("devices.enrolled_at > ?", RETRY_WINDOW.ago)
             .where("devices.ns_published_at IS NULL OR devices.ns_published_at < devices.enrolled_at")
-            .find_each.map { |d| [ d.ns_name, publish_owner(d, ns_client) ] }.to_h
+            .find_each.map { |d| [ d.ns_name, publish_owner_stale_retry(d, ns_client) ] }.to_h
+    end
+
+    # Serialize a minute-retry with concurrent owner changes (DevicesController#assign_owner).
+    # A delayed retry may see the device with owner A cached, then assign_owner changes owner to C.
+    # Reload inside the lock and check ns_published_at is still stale/nil BEFORE building the NS payload,
+    # so the retry never publishes stale owner A over newly committed owner C.
+    def self.publish_owner_stale_retry(device, ns_client)
+      return :no_owner if device.user.nil?
+      return :no_authority unless device.zone.authority_configured?
+
+      result = :published
+      # Reload inside the lock to get current owner (assign_owner may have committed while we waited).
+      Publisher.serialized_device!(device) do |locked_device|
+        # Only republish if the marker is still stale/nil; a newer ACK may have marked it published.
+        next result = :already_published unless locked_device.ns_published_at.nil? ||
+                                                 locked_device.ns_published_at < locked_device.enrolled_at
+
+        # Publish the reloaded device: Records.device_data builds from the current owner.
+        Publisher.publish_device!(locked_device, ns_client: ns_client)
+      end
+      result
+    rescue *NS_ERRORS, Ztlp::Records::Error => e
+      Rails.logger.warn("device_pickup publish #{device.ns_name}: #{e.class}: #{e.message}")
+      :publish_failed
     end
 
     def self.publish_owner(device, ns_client)

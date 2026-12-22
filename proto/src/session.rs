@@ -13,11 +13,12 @@
 #![deny(unsafe_code)]
 #![deny(clippy::unwrap_used)]
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use crate::identity::NodeId;
 use crate::packet::SessionId;
+use crate::transport_keys::{DataFormat, RxKeys, TxKeys};
 
 /// Default anti-replay window size (number of packets to track).
 pub const DEFAULT_REPLAY_WINDOW: u64 = 64;
@@ -104,10 +105,18 @@ pub struct SessionState {
     pub session_id: SessionId,
     /// Peer's NodeID.
     pub peer_node_id: NodeId,
-    /// Key for encrypting outbound packets (send direction).
+    /// Key for encrypting outbound packet payloads (send direction).
     pub send_key: [u8; 32],
-    /// Key for decrypting/verifying inbound packets (receive direction).
+    /// Key for decrypting inbound packet payloads (receive direction).
     pub recv_key: [u8; 32],
+    /// Key for outbound HeaderAuthTags. Equal to `send_key` only for the
+    /// legacy v1 data format.
+    pub send_header_key: [u8; 32],
+    /// Key for verifying inbound HeaderAuthTags. Equal to `recv_key` only
+    /// for the legacy v1 data format.
+    pub recv_header_key: [u8; 32],
+    /// Data-packet format negotiated for this session.
+    pub data_format: DataFormat,
     /// Next outbound packet sequence number (atomic for sharing with ACK sender thread).
     pub send_seq: Arc<AtomicU64>,
     /// Anti-replay window for inbound packets.
@@ -117,7 +126,10 @@ pub struct SessionState {
 }
 
 impl SessionState {
-    /// Create a new session state.
+    /// Create a new session state with LEGACY v1 keys (one key per
+    /// direction for both payload and header tag). Data-path sessions
+    /// established by a handshake use [`SessionState::with_keys`] via
+    /// `HandshakeContext::finalize_with_format`.
     pub fn new(
         session_id: SessionId,
         peer_node_id: NodeId,
@@ -136,9 +148,46 @@ impl SessionState {
             peer_node_id,
             send_key,
             recv_key,
+            send_header_key: send_key,
+            recv_header_key: recv_key,
+            data_format: DataFormat::V1,
             send_seq: Arc::new(AtomicU64::new(0)),
             replay_window: ReplayWindow::new(window_size),
             multipath,
+        }
+    }
+
+    /// Create a session state from explicit per-purpose keys.
+    pub fn with_keys(
+        session_id: SessionId,
+        peer_node_id: NodeId,
+        tx: TxKeys,
+        rx: RxKeys,
+        multipath: bool,
+    ) -> Self {
+        debug_assert_eq!(tx.format, rx.format);
+        let mut s = Self::new(session_id, peer_node_id, tx.payload, rx.payload, multipath);
+        s.send_header_key = tx.header;
+        s.recv_header_key = rx.header;
+        s.data_format = tx.format;
+        s
+    }
+
+    /// Sending keys (format + payload key + header key).
+    pub fn tx_keys(&self) -> TxKeys {
+        TxKeys {
+            format: self.data_format,
+            payload: self.send_key,
+            header: self.send_header_key,
+        }
+    }
+
+    /// Receiving keys (format + payload key + header key).
+    pub fn rx_keys(&self) -> RxKeys {
+        RxKeys {
+            format: self.data_format,
+            payload: self.recv_key,
+            header: self.recv_header_key,
         }
     }
 
@@ -146,7 +195,7 @@ impl SessionState {
     /// Thread-safe: can be called from both the async transport and the
     /// OS-thread ACK sender (via the shared Arc<AtomicU64>).
     pub fn next_send_seq(&mut self) -> u64 {
-        self.send_seq.fetch_add(1, Ordering::Relaxed)
+        crate::transport_keys::reserve_seqs(&self.send_seq, 1)
     }
 
     /// Get a clone of the atomic send_seq counter for sharing with the

@@ -1,7 +1,14 @@
 defmodule ZtlpGateway.ConfigTest do
   use ExUnit.Case, async: false
 
-  alias ZtlpGateway.Config
+  alias ZtlpGateway.{Config, PolicyEngine}
+
+  # Capture the compiled-in default policies at compile time, before any
+  # test can mutate Application env. This is immune to seed-order issues
+  # where other tests leave :policies in a mutated state.
+  @default_policies Application.compile_env(:ztlp_gateway, :policies, [])
+
+  defp compiled_default_policies, do: @default_policies
 
   describe "get(:backends) with env var" do
     test "parses ZTLP_GATEWAY_BACKENDS env var" do
@@ -143,6 +150,86 @@ defmodule ZtlpGateway.ConfigTest do
       System.delete_env("ZTLP_GATEWAY_POLICIES")
       policies = Config.get(:policies)
       assert is_list(policies)
+    end
+  end
+
+  describe "SEC-8 fail-closed defaults" do
+    # The compiled-in default policy set must never grant :all (any
+    # authenticated node) access, and must never contain a bare "*"
+    # identity. An unconfigured gateway denies every peer until an
+    # operator writes explicit zone-scoped rules.
+
+    test "compiled default config contains no allow: :all" do
+      policies = compiled_default_policies()
+      assert is_list(policies)
+
+      refute Enum.any?(policies, fn %{allow: allow} -> allow == :all end),
+             "default gateway config must not contain allow: :all (SEC-8)"
+
+      refute Enum.any?(policies, fn
+               %{allow: allow} when is_list(allow) -> "*" in allow
+               _ -> false
+             end),
+             "default gateway config must not contain a bare \"*\" identity (SEC-8)"
+    end
+
+    test "every default rule allowlist is non-empty and explicit" do
+      policies = compiled_default_policies()
+
+      for %{service: svc, allow: allow} <- policies do
+        assert is_list(allow), "default rule for #{svc} must be an explicit allowlist"
+        refute Enum.empty?(allow), "default rule for #{svc} must not be an empty allowlist"
+      end
+    end
+
+    test "unknown/cross-zone peers are denied by the default config" do
+      # Load the compiled-in defaults into the running policy engine (the
+      # app supervisor already started it) and verify fail-closed behavior.
+      # Read defaults from the source file (not Application env) so seed order
+      # in other tests cannot mutate the expected values.
+      default_policies = compiled_default_policies()
+      System.delete_env("ZTLP_GATEWAY_POLICIES")
+
+      # Capture the current PolicyEngine rules so we can restore them in
+      # on_exit. This test mutates the engine; without cleanup, later tests
+      # (especially async ones) may see stale rules from this block.
+      previous_rules = PolicyEngine.rules()
+
+      on_exit(fn ->
+        # Restore the engine to the exact state it had before this test ran.
+        for {svc, _} <- PolicyEngine.rules() do
+          PolicyEngine.delete_rule(svc)
+        end
+
+        for {svc, allow} <- previous_rules do
+          PolicyEngine.put_rule(svc, allow)
+        end
+      end)
+
+      # Simulate what PolicyEngine.init/1 does with the compiled defaults
+      for {svc, _} <- PolicyEngine.rules() do
+        PolicyEngine.delete_rule(svc)
+      end
+
+      for %{service: svc, allow: allow} <- default_policies do
+        PolicyEngine.put_rule(svc, allow)
+      end
+
+      # A peer in an unrelated zone is denied for every configured service
+      for svc <- ["web", "ssh"] do
+        refute PolicyEngine.authorize?("attacker.evil-zone.ztlp", svc),
+               "cross-zone peer must be denied for #{svc}"
+
+        refute PolicyEngine.authorize?("unknown-host", svc),
+               "unauthenticated peer must be denied for #{svc}"
+      end
+
+      # Unknown services deny everything (no rule, no "default" catch-all)
+      refute PolicyEngine.authorize?("node1.example.ztlp", "never-configured")
+
+      # The explicit allowlist still admits its intended members
+      assert PolicyEngine.authorize?("node1.example.ztlp", "web")
+      assert PolicyEngine.authorize?("admin.example.ztlp", "ssh")
     end
   end
 

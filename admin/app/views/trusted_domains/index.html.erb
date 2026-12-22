@@ -1,0 +1,48 @@
+<% content_for :title, "Trusted Domains - ZTLP Directory" %>
+<div class="page-head">
+  <div><h1>Trusted Domains</h1><p class="lede">Federated domains that can authenticate users and groups across zone boundaries.</p></div>
+  <% if operator? %>
+    <div class="actions">
+      <%= button_to "Export My Trust Bundle", export_bundle_trusted_domains_path, method: :post, class: "btn", form_class: "inline" %>
+      <%= link_to "New trusted domain", new_trusted_domain_path, class: "btn primary" %>
+    </div>
+  <% end %>
+</div>
+
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>Domain</th><th>NS Endpoints</th><th>Direction</th><th>Status</th><th>Last Verified</th><th>Actions</th></tr></thead>
+    <tbody>
+      <% @trusted_domains.each do |td| %>
+        <tr>
+          <td><div class="strong"><%= td.domain %></div></td>
+          <td><span class="sub mono"><%= td.ns_endpoints_list.join(", ") %></span></td>
+          <td><%= td.direction %></td>
+          <td>
+            <% if td.active? %>
+              <span class="badge success">Active</span>
+            <% elsif td.paused? %>
+              <span class="badge warning">Paused</span>
+            <% else %>
+              <span class="badge">Revoked</span>
+            <% end %>
+          </td>
+          <td>
+            <% if td.last_verified_at %>
+              <span class="sub"><%= td.last_verify_status %> &middot; <%= time_ago_in_words(td.last_verified_at) %> ago</span>
+            <% else %>
+              <span class="sub">Never</span>
+            <% end %>
+          </td>
+          <td class="nowrap">
+            <% if operator? %>
+              <%= link_to "Edit", edit_trusted_domain_path(td), class: "btn sm" %>
+              <%= button_to "Test", test_trust_trusted_domain_path(td), method: :post, class: "btn sm", form_class: "inline" %>
+            <% end %>
+          </td>
+        </tr>
+      <% end %>
+      <% if @trusted_domains.empty? %><tr class="empty"><td colspan="6">No trusted domains yet.</td></tr><% end %>
+    </tbody>
+  </table>
+</div>

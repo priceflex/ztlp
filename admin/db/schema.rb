@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[7.1].define(version: 2026_12_03_000001) do
+ActiveRecord::Schema[7.1].define(version: 2026_12_21_000001) do
   create_table "admins", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.string "username", null: false
     t.string "display_name", null: false
@@ -363,6 +363,23 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_03_000001) do
     t.datetime "updated_at", null: false
   end
 
+  create_table "trusted_domains", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "zone_id", null: false
+    t.string "domain", null: false
+    t.text "ns_endpoints", null: false
+    t.string "ns_pubkey_hex", limit: 64, null: false
+    t.text "lookup_secret_ct"
+    t.string "direction", default: "mutual", null: false
+    t.string "status", default: "active", null: false
+    t.datetime "last_verified_at"
+    t.string "last_verify_status"
+    t.text "last_verify_detail"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["zone_id", "domain"], name: "idx_trusted_domains_zone_domain", unique: true
+    t.index ["zone_id"], name: "index_trusted_domains_on_zone_id"
+  end
+
   create_table "users", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.bigint "zone_id", null: false
     t.string "username", null: false
@@ -416,4 +433,5 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_03_000001) do
   add_foreign_key "solid_queue_ready_executions", "solid_queue_jobs", column: "job_id", on_delete: :cascade
   add_foreign_key "solid_queue_recurring_executions", "solid_queue_jobs", column: "job_id", on_delete: :cascade
   add_foreign_key "solid_queue_scheduled_executions", "solid_queue_jobs", column: "job_id", on_delete: :cascade
+  add_foreign_key "trusted_domains", "zones"
 end

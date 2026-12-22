@@ -34,7 +34,8 @@ defmodule ZtlpRelay.UdpListener do
     MeshManager,
     GatewayForwarder,
     Packet,
-    VipTcpTerminator
+    VipTcpTerminator,
+    ZonePrecheck
   }
 
   # v0.29.3: how often the GenServer sweeps stale `{:client_map, ...}` entries
@@ -438,10 +439,31 @@ defmodule ZtlpRelay.UdpListener do
         do_register_gateway(sender, node_id, service_name, ttl)
 
       {:error, :bad_hmac} ->
-        Logger.warning(
-          "[UdpListener] GATEWAY_REGISTER from #{inspect(sender)} rejected: invalid HMAC " <>
-            "(zone=#{zone_id})"
-        )
+        # T-10 (2026-12-19): a V1 (0x0A) frame whose HMAC field is the
+        # all-zero 32-byte value `<<0::256>>` is the deprecated
+        # zero-HMAC dev-mode frame that v0.37–v0.39.3 gateways emit
+        # every 10 s alongside their signed V2 frame when `--zone` is
+        # set. Relays with per-zone secrets reject every one of those
+        # frames at warning level — ~4,680/hr (~112k/day) fleet-wide.
+        #
+        # The rejection itself is 100% unchanged (fail-closed: the
+        # frame is still refused, nothing is registered). Only the LOG
+        # LEVEL drops: the all-zero HMAC is a known signature of an
+        # un-upgraded gateway, not a spoofing attempt, so it logs at
+        # debug. Any NON-zero bad HMAC (potential spoofing /
+        # misconfigured secret) keeps its warning-level log.
+        if hmac == <<0::256>> do
+          Logger.debug(
+            "[UdpListener] GATEWAY_REGISTER from #{inspect(sender)} rejected: " <>
+              "invalid HMAC (zone=#{zone_id}) -- deprecated zero-HMAC V1 frame " <>
+              "(un-upgraded gateway; sends signed V2 0x0E frames instead)"
+          )
+        else
+          Logger.warning(
+            "[UdpListener] GATEWAY_REGISTER from #{inspect(sender)} rejected: invalid HMAC " <>
+              "(zone=#{zone_id})"
+          )
+        end
 
       {:error, :no_secret_configured_prod} ->
         Logger.error(
@@ -833,7 +855,24 @@ defmodule ZtlpRelay.UdpListener do
         now = System.system_time(:second)
 
         if abs(now - timestamp) <= 300 do
-          do_install_client_route(sender, node_id, service_name)
+          # SEC-7 Finding #1 (CodeRabbit re-review): the V1 lookup order
+          # MUST stay exactly as it was — the raw service_name first, then
+          # the NodeID pin. The VERIFIED zone (primary/grace class from a
+          # per-zone key) is NOT a lookup key: it must never trigger the
+          # V2 zone-keyed `gw:<zone>` pick priority. It is carried ONLY as
+          # the `precheck_zone` for `ZonePrecheck.check/2`, so a V1 frame
+          # signed with zone-a's key still routes by service/NodeID and a
+          # cross-zone fallback (e.g. onto a `gw:<zone_b>` registration) is
+          # denied by the pre-check instead of being re-keyed. Legacy-key
+          # V1 requests carry nil (no zone claim to enforce).
+          verified_zone =
+            case class do
+              :primary -> zone_id
+              :grace -> zone_id
+              :legacy -> nil
+            end
+
+          do_install_client_route(sender, node_id, service_name, :v1, verified_zone)
         else
           Logger.warning(
             "[UdpListener] CLIENT_ROUTE from #{inspect(sender)} rejected: timestamp too old " <>
@@ -847,7 +886,7 @@ defmodule ZtlpRelay.UdpListener do
             "service=#{service_name} (mode=dev)"
         )
 
-        do_install_client_route(sender, node_id, service_name)
+        do_install_client_route(sender, node_id, service_name, :v1, nil)
 
       {:ok, :unverified_staging} ->
         Logger.warning(
@@ -857,7 +896,7 @@ defmodule ZtlpRelay.UdpListener do
             "before promoting to prod."
         )
 
-        do_install_client_route(sender, node_id, service_name)
+        do_install_client_route(sender, node_id, service_name, :v1, nil)
 
       {:error, :bad_hmac} ->
         Logger.warning(
@@ -878,23 +917,135 @@ defmodule ZtlpRelay.UdpListener do
   # Fallback gateway lookup: try service_name first, then node_id.
   # Shared by both V1 and V2 paths — V2 reaches this only when the
   # zone-keyed lookup ("gw:<zone>") missed.
-  defp pick_fallback_gateway(service_name, node_id) do
-    case GatewayForwarder.pick_gateway_for_service(service_name) do
-      {:ok, _} = ok ->
-        ok
+  #
+  # SEC-7 / M3: this fallback MUST NOT cross zone boundaries. When the
+  # sender carries an authenticated zone claim (`sender_zone`), a
+  # candidate gateway whose registration is zone-scoped in a DIFFERENT
+  # zone is a cross-tenant routing target: the route is rejected instead
+  # of silently installed toward it. `sender_zone` is nil for legacy
+  # unscoped V1 clients, which keeps the pre-V2 behaviour byte-for-byte.
+  #
+  # SEC-7 Finding #2: when the fallback selects an unscoped/legacy alias,
+  # check if that same node_id OR {ip, port} has an active V2 gw:<zone>
+  # registration. If so, enforce that live V2 gateway's zone policy.
+  #
+  # SEC-7 CodeRabbit re-review (udp_listener.ex:942): BOTH checks MUST
+  # run. Checking ONLY the address match and short-circuiting lets a
+  # different-address alias slip past the node_id check — the same
+  # NodeID can hold a live `gw:<zone>` registration at a DIFFERENT
+  # {ip, port} (reconnect, dual-homed gateway), and the legacy alias at
+  # the picked address must still be bound by that live V2 zone's policy.
+  # The pre-check is therefore run against EVERY distinct V2 zone found
+  # (by selected address AND by selected node_id), and the route is
+  # denied if ANY of them differs from the sender's zone.
+  #
+  # CWE-863: the zone pre-check is fed the SELECTED registration's OWN
+  # `service_name` AND `node_id` (both returned directly by
+  # `GatewayForwarder.pick_gateway_with_service/1`), NOT names or NodeIDs
+  # reverse-looked-up from the picked address or echoed from the caller.
+  # When two live registrations share one `{ip, port}`, a reverse lookup
+  # returns the first registration at that address, which may not be the
+  # selected one — the pre-check would then evaluate the wrong zone. The
+  # same applies to a DIFFERENT-address alias: the selected registration's
+  # own `node_id` is what catches a live V2 `gw:<zone>` registration for
+  # the same NodeID registered at a different `{ip, port}` (reconnect,
+  # dual-homed gateway).
+  #
+  # Returns `{:ok, gateway_addr}` / `:error` (the selected service name
+  # and node_id are consumed here by the pre-check and not needed by the
+  # caller).
+  defp pick_fallback_gateway(service_name, node_id, sender_zone) do
+    case do_pick_fallback_gateway(service_name, node_id) do
+      {:ok, gateway_addr, selected_service_name, selected_node_id} ->
+        # SEC-7 Finding #2 + CodeRabbit re-review: if the selected
+        # registration is an unscoped legacy alias (no gw: prefix), check
+        # BOTH for a co-resident V2 registration at the selected address
+        # AND for a live V2 registration under the selected registration's
+        # OWN node_id — which may live at a DIFFERENT {ip, port}
+        # (reconnect, dual-homed gateway). Do NOT short-circuit after the
+        # address match: run ZonePrecheck.check/2 against EVERY distinct
+        # V2 zone found and deny the route if ANY of them differs from
+        # the sender's zone.
+        candidates =
+          if String.starts_with?(selected_service_name, "gw:") do
+            # Selected is already V2 zone-keyed, use sender_zone as-is
+            [{sender_zone, selected_service_name}]
+          else
+            # Selected is unscoped/legacy. Collect the V2 zones from BOTH
+            # lookups (address co-residency AND the selected registration's
+            # own node_id). Never nil: a nil node_id would silently skip
+            # the different-address alias check and let the legacy alias
+            # slip past the V2 zone policy.
+            #
+            # Use `v2_service_names_for/1` (returns ALL live V2 zones)
+            # instead of `has_v2_registration/1` (returns only the FIRST
+            # match). A NodeID may hold MULTIPLE `gw:<zone>` registrations
+            # at different `{ip, port}`s (reconnects, dual-homed gateways),
+            # and EVERY one must be pre-checked — deny if ANY conflicts.
+            v2_names_at_address = GatewayForwarder.v2_service_names_for(gateway_addr)
+
+            v2_names_for_node = GatewayForwarder.v2_service_names_for(selected_node_id)
+
+            zones =
+              (v2_names_at_address ++ v2_names_for_node)
+              |> Enum.uniq()
+
+            # No co-resident V2 registration anywhere for this alias →
+            # use sender_zone and the selected service (pre-V2 behaviour).
+            if zones == [] do
+              [{sender_zone, selected_service_name}]
+            else
+              Enum.map(zones, fn zone -> {sender_zone, "gw:#{zone}"} end)
+            end
+          end
+
+        # Pre-check EVERY candidate V2 zone. A single cross-zone
+        # candidate denies the route (and is counted/logged); the route
+        # is installed only when ALL candidates allow it.
+        Enum.reduce_while(candidates, {:ok, gateway_addr}, fn {sz, gz}, _acc ->
+          case ZonePrecheck.check(sz, gz) do
+            :allow ->
+              {:cont, {:ok, gateway_addr}}
+
+            {:deny, :cross_zone, d_sz, d_gz} ->
+              ZonePrecheck.log_denial("CLIENT_ROUTE fallback", d_sz, d_gz)
+              Stats.increment(:zone_precheck_denials)
+              {:halt, :error}
+          end
+        end)
 
       :error ->
-        case node_id do
-          <<0::128>> -> :error
-          <<nid::binary-size(16)>> -> GatewayForwarder.pick_gateway_for_service(nid)
-          _ -> :error
-        end
+        :error
     end
   end
 
-  # V1 CLIENT_ROUTE — no explicit zone_id on the wire.
-  defp do_install_client_route(sender, node_id, service_name) do
-    do_install_client_route(sender, node_id, service_name, nil)
+  defp do_pick_fallback_gateway(service_name, node_id) do
+    case GatewayForwarder.pick_gateway_with_service(service_name) do
+      # Return the SELECTED registration's own {address, service_name,
+      # node_id} triple — the node_id feeds `has_v2_registration/1` in
+      # the legacy-alias branch (CWE-863 different-address aliases), so
+      # it must never be a caller-supplied or nil value.
+      {:ok, {gateway_addr, selected_service_name, selected_node_id}} ->
+        {:ok, gateway_addr, selected_service_name, selected_node_id}
+
+      :error ->
+        case node_id do
+          <<0::128>> ->
+            :error
+
+          <<nid::binary-size(16)>> ->
+            case GatewayForwarder.pick_gateway_with_service(nid) do
+              {:ok, {gateway_addr, selected_service_name, selected_node_id}} ->
+                {:ok, gateway_addr, selected_service_name, selected_node_id}
+
+              :error ->
+                :error
+            end
+
+          _ ->
+            :error
+        end
+    end
   end
 
   # V2 CLIENT_ROUTE_V2 — explicit zone_id from the packet.
@@ -908,7 +1059,29 @@ defmodule ZtlpRelay.UdpListener do
   # a cross-tenant routing leak. GATEWAY_REGISTER_V2 already routes by
   # zone via `v2_routing_key = "gw:" <> zone_id`; the client side must
   # do the same.
-  defp do_install_client_route(sender, node_id, service_name, zone_id) do
+  #
+  # SEC-7 / M3: the zone_id is an AUTHENTICATED sender zone claim (it is
+  # covered by the per-zone HMAC). Every gateway candidate the route
+  # could land on — the zone-keyed pick AND the service/NodeID fallback —
+  # is passed through `ZonePrecheck.check/2` before the `{:client_map, ...}`
+  # entry is installed, so a zone-A sender can never be routed onto a
+  # zone-B registration even when the zone-keyed lookup misses.
+  #
+  # `lookup_mode` distinguishes the two frame versions:
+  #   * `:v2` (`CLIENT_ROUTE_V2`): an explicit signed zone claim. The
+  #     zone-keyed `gw:<zone>` lookup runs FIRST (authoritative tenant
+  #     isolation), with the raw service/NodeID fallback behind it.
+  #     `precheck_zone` is the signed zone_id.
+  #   * `:v1` (`CLIENT_ROUTE`): the raw service_name is looked up first,
+  #     then the NodeID pin — the historical V1 lookup order, preserved
+  #     byte-for-byte. `precheck_zone` is the zone derived from the
+  #     per-zone HMAC key (verified class only) and is used ONLY for
+  #     `ZonePrecheck.check/2`; it must NEVER trigger the V2 zone-keyed
+  #     pick priority. A V1 frame signed with zone-a's key still routes
+  #     by service/NodeID, and a cross-zone fallback (e.g. onto a
+  #     `gw:<zone_b>` registration) is denied by the pre-check instead of
+  #     being re-keyed onto `gw:<zone_a>`.
+  defp do_install_client_route(sender, node_id, service_name, lookup_mode, precheck_zone) do
     case GenServer.whereis(GatewayForwarder) do
       nil ->
         Logger.warning(
@@ -918,9 +1091,11 @@ defmodule ZtlpRelay.UdpListener do
       _pid ->
         # Resolve the target gateway. Priority-ordered lookup:
         #
-        # 1. zone-keyed service name (V2: `"gw:<zone>"`). This is the
-        #    authoritative match for CLIENT_ROUTE_V2 where the zone_id
-        #    is explicitly signed on the wire.
+        # 1. V2 ONLY (`lookup_mode == :v2`): zone-keyed service name
+        #    (`"gw:<zone>"`). This is the authoritative match for
+        #    CLIENT_ROUTE_V2 where the zone_id is explicitly signed on the
+        #    wire. A V1 frame's verified zone is NEVER used here — V1 keeps
+        #    its historical lookup order.
         #
         # 2. raw service_name (V1 / explicit `--service NAME`). Legacy
         #    path for backward compatibility.
@@ -937,17 +1112,48 @@ defmodule ZtlpRelay.UdpListener do
         pick_result =
           cond do
             # V2 path: zone-keyed lookup first (authoritative tenant isolation)
-            is_binary(zone_id) and byte_size(zone_id) > 0 ->
-              v2_key = "gw:" <> zone_id
+            lookup_mode == :v2 and is_binary(precheck_zone) and byte_size(precheck_zone) > 0 ->
+              v2_key = "gw:" <> precheck_zone
 
-              case GatewayForwarder.pick_gateway_for_service(v2_key) do
-                {:ok, _} = ok -> ok
-                :error -> pick_fallback_gateway(service_name, node_id)
+              # Use the dedicated exact-service-name lookup for V2 zone keys.
+              # A 13-byte zone produces a 16-byte `"gw:" <> zone` key that
+              # `pick_gateway_with_service/1` would treat as a raw NodeID/hash
+              # binary (16-byte branch), where an unrelated NodeID pin could
+              # match first. `pick_gateway_by_service_name/1` matches ONLY on
+              # exact service_name, so a V2 zone key NEVER collides with an
+              # unrelated registration.
+              case GatewayForwarder.pick_gateway_by_service_name(v2_key) do
+                # The zone-keyed lookup resolves through
+                # `pick_gateway_by_service_name/1`, which matches ONLY on
+                # exact service_name (no NodeID/hash tiers), so the selected
+                # registration's OWN service name is guaranteed to be the
+                # V2 zone key. Run the zone pre-check on it anyway (CWE-863)
+                # so a zone-A sender can never land on a zone-B `gw:<zone>`
+                # registration. The selected registration is authoritative:
+                # when several registrations share one {ip, port}, a reverse
+                # address→service lookup could return the wrong zone.
+                {:ok, {gw_addr, selected_service_name, _selected_node_id}} ->
+                  case ZonePrecheck.check(precheck_zone, selected_service_name) do
+                    :allow ->
+                      {:ok, gw_addr}
+
+                    {:deny, :cross_zone, sz, gz} ->
+                      ZonePrecheck.log_denial("CLIENT_ROUTE_V2 zone-keyed pick", sz, gz)
+                      Stats.increment(:zone_precheck_denials)
+                      :error
+                  end
+
+                :error ->
+                  pick_fallback_gateway(service_name, node_id, precheck_zone)
               end
 
-            # V1 path: no zone_id, use service_name directly
+            # V1 path (and V2 with an empty zone): raw service_name first,
+            # then NodeID — the historical V1 lookup order, byte-for-byte.
+            # `precheck_zone` (when non-nil) is the VERIFIED per-zone key
+            # claim and is passed as the pre-check zone ONLY: it never
+            # re-keys the lookup.
             true ->
-              pick_fallback_gateway(service_name, node_id)
+              pick_fallback_gateway(service_name, node_id, precheck_zone)
           end
 
         case pick_result do
@@ -1076,7 +1282,7 @@ defmodule ZtlpRelay.UdpListener do
         now = System.system_time(:second)
 
         if abs(now - timestamp) <= 300 do
-          do_install_client_route(sender, node_id, service_name, zone_id)
+          do_install_client_route(sender, node_id, service_name, :v2, zone_id)
         else
           Logger.warning(
             "[UdpListener] CLIENT_ROUTE_V2 from #{inspect(sender)} rejected: " <>
@@ -1090,7 +1296,7 @@ defmodule ZtlpRelay.UdpListener do
             "service=#{service_name} zone=#{zone_id} (mode=dev)"
         )
 
-        do_install_client_route(sender, node_id, service_name, zone_id)
+        do_install_client_route(sender, node_id, service_name, :v2, zone_id)
 
       {:ok, :unverified_staging} ->
         Logger.warning(
@@ -1100,7 +1306,7 @@ defmodule ZtlpRelay.UdpListener do
             "before promoting to prod."
         )
 
-        do_install_client_route(sender, node_id, service_name, zone_id)
+        do_install_client_route(sender, node_id, service_name, :v2, zone_id)
 
       {:error, :bad_hmac} ->
         Logger.warning(
@@ -1800,41 +2006,57 @@ defmodule ZtlpRelay.UdpListener do
 
     case pick_result do
       {:ok, gateway_addr} ->
-        Logger.info(
-          "[GatewayFwd] Forwarding HELLO for session #{Base.encode16(session_id)} " <>
-            "from #{inspect(client_addr)} to gateway #{inspect(gateway_addr)}"
-        )
-
-        # Register with GatewayForwarder for response routing
-        GatewayForwarder.register_forwarded_session(session_id, client_addr, gateway_addr)
-
-        # Create a normal session with client=peer_a, gateway=peer_b
-        SessionRegistry.register_session(session_id, client_addr, gateway_addr)
-
-        case Session.start_link(
-               session_id: session_id,
-               peer_a: client_addr,
-               peer_b: gateway_addr,
-               timeout_ms: Config.session_timeout_ms(),
-               half_open_timeout_ms: 30_000
-             ) do
-          {:ok, pid} ->
-            SessionRegistry.update_session_pid(session_id, pid)
-            Session.set_peer_b(pid, gateway_addr)
-
-          {:error, reason} ->
-            Logger.error("[GatewayFwd] Failed to start session: #{inspect(reason)}")
-        end
-
-        # Forward the HELLO to the gateway
-        {dest_ip, dest_port} = gateway_addr
-        :gen_udp.send(state.socket, dest_ip, dest_port, data)
-        Stats.increment(:forwarded)
+        do_forward_hello(session_id, data, client_addr, gateway_addr, parsed, state)
 
       :error ->
         # No gateways available, fall back to half-open session
         create_half_open_session(session_id, client_addr)
     end
+  end
+
+  # Actually forward a HELLO to the gateway and set up the relay-side
+  # session bookkeeping.
+  #
+  # SEC-7 / M3 note: a *fresh* HELLO carries no authenticated zone claim, so
+  # there is nothing zone-comparable here — cross-tenant isolation for
+  # zone-scoped clients is enforced at CLIENT_ROUTE admission
+  # (`do_install_client_route/5` + `ZtlpRelay.ZonePrecheck`), which installs
+  # the `{:client_map, sender}` route that confines that client's subsequent
+  # packets (HELLO included) to its own zone's gateway. A zone-A client's
+  # HELLO therefore rides its zone-checked client_map and can never be
+  # fast-forwarded onto a zone-B gateway. Unscoped legacy HELLOs (no
+  # CLIENT_ROUTE, no zone) keep the pre-existing round-robin behaviour.
+  defp do_forward_hello(session_id, data, client_addr, gateway_addr, _parsed, state) do
+    Logger.info(
+      "[GatewayFwd] Forwarding HELLO for session #{Base.encode16(session_id)} " <>
+        "from #{inspect(client_addr)} to gateway #{inspect(gateway_addr)}"
+    )
+
+    # Register with GatewayForwarder for response routing
+    GatewayForwarder.register_forwarded_session(session_id, client_addr, gateway_addr)
+
+    # Create a normal session with client=peer_a, gateway=peer_b
+    SessionRegistry.register_session(session_id, client_addr, gateway_addr)
+
+    case Session.start_link(
+           session_id: session_id,
+           peer_a: client_addr,
+           peer_b: gateway_addr,
+           timeout_ms: Config.session_timeout_ms(),
+           half_open_timeout_ms: 30_000
+         ) do
+      {:ok, pid} ->
+        SessionRegistry.update_session_pid(session_id, pid)
+        Session.set_peer_b(pid, gateway_addr)
+
+      {:error, reason} ->
+        Logger.error("[GatewayFwd] Failed to start session: #{inspect(reason)}")
+    end
+
+    # Forward the HELLO to the gateway
+    {dest_ip, dest_port} = gateway_addr
+    :gen_udp.send(state.socket, dest_ip, dest_port, data)
+    Stats.increment(:forwarded)
   end
 
   # Create a standard half-open relay session (peer-to-peer, no gateway).

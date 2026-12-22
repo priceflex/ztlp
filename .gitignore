@@ -12,6 +12,7 @@ ZTLP_RFC_Draft_v0.5.docx
 
 # Rust build artifacts
 /proto/target/
+/crypto/target/
 /desktop/src-tauri/target/
 /desktop/src-tauri/gen/
 /desktop/src-tauri/binaries/
@@ -79,3 +80,23 @@ tenants/*/root_key.json
 /captures/
 /ns/*.log
 /fullstack/last-run.log
+/ztlp.net/out.log
+
+# Demo/demo-stack secrets & generated keys (SEC-4 / H3). These are generated
+# per-deployment (openssl rand -hex 32 / ztlp keygen) and MUST NOT be committed.
+# Regenerate locally; see demo/CLOUD-QUICKSTART.md "Secrets & keys" section.
+demo/*.key
+ztlp.net/*.key
+!demo/*.key.example
+# Generated deployment env files (SEC-4): the quickstart composes
+# demo/.env from .env.enrollment/.env.relay/.env.hmac inputs; ignore the
+# composite file AND the intermediate inputs so an interrupted setup run
+# cannot be committed by a plain `git add .`.
+demo/.env
+demo/.env.*
+ztlp.net/.env
+ztlp.net/*.env
+
+# Python bytecode / test caches
+__pycache__/
+*.pyc

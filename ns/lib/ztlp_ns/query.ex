@@ -119,7 +119,7 @@ defmodule ZtlpNs.Query do
     {:error, :chain_too_deep}
   end
 
-  defp verify_chain(public_key, _name, _depth) do
+  defp verify_chain(public_key, name, depth) do
     # Terminal condition: check if this key is a root anchor
     if TrustAnchor.trusted?(public_key) do
       :ok
@@ -127,7 +127,7 @@ defmodule ZtlpNs.Query do
       # Look for a delegation record for this key
       # Walk through all :key records to find one whose public_key data
       # matches and was signed by a higher authority
-      find_delegation(public_key)
+      find_delegation(public_key, name, depth)
     end
   end
 
@@ -141,36 +141,62 @@ defmodule ZtlpNs.Query do
   #      revoked via any ZTLP_REVOKE record.
   # A retired delegation must not keep authenticating records that are
   # still live in the store — the chain is rejected instead.
-  defp find_delegation(public_key) do
+  defp find_delegation(public_key, zone_name, depth) do
     pub_hex = Base.encode16(public_key, case: :lower)
 
-    # Search the store for any :key record whose data contains this public key
+    # Search the store for any :key record whose data contains this public key.
+    # SEC-14 fix #2: Select the delegation for the queried zone before checking
+    # expiry/revocation. Match the zone name with the delegation name.
     Store.list()
     |> Enum.find(fn {_name, type, record} ->
       type == :key and
         Map.get(record.data, :public_key) == pub_hex and
         Map.get(record.data, :delegation) == true and
+        # Zone matching: delegation must be for the zone being queried
+        delegation_for_zone?(record, zone_name) and
         Record.verify(record)
     end)
     |> case do
       {_name, _type, delegation} ->
-        # SEC-14: validate the delegation's current lifecycle state before
-        # its signer's authority is followed any further.
-        cond do
-          Record.expired?(delegation) ->
-            {:error, :delegation_expired}
+        # SEC-14 fix #3: Bound the delegation chain walk.
+        # Check for self-signed or cyclic delegation before continuing
+        if delegation.signer_public_key == public_key do
+          {:error, :untrusted_chain}
+        else
+          # SEC-14: validate the delegation's current lifecycle state before
+          # its signer's authority is followed any further.
+          cond do
+            Record.expired?(delegation) ->
+              {:error, :delegation_expired}
 
-          delegation_revoked?(delegation) ->
-            {:error, :delegation_revoked}
+            delegation_revoked?(delegation) ->
+              {:error, :delegation_revoked}
 
-          true ->
-            # Found a valid delegation — continue up the chain
-            verify_chain(delegation.signer_public_key, delegation.name, 1)
+            true ->
+              # Found a valid delegation — continue up the chain
+              # Pass depth + 1 to prevent infinite loops
+              verify_chain(delegation.signer_public_key, delegation.name, depth + 1)
+          end
         end
 
       nil ->
         {:error, :untrusted_chain}
     end
+  end
+
+  # Check if a delegation record covers the queried (record) name.
+  #
+  # A delegation certifies a zone apex: a delegation record named
+  # "example.ztlp" with delegation: true binds the operator key for the
+  # whole example.ztlp zone. A queried name (e.g. "node1.example.ztlp")
+  # falls under that delegation when it equals the zone apex or is a
+  # dotted sub-name of it.
+  #
+  # Zone matching BEFORE the expiry/revocation checks ensures an expired
+  # or revoked delegation for one zone cannot reject a valid delegation
+  # covering the queried zone when the same key is certified under both.
+  defp delegation_for_zone?(record, zone_name) do
+    zone_name == record.name or String.ends_with?(zone_name, "." <> record.name)
   end
 
   # SEC-14: has this delegation lost its authority?

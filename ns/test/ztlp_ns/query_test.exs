@@ -34,7 +34,8 @@ defmodule ZtlpNs.QueryTest do
                 %{rec | ttl: value}
 
               other ->
-                Map.put(rec.data, other, value)
+                # Other fields go into the data map, preserving the record struct
+                %{rec | data: Map.put(rec.data, other, value)}
             end
           end)
           |> Record.sign(root.private_key)
@@ -244,6 +245,111 @@ defmodule ZtlpNs.QueryTest do
 
       assert {:ok, found} = Query.lookup_verified("node1.example.ztlp", :key)
       assert found.name == "node1.example.ztlp"
+    end
+
+    test "rejects self-signed delegation (SEC-14 cycle detection)" do
+      # A registrant stores a KEY record with delegation: true whose
+      # public_key and signing key are the same. This creates a cycle.
+      root = ZoneAuthority.generate("ztlp")
+      TrustAnchor.add("root", root.public_key)
+
+      {node_pub, node_priv} = Crypto.generate_keypair()
+
+      # Create a self-signed delegation record matching ZoneAuthority.delegate shape
+      delegation = %Record{
+        name: "cycle.ztlp",
+        type: :key,
+        data: %{
+          node_id: "zone:cycle.ztlp",
+          public_key: Base.encode16(node_pub, case: :lower),
+          algorithm: "Ed25519",
+          delegation: true
+        },
+        created_at: System.system_time(:second),
+        ttl: 86_400,
+        serial: 1
+      }
+      |> Record.sign(node_priv)
+
+      :ok = Store.insert(delegation)
+
+      # Create a node record signed by the same key (different serial to avoid conflict)
+      node_id = :crypto.strong_rand_bytes(16)
+      record =
+        Record.new_key("cycle-node.ztlp", node_id, node_pub,
+          created_at: System.system_time(:second),
+          ttl: 86_400,
+          serial: 1
+        )
+        |> Record.sign(node_priv)
+
+      :ok = Store.insert(record)
+
+      # The verified lookup should detect the cycle and reject it
+      assert {:error, :untrusted_chain} = Query.lookup_verified("cycle-node.ztlp", :key)
+    end
+
+    test "selects zone-matched delegation before expiry check (SEC-14 fix #2)" do
+      # Two delegations certify the same key under different names:
+      # - one expired for zone "expired.ztlp"
+      # - one valid for zone "valid.ztlp"
+      # The query for a name in "valid.ztlp" should succeed despite the expired one.
+      root = ZoneAuthority.generate("ztlp")
+      TrustAnchor.add("root", root.public_key)
+
+      {shared_pub, shared_priv} = Crypto.generate_keypair()
+
+      # Create an EXPIRED delegation for "expired.ztlp" certifying shared_pub
+      expired_delegation = %Record{
+        name: "expired.ztlp",
+        type: :key,
+        data: %{
+          node_id: "zone:expired.ztlp",
+          public_key: Base.encode16(shared_pub, case: :lower),
+          algorithm: "Ed25519",
+          delegation: true
+        },
+        created_at: System.system_time(:second) - 172_800,
+        ttl: 86_400,
+        serial: 1
+      }
+      |> Record.sign(root.private_key)
+
+      :ok = Store.insert(expired_delegation)
+
+      # Create a VALID delegation for "valid.ztlp" certifying the same shared_pub
+      valid_delegation = %Record{
+        name: "valid.ztlp",
+        type: :key,
+        data: %{
+          node_id: "zone:valid.ztlp",
+          public_key: Base.encode16(shared_pub, case: :lower),
+          algorithm: "Ed25519",
+          delegation: true
+        },
+        created_at: System.system_time(:second),
+        ttl: 86_400,
+        serial: 1
+      }
+      |> Record.sign(root.private_key)
+
+      :ok = Store.insert(valid_delegation)
+
+      # Create a node record in the valid zone, signed by shared_priv
+      node_id = :crypto.strong_rand_bytes(16)
+      record =
+        Record.new_key("node.valid.ztlp", node_id, shared_pub,
+          created_at: System.system_time(:second),
+          ttl: 86_400,
+          serial: 1
+        )
+        |> Record.sign(shared_priv)
+
+      :ok = Store.insert(record)
+
+      # The verified lookup should succeed because it selects the valid delegation
+      assert {:ok, found} = Query.lookup_verified("node.valid.ztlp", :key)
+      assert found.name == "node.valid.ztlp"
     end
   end
 

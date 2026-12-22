@@ -390,7 +390,7 @@ defmodule ZtlpNs.Federation do
     # Canonicalize the query name (shorthand -> dotted form) before any
     # trust matching, caching, or peer query so all three use the same
     # canonical FQSN the peer's NS will recognize.
-    fqsn = canonicalize_query_name(fqsn)
+    fqsn = canonicalize_query_name(fqsn, record_type)
 
     query_fn =
       case Keyword.fetch(opts, :query_fn) do
@@ -668,14 +668,13 @@ defmodule ZtlpNs.Federation do
     type_byte = Record.type_to_byte(record_type)
     name_len = byte_size(fqsn)
 
-    # Pad outbound queries to at least 512 bytes so real peer NS instances
-    # with the default 8x UDP amplification limiter (512 * 8 = 4096 bytes)
-    # do not truncate valid signed-record responses. A signed GROUP record
-    # with many members can exceed 2048 bytes; 4096 gives headroom while
-    # staying well under the MTU. Matches the gateway/agent/CLI convention
-    # (proto/src/gateway_ns_verify.rs NS_QUERY_PAD_BYTES).
+    # Pad outbound queries to at least 520 bytes so real peer NS instances
+    # with the default 8x UDP amplification limiter (520 * 8 = 4160 bytes)
+    # cover the maximum 4097-byte signed-record reply (1-byte 0x02 opcode +
+    # 4096-byte encoded record) without truncation. Requires the peer's
+    # amplification_threshold to stay >= 8.
     base_request = <<0x01, name_len::16, fqsn::binary, type_byte::8>>
-    pad_len = max(0, 512 - byte_size(base_request))
+    pad_len = max(0, 520 - byte_size(base_request))
     request = base_request <> :binary.copy(<<0>>, pad_len)
 
     case resolve_host(host) do
@@ -790,7 +789,8 @@ defmodule ZtlpNs.Federation do
   # shapes falls through to plain `NameValidator.canonicalize/1`
   # (ASCII-lowercase), so ordinary FQSNs are untouched.
   @doc false
-  def canonicalize_query_name(name) when is_binary(name) do
+  def canonicalize_query_name(name, record_type \\ :user) when is_binary(name) do
+    bare_at_segment = if record_type == :group, do: "groups", else: "users"
     cond do
       # `group:<group>@<domain>` — policy allowlist spelling.
       String.starts_with?(name, "group:") and String.contains?(name, "@") ->
@@ -808,15 +808,15 @@ defmodule ZtlpNs.Federation do
             NameValidator.canonicalize(name)
         end
 
-      # `<user>@<domain>` — bare identity shorthand (exactly one @, no
-      # colon, both sides non-empty). Note the "group:" branch above is
-      # checked first so `group:x@y` never lands here.
+      # `<name>@<domain>` — bare identity shorthand (exactly one @, no
+      # colon, both sides non-empty). Maps to `.groups.` when `record_type == :group`
+      # (e.g. gateway stripped `group:` before querying 0x12) and `.users.` otherwise.
       not String.contains?(name, ":") and
           name != "" and
           length(String.split(name, "@")) == 2 ->
         case String.split(name, "@", parts: 2) do
-          [user, domain] when user != "" and domain != "" ->
-            NameValidator.canonicalize("#{user}.users.#{domain}")
+          [local, domain] when local != "" and domain != "" ->
+            NameValidator.canonicalize("#{local}.#{bare_at_segment}.#{domain}")
 
           _ ->
             NameValidator.canonicalize(name)

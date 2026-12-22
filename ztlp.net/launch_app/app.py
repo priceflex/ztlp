@@ -2625,14 +2625,11 @@ class LaunchApp:
                 return None if owner_row is None else int(owner_row[0])
 
             def _fit_base(prefix: str, suffix: str) -> str:
-                # Reserve "-<6hex>" components for disambiguation suffixes.
+                # Reserve "-<6hex>" components for disambiguation suffixes within the 63-char DNS label cap.
                 max_len = 63
-                while len(f"{prefix}-{suffix}") > max_len:
-                    max_len -= 1
-                    prefix = prefix[:-1].rstrip("-")
-                    if not prefix:
-                        prefix = "tenant"
-                return prefix
+                budget = max(1, max_len - len(suffix) - 1)
+                trimmed = prefix[:budget].rstrip("-")
+                return trimmed or "tenant"[:budget]
 
             # Iteration 1: base slug vs. its owner. When taken by another row,
             # derive a stable zone-based suffix (unique per onboarding request

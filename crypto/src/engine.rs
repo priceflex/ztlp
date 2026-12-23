@@ -96,19 +96,32 @@ impl Engine {
         &mut self.lifecycle_policy
     }
 
-    /// Snapshot the policy-allowed suite list, excluding policy-revoked suites
-    /// and any suite hard-rejected by lifecycle policy (Disabled/Revoked) or
-    /// unsupported by the active backend, so unusable suites are never
-    /// advertised in SuiteOffer/SuiteAck.
+    /// Snapshot the policy-allowed suite list, excluding policy-revoked suites,
+    /// lifecycle-rejected suites (Disabled/Revoked), and suites whose backend
+    /// cannot construct a Noise handshake for the suite's pattern, so unusable
+    /// suites are never advertised in SuiteOffer/SuiteAck.
     fn advertised_allowed(&self) -> Vec<SuiteId> {
         self.policy
             .allowed
             .iter()
             .copied()
             .filter(|s| {
-                !self.policy.revoked.contains(s)
-                    && !self.lifecycle_policy.should_reject(s.0)
-                    && self.registry.backend_for(*s).is_ok()
+                if self.policy.revoked.contains(s) || self.lifecycle_policy.should_reject(s.0) {
+                    return false;
+                }
+                let Some(suite) = self.registry.get(*s) else {
+                    return false;
+                };
+                let Ok(backend) = self.registry.backend_for(*s) else {
+                    return false;
+                };
+                let Ok(params) = suite.noise_pattern.parse::<snow::params::NoiseParams>() else {
+                    return false;
+                };
+                let resolver = backend.noise_resolver(None);
+                resolver.resolve_dh(&params.dh).is_some()
+                    && resolver.resolve_cipher(&params.cipher).is_some()
+                    && resolver.resolve_hash(&params.hash).is_some()
             })
             .collect()
     }

@@ -14,7 +14,7 @@ module Ztlp
     PUBLISH_INTERVAL = 1.1
 
     # `publisher:` must respond to `publish_user!`, `publish_group!`,
-    # `publish_device!`, and `authority!`, each taking the entity/zone first
+    # `publish_device!`, `publish_gateway_key!`, and `authority!`, each taking the entity/zone first
     # and `ns_client:`/`admin:` keyword args (the Ztlp::Publisher contract).
     # `sleep:` is a callable taking the seconds to sleep (default: Kernel).
     # Returns :no_authority (nothing written) when the zone has no authority seed yet,
@@ -33,6 +33,22 @@ module Ztlp
       zone.groups.order(:name).each { |g| writes << [ g.ns_name, -> { publisher.publish_group!(g, admin: admin) } ] }
       zone.devices.where(status: "enrolled").order(:name).each do |d|
         writes << [ d.ns_name, -> { publisher.publish_device!(d, admin: admin) } ]
+      end
+      # GW-KEY-1 fix: renew every reserved gateway KEY so a name reservation (TTL 24 h on the
+      # wire register path) survives offline gateways. Fetch the zone's live KEY list ONCE
+      # (not N times) and skip renewal when the live NS holds a different key or when the
+      # live lookup fails (fail-safe: never clobber an unknown live key).
+      reserved_gateways = zone.gateways.where.not(reservation_key_hex: nil).order(:ns_name).includes(:zone).to_a
+      if reserved_gateways.any?
+        live_keys = fetch_live_gateway_keys(zone)
+        if live_keys.is_a?(Hash)
+          reserved_gateways.each do |gw|
+            next unless gw.zone.authority_configured?
+            next if live_gateway_key_differs?(gw, live_keys)
+
+            writes << [ gw.ns_name, -> { publisher.publish_gateway_key!(gw, admin: admin) } ]
+          end
+        end
       end
 
       ok = 0
@@ -54,8 +70,30 @@ module Ztlp
       1 + # authority KEY
         zone.users.where(status: "active").count +
         zone.groups.count +
-        zone.devices.where(status: "enrolled").count
+        zone.devices.where(status: "enrolled").count +
+        zone.gateways.where.not(reservation_key_hex: nil).count # reserved gateway KEY renewals
     end
+
+    # Fetch all live KEY records for `zone` in a single admin-API request.
+    # Returns a Hash (fqdn -> record), :not_configured (no admin secret), or :lookup_failed.
+    def self.fetch_live_gateway_keys(zone)
+      ServiceRegistrar.key_records(zone)
+    rescue StandardError => e
+      Rails.logger.warn("republisher #{zone.name}: live KEY list failed (#{e.class}); skipping reserved key renewals")
+      :lookup_failed
+    end
+    private_class_method :fetch_live_gateway_keys
+
+    # Returns true only when `live_keys` (Hash from fetch_live_gateway_keys) holds a non-empty
+    # KEY record that differs from the gateway's cached reservation_key_hex.
+    def self.live_gateway_key_differs?(gw, live_keys)
+      rec = live_keys[gw.ns_name.to_s.strip.downcase]
+      return false if rec.nil?
+
+      live_key = (rec[:data] || {})["public_key"].to_s.strip.downcase
+      live_key.present? && live_key != gw.reservation_key_hex.to_s.strip.downcase
+    end
+    private_class_method :live_gateway_key_differs?
 
     # The default publisher: Ztlp::Publisher's own class methods, wrapped so
     # the seam contract (keyword `admin:`) matches. Kept as a small constant
@@ -72,6 +110,10 @@ module Ztlp
 
       def publish_device!(device, ns_client: NsClient, admin: nil, **kw)
         Publisher.publish_device!(device, ns_client: ns_client, admin: admin, **kw)
+      end
+
+      def publish_gateway_key!(gateway, ns_client: NsClient, admin: nil, **kw)
+        Publisher.publish_gateway_key!(gateway, ns_client: ns_client, admin: admin, **kw)
       end
 
       def authority!(zone, ns_client: NsClient, admin: nil, **kw)

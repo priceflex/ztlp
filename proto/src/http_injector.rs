@@ -2853,4 +2853,91 @@ mod tests {
         assert!(parse_presence_attestation_header("not-hex").is_none());
         assert!(parse_presence_attestation_header("").is_none());
     }
+
+    // ── HW-4 CodeRabbit #3: Presence challenge integration test ───────
+
+    #[test]
+    fn presence_required_response_wellformed_with_challenge_json() {
+        use crate::agent::hardware_key::{KeyAssurance, PresenceChallenge};
+        let ch = PresenceChallenge {
+            nonce: vec![1, 2, 3, 4],
+            service: "gateway.example.ztlp".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_000_300,
+        };
+        let json = ch.to_json().unwrap();
+        let header = ch.to_presence_required_header();
+        let resp = presence_required_response(&json, &header);
+        let s = String::from_utf8(resp).unwrap();
+
+        // Must be a valid 428 response.
+        assert!(s.starts_with("HTTP/1.1 428 Precondition Required\r\n"));
+        assert!(s.contains("X-ZTLP-Presence-Required: "));
+        assert!(s.contains("min_assurance=tpm"));
+        assert!(s.contains("\"error\":\"presence_required\""));
+        // Content-Length matches body length.
+        let body_start = s.find("\r\n\r\n").unwrap() + 4;
+        let declared_len: usize = s
+            .lines()
+            .find(|l| l.starts_with("Content-Length:"))
+            .unwrap()
+            .split(':')
+            .nth(1)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(declared_len, s[body_start..].len());
+    }
+
+    #[test]
+    fn presence_attestation_header_verification_flow() {
+        use crate::agent::hardware_key::{
+            verify_presence_for_service, AssuranceAttestation, KeyAssurance, PresenceChallenge,
+            SoftwareKeyHandle, ZtlpKeyHandle,
+        };
+        // Gateway issues a challenge.
+        let ch = PresenceChallenge {
+            nonce: vec![9, 9, 9],
+            service: "gateway.test.ztlp".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_000_300,
+        };
+
+        // Agent mints an attestation bound to the challenge nonce.
+        let handle = SoftwareKeyHandle::new(&[99u8; 32]);
+        let att = AssuranceAttestation::mint(&handle, 1_700_000_100, ch.nonce.clone()).unwrap();
+
+        // Gateway verifies the attestation.
+        // NOTE: SoftwareKeyHandle has KeyAssurance::Software which is < Tpm,
+        // so we must use min_assurance=Software for this test to pass.
+        let res = verify_presence_for_service(
+            Some(&att),
+            "gateway.test.ztlp",
+            Some(&ch.nonce),
+            KeyAssurance::Software, // Software >= Software
+            300,
+            1_700_000_200,
+            &handle.public_key(),
+        );
+        assert!(res.is_ok(), "valid attestation must verify: {res:?}");
+
+        // Different nonce fails.
+        let wrong_nonce = vec![1, 2, 3];
+        let res_bad = verify_presence_for_service(
+            Some(&att),
+            "gateway.test.ztlp",
+            Some(&wrong_nonce),
+            KeyAssurance::Software,
+            300,
+            1_700_000_200,
+            &handle.public_key(),
+        );
+        assert_eq!(
+            res_bad,
+            Err(crate::agent::hardware_key::PresenceChallengeError::NonceMismatch)
+        );
+    }
 }

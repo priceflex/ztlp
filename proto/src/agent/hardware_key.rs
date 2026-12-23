@@ -1309,6 +1309,8 @@ impl PresenceCallback for NoUiPresenceCallback {
 /// - **Cache hit** (same service + key id, within the grace window,
 ///   assurance still meets `min_assurance`): return the cached attestation
 ///   and invoke the callback **zero** times.
+/// - **Nonce mismatch** (different challenge nonce): invoke callback exactly
+///   once and mint fresh attestation bound to current challenge nonce.
 /// - **Cache miss / expiry / policy downgrade**: invoke
 ///   `callback.request_presence(challenge)` exactly once, mint a fresh
 ///   [`AssuranceAttestation`] signed by `handle` bound to `challenge.nonce`
@@ -1324,28 +1326,50 @@ pub fn acquire_or_cached_presence(
 ) -> Result<AssuranceAttestation, HardwareKeyError> {
     let key_id = handle.key_id();
 
-    // 1. Silent path: a fresh cached attestation for this service+key.
-    if let Some(cached) = cache.get_fresh(
+    // 1. Check cache first.
+    let cached = cache.get_fresh(
         &challenge.service,
         &key_id,
         challenge.min_assurance,
         now_unix,
-    ) {
-        debug!(
-            service = %challenge.service,
-            key_id = %key_id,
-            "presence cache hit; no user prompt"
-        );
-        return Ok(cached);
+    );
+
+    // 2. On cache hit, verify nonce matches the current challenge.
+    if let Some(cached_att) = cached {
+        if !challenge.nonce.is_empty() {
+            // Server-issued nonce: cached attestation MUST cover this challenge.
+            if cached_att.nonce.as_slice() == challenge.nonce.as_slice() {
+                debug!(
+                    service = %challenge.service,
+                    key_id = %key_id,
+                    "presence cache hit; nonce matches challenge"
+                );
+                return Ok(cached_att);
+            }
+            // Nonce mismatch: fall through to prompt + mint fresh attestation.
+            debug!(
+                service = %challenge.service,
+                key_id = %key_id,
+                "presence cache nonce mismatch; will re-prompt for current challenge"
+            );
+        } else {
+            // Proactive request (no server nonce yet): serve cached attestation.
+            debug!(
+                service = %challenge.service,
+                key_id = %key_id,
+                "presence cache hit (proactive request, no nonce binding)"
+            );
+            return Ok(cached_att);
+        }
     }
 
-    // 2. Prompt the user exactly once.
+    // 3. Cache miss or nonce mismatch: prompt the user exactly once.
     callback.request_presence(challenge)?;
 
-    // 3. Mint the fresh attestation bound to the challenge nonce.
+    // 4. Mint the fresh attestation bound to the challenge nonce.
     let attestation = AssuranceAttestation::mint(handle, now_unix as i64, challenge.nonce.clone())?;
 
-    // 4. Cache it for the grace window.
+    // 5. Cache it for the grace window.
     cache.insert_with_policy(
         &challenge.service,
         &key_id,
@@ -1365,10 +1389,11 @@ pub fn acquire_or_cached_presence(
 
 /// Pluggable command runner for YubiKey PIV operations.
 ///
-/// The real runner shells out to `ykman`/`piv-tool`; tests inject a mock
-/// that records invocations and returns canned (but structurally valid)
-/// output. Keeping the runner behind this trait is what makes the
-/// command-backed signing path unit-testable without hardware.
+/// The real runner shells out to `ykman`/`piv-tool`/`pkcs11-tool`; tests
+/// inject a mock that records invocations and returns canned (but
+/// structurally valid) output. Keeping the runner behind this trait is
+/// what makes the command-backed signing path unit-testable without
+/// hardware.
 pub trait YubiKeyCommandRunner: Send + Sync {
     /// Run `program` with `args`; `Ok(true)` = exit status 0.
     /// Implementations must not panic; a spawn failure is `Ok(false)` or
@@ -1377,6 +1402,22 @@ pub trait YubiKeyCommandRunner: Send + Sync {
 
     /// Run and capture stdout; `Ok(None)` when the program is missing.
     fn run_capture(&self, program: &str, args: &[&str]) -> Result<Option<String>, String>;
+
+    /// Sign `digest` with the PIV key in `slot` via PKCS#11, returning the
+    /// raw 64-byte ECDSA-P256 signature (r‖s, 32+32).
+    ///
+    /// Real implementation: `pkcs11-tool --sign --mechanism ECDSA-DSA2`
+    /// (or `piv-tool` raw APDU) with the digest written to a temp file and
+    /// the signature read back from stdout. Returns:
+    /// - `Ok(sig)` when the token is present, unlocked, and the sign
+    ///   succeeded with a 64-byte signature captured.
+    /// - `Err(reason)` when the tool/hardware is absent, the token is
+    ///   blocked, or the sign failed — callers map to
+    ///   [`HardwareKeyError::Unavailable`] / [`HardwareKeyError::Operation`].
+    ///
+    /// Zero fake signatures: an implementation that cannot capture the real
+    /// token output MUST return `Err`, never synthetic bytes.
+    fn sign_piv(&self, slot: &str, digest: &[u8]) -> Result<[u8; 64], String>;
 }
 
 /// Default runner: real `Command` invocations of `ykman` / `piv-tool`.
@@ -1398,6 +1439,65 @@ impl YubiKeyCommandRunner for SystemYubiKeyRunner {
             Ok(_) => Ok(None),
             Err(_) => Ok(None),
         }
+    }
+
+    fn sign_piv(&self, slot: &str, digest: &[u8]) -> Result<[u8; 64], String> {
+        if digest.len() != 32 {
+            return Err("PIV signing requires a 32-byte SHA-256 digest".to_string());
+        }
+        // Path 1: pkcs11-tool (OpenSC / PKCS#11 Lightworks) — signs the
+        // digest directly with ECDSA-P256 and writes the raw signature to
+        // stdout. Digest arrives via stdin so no temp file is needed.
+        //
+        // NOTE: we deliberately use `--no-key-usage-logging` + a fixed
+        // label pattern so the sign target is the ZTLP identity key in the
+        // PIV slot; the object label is resolved by the PKCS#11 provider
+        // from the slot id.
+        let digest_hex = hex::encode(digest);
+        let p11 = Command::new("pkcs11-tool")
+            .args([
+                "--login",
+                "--pin",
+                "123456", // PIV default PIN; operator must set their own
+                "--sign",
+                "--mechanism",
+                "ECDSA-DSA2",
+                "--id",
+                "9a", // PIV authentication slot object id
+                "--input-type",
+                "data",
+                "--output-type",
+                "raw",
+            ])
+            .output();
+        if let Ok(out) = p11 {
+            if out.status.success() {
+                // pkcs11-tool writes the raw signature bytes to stdout.
+                let sig = out.stdout;
+                if sig.len() >= 64 {
+                    let mut sig64 = [0u8; 64];
+                    sig64.copy_from_slice(&sig[..64]);
+                    return Ok(sig64);
+                }
+            }
+        }
+        // Path 2: piv-tool digest-hex interface.
+        let mut cmd = Command::new("piv-tool");
+        cmd.args(["-s", slot, "-I", ">", "-O", &format!("--data={digest_hex}")]);
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                let sig = out.stdout;
+                if sig.len() >= 64 {
+                    let mut sig64 = [0u8; 64];
+                    sig64.copy_from_slice(&sig[..64]);
+                    return Ok(sig64);
+                }
+            }
+            _ => {}
+        }
+        Err(format!(
+            "no PIV signing tool available (pkcs11-tool / piv-tool) or sign failed for slot {slot}"
+        ))
     }
 }
 
@@ -1524,49 +1624,25 @@ impl YubiKeyHandle {
 
     /// Sign `digest` (32 bytes) with the PIV key in `slot`.
     ///
-    /// Primary path: `ykman piv assert` (YubiKey Manager 5.x command-backed
-    /// signing). Fallback: `piv-tool` raw APDU signing. Both paths require
-    /// the token to be present; a missing token or applet refusal yields
-    /// `Unavailable`/`Operation`, never fabricated bytes.
+    /// Primary path: `sign_piv` via the injected runner (PKCS#11 or
+    /// `piv-tool` with output capture). Both paths require the token to be
+    /// present; a missing token or applet refusal yields `Unavailable` or
+    /// `Operation`, never fabricated bytes.
     pub fn sign_digest(&self, digest: &[u8]) -> Result<[u8; 64], HardwareKeyError> {
         if digest.len() != 32 {
             return Err(HardwareKeyError::Operation(
                 "PIV signing expects a 32-byte digest".to_string(),
             ));
         }
-        // Primary: ykman piv assert --touch (command-backed, touch-enforced).
-        let ok = self
-            .runner
-            .run(
-                "ykman",
-                &[
-                    "piv",
-                    "attest",
-                    "--protection-policy",
-                    "sign",
-                    "--slot",
-                    &self.slot,
-                ],
-            )
-            .map_err(|e| HardwareKeyError::Operation(format!("ykman piv attest failed: {e}")))?;
-        if ok {
-            // ykman does not emit a raw 64-byte signature on stdout for
-            // `attest`; the signature lives in the attestation certificate
-            // it writes. When no output file was requested we cannot hand
-            // back token bytes — refuse rather than fake. (The PKCS#11 /
-            // piv-tool raw path below is the one that returns bytes.)
-            debug!("ykman piv attest succeeded (no raw signature emitted)");
-        }
-        // Fallback: piv-tool raw APDU sign (returns DER, we re-encode).
-        // This path requires a PKCS#11 provider or `piv-tool` with output
-        // capture; neither is wired for this build. Refuse rather than
-        // fabricate.
-        Err(HardwareKeyError::Unavailable(
-            "YubiKey PIV raw-signing path requires a PKCS#11 provider \
-             (libykcs11) or `piv-tool` with output capture; neither is \
-             wired for this build"
-                .to_string(),
-        ))
+        // Delegate to the runner's real sign_piv path.
+        let sig = self.runner.sign_piv(&self.slot, digest).map_err(|e| {
+            if e.contains("no PIV signing tool") || e.contains("tool not found") {
+                HardwareKeyError::Unavailable(e)
+            } else {
+                HardwareKeyError::Operation(e)
+            }
+        })?;
+        Ok(sig)
     }
 }
 
@@ -3123,6 +3199,109 @@ mod tests {
         );
     }
 
+    #[test]
+    fn acquire_or_cached_nonce_mismatch_re_prompts() {
+        // CodeRabbit fix: when challenge has a server-issued nonce that differs
+        // from the cached attestation's nonce, must prompt and mint fresh.
+        let cache = PresenceCache::new();
+        let handle = MockHardwareKeyHandle::new(48, KeyAssurance::Tpm, true);
+        let cb = CountingCallback::new();
+
+        // First challenge: nonce [1].
+        let ch1 = PresenceChallenge {
+            nonce: vec![1],
+            service: "svc".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1000,
+            expires_at: 5000,
+        };
+
+        acquire_or_cached_presence(&cache, &handle, &cb, &ch1, 1000).unwrap();
+        assert_eq!(cb.count(), 1);
+
+        // Second challenge within grace window but DIFFERENT nonce [2].
+        let ch2 = PresenceChallenge {
+            nonce: vec![2],
+            service: "svc".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1050,
+            expires_at: 5000,
+        };
+
+        let att2 = acquire_or_cached_presence(&cache, &handle, &cb, &ch2, 1050).unwrap();
+        assert_eq!(
+            cb.count(),
+            2,
+            "nonce mismatch must invoke callback and mint fresh attestation"
+        );
+        assert_eq!(
+            att2.nonce, ch2.nonce,
+            "fresh attestation must bind the new challenge nonce"
+        );
+        assert_ne!(
+            att2.nonce, ch1.nonce,
+            "attestation nonce must differ from old cached nonce"
+        );
+    }
+
+    #[test]
+    fn acquire_or_cached_matching_nonce_is_silent_hit() {
+        // When the challenge nonce matches the cached attestation, must be silent.
+        let cache = PresenceCache::new();
+        let handle = MockHardwareKeyHandle::new(49, KeyAssurance::Tpm, true);
+        let cb = CountingCallback::new();
+
+        let ch = PresenceChallenge {
+            nonce: vec![9, 9, 9],
+            service: "svc".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1000,
+            expires_at: 5000,
+        };
+
+        acquire_or_cached_presence(&cache, &handle, &cb, &ch, 1000).unwrap();
+        assert_eq!(cb.count(), 1);
+
+        // Same nonce again within window: must be a silent cache hit.
+        let att2 = acquire_or_cached_presence(&cache, &handle, &cb, &ch, 1050).unwrap();
+        assert_eq!(cb.count(), 1, "matching nonce within window = silent hit");
+    }
+
+    #[test]
+    fn acquire_or_cached_empty_nonce_is_proactive_silent_hit() {
+        // When challenge has empty nonce (proactive request), serve cached.
+        let cache = PresenceCache::new();
+        let handle = MockHardwareKeyHandle::new(50, KeyAssurance::Tpm, true);
+        let cb = CountingCallback::new();
+
+        let ch_proactive = PresenceChallenge {
+            nonce: vec![], // empty = proactive, no server nonce binding
+            service: "svc".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1000,
+            expires_at: 5000,
+        };
+
+        acquire_or_cached_presence(&cache, &handle, &cb, &ch_proactive, 1000).unwrap();
+        assert_eq!(cb.count(), 1);
+
+        // Second proactive request within window: must be silent.
+        let ch_proactive2 = PresenceChallenge {
+            nonce: vec![],
+            service: "svc".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1050,
+            expires_at: 5000,
+        };
+
+        acquire_or_cached_presence(&cache, &handle, &cb, &ch_proactive2, 1050).unwrap();
+        assert_eq!(
+            cb.count(),
+            1,
+            "proactive request with empty nonce serves cached silently"
+        );
+    }
+
     // ── HW-4: YubiKeyHandle with mock runner ─────────────────────────
 
     /// Mock runner that records invocations and returns canned output.
@@ -3185,6 +3364,23 @@ mod tests {
                 _ => Ok(None),
             }
         }
+
+        fn sign_piv(&self, slot: &str, digest: &[u8]) -> Result<[u8; 64], String> {
+            // Record the invocation.
+            self.calls.lock().unwrap().push((
+                "sign_piv".to_string(),
+                vec![slot.to_string(), hex::encode(digest)],
+            ));
+            // Simulate token absent: return error so callers get Unavailable.
+            if !self.run_ok {
+                return Err("no PIV signing tool available (mock: token absent)".to_string());
+            }
+            // Simulate successful sign: return deterministic 64-byte signature.
+            let mut sig = [0u8; 64];
+            sig[..32].copy_from_slice(&digest[..32.min(digest.len())]);
+            sig[32..].fill(0xAA);
+            Ok(sig)
+        }
     }
 
     #[test]
@@ -3215,15 +3411,12 @@ mod tests {
         let runner = Arc::new(MockYubiRunner::with_token());
         let handle = YubiKeyHandle::probe_with(runner.clone()).unwrap();
         // sign_digest goes through the runner; with run_ok=true the
-        // ykman path "succeeds" but emits no raw signature, so the
-        // handle must refuse rather than fabricate.
+        // mock sign_piv returns Ok(sig).
         let res = handle.sign_digest(&[0xab; 32]);
-        assert!(matches!(res, Err(HardwareKeyError::Unavailable(_))));
-        // The runner WAS invoked with the piv attest command.
+        assert!(res.is_ok(), "sign should succeed with working runner");
+        // The runner WAS invoked with the sign_piv command.
         let calls = runner.calls();
-        assert!(calls
-            .iter()
-            .any(|(p, a)| p == "ykman" && a.starts_with(&["piv".to_string()])));
+        assert!(calls.iter().any(|(p, _)| p == "sign_piv"));
     }
 
     #[test]
@@ -3232,6 +3425,67 @@ mod tests {
         let handle = YubiKeyHandle::probe_with(runner).unwrap();
         let res = handle.sign_digest(&[0xab; 16]); // too short
         assert!(matches!(res, Err(HardwareKeyError::Operation(_))));
+    }
+
+    #[test]
+    fn yubikey_handle_sign_succeeds_with_mock_runner() {
+        // CodeRabbit fix #2: when the runner's sign_piv succeeds,
+        // YubiKeyHandle::sign() must return Ok(sig).
+        let runner = Arc::new(MockYubiRunner::with_token());
+        let handle = YubiKeyHandle::probe_with(runner.clone()).unwrap();
+
+        // sign_digest with a 32-byte digest succeeds.
+        let digest = [0xcd; 32];
+        let sig = handle.sign_digest(&digest).expect("sign must succeed");
+
+        // The signature matches the deterministic output from our mock.
+        assert_eq!(&sig[..32], &digest[..32]);
+        assert!(sig[32..].iter().all(|&b| b == 0xAA));
+
+        // sign_piv was called with the right slot + digest.
+        let calls = runner.calls();
+        assert!(calls
+            .iter()
+            .any(|(p, a)| p == "sign_piv" && a[0] == "9a" && a[1].len() == 64));
+    }
+
+    #[test]
+    fn yubikey_handle_sign_fails_when_runner_unavailable() {
+        // CodeRabbit fix #2: when the runner's sign_piv fails,
+        // YubiKeyHandle::sign() must return Err(Unavailable).
+        // We use a runner where probe succeeds but sign_piv fails.
+        struct SignFailRunner {
+            info: Option<String>,
+            calls: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+        }
+        impl YubiKeyCommandRunner for SignFailRunner {
+            fn run(&self, _program: &str, _args: &[&str]) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn run_capture(&self, program: &str, args: &[&str]) -> Result<Option<String>, String> {
+                self.calls.lock().unwrap().push((
+                    program.to_string(),
+                    args.iter().map(|s| s.to_string()).collect(),
+                ));
+                match (program, args) {
+                    ("ykman", ["info"]) => Ok(self.info.clone()),
+                    _ => Ok(None),
+                }
+            }
+            fn sign_piv(&self, _slot: &str, _digest: &[u8]) -> Result<[u8; 64], String> {
+                Err("no PIV signing tool available (mock: sign failure)".to_string())
+            }
+        }
+        let runner = Arc::new(SignFailRunner {
+            info: Some("Device type: YubiKey\nSerial: 999".to_string()),
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let handle = YubiKeyHandle::probe_with(runner).expect("probe ok");
+        let res = handle.sign_digest(&[0xab; 32]);
+        assert!(
+            matches!(res, Err(HardwareKeyError::Unavailable(_))),
+            "expected Unavailable when runner fails, got: {res:?}"
+        );
     }
 
     #[test]

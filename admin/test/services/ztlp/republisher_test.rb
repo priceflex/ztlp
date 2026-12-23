@@ -179,6 +179,9 @@ class RepublisherTest < ActiveSupport::TestCase
   def test_renews_the_gateway_key_of_a_reserved_offline_gateway
     @zone.gateways.create!(name: "edge", kind: "rust_listen", status: "planned",
                            reservation_key_hex: "ab" * 32) # never online: the offline case
+    Ztlp::ServiceRegistrar.stubs(:key_records).with(@zone).returns(
+      { "edge.test.ztlp" => { data: { "public_key" => "ab" * 32 } } }
+    )
     publisher = FakePublisher.new
     Ztlp::Republisher.run(@zone, admin: @admin, publisher: publisher, sleep: ->(_s) { nil })
 
@@ -189,6 +192,7 @@ class RepublisherTest < ActiveSupport::TestCase
     @zone.gateways.create!(name: "edge", kind: "rust_listen", status: "planned",
                            reservation_key_hex: "ab" * 32)
     @zone.gateways.create!(name: "fresh", kind: "rust_listen", status: "planned") # no reservation yet
+    Ztlp::ServiceRegistrar.stubs(:key_records).with(@zone).returns({})
     publisher = FakePublisher.new
     Ztlp::Republisher.run(@zone, admin: @admin, publisher: publisher, sleep: ->(_s) { nil })
 
@@ -206,8 +210,19 @@ class RepublisherTest < ActiveSupport::TestCase
     @zone.gateways.create!(name: "edge", kind: "rust_listen", status: "planned",
                            reservation_key_hex: "ab" * 32)
     gw = @zone.gateways.find_by!(name: "edge")
+    Ztlp::ServiceRegistrar.stubs(:key_records).with(@zone).returns({})
     Ztlp::Publisher.expects(:publish_gateway_key!).with(gw, ns_client: Ztlp::NsClient, admin: @admin).returns(:ok)
     Ztlp::Republisher.run(@zone, admin: @admin)
+  end
+
+  def test_skips_gateway_key_renewal_when_live_key_lookup_is_not_configured
+    @zone.gateways.create!(name: "edge", kind: "rust_listen", status: "planned",
+                           reservation_key_hex: "ab" * 32)
+    Ztlp::ServiceRegistrar.stubs(:key_records).with(@zone).returns(:not_configured)
+    publisher = FakePublisher.new
+    Ztlp::Republisher.run(@zone, admin: @admin, publisher: publisher, sleep: ->(_s) { nil })
+
+    refute_includes publisher.calls, [ "edge.test.ztlp", "gateway_key" ]
   end
 
   def test_skips_gateway_key_renewal_when_live_ns_holds_a_different_key

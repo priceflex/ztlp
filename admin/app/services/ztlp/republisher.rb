@@ -41,7 +41,7 @@ module Ztlp
       reserved_gateways = zone.gateways.where.not(reservation_key_hex: nil).order(:ns_name).includes(:zone).to_a
       if reserved_gateways.any?
         live_keys = fetch_live_gateway_keys(zone)
-        if live_keys != :lookup_failed
+        if live_keys.is_a?(Hash)
           reserved_gateways.each do |gw|
             next unless gw.zone.authority_configured?
             next if live_gateway_key_differs?(gw, live_keys)
@@ -84,11 +84,9 @@ module Ztlp
     end
     private_class_method :fetch_live_gateway_keys
 
-    # Returns true only when `live_keys` (from fetch_live_gateway_keys) holds a non-empty
+    # Returns true only when `live_keys` (Hash from fetch_live_gateway_keys) holds a non-empty
     # KEY record that differs from the gateway's cached reservation_key_hex.
     def self.live_gateway_key_differs?(gw, live_keys)
-      return false if live_keys == :not_configured
-
       rec = live_keys[gw.ns_name.to_s.strip.downcase]
       return false if rec.nil?
 

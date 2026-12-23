@@ -14,7 +14,7 @@
 # editing a service publishes NOTHING to the NS: the rendered policy is a
 # gateway-side artifact deployed by the operator at gateway restart.
 class ServicesController < ApplicationController
-  before_action :require_operator, only: %i[new create edit update enable disable install_script check_gateway expected_key]
+  before_action :require_operator, only: %i[new create edit update enable disable install_script check_gateway expected_key reserve_key]
   # HW-3: disabling a service takes it off the gateway's allow-list (access change) -> require
   # fresh WebAuthn user presence within 5 minutes (transparent no-op when the admin has no
   # credentials and webauthn_required is false).
@@ -174,6 +174,93 @@ class ServicesController < ApplicationController
       "Gateway key saved. Run the command under Name reservation on the name server box."
     end
     redirect_to service_path(@service), notice: notice
+  end
+
+  # GW-KEY-1: reserve (or replace) the gateway's name reservation directly from the panel —
+  # the `ztlp-bootstrap --allow-gateway` path without the SSH. The KEY record is published over
+  # the signed wire register with the zone authority seed (Ztlp::Publisher.publish_gateway_key!),
+  # the same NS path every other publication uses. Same 64-hex validation and audit-prefix rule
+  # as expected_key (the key is public; only its first 12 chars are audited).
+  #
+  # GW-KEY-1 fixes:
+  # - The format-valid key is saved as expected_key_hex BEFORE publishing, so a refused or
+  #   unreachable publish still leaves the key on the row: the collapsible
+  #   `ztlp-bootstrap --allow-gateway` fallback stays immediately available.
+  # - The replace guard consults the LIVE NS reservation (not just the cached column): when
+  #   the NS holds a different key and replace is unchecked, the cache is refreshed and the
+  #   operator is asked to confirm. A lookup that fails (no admin secret, transport error)
+  #   degrades to the cached value — the page never breaks on an unreachable NS.
+  def reserve_key
+    @service = zone_service
+    gw = @service.gateway
+    key = params[:gateway_key].to_s.strip.downcase
+    unless key.match?(/\A\h{64}\z/)
+      return redirect_to service_path(@service),
+                          alert: "The gateway key must be 64 hex characters (ed25519_public_key in its identity.json)."
+    end
+
+    # Fix: persist the validated key first so the bootstrap fallback survives a failed publish.
+    gw.update!(expected_key_hex: key)
+    replace = params[:replace] == "1"
+    live = live_reservation_key_hex(gw)
+    # live: hex string = the NS holds that key; "" = the NS list succeeded and holds NO KEY
+    # record (authoritative: nothing to confirm); nil = lookup unavailable/failed (fall back
+    # to the cached column).
+    existing = case live
+    when nil then gw.reservation_key_hex.presence
+    when "" then nil
+    else live.presence || nil
+    end
+    if existing.present? && existing != key && !replace
+      gw.update!(reservation_key_hex: existing) # keep the page telling the truth
+      return redirect_to service_path(@service),
+                          alert: "#{gw.ns_name} is already reserved for key #{existing[0, 12]}... " \
+                                 "Check the 'Replace existing key' box to overwrite it (the old gateway loses its name)."
+    end
+
+    # Publish: the row claims reserved only once the NS accepted the KEY. The in-memory
+    # assignment feeds Publisher.publish_gateway_key! (which reads reservation_key_hex);
+    # on refusal the redirect discards it, so the DB stays unreserved (expected_key_hex
+    # above is the persisted fallback).
+    gw.reservation_key_hex = key
+    begin
+      Ztlp::Publisher.publish_gateway_key!(gw)
+    rescue Ztlp::NsClient::NsError => e
+      return redirect_to service_path(@service), alert: "The name server refused the reservation (#{e.reason}). " \
+                                                        "A name already reserved for another key can only be replaced by that key or on the name server. " \
+                                                        "The key you pasted is saved: the bootstrap fallback under Name reservation still works."
+    end
+    gw.update!(reservation_checked_at: Time.current)
+
+    details = { fqdn: gw.ns_name, key_prefix: key[0, 12] }
+    details[:old_key_prefix] = existing[0, 12] if existing.present? && existing != key
+    audit!("service.reserve_gateway_key", target: gw, details: details)
+    notice = if existing.present? && existing != key
+      "Replaced the reservation for #{gw.ns_name}: it now belongs to key #{key[0, 12]}... " \
+        "Restart the gateway with the new identity so it re-publishes its own KEY and SVC records."
+    else
+      "Reserved #{gw.ns_name} for key #{key[0, 12]}... on the name server. " \
+        "Install the gateway with this key and it will publish its records."
+    end
+    redirect_to service_path(@service), notice: notice
+  end
+
+  # The key the NS currently holds at the gateway's name (live, not the cached column):
+  # - a 64-hex string: the NS holds that key at the name
+  # - "": the NS list succeeded and holds NO KEY record (authoritative "not reserved")
+  # - nil: the lookup is unavailable or failed (no NS admin secret / transport error) —
+  #   callers then fall back to the cached value.
+  # Reuses the same admin-API KEY listing as Check now (Ztlp::ServiceRegistrar.key_lookup).
+  def live_reservation_key_hex(gw)
+    rec = Ztlp::ServiceRegistrar.key_lookup(gw.ns_name, gw.zone)
+    return nil if rec == :not_configured
+    return "" if rec.nil? # a successful list with no record at the name
+    (rec[:data] || {})["public_key"].to_s.strip.downcase
+  rescue StandardError => e
+    # NsClient::NsError, transport errors (SystemCallError/IOError/Timeout::Error/SocketError),
+    # or anything else the lookup throws: the guard degrades to the cached column.
+    Rails.logger.warn("reserve_key #{gw.ns_name}: live KEY lookup failed (#{e.class})")
+    nil
   end
 
   def check_gateway

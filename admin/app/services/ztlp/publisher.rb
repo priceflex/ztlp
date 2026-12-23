@@ -86,6 +86,48 @@ module Ztlp
       result
     end
 
+    # GW-KEY-1: reserve a gateway's name on the NS by writing its KEY record
+    # (type 0x01) — the panel-side equivalent of `ztlp-bootstrap --allow-gateway`
+    # (scripts/ztlp-bootstrap preregister_gateway), minus the SSH: the record
+    # goes over the same signed wire register (0x09) every other publication
+    # uses, signed with the zone authority seed. The NS accepts a zone
+    # authority's KEY write for a name in its zone (registration_auth.ex
+    # check_zone_authority path 1).
+    #
+    # TTL: the wire register path assigns the NS default TTL (24 h for KEY,
+    # RecordDefaults.default_ttl(:key)) — only the in-process bootstrap path
+    # writes TTL 0. A reserved gateway refreshes its own KEY every boot, and
+    # refresh_ttl never shortens a record's remaining life, so the name stays
+    # owned; the panel cannot force TTL 0 from here (the NS owns that policy).
+    #
+    # Overwriting an EXISTING KEY is refused by the NS unless the registrant
+    # owns it (check_self_registration :key): a replacement therefore needs
+    # the gateway itself re-registered (its next self-publish), or the old
+    # reservation removed on the NS box. The controller surfaces that.
+    def self.publish_gateway_key!(gateway, ns_client: NsClient, admin: nil, **kw)
+      zone = gateway.zone
+      raise NsClient::NsError.new(0x00, "no_authority") unless zone.authority_configured?
+
+      name = gateway.ns_name
+      seed = zone.authority_seed_ct
+      data = Records.gateway_key_data(gateway.reservation_key_hex)
+
+      result = begin
+        call_register(ns_client, zone.ns_publish_addr, name: name, type: "key",
+                      data: data, seed: seed, **kw)
+        :ok
+      rescue NsClient::NsError => e
+        audit(zone, "ns.publish", gateway, "failed",
+              { "name" => name, "type" => "key", "result" => format("0x%02X %s", e.code, e.reason) },
+              admin)
+        raise
+      end
+
+      audit(zone, "ns.publish", gateway, "ok",
+            { "name" => name, "type" => "key", "result" => "ok" }, admin)
+      result
+    end
+
     # ── internals ──────────────────────────────────────────────────
 
     # Shared happy/failure path for the three publish_*! methods.

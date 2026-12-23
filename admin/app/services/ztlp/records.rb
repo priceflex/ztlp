@@ -74,6 +74,21 @@ module Ztlp
       }
     end
 
+    # Gateway name-reservation KEY record data (type 0x01): the same shape
+    # `ztlp-bootstrap`'s preregister_gateway writes (scripts/ztlp-bootstrap):
+    # algorithm, the gateway's Ed25519 public key, and who reserved it.
+    # Registered over the wire with the zone's authority seed (Publisher
+    # .publish_gateway_key!), which is the zone-authority authorization path
+    # (registration_auth.ex check_zone_authority); the NS stamps registered_by
+    # with the signer's pubkey, so this field records the intent at write time.
+    def self.gateway_key_data(public_key_hex)
+      {
+        "algorithm" => "Ed25519",
+        "public_key" => public_key_hex.to_s.strip.downcase,
+        "registered_by" => "zone-authority"
+      }
+    end
+
     # REVOKE record data (type 0x05). TTL 0 — never expires. `also` adds more ids to the
     # same record (user revoke lists the user + every enrolled device; the NS indexes each).
     def self.revoke_data(name, reason, also = [])

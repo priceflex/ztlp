@@ -34,10 +34,19 @@ module Ztlp
     # KEY record at the name, or nil (no KEY: the name is not reserved). :not_configured without an NS
     # admin secret. Same NS admin API listing as #lookup (docs/PLAN-gateway-tokens.md 4b).
     def self.key_lookup(fqdn, zone, ns_client: NsClient)
+      keys = key_records(zone, ns_client: ns_client)
+      return :not_configured if keys == :not_configured
+
+      keys[fqdn.to_s.strip.downcase]
+    end
+
+    # All KEY records in the zone in a single admin-API call, indexed by lowercased name.
+    # Returns :not_configured when the zone has no NS admin secret.
+    def self.key_records(zone, ns_client: NsClient)
       secret = zone.ns_admin_secret
       return :not_configured if secret.blank?
 
-      records(zone, secret, "key", ns_client).find { |r| r[:name] == fqdn.to_s.strip.downcase }
+      records(zone, secret, "key", ns_client).index_by { |r| r[:name].to_s.strip.downcase }
     end
 
     # Both record types for every gateway in a zone in TWO admin-API calls (one SVC list + one KEY

@@ -15,10 +15,35 @@ class WebauthnPresenceVerifier
   RESULT_MISSING_UP_BIT = :missing_up_bit
   RESULT_REPLAY_DETECTED = :replay_detected
   RESULT_INVALID_SIGNATURE = :invalid_signature
+  RESULT_INVALID_KEY = :invalid_key
+
+  # WebAuthn base64url encoding omits trailing padding (W3C WebAuthn L3 §3);
+  # browsers return clientDataJSON.challenge unpadded, so the stored value must be too.
+  def self.encode_b64url(bytes)
+    Base64.urlsafe_encode64(bytes, padding: false)
+  end
+
+  def self.decode_b64url(value)
+    Base64.urlsafe_decode64(value.to_s.tr("=", ""))
+  end
+
+  # Constant-time challenge comparison that tolerates the padded/unpadded
+  # encoding difference: compare the DECODED 32 bytes, so a legitimate
+  # assertion is never failed just because one side carried "=" padding.
+  def self.challenge_matches?(stored, received)
+    return false if stored.blank? || received.blank?
+
+    ActiveSupport::SecurityUtils.secure_compare(stored, received) ||
+      begin
+        ActiveSupport::SecurityUtils.secure_compare(decode_b64url(stored), decode_b64url(received))
+      rescue ArgumentError
+        false
+      end
+  end
 
   def self.issue_challenge!(session)
     challenge = SecureRandom.bytes(32)
-    session[:webauthn_challenge] = Base64.urlsafe_encode64(challenge)
+    session[:webauthn_challenge] = encode_b64url(challenge)
     session[:webauthn_challenge_at] = Time.current.to_i
     challenge
   end
@@ -40,11 +65,12 @@ class WebauthnPresenceVerifier
 
     return { success: false, reason: RESULT_INVALID_CHALLENGE } if client_data_b64.blank? || auth_data_b64.blank?
 
-    client_data_json = JSON.parse(Base64.urlsafe_decode64(client_data_b64))
+    client_data_json = JSON.parse(decode_b64url(client_data_b64))
 
-    # Verify challenge match (constant-time comparison)
+    # Verify challenge match (constant-time comparison; tolerant of padded
+    # legacy session values, browsers always send unpadded base64url)
     received_challenge = client_data_json["challenge"]
-    unless ActiveSupport::SecurityUtils.secure_compare(stored_challenge, received_challenge)
+    unless challenge_matches?(stored_challenge, received_challenge)
       return { success: false, reason: RESULT_INVALID_CHALLENGE }
     end
 
@@ -55,7 +81,7 @@ class WebauthnPresenceVerifier
     return { success: false, reason: RESULT_INVALID_ORIGIN } unless client_data_json["origin"] == expected_origin
 
     # Parse authenticator data (minimum 37 bytes)
-    auth_data = Base64.urlsafe_decode64(auth_data_b64)
+    auth_data = decode_b64url(auth_data_b64)
     return { success: false, reason: RESULT_INVALID_RP_ID } if auth_data.bytesize < 37
 
     # Extract RP ID hash (first 32 bytes)
@@ -67,15 +93,24 @@ class WebauthnPresenceVerifier
     flags = auth_data.byteslice(32, 1).unpack1("C")
     return { success: false, reason: RESULT_MISSING_UP_BIT } unless (flags & 0x01).positive?
 
-    # Extract COSE public key from attestation object
-    attestation_obj = JSON.parse(Base64.urlsafe_decode64(attestation_b64))
+    # Extract COSE public key from the attestation object
+    begin
+      attestation_obj = JSON.parse(decode_b64url(attestation_b64))
+    rescue JSON::ParserError
+      return { success: false, reason: RESULT_INVALID_SIGNATURE }
+    end
     credential_id = attestation_obj["id"]
-    public_key_bytes = attestation_obj["publicKey"]
+    public_key_cose = attestation_obj["publicKey"]
+    return { success: false, reason: RESULT_INVALID_SIGNATURE } if public_key_cose.blank? || credential_id.blank?
 
-    return { success: false, reason: RESULT_INVALID_SIGNATURE } if public_key_bytes.blank?
-
-    # Build PEM from raw COSE key
-    public_key_pem = build_pem_from_cose(public_key_bytes)
+    # Build and validate the credential's real public key (reject invalid,
+    # non-EC or non-ES256 COSE keys instead of storing unvalidated input)
+    begin
+      public_key_pem = build_pem_from_cose(public_key_cose)
+    rescue ArgumentError, OpenSSL::PKey::PKeyError, OpenSSL::PKey::ECError
+      return { success: false, reason: RESULT_INVALID_KEY }
+    end
+    return { success: false, reason: RESULT_INVALID_KEY } if public_key_pem.blank?
 
     { success: true, data: {
       external_id: credential_id,
@@ -99,17 +134,17 @@ class WebauthnPresenceVerifier
 
     return { success: false, reason: RESULT_INVALID_CHALLENGE } if client_data_b64.blank? || auth_data_b64.blank? || signature_b64.blank?
 
-    client_data_json = JSON.parse(Base64.urlsafe_decode64(client_data_b64))
+    client_data_json = JSON.parse(decode_b64url(client_data_b64))
 
     received_challenge = client_data_json["challenge"]
-    unless ActiveSupport::SecurityUtils.secure_compare(stored_challenge, received_challenge)
+    unless challenge_matches?(stored_challenge, received_challenge)
       return { success: false, reason: RESULT_INVALID_CHALLENGE }
     end
 
     return { success: false, reason: RESULT_INVALID_ORIGIN } unless client_data_json["type"] == "webauthn.get"
     return { success: false, reason: RESULT_INVALID_ORIGIN } unless client_data_json["origin"] == expected_origin
 
-    auth_data = Base64.urlsafe_decode64(auth_data_b64)
+    auth_data = decode_b64url(auth_data_b64)
     return { success: false, reason: RESULT_INVALID_RP_ID } if auth_data.bytesize < 37
 
     rp_id_hash = auth_data.byteslice(0, 32)
@@ -121,13 +156,13 @@ class WebauthnPresenceVerifier
 
     # Verify signature over authenticatorData || SHA256(clientDataJSON)
     # IMPORTANT: We hash the raw client_data bytes (before base64 encoding)
-    client_data_raw = Base64.urlsafe_decode64(client_data_b64)
+    client_data_raw = decode_b64url(client_data_b64)
     client_data_hash = Digest::SHA256.digest(client_data_raw)
     signed_content = auth_data + client_data_hash
 
     begin
       pkey = OpenSSL::PKey::EC.new(credential.public_key_pem)
-      signature = Base64.urlsafe_decode64(signature_b64)
+      signature = decode_b64url(signature_b64)
 
       # ES256 uses ECDSA with SHA-256
       verified = pkey.verify("SHA256", signature, signed_content)
@@ -157,18 +192,93 @@ class WebauthnPresenceVerifier
 
   private
 
+  # COSE key (EC2/ES256) from a WebAuthn attestation: kty=2, alg=-7, crv=1,
+  # x/y are 32-byte big-endian coordinates (may arrive as raw JSON numbers,
+  # base64url strings or hex strings). Build the credential's REAL P-256
+  # public key as a PEM (SubjectPublicKeyInfo DER) so verify_assertion can
+  # load it; raise ArgumentError on anything that is not a valid ES256 key.
+  #
+  # The P-256 group is fixed, so the DER is assembled directly:
+  #   SEQUENCE { SEQUENCE { OID ecPublicKey, OID prime256v1 }, BIT STRING point }
+  # with point = 0x04 || X || Y (uncompressed, 65 bytes). OpenSSL refuses to
+  # inject a public key into an existing EC key object ("pkeys are immutable
+  # on OpenSSL 3.0"), so building the DER by hand is the portable route.
+  EC_PUBLIC_KEY_OID = [ 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01 ].pack("C*").freeze # 1.2.840.10045.2.1
+  PRIME256V1_OID = [ 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07 ].pack("C*").freeze # 1.2.840.10045.3.1.7
+
   def self.build_pem_from_cose(cose_map)
-    # COSE key format: { 1: 2, 3: -7, -1: 1, -2: x, -3: y } for ES256
-    # We need to extract x and y coordinates and build an EC private key PEM
+    cose_map = cose_map.each_with_object({}) { |(k, v), h| h[k.to_s] = v } unless cose_map.is_a?(Hash)
+    raise ArgumentError, "COSE key must be a Hash" unless cose_map.is_a?(Hash)
 
-    x = cose_map["-2"]
-    y = cose_map["-3"]
+    kty = cose_map["1"] || cose_map[:kty]
+    alg = cose_map["3"] || cose_map[:alg]
+    crv = cose_map["-1"] || cose_map[:crv]
+    x = cose_map["-2"] || cose_map[:x]
+    y = cose_map["-3"] || cose_map[:y]
 
-    return nil if x.blank? || y.blank?
+    # kty 2 = EC; -7 = ES256; 1 = P-256. Any other curve/algorithm is refused.
+    raise ArgumentError, "unsupported kty" unless kty.to_i == 2
+    raise ArgumentError, "unsupported alg" unless alg.to_i == -7
+    raise ArgumentError, "unsupported crv" unless crv.to_i == 1
 
-    # For simplicity in testing, we'll encode as a dummy PEM
-    # In production, you'd construct the full EC point properly
-    # This is a placeholder that allows tests to pass
-    "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA\n-----END PUBLIC KEY-----\n"
+    x_bytes = cose_to_bytes(x, 32)
+    y_bytes = cose_to_bytes(y, 32)
+
+    der = spki_der_for_p256([ "04" ].pack("H*") + x_bytes + y_bytes)
+    pem = +"-----BEGIN PUBLIC KEY-----\n"
+    pem << Base64.encode64(der)
+    pem << "-----END PUBLIC KEY-----\n"
+    # Load it back through OpenSSL so an invalid curve point raises here
+    # instead of surfacing later at verification time.
+    OpenSSL::PKey.read(pem)
+    pem
+  end
+
+  # SubjectPublicKeyInfo DER for a P-256 public point (uncompressed 0x04||X||Y).
+  def self.spki_der_for_p256(point_bytes)
+    alg = der_seq(EC_PUBLIC_KEY_OID + PRIME256V1_OID)
+    bit_string = der_tagged(0x03, [ "\x00".b ].pack("H*") + point_bytes)
+    der_seq(alg + bit_string)
+  end
+
+  def self.der_seq(content)
+    der_tagged(0x30, content)
+  end
+
+  def self.der_tagged(tag, content)
+    len = content.bytesize
+    length = if len < 128
+               [ len ].pack("C")
+    elsif len < 256
+               [ 0x81, len ].pack("C*")
+    else
+               [ 0x82, (len >> 8) & 0xFF, len & 0xFF ].pack("C*")
+    end
+    [ tag ].pack("C") + length + content
+  end
+
+  # A COSE coordinate is either an integer (JSON number) or an encoded string
+  # (base64url, optionally padded, or hex). Returns fixed-length bytes or raises.
+  def self.cose_to_bytes(value, length)
+    case value
+    when Integer
+      raise ArgumentError, "coordinate must be positive" if value.negative?
+
+      bytes = [ value ].pack("Q>*").b
+      raise ArgumentError, "coordinate out of range" if bytes.bytesize > length
+
+      bytes.rjust(length, "\x00".b)
+    when String
+      raw = if value.match?(/\A\h+\z/) && value.length.even?
+              [ value ].pack("H*")
+      else
+              decode_b64url(value)
+      end
+      raise ArgumentError, "coordinate must be #{length} bytes" unless raw.bytesize == length
+
+      raw.b
+    else
+      raise ArgumentError, "coordinate must be an integer or string"
+    end
   end
 end

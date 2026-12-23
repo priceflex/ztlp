@@ -393,3 +393,45 @@ test('confirmTextFor: the submitter button wins, then the form, else null', () =
   assert.equal(f(el('  '), el('')), null)
 })
 
+
+// ---------------------------------------------------------------------------
+// WebAuthn (HW-3) base64url pure helpers — must match the server's UNPADDED
+// base64url encoding (W3C WebAuthn L3 §3). Browsers return
+// clientDataJSON.challenge unpadded; a padded mismatch fails every assertion.
+// ---------------------------------------------------------------------------
+test('b64urlEncode: no trailing padding, matches Node base64url', () => {
+  const bytes = [ 1, 2, 3, 255, 128, 64, 32, 16, 8, 250, 251, 252 ]
+  const enc = Z.b64urlEncode(bytes)
+  assert.ok(!enc.includes('='), 'must not carry padding')
+  assert.equal(enc, Buffer.from(bytes).toString('base64url'))
+})
+
+test('b64urlEncode: handles 1- and 2-byte remainders', () => {
+  assert.equal(Z.b64urlEncode([ 251 ]), Buffer.from([ 251 ]).toString('base64url'))
+  assert.equal(Z.b64urlEncode([ 251, 188 ]), Buffer.from([ 251, 188 ]).toString('base64url'))
+  assert.equal(Z.b64urlEncode([]), '')
+})
+
+test('b64urlDecode: round-trips encode output and strips padding', () => {
+  const bytes = [ 0, 1, 2, 253, 254, 255, 10, 20, 30 ]
+  const enc = Z.b64urlEncode(bytes)
+  assert.deepEqual(Z.b64urlDecode(enc), bytes)
+  // A padded standard-base64 input (with -/_ already swapped) still decodes.
+  const padded = Buffer.from(bytes).toString('base64').replace(/\+/g, '-').replace(/\//g, '_')
+  assert.deepEqual(Z.b64urlDecode(padded), bytes)
+})
+
+test('b64urlDecode: returns null on invalid input', () => {
+  assert.equal(Z.b64urlDecode('!!!'), null)
+  assert.equal(Z.b64urlDecode(null), null)
+  assert.equal(Z.b64urlDecode(123), null)
+})
+
+test('bytesToB64url / b64UrlToBuffer browser wrappers exist', () => {
+  assert.equal(typeof Z.bytesToB64url, 'function')
+  assert.equal(typeof Z.b64UrlToBuffer, 'function')
+  assert.equal(typeof Z.bufferToB64url, 'function')
+  // bytesToB64url accepts a Uint8Array-like and matches b64urlEncode.
+  const u8 = new Uint8Array([ 1, 2, 3 ])
+  assert.equal(Z.bytesToB64url(u8), Z.b64urlEncode([ 1, 2, 3 ]))
+})

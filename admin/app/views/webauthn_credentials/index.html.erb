@@ -2,6 +2,13 @@
 <div class="page-head">
   <div><h1>Security keys</h1><p class="lede">WebAuthn keys for this account. Destructive actions require a fresh key verification within the last 5 minutes.</p></div>
 </div>
+
+<% if @stepup_pending %>
+  <div class="notice">Finish signing in: verify a security key below to open the panel.</div>
+<% end %>
+
+<div id="wa-status" class="wa-status" role="status" aria-live="polite"></div>
+
 <% if @credentials.any? %>
   <div class="table-wrap">
     <table>
@@ -13,6 +20,7 @@
             <td class="sub nowrap"><%= cred.created_at&.utc&.strftime("%Y-%m-%d %H:%M") %></td>
             <td class="sub nowrap"><%= cred.last_used_at ? cred.last_used_at.utc.strftime("%Y-%m-%d %H:%M") : "never" %></td>
             <td class="row-actions">
+              <span data-wa-cred="<%= cred.external_id %>"></span>
               <%= button_to "Remove", security_key_path(cred), method: :delete,
                   data: { confirm: "Remove this security key?" }, class: "btn sm" %>
             </td>
@@ -21,6 +29,22 @@
       </tbody>
     </table>
   </div>
+
+  <div class="panel">
+    <div class="panel-h"><h2>Verify presence</h2></div>
+    <p class="sub">Use a registered security key to confirm your presence. This completes a sign-in step-up or refreshes the 5-minute window for destructive actions.</p>
+    <button type="button" class="btn" id="wa-verify-btn">Verify with a security key</button>
+  </div>
 <% else %>
   <div class="notice">No security keys registered yet.</div>
 <% end %>
+
+<div class="panel">
+  <div class="panel-h"><h2>Enroll a new key</h2></div>
+  <p class="sub">Register a WebAuthn security key or passkey for this account.</p>
+  <label class="nav-label" for="wa-nickname">Nickname (optional)</label>
+  <input type="text" id="wa-nickname" maxlength="255" autocomplete="off" placeholder="e.g. YubiKey 5C">
+  <div class="row-actions">
+    <button type="button" class="btn" id="wa-enroll-btn">Enroll security key</button>
+  </div>
+</div>

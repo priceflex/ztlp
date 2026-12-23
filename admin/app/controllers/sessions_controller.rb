@@ -73,13 +73,25 @@ class SessionsController < ApplicationController
     admin = SessionToken.redeem!(params[:token])
     return redirect_to(login_path, alert: "Login link expired or already used.") unless admin
 
-    sign_in!(admin)
-    # HW-3: step-up gate — an admin that enforces WebAuthn lands here first; the presence
-    # challenge must be verified before the panel renders (see ApplicationController).
+    # HW-3: step-up gate. An admin that enforces WebAuthn (has credentials or
+    # webauthn_required) must NOT get a full authenticated session here: store a
+    # PENDING admin id and send the browser to /security_keys, where a real
+    # WebAuthn assertion (POST /security_keys/presence_verify) promotes the
+    # pending id to a full session[:admin_id]. While pending, current_admin is
+    # nil, so every page/action that requires sign-in redirects to /login — the
+    # panel cannot render without a verified assertion. Admins WITHOUT WebAuthn
+    # take the unchanged path below (full sign-in, straight to the panel).
     if admin.webauthn_required? || admin.webauthn_credentials.any?
+      reset_session
+      session[:pending_webauthn_admin_id] = admin.id
+      session[:started_at] = Time.current.to_i
+      AuditLog.record!("auth.login_stepup", admin: admin, ip: request.remote_ip)
       return redirect_to(security_keys_path,
                          alert: "Verify your security key to finish signing in (step-up required).")
     end
+
+    sign_in!(admin)
+    AuditLog.record!("auth.login", admin: admin, ip: request.remote_ip)
     redirect_to root_path, notice: "Signed in as #{admin.display_name}."
   end
 

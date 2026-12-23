@@ -58,6 +58,24 @@ class ApplicationController < ActionController::Base
     @current_admin
   end
 
+  # HW-3: the admin behind a PENDING WebAuthn step-up login (sessions#exchange).
+  # A pending session is NOT an authenticated session: current_admin stays nil,
+  # so every page/action that requires sign-in redirects to /login. Only the
+  # step-up endpoints (challenge/presence_challenge/presence_verify/register on
+  # /security_keys) accept it, and a successful presence_verify promotes it to a
+  # full session[:admin_id] (see WebauthnCredentialsController#presence_verify).
+  def pending_webauthn_admin
+    @pending_webauthn_admin ||= begin
+      pid = session[:pending_webauthn_admin_id]
+      pid.present? ? Admin.active.find_by(id: pid) : nil
+    end
+  end
+
+  # True when the request carries a pending step-up (no full session yet).
+  def webauthn_stepup_pending?
+    session[:pending_webauthn_admin_id].present? && session[:admin_id].blank?
+  end
+
   def signed_in? = current_admin.present?
   def operator? = current_admin&.operator? || false
 
@@ -118,6 +136,10 @@ class ApplicationController < ActionController::Base
   end
 
   def require_operator
+    # A pending step-up session is an operator who has not yet completed
+    # WebAuthn; the step-up endpoints must stay reachable for them.
+    return if webauthn_stepup_pending?
+
     head :forbidden unless current_admin&.operator?
   end
 

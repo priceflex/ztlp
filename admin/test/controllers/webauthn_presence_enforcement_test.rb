@@ -7,6 +7,10 @@
 # 2. After real ES256 presence_verify, same action SUCCEEDS within 5-minute window
 # 3. After grace expires (travel 6 min), action is BLOCKED again
 # 4. Admin WITHOUT credentials and webauthn_required=false -> NOT blocked (backward compat)
+#
+# Presence is established through the REAL endpoints (register_credential_for /
+# verify_presence! in test_helper.rb) because integration tests cannot set
+# session[...] directly — it does not persist across requests.
 require "test_helper"
 
 class WebauthnPresenceEnforcementTest < ActionDispatch::IntegrationTest
@@ -23,71 +27,18 @@ class WebauthnPresenceEnforcementTest < ActionDispatch::IntegrationTest
     @rule = @service.policy_rules.create!(subject_type: "role", subject_value: "tech", position: 1)
   end
 
-  # Helper: create a real WebAuthn credential (public key only, no attestation needed)
-  def create_credential(admin)
-    # Generate a real ES256 key pair for testing
-    ec = OpenSSL::PKey::EC.generate("prime256v1")
-    public_key_pem = ec.public_to_pem
-
-    WebauthnCredential.create!(
-      admin: admin,
-      external_id: "test_cred_#{SecureRandom.hex(8)}",
-      public_key_pem: public_key_pem,
-      nickname: "Test Security Key",
-      sign_count: 0
-    )
-  end
-
-  # Helper: simulate a valid presence_verify request
-  def simulate_presence_verify(admin, credential)
-    # Issue a challenge
-    post presence_challenge_security_keys_path, as: :json
-    challenge_b64 = response.parsed_body["challenge"]
-
-    # Build a real client_data JSON for webauthn.get
-    client_data = {
-      "type" => "webauthn.get",
-      "challenge" => challenge_b64,
-      "origin" => "http://#{host}"
-    }
-    client_data_json = client_data.to_json
-    client_data_b64 = Base64.urlsafe_encode64(client_data_json)
-
-    # Build authenticator data with RP ID hash and UP flag set
-    rp_id_hash = WebauthnCredential.rp_id_hash
-    flags = 0x01 # User Present (UP) flag
-    sign_count = [ credential.sign_count + 1 ].pack("N")
-    auth_data = rp_id_hash + [ flags ].pack("C") + sign_count
-    auth_data_b64 = Base64.urlsafe_encode64(auth_data)
-
-    # Sign auth_data || SHA256(client_data)
-    signed_content = auth_data + Digest::SHA256.digest(client_data_json)
-
-    # We need a private key to sign. Generate one.
-    ec = OpenSSL::PKey::EC.generate("prime256v1")
-    signature = ec.sign("SHA256", signed_content)
-    signature_b64 = Base64.urlsafe_encode64(signature)
-
-    # Now update the credential to use this public key
-    credential.update!(public_key_pem: ec.public_to_pem, sign_count: 0)
-
-    # Submit the assertion
-    post presence_verify_security_keys_path, params: {
-      credential_id: credential.external_id,
-      client_data: client_data_b64,
-      authenticator_data: auth_data_b64,
-      signature: signature_b64
-    }, as: :json
+  # Register a real credential, verify presence (fresh session), then age the
+  # verification past the 5-minute grace window by traveling time — the honest
+  # way to make a session stale in an integration test.
+  def stale_presence!
+    register_credential_for(@admin)
+    verify_presence!(@admin.webauthn_credentials.first)
+    assert_response :success, "presence_verify should succeed: #{response.body}"
+    travel 6.minutes # outside the 5-minute grace window
   end
 
   test "admin with credential and stale session is BLOCKED from destructive action" do
-    credential = create_credential(@admin)
-
-    # Set a stale session timestamp (10 minutes ago)
-    @admin.reload
-    sign_in_as(@admin, @seed)
-    # Simulate stale session
-    session[:webauthn_verified_at] = (Time.current - 10.minutes).to_i
+    stale_presence!
 
     # Try to delete the group (destructive)
     assert_no_difference("Group.count") do
@@ -100,9 +51,7 @@ class WebauthnPresenceEnforcementTest < ActionDispatch::IntegrationTest
   end
 
   test "admin with credential and stale session is BLOCKED with 403 JSON" do
-    credential = create_credential(@admin)
-    sign_in_as(@admin, @seed)
-    session[:webauthn_verified_at] = (Time.current - 10.minutes).to_i
+    stale_presence!
 
     delete group_path(@group), as: :json
 
@@ -113,16 +62,11 @@ class WebauthnPresenceEnforcementTest < ActionDispatch::IntegrationTest
   end
 
   test "after real presence_verify, destructive action SUCCEEDS within grace window" do
-    credential = create_credential(@admin)
+    register_credential_for(@admin)
 
-    # Complete a real presence_verify
-    simulate_presence_verify(@admin, credential)
+    # Complete a real presence_verify (session is fresh now)
+    verify_presence!(@admin.webauthn_credentials.first)
     assert_response :success
-
-    # Verify the session was updated
-    assert_not_nil session[:webauthn_verified_at]
-    verified_time = Time.at(session[:webauthn_verified_at])
-    assert_operator verified_time, :>, (Time.current - 1.minute)
 
     # Now immediately try the destructive action
     # Note: group destroy publishes to NS which may fail in test, so we check it's not blocked by WebAuthn
@@ -136,10 +80,10 @@ class WebauthnPresenceEnforcementTest < ActionDispatch::IntegrationTest
   end
 
   test "after grace period expires, destructive action is BLOCKED again" do
-    credential = create_credential(@admin)
+    register_credential_for(@admin)
 
     # Complete presence_verify
-    simulate_presence_verify(@admin, credential)
+    verify_presence!(@admin.webauthn_credentials.first)
     assert_response :success
 
     # Travel 6 minutes into the future (outside 5-minute grace)
@@ -172,25 +116,26 @@ class WebauthnPresenceEnforcementTest < ActionDispatch::IntegrationTest
     refute_includes location, "/security_keys"
   end
 
-  test "admin with webauthn_required=true but no credential is BLOCKED" do
+  test "admin with webauthn_required=true but no credential gets a PENDING session (cannot reach panel)" do
     @admin.update!(webauthn_required: true)
     assert_equal 0, @admin.webauthn_credentials.count
 
+    # sign_in_as follows the exchange redirect, which now lands on a PENDING
+    # step-up session (no full session[:admin_id]). Any panel action therefore
+    # redirects to /login — the admin cannot reach the panel or run destructive
+    # actions until a WebAuthn assertion promotes the pending session.
     sign_in_as(@admin, @seed)
-    session[:webauthn_verified_at] = nil # No verification at all
 
     assert_no_difference("Group.count") do
       delete group_path(@group)
     end
 
     assert_response :redirect
-    assert_redirected_to security_keys_path
+    assert_redirected_to login_path
   end
 
   test "toggle_admin is blocked for admin with stale credential" do
-    credential = create_credential(@admin)
-    sign_in_as(@admin, @seed)
-    session[:webauthn_verified_at] = (Time.current - 10.minutes).to_i
+    stale_presence!
 
     _s, pub = Ztlp::Ed25519.generate
     target_admin = Admin.create!(username: "target", display_name: "Target", role: "admin", pubkey_hex: pub)
@@ -206,9 +151,7 @@ class WebauthnPresenceEnforcementTest < ActionDispatch::IntegrationTest
   end
 
   test "delete_service_rule is blocked for admin with stale credential" do
-    credential = create_credential(@admin)
-    sign_in_as(@admin, @seed)
-    session[:webauthn_verified_at] = (Time.current - 10.minutes).to_i
+    stale_presence!
 
     assert_no_difference("PolicyRule.count") do
       delete service_rule_path(@service, @rule), as: :json

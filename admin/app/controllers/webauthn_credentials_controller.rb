@@ -1,14 +1,34 @@
 # frozen_string_literal: true
 
-# HW-3: Controller for WebAuthn credential management and presence verification
+# HW-3: Controller for WebAuthn credential management and presence verification.
+#
+# Two session shapes reach this controller:
+#   1. A FULL authenticated session (current_admin present) — the normal
+#      /security_keys management page plus in-session re-verification.
+#   2. A PENDING step-up session (session[:pending_webauthn_admin_id] set, no
+#      full session) — created by SessionsController#exchange when the admin
+#      enforces WebAuthn. While pending, the admin may only touch the step-up
+#      endpoints below; a successful presence_verify PROMOTES the pending id to
+#      a full session[:admin_id] (sign_in!) so the panel becomes usable.
 class WebauthnCredentialsController < ApplicationController
-  before_action :require_sign_in
+  # index is the step-up landing page: a pending session must be able to reach
+  # it (it is where exchange redirects). The other step-up endpoints also skip
+  # require_sign_in and accept a pending session via require_sign_in_or_pending.
+  skip_before_action :require_sign_in, only: %i[index challenge presence_challenge presence_verify register]
+  before_action :require_sign_in_or_pending
   before_action :require_operator
   before_action :load_credential, only: %i[destroy]
+  # HW-3: changing the enrolled keys is itself a security action. Once the admin
+  # already has >=1 credential, adding or removing a key requires a fresh
+  # presence assertion within the last 5 minutes. Bootstrapping the VERY FIRST
+  # credential (credentials.empty?) stays allowed so a required account with no
+  # key can still enroll one.
+  before_action :require_fresh_presence_for_key_changes, only: %i[register destroy]
 
   # GET /security_keys
   def index
-    @credentials = current_admin.webauthn_credentials.recent
+    @credentials = (current_admin || pending_webauthn_admin).webauthn_credentials.recent
+    @stepup_pending = webauthn_stepup_pending?
 
     respond_to do |format|
       format.html
@@ -18,29 +38,33 @@ class WebauthnCredentialsController < ApplicationController
     end
   end
 
-  # POST /security_keys/challenge
+  # GET|POST /security_keys/challenge — enrollment challenge (register flow).
   def challenge
-    if request.get? || request.post?
-      WebauthnPresenceVerifier.issue_challenge!(session)
+    admin = current_admin || pending_webauthn_admin
+    return render json: { error: "no_admin" }, status: :forbidden unless admin
 
-      respond_to do |format|
-        format.json do
-          render json: {
-            challenge: session[:webauthn_challenge],
-            rp_id: ENV.fetch("WEBAUTHN_RP_ID", "localhost"),
-            user: {
-              id: current_admin.id.to_s,
-              name: current_admin.username,
-              display_name: current_admin.display_name
-            }
+    WebauthnPresenceVerifier.issue_challenge!(session)
+
+    respond_to do |format|
+      format.json do
+        render json: {
+          challenge: session[:webauthn_challenge],
+          rp_id: ENV.fetch("WEBAUTHN_RP_ID", "localhost"),
+          user: {
+            id: admin.id.to_s,
+            name: admin.username,
+            display_name: admin.display_name
           }
-        end
+        }
       end
     end
   end
 
-  # POST /security_keys/register
+  # POST /security_keys/register — enroll a new credential from an attestation.
   def register
+    admin = current_admin || pending_webauthn_admin
+    return render json: { success: false, error: "no_admin" }, status: :forbidden unless admin
+
     result = WebauthnPresenceVerifier.verify_registration(
       session,
       registration_params.to_h.symbolize_keys,
@@ -49,24 +73,24 @@ class WebauthnCredentialsController < ApplicationController
 
     if result[:success]
       data = result[:data]
-      credential = current_admin.webauthn_credentials.create!(
+      credential = admin.webauthn_credentials.create!(
         external_id: data[:external_id],
         public_key_pem: data[:public_key_pem],
-        nickname: params[:nickname].presence || "Security Key #{current_admin.webauthn_credentials.count + 1}",
+        nickname: params[:nickname].presence || "Security Key #{admin.webauthn_credentials.count + 1}",
         sign_count: data[:sign_count],
         transports: params[:transports]
       )
 
-      audit!("webauthn.registered", target: credential, details: { external_id: credential.external_id })
+      audit_for(admin, "webauthn.registered", target: credential, details: { external_id: credential.external_id })
 
       respond_to do |format|
         format.json { render json: { success: true, credential: credential.slice(:id, :nickname, :created_at) } }
       end
     else
-      audit!("webauthn.register_failed", status: "denied", details: { reason: result[:reason] })
+      audit_for(admin, "webauthn.register_failed", status: "denied", details: { reason: result[:reason] })
 
       respond_to do |format|
-        format.json { render json: { success: false, error: result[:reason] }, status: :unprocessable_entity }
+        format.json { render json: { success: false, error: result[:reason] }, status: :unprocessable_content }
       end
     end
   end
@@ -81,7 +105,7 @@ class WebauthnCredentialsController < ApplicationController
     end
   end
 
-  # POST /webauthn_presence/challenge
+  # POST /security_keys/presence_challenge — assertion challenge (verify flow).
   def presence_challenge
     WebauthnPresenceVerifier.issue_challenge!(session)
 
@@ -95,15 +119,15 @@ class WebauthnCredentialsController < ApplicationController
     end
   end
 
-  # POST /webauthn_presence/verify
+  # POST /security_keys/presence_verify — verify an assertion and (when the
+  # session is pending) promote it to a full authenticated session.
   def presence_verify
-    # Get the credential being used
-    credential_id = params[:credential_id]
-    credential = current_admin.webauthn_credentials.find_by(external_id: credential_id)
+    admin = current_admin || pending_webauthn_admin
+    return render json: { success: false, error: "no_admin" }, status: :forbidden unless admin
 
-    unless credential
-      return render json: { success: false, error: "credential_not_found" }, status: :not_found
-    end
+    credential_id = params[:credential_id]
+    credential = admin.webauthn_credentials.find_by(external_id: credential_id)
+    return render json: { success: false, error: "credential_not_found" }, status: :not_found unless credential
 
     result = WebauthnPresenceVerifier.verify_assertion(
       session,
@@ -113,24 +137,66 @@ class WebauthnCredentialsController < ApplicationController
     )
 
     if result[:success]
-      # Mark session as webauthn-verified for grace period
+      # Mark the session as webauthn-verified for the 5-minute grace period.
       session[:webauthn_verified_at] = Time.current.to_i
 
-      audit!("webauthn.presence_verified", target: credential, details: { sign_count: result[:data][:sign_count] })
+      # HW-3: promote a PENDING step-up session to a full authenticated session.
+      # The pending id becomes a real session[:admin_id]; the pending marker is
+      # cleared so the admin is no longer in step-up limbo.
+      promote_pending_to_full_session!(admin) if webauthn_stepup_pending?
+
+      audit_for(admin, "webauthn.presence_verified", target: credential,
+                                                       details: { sign_count: result[:data][:sign_count] })
 
       respond_to do |format|
         format.json { render json: { success: true, verified_until: (Time.current + 5.minutes).to_i } }
       end
     else
-      audit!("webauthn.presence_failed", status: "denied", details: { reason: result[:reason], credential_id: credential_id })
+      audit_for(admin, "webauthn.presence_failed", status: "denied",
+                                                    details: { reason: result[:reason], credential_id: credential_id })
 
       respond_to do |format|
-        format.json { render json: { success: false, error: result[:reason] }, status: :unprocessable_entity }
+        format.json { render json: { success: false, error: result[:reason] }, status: :unprocessable_content }
       end
     end
   end
 
   private
+
+  # Accept either a full session or a pending step-up session; reject neither-
+  # nor-nor with the normal sign-in redirect.
+  def require_sign_in_or_pending
+    return if signed_in? || webauthn_stepup_pending?
+
+    redirect_to login_path, alert: "Please sign in."
+  end
+
+  # HW-3: gate key changes behind fresh presence once >=1 credential exists.
+  # Bootstrapping the first credential (no credentials yet) is allowed.
+  def require_fresh_presence_for_key_changes
+    admin = current_admin
+    return unless admin
+    return if admin.webauthn_credentials.empty? # first-key bootstrap stays open
+
+    require_fresh_user_presence
+  end
+
+  # Promote a pending step-up session to a full authenticated session.
+  def promote_pending_to_full_session!(admin)
+    reset_session
+    session[:admin_id] = admin.id
+    session[:started_at] = Time.current.to_i
+    session[:seen_at] = Time.current.to_i
+    session[:webauthn_verified_at] = Time.current.to_i
+    admin.update_columns(last_login_at: Time.current, last_login_ip: request.remote_ip)
+  end
+
+  # Audit helper that works for both full and pending sessions (audit! relies on
+  # current_admin, which is nil while pending).
+  def audit_for(admin, action, target: nil, status: "ok", details: nil)
+    payload = (details || {}).to_h
+    AuditLog.record!(action, admin: admin, target: target, status: status, details: payload, ip: request.remote_ip)
+  end
 
   def load_credential
     @credential = current_admin.webauthn_credentials.find(params[:id])

@@ -18,7 +18,7 @@ class WebauthnCredentialTest < ActiveSupport::TestCase
       public_key_pem: "test_pem",
       nickname: "Test Key"
     )
-    
+
     assert_not cred.valid?
     assert_includes cred.errors[:external_id], "can't be blank"
   end
@@ -29,7 +29,7 @@ class WebauthnCredentialTest < ActiveSupport::TestCase
       external_id: "test_external_id",
       nickname: "Test Key"
     )
-    
+
     assert_not cred.valid?
     assert_includes cred.errors[:public_key_pem], "can't be blank"
   end
@@ -40,7 +40,7 @@ class WebauthnCredentialTest < ActiveSupport::TestCase
       external_id: "test_external_id",
       public_key_pem: "test_pem"
     )
-    
+
     assert_not cred.valid?
     assert_includes cred.errors[:nickname], "can't be blank"
   end
@@ -52,14 +52,14 @@ class WebauthnCredentialTest < ActiveSupport::TestCase
       public_key_pem: "pem1",
       nickname: "Key 1"
     )
-    
+
     dup = WebauthnCredential.new(
       admin: @admin,
       external_id: "unique_id",
       public_key_pem: "pem2",
       nickname: "Key 2"
     )
-    
+
     assert_not dup.valid?
     assert_includes dup.errors[:external_id], "has already been taken"
   end
@@ -71,14 +71,14 @@ class WebauthnCredentialTest < ActiveSupport::TestCase
       public_key_pem: "pem1",
       nickname: "Primary Key"
     )
-    
+
     WebauthnCredential.create!(
       admin: @admin,
       external_id: "key2",
       public_key_pem: "pem2",
       nickname: "Backup Key"
     )
-    
+
     assert_equal 2, @admin.webauthn_credentials.count
   end
 
@@ -89,7 +89,7 @@ class WebauthnCredentialTest < ActiveSupport::TestCase
       public_key_pem: "test_pem",
       nickname: "Test"
     )
-    
+
     assert_equal "spaced_id", cred.external_id
   end
 
@@ -105,7 +105,7 @@ class WebauthnCredentialTest < ActiveSupport::TestCase
       public_key_pem: "pem",
       nickname: "Test"
     )
-    
+
     assert_equal 0, cred.sign_count
   end
 
@@ -116,16 +116,16 @@ class WebauthnCredentialTest < ActiveSupport::TestCase
       public_key_pem: "pem",
       nickname: "Old"
     )
-    
+
     sleep(0.1) # Ensure different timestamps
-    
+
     new = WebauthnCredential.create!(
       admin: @admin,
       external_id: "new",
       public_key_pem: "pem",
       nickname: "New"
     )
-    
-    assert_equal [new, old], @admin.webauthn_credentials.recent.to_a
+
+    assert_equal [ new, old ], @admin.webauthn_credentials.recent.to_a
   end
 end

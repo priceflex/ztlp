@@ -5,8 +5,10 @@ class TrustedDomainsController < ApplicationController
   before_action :require_operator, only: %i[new create edit update destroy test_trust rotate_secret toggle_status export_bundle]
   # HW-3: federation trust changes are cross-zone security actions -> require fresh WebAuthn user
   # presence within 5 minutes (transparent no-op when the admin has no credentials and
-  # webauthn_required is false).
-  before_action :require_fresh_user_presence, only: %i[destroy rotate_secret toggle_status]
+  # webauthn_required is false). create/update cover adding and editing a trust key
+  # (including the bundle-import path handled inside create); destroy/rotate_secret/
+  # toggle_status cover removal, key rotation and status changes.
+  before_action :require_fresh_user_presence, only: %i[create update destroy rotate_secret toggle_status]
 
   TRUSTED_DOMAIN_FIELDS = %i[domain ns_endpoints_text ns_pubkey_hex direction].freeze
 

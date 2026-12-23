@@ -3,7 +3,7 @@ use crate::error::{CryptoError, Result};
 use crate::keys::KeyHandle;
 use crate::negotiation::{Ack, Offer};
 use crate::policy::Policy;
-use crate::suite::{AeadAlg, Family, KeyType, SigAlg, SuiteId, SuiteRegistry};
+use crate::suite::{AeadAlg, Family, HashAlg, KeyType, SigAlg, SuiteId, SuiteRegistry};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
@@ -38,6 +38,8 @@ pub struct Handshake {
     backend: Arc<dyn Backend>,
     aead_alg: AeadAlg,
     suite_id: SuiteId,
+    suite_legacy_derivation: bool,
+    suite_hash_alg: HashAlg,
     policy_minimum: SuiteId,
     policy_allowed: Vec<SuiteId>,
     noise_hs: snow::HandshakeState,
@@ -98,6 +100,8 @@ impl Engine {
 
         let backend = Arc::clone(self.registry.backend_for(cfg.attempt)?);
         let aead_alg = suite.aead;
+        let suite_legacy_derivation = suite.legacy_derivation;
+        let suite_hash_alg = suite.hash;
 
         let params: snow::params::NoiseParams = suite
             .noise_pattern
@@ -136,6 +140,8 @@ impl Engine {
             backend,
             aead_alg,
             suite_id: cfg.attempt,
+            suite_legacy_derivation,
+            suite_hash_alg,
             policy_minimum: self.policy.minimum,
             policy_allowed: self
                 .policy
@@ -180,6 +186,8 @@ impl Engine {
 
         let backend = Arc::clone(self.registry.backend_for(suite_id)?);
         let aead_alg = suite.aead;
+        let suite_legacy_derivation = suite.legacy_derivation;
+        let suite_hash_alg = suite.hash;
 
         let params: snow::params::NoiseParams = suite
             .noise_pattern
@@ -218,6 +226,8 @@ impl Engine {
             backend,
             aead_alg,
             suite_id,
+            suite_legacy_derivation,
+            suite_hash_alg,
             policy_minimum: self.policy.minimum,
             policy_allowed: self
                 .policy
@@ -529,14 +539,70 @@ impl Handshake {
             CryptoError::HandshakeError(format!("Failed to create recv AEAD: {}", e))
         })?;
 
-        // For Suite 0x0001 (legacy_derivation), header_auth reuses the transport AEAD keys.
-        let header_auth_send = self.backend.aead(self.aead_alg, &send_key).map_err(|e| {
-            CryptoError::HandshakeError(format!("Failed to create header auth send: {}", e))
-        })?;
+        // Header-auth key derivation (CWE-323 fix): the data AEADs and the
+        // header-auth AEADs must never share a key. For suites with
+        // `legacy_derivation` (0x0001), header-auth keeps reusing the transport
+        // keys for wire compatibility. For all other suites, derive separate
+        // header-auth keys with labelled HKDF from the split outputs.
+        //
+        // Both peers apply the same direction-invariant label to their own
+        // (send_key, recv_key), so initiator's header-auth-send key equals
+        // responder's header-auth-recv key and vice versa.
+        let mut header_auth_send_key: Vec<u8>;
+        let mut header_auth_recv_key: Vec<u8>;
+        if self.suite_legacy_derivation {
+            // Legacy suites: header-auth reuses the transport AEAD keys.
+            header_auth_send_key = send_key.to_vec();
+            header_auth_recv_key = recv_key.to_vec();
+        } else {
+            // Direction-invariant label: both peers apply the same label to
+            // their own (send_key, recv_key), so initiator's header-auth-send
+            // key equals responder's header-auth-recv key and vice versa.
+            header_auth_send_key = vec![0u8; 32];
+            header_auth_recv_key = vec![0u8; 32];
+            self.backend
+                .hkdf(
+                    self.suite_hash_alg,
+                    &[],
+                    &send_key,
+                    b"ztlp-header-auth-v1",
+                    &mut header_auth_send_key[..],
+                )
+                .map_err(|e| {
+                    CryptoError::HandshakeError(format!(
+                        "Failed to derive header-auth send key: {}",
+                        e
+                    ))
+                })?;
+            self.backend
+                .hkdf(
+                    self.suite_hash_alg,
+                    &[],
+                    &recv_key,
+                    b"ztlp-header-auth-v1",
+                    &mut header_auth_recv_key[..],
+                )
+                .map_err(|e| {
+                    CryptoError::HandshakeError(format!(
+                        "Failed to derive header-auth recv key: {}",
+                        e
+                    ))
+                })?;
+        }
 
-        let header_auth_recv = self.backend.aead(self.aead_alg, &recv_key).map_err(|e| {
-            CryptoError::HandshakeError(format!("Failed to create header auth recv: {}", e))
-        })?;
+        let header_auth_send = self
+            .backend
+            .aead(self.aead_alg, &header_auth_send_key)
+            .map_err(|e| {
+                CryptoError::HandshakeError(format!("Failed to create header auth send: {}", e))
+            })?;
+
+        let header_auth_recv = self
+            .backend
+            .aead(self.aead_alg, &header_auth_recv_key)
+            .map_err(|e| {
+                CryptoError::HandshakeError(format!("Failed to create header auth recv: {}", e))
+            })?;
 
         Ok(Established {
             suite: self.suite_id,

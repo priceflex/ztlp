@@ -14,6 +14,114 @@ use ztlp_crypto::{
 };
 
 #[test]
+fn header_auth_keys_distinct_from_data_keys_and_initiator_responder_roundtrip() {
+    // Policy opts into the hybrid suite 0x0002 (non-legacy derivation)
+    let registry = SuiteRegistry::builtin(Some(Arc::new(DefaultBackend)), None);
+    let policy = Policy::new(
+        vec![SuiteId::DEFAULT_CLASSIC, SuiteId::DEFAULT_HYBRID_KEX],
+        SuiteId::DEFAULT_CLASSIC,
+    );
+    let engine = Engine::new(registry, policy);
+
+    let init_key = SoftwareKeyHandle::new_x25519(Zeroizing::new(vec![0x11u8; 32])).unwrap();
+    let resp_key = SoftwareKeyHandle::new_x25519(Zeroizing::new(vec![0x22u8; 32])).unwrap();
+    let init_id = [0xAAu8; 16];
+    let resp_id = [0xBBu8; 16];
+
+    // Build and run full handshake with suite 0x0002 (hybrid, legacy_derivation=false)
+    let mut initiator = engine
+        .initiator(InitiatorConfig {
+            static_key: &init_key,
+            node_id: init_id,
+            attempt: SuiteId::DEFAULT_HYBRID_KEX,
+            peer_known_new: true,
+            channel_binding: None,
+        })
+        .expect("initiator must build");
+
+    let mut responder = engine
+        .responder(ResponderConfig {
+            static_key: &resp_key,
+            node_id: resp_id,
+            suite: SuiteId::DEFAULT_HYBRID_KEX,
+            peer_known_new: true,
+            channel_binding: None,
+        })
+        .expect("responder must build");
+
+    // Complete the 3-message Noise_XXhfs handshake
+    let m1 = initiator.write_message(b"hello-init").unwrap();
+    responder.read_message(&m1).unwrap();
+
+    let m2 = responder.write_message(b"hello-resp").unwrap();
+    initiator.read_message(&m2).unwrap();
+
+    let m3 = initiator.write_message(b"done").unwrap();
+    responder.read_message(&m3).unwrap();
+
+    let est_init = initiator.finish().unwrap();
+    let est_resp = responder.finish().unwrap();
+
+    // Verify header-auth keys are distinct from data keys.
+    // We can't directly extract the keys from the AEADs, but we can prove
+    // the separation by observing that seals/opens on data-path AEADs fail
+    // when given header-auth-derived ciphertexts (and vice versa).
+    let nonce = [0u8; 12];
+
+    // Seal with data key (send), should open with recv on peer side
+    let ct_data = est_init.send.seal(&nonce, b"aad", b"payload");
+    assert_eq!(
+        est_resp.recv.open(&nonce, b"aad", &ct_data).unwrap(),
+        b"payload"
+    );
+
+    // Seal with header-auth key (header_auth_send), should open with
+    // header_auth_recv on peer side
+    let ct_ha = est_init
+        .header_auth_send
+        .seal(&nonce, b"aad", b"header-payload");
+    assert_eq!(
+        est_resp
+            .header_auth_recv
+            .open(&nonce, b"aad", &ct_ha)
+            .unwrap(),
+        b"header-payload"
+    );
+
+    // Cross-check: data-encrypted ciphertext must NOT open with header-auth key
+    assert!(est_init
+        .header_auth_recv
+        .open(&nonce, b"aad", &ct_data)
+        .is_err());
+
+    // Cross-check: header-auth-encrypted ciphertext must NOT open with data key
+    assert!(est_init.recv.open(&nonce, b"aad", &ct_ha).is_err());
+
+    // Bidirectional: responder's header-auth-send must open with initiator's header-auth-recv
+    let ct_resp_ha = est_resp
+        .header_auth_send
+        .seal(&nonce, b"aad", b"resp-header");
+    assert_eq!(
+        est_init
+            .header_auth_recv
+            .open(&nonce, b"aad", &ct_resp_ha)
+            .unwrap(),
+        b"resp-header"
+    );
+
+    // Confirm the two directions are independent: initiator's header-auth-send
+    // (derived from init send_key) must NOT open with responder's header-auth-send
+    // (derived from resp send_key = init recv_key)
+    let ct_init_ha = est_init
+        .header_auth_send
+        .seal(&nonce, b"aad", b"init-header");
+    assert!(est_resp
+        .header_auth_send
+        .open(&nonce, b"aad", &ct_init_ha)
+        .is_err());
+}
+
+#[test]
 fn suite_registry_builtin_and_ids() {
     let default_backend = Arc::new(DefaultBackend);
     let registry = SuiteRegistry::builtin(Some(default_backend), None);

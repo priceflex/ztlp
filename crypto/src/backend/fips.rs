@@ -3,6 +3,34 @@ use crate::keys::KeyHandle;
 use crate::suite::{AeadAlg, HashAlg, KemAlg, KeyType, MacAlg, SigAlg, Suite};
 use zeroize::Zeroizing;
 
+// Helper functions for ECDSA P-256 using aws-lc-rs
+fn ecdsa_p256_sign(private_key: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
+    use aws_lc_rs::{
+        rand::SystemRandom,
+        signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING},
+    };
+
+    let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, private_key)
+        .map_err(|_| CryptoError::BackendError("Invalid P-256 private key".to_string()))?;
+
+    let rng = SystemRandom::new();
+    let signature = key_pair
+        .sign(&rng, msg)
+        .map_err(|_| CryptoError::BackendError("ECDSA P-256 signing failed".to_string()))?;
+
+    Ok(signature.as_ref().to_vec())
+}
+
+fn ecdsa_p256_verify(public_key: &[u8], msg: &[u8], sig: &[u8]) -> Result<()> {
+    use aws_lc_rs::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
+
+    let public_key_obj = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, public_key);
+
+    public_key_obj
+        .verify(msg, sig)
+        .map_err(|_| CryptoError::SignatureInvalid)
+}
+
 /// FIPS backend implementing FIPS-validated primitives using aws-lc-rs
 pub struct FipsBackend {
     /// FIPS mode indicator
@@ -150,10 +178,7 @@ impl Backend for FipsBackend {
         match alg {
             SigAlg::EcdsaP256Sha256 => {
                 // ECDSA P-256 verification using aws-lc-rs
-                // Note: This is a placeholder - actual implementation would use aws-lc-rs properly
-                Err(CryptoError::BackendError(
-                    "ECDSA P-256 verification requires aws-lc-rs integration".to_string(),
-                ))
+                ecdsa_p256_verify(public_key, msg, sig)
             }
             SigAlg::Ed25519 => {
                 if self.fips_mode {
@@ -184,15 +209,28 @@ impl Backend for FipsBackend {
     }
 
     fn generate_key(&self, kt: KeyType) -> Result<Box<dyn KeyHandle>> {
+        use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
         use rand::RngCore;
 
         match kt {
             KeyType::P256 => {
                 // Generate ECDSA P-256 key using aws-lc-rs
-                // This is a placeholder - actual implementation would use aws-lc-rs properly
-                Err(CryptoError::BackendError(
-                    "P-256 key generation requires aws-lc-rs integration".to_string(),
-                ))
+                let key_pair =
+                    EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).map_err(|_| {
+                        CryptoError::BackendError("P-256 key generation failed".to_string())
+                    })?;
+
+                // Export private key in PKCS#8 format
+                let private_key_bytes = key_pair.to_pkcs8v1().map_err(|_| {
+                    CryptoError::BackendError("P-256 private key export failed".to_string())
+                })?;
+
+                let public_key = key_pair.public_key().as_ref().to_vec();
+
+                Ok(Box::new(FipsSoftwareKeyHandle::new_p256(
+                    private_key_bytes.as_ref().to_vec(),
+                    public_key,
+                )?))
             }
             KeyType::Ed25519 => {
                 if self.fips_mode {
@@ -221,9 +259,11 @@ impl Backend for FipsBackend {
         &self,
         _static_key: Option<&dyn KeyHandle>,
     ) -> Box<dyn snow::resolvers::CryptoResolver + Send + Sync> {
-        // For FIPS, we would need a custom resolver that uses P-256 instead of X25519
-        // This is a placeholder - actual implementation would require snow fork or custom resolver
-        Box::new(snow::resolvers::DefaultResolver)
+        // FIPS mode requires P-256 for Noise patterns, but snow doesn't support P-256 yet.
+        // Fail-closed with an explicit error - never return a placeholder resolver.
+        unimplemented!(
+            "FIPS noise_resolver requires snow P-256 support (not yet available in snow 0.10)"
+        )
     }
 }
 
@@ -494,6 +534,14 @@ struct FipsSoftwareKeyHandle {
 }
 
 impl FipsSoftwareKeyHandle {
+    fn new_p256(private_key: Vec<u8>, public_key: Vec<u8>) -> Result<Self> {
+        Ok(Self {
+            key_type: KeyType::P256,
+            private_key,
+            public_key,
+        })
+    }
+
     #[allow(dead_code)]
     fn new_ed25519(secret: Zeroizing<Vec<u8>>) -> Result<Self> {
         use ed25519_dalek::SigningKey;
@@ -525,6 +573,10 @@ impl KeyHandle for FipsSoftwareKeyHandle {
 
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>> {
         match self.key_type {
+            KeyType::P256 => {
+                // ECDSA P-256 signing using aws-lc-rs
+                ecdsa_p256_sign(&self.private_key, msg)
+            }
             KeyType::Ed25519 => {
                 use ed25519_dalek::Signer;
 

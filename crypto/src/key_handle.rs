@@ -2,6 +2,24 @@ use crate::error::{CryptoError, Result};
 use crate::suite::{KeyType, Suite};
 use zeroize::Zeroizing;
 
+// Helper function for ECDSA P-256 signing (reused from backend)
+fn ecdsa_p256_sign_key_handle(private_key: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
+    use aws_lc_rs::{
+        rand::SystemRandom,
+        signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING},
+    };
+
+    let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, private_key)
+        .map_err(|_| CryptoError::BackendError("Invalid P-256 private key".to_string()))?;
+
+    let rng = SystemRandom::new();
+    let signature = key_pair
+        .sign(&rng, msg)
+        .map_err(|_| CryptoError::BackendError("ECDSA P-256 signing failed".to_string()))?;
+
+    Ok(signature.as_ref().to_vec())
+}
+
 /// Algorithm-typed key reference supporting multiple algorithms without exposing raw private key material.
 /// Ready to plug in HW-1 TPM/Secure Enclave backends.
 pub trait CryptoKeyHandle: Send + Sync {
@@ -160,11 +178,8 @@ impl CryptoKeyHandle for SoftwareCryptoKeyHandle {
                 Ok(signature.to_bytes().to_vec())
             }
             KeyType::EcdsaP256 => {
-                // ECDSA P-256 signing would go here
-                Err(CryptoError::BackendError(
-                    "ECDSA P-256 signing not yet implemented in SoftwareCryptoKeyHandle"
-                        .to_string(),
-                ))
+                // ECDSA P-256 signing using aws-lc-rs
+                ecdsa_p256_sign_key_handle(self.secret_key.as_slice(), msg)
             }
             _ => Err(CryptoError::InvalidKey),
         }

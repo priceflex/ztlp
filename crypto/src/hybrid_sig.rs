@@ -1,6 +1,34 @@
 use crate::error::{CryptoError, Result};
 use crate::suite::SigAlg;
 
+// Helper function for ML-DSA-65 signing using aws-lc-rs
+#[allow(dead_code)]
+fn mldsa65_sign(private_key: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
+    use aws_lc_rs::signature::{PqdsaKeyPair, ML_DSA_65_SIGNING};
+
+    let key_pair = PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, private_key)
+        .map_err(|_| CryptoError::BackendError("Invalid ML-DSA-65 private key".to_string()))?;
+
+    let mut signature = vec![0u8; ML_DSA_65_SIGNING.signature_len()];
+    let sig_len = key_pair
+        .sign(msg, &mut signature)
+        .map_err(|_| CryptoError::BackendError("ML-DSA-65 signing failed".to_string()))?;
+
+    signature.truncate(sig_len);
+    Ok(signature)
+}
+
+// Helper function for ML-DSA-65 verification using aws-lc-rs
+fn mldsa65_verify(public_key: &[u8], msg: &[u8], sig: &[u8]) -> Result<()> {
+    use aws_lc_rs::signature::{UnparsedPublicKey, ML_DSA_65};
+
+    let public_key_obj = UnparsedPublicKey::new(&ML_DSA_65, public_key);
+
+    public_key_obj
+        .verify(msg, sig)
+        .map_err(|_| CryptoError::SignatureInvalid)
+}
+
 /// Hybrid signature algorithm: requires BOTH classical and post-quantum signatures to verify
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum HybridSigAlg {
@@ -117,19 +145,25 @@ impl HybridSigVerifier {
                     .verify(msg, &signature)
                     .map_err(|_| CryptoError::SignatureInvalid)
             }
+            SigAlg::EcdsaP256Sha256 => {
+                use aws_lc_rs::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
+
+                let public_key_obj =
+                    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &self.classical_public_key);
+
+                public_key_obj
+                    .verify(msg, sig)
+                    .map_err(|_| CryptoError::SignatureInvalid)
+            }
             _ => Err(CryptoError::BackendError(
                 "Unsupported classical signature algorithm".to_string(),
             )),
         }
     }
 
-    fn verify_pq(&self, _msg: &[u8], _sig: &[u8]) -> Result<()> {
-        // ML-DSA-65 verification
-        // This would use aws-lc-rs in a real implementation
-        // For now, return an error indicating this needs to be implemented
-        Err(CryptoError::BackendError(
-            "ML-DSA-65 verification not yet implemented".to_string(),
-        ))
+    fn verify_pq(&self, msg: &[u8], sig: &[u8]) -> Result<()> {
+        // ML-DSA-65 verification using aws-lc-rs
+        mldsa65_verify(&self.pq_public_key, msg, sig)
     }
 }
 

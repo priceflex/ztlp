@@ -46,6 +46,19 @@ class SessionsController < ApplicationController
       return
     end
     ch.consume!
+    # HW-3: when the account enforces WebAuthn (has credentials or webauthn_required) the
+    # Ed25519 key alone must not start a browser session: issue the one-time URL but land on the
+    # step-up page, where a real WebAuthn assertion (POST /webauthn_presence/verify) is required
+    # before any page renders (enforcement lives in require_fresh_user_presence on the pages).
+    if admin.webauthn_required? || admin.webauthn_credentials.any?
+      raw = SessionToken.issue!(admin)
+      AuditLog.record!("auth.login_stepup", admin: admin, ip: request.remote_ip)
+      url = auth_session_url(raw)
+      return respond_to do |f|
+        f.json { render json: { stepup_required: true, login_url: url } }
+        f.html { redirect_to url }
+      end
+    end
     raw = SessionToken.issue!(admin)
     AuditLog.record!("auth.login", admin: admin, ip: request.remote_ip)
     url = auth_session_url(raw)
@@ -61,6 +74,12 @@ class SessionsController < ApplicationController
     return redirect_to(login_path, alert: "Login link expired or already used.") unless admin
 
     sign_in!(admin)
+    # HW-3: step-up gate — an admin that enforces WebAuthn lands here first; the presence
+    # challenge must be verified before the panel renders (see ApplicationController).
+    if admin.webauthn_required? || admin.webauthn_credentials.any?
+      return redirect_to(security_keys_path,
+                         alert: "Verify your security key to finish signing in (step-up required).")
+    end
     redirect_to root_path, notice: "Signed in as #{admin.display_name}."
   end
 

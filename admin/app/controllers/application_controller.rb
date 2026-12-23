@@ -160,7 +160,8 @@ class ApplicationController < ActionController::Base
         }, status: :forbidden
       end
       format.html do
-        flash.now[:alert] = "Security key verification required for this action."
+        # flash[:alert], NOT flash.now: the redirect renders the alert itself (the flash.now
+        # value would be overwritten before the next response is rendered).
         redirect_to security_keys_path, alert: "Please verify your security key."
       end
     end

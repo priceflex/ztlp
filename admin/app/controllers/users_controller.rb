@@ -14,6 +14,10 @@ class UsersController < ApplicationController
   before_action :set_user, only: %i[show edit update disable enable revoke adopt_device]
   before_action :require_write_access, only: %i[new create edit update disable enable adopt_device]
   before_action :require_operator, only: %i[revoke]
+  # HW-3: revoke is permanent in the NS (cannot be lifted) -> require fresh WebAuthn user
+  # presence within 5 minutes (transparent no-op when the admin has no credentials and
+  # webauthn_required is false).
+  before_action :require_fresh_user_presence, only: %i[revoke]
 
   FILTERS = [ %w[all All], %w[active Active], %w[invited Invited],
               %w[disabled Disabled], %w[revoked Revoked] ].freeze

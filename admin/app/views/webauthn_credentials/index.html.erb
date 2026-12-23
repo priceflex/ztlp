@@ -1,0 +1,26 @@
+<% content_for :title, "Security keys - ZTLP Directory" %>
+<div class="page-head">
+  <div><h1>Security keys</h1><p class="lede">WebAuthn keys for this account. Destructive actions require a fresh key verification within the last 5 minutes.</p></div>
+</div>
+<% if @credentials.any? %>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Nickname</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+      <tbody>
+        <% @credentials.each do |cred| %>
+          <tr>
+            <td><%= cred.nickname %></td>
+            <td class="sub nowrap"><%= cred.created_at&.utc&.strftime("%Y-%m-%d %H:%M") %></td>
+            <td class="sub nowrap"><%= cred.last_used_at ? cred.last_used_at.utc.strftime("%Y-%m-%d %H:%M") : "never" %></td>
+            <td class="row-actions">
+              <%= button_to "Remove", security_key_path(cred), method: :delete,
+                  data: { confirm: "Remove this security key?" }, class: "btn sm" %>
+            </td>
+          </tr>
+        <% end %>
+      </tbody>
+    </table>
+  </div>
+<% else %>
+  <div class="notice">No security keys registered yet.</div>
+<% end %>

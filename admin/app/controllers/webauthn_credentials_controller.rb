@@ -11,6 +11,7 @@ class WebauthnCredentialsController < ApplicationController
     @credentials = current_admin.webauthn_credentials.recent
 
     respond_to do |format|
+      format.html
       format.json do
         render json: @credentials.as_json(only: %i[id nickname external_id sign_count last_used_at created_at])
       end

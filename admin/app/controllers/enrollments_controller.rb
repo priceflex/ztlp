@@ -23,6 +23,10 @@
 class EnrollmentsController < ApplicationController
   include EnrollmentMinting
   before_action :require_write_access, only: %i[new create revoke check]
+  # HW-3: revoking an enrollment token invalidates a device-enrollment secret -> require fresh
+  # WebAuthn user presence within 5 minutes (transparent no-op when the admin has no credentials
+  # and webauthn_required is false).
+  before_action :require_fresh_user_presence, only: %i[revoke]
 
   FILTERS = [ %w[all All], %w[pending Pending], %w[redeemed Redeemed],
               %w[expired Expired], %w[revoked Revoked] ].freeze

@@ -301,7 +301,7 @@ impl Aead for FipsAes256GcmAead {
 
         let unbound_key =
             UnboundKey::new(&AES_256_GCM, &self.key).expect("AES-256-GCM key creation failed");
-        let mut key = LessSafeKey::new(unbound_key);
+        let key = LessSafeKey::new(unbound_key);
 
         let nonce_obj = Nonce::try_assume_unique_for_key(nonce).expect("Invalid nonce length");
 
@@ -323,7 +323,7 @@ impl Aead for FipsAes256GcmAead {
 
         let unbound_key =
             UnboundKey::new(&AES_256_GCM, &self.key).map_err(|_| CryptoError::DecryptionFailed)?;
-        let mut key = LessSafeKey::new(unbound_key);
+        let key = LessSafeKey::new(unbound_key);
 
         let nonce_obj =
             Nonce::try_assume_unique_for_key(nonce).map_err(|_| CryptoError::DecryptionFailed)?;

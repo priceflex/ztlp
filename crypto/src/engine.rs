@@ -96,6 +96,20 @@ impl Engine {
         &mut self.lifecycle_policy
     }
 
+    /// Snapshot the policy-allowed suite list, excluding policy-revoked suites
+    /// and any suite hard-rejected by lifecycle policy (Disabled/Revoked), so
+    /// lifecycle-rejected suites are never advertised in SuiteOffer/SuiteAck.
+    fn advertised_allowed(&self) -> Vec<SuiteId> {
+        self.policy
+            .allowed
+            .iter()
+            .copied()
+            .filter(|s| {
+                !self.policy.revoked.contains(s) && !self.lifecycle_policy.should_reject(s.0)
+            })
+            .collect()
+    }
+
     pub fn initiator(&self, cfg: InitiatorConfig<'_>) -> Result<Handshake> {
         let suite = self
             .registry
@@ -160,13 +174,7 @@ impl Engine {
             aead_alg,
             suite_id: cfg.attempt,
             policy_minimum: self.policy.minimum,
-            policy_allowed: self
-                .policy
-                .allowed
-                .iter()
-                .copied()
-                .filter(|s| !self.policy.revoked.contains(s))
-                .collect(),
+            policy_allowed: self.advertised_allowed(),
             noise_hs,
             node_id: cfg.node_id,
             peer_node_id: [0u8; 16],
@@ -245,13 +253,7 @@ impl Engine {
             aead_alg,
             suite_id,
             policy_minimum: self.policy.minimum,
-            policy_allowed: self
-                .policy
-                .allowed
-                .iter()
-                .copied()
-                .filter(|s| !self.policy.revoked.contains(s))
-                .collect(),
+            policy_allowed: self.advertised_allowed(),
             noise_hs,
             node_id: cfg.node_id,
             peer_node_id: [0u8; 16],
@@ -575,5 +577,132 @@ impl Handshake {
             rekey_chain,
             peer_was_legacy: self.peer_was_legacy,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::DefaultBackend;
+    use crate::hybrid_sig::{LifecyclePolicy, LifecycleState};
+    use crate::keys::SoftwareKeyHandle;
+    use zeroize::Zeroizing;
+
+    #[test]
+    fn advertised_allowed_excludes_lifecycle_disabled_and_revoked_suites() {
+        let registry = SuiteRegistry::builtin(Some(Arc::new(DefaultBackend)), None);
+        let policy = Policy::new(
+            vec![SuiteId(0x0001), SuiteId(0x0002), SuiteId(0x0003)],
+            SuiteId(0x0001),
+        );
+
+        // Set up lifecycle policy: 0x0002=Disabled, 0x0003=Revoked, 0x0001 remains Active
+        let mut lifecycle = LifecyclePolicy::new();
+        lifecycle.set_state(0x0002, LifecycleState::Disabled);
+        lifecycle.set_state(0x0003, LifecycleState::Revoked);
+
+        let engine = Engine::new_with_lifecycle(registry, policy, lifecycle);
+
+        // advertised_allowed() should only include 0x0001
+        let advertised = engine.advertised_allowed();
+        assert_eq!(advertised.len(), 1);
+        assert!(advertised.contains(&SuiteId(0x0001)));
+        assert!(!advertised.contains(&SuiteId(0x0002)));
+        assert!(!advertised.contains(&SuiteId(0x0003)));
+    }
+
+    #[test]
+    fn initiator_and_responder_offer_and_ack_exclude_lifecycle_disabled() {
+        let registry = SuiteRegistry::builtin(Some(Arc::new(DefaultBackend)), None);
+        let policy = Policy::new(vec![SuiteId(0x0001), SuiteId(0x0002)], SuiteId(0x0001));
+
+        let mut lifecycle = LifecyclePolicy::new();
+        lifecycle.set_state(0x0002, LifecycleState::Disabled);
+
+        let engine = Engine::new_with_lifecycle(registry, policy, lifecycle);
+
+        let init_key = SoftwareKeyHandle::new_x25519(Zeroizing::new(vec![0x11u8; 32])).unwrap();
+        let resp_key = SoftwareKeyHandle::new_x25519(Zeroizing::new(vec![0x22u8; 32])).unwrap();
+
+        // Initiator: try suite 0x0001 (allowed), 0x0002 should be filtered from offer
+        let init_hs = engine
+            .initiator(InitiatorConfig {
+                static_key: &init_key,
+                node_id: [0xAAu8; 16],
+                attempt: SuiteId(0x0001),
+                peer_known_new: true,
+                channel_binding: None,
+            })
+            .unwrap();
+        assert_eq!(init_hs.policy_allowed.len(), 1);
+        assert!(init_hs.policy_allowed.contains(&SuiteId(0x0001)));
+        assert!(!init_hs.policy_allowed.contains(&SuiteId(0x0002)));
+
+        // Responder: suite_id is always DEFAULT_CLASSIC (0x0001), policy_allowed excludes 0x0002
+        let resp_hs = engine
+            .responder(ResponderConfig {
+                static_key: &resp_key,
+                node_id: [0xBBu8; 16],
+                peer_known_new: true,
+                channel_binding: None,
+            })
+            .unwrap();
+        assert_eq!(resp_hs.policy_allowed.len(), 1);
+        assert!(resp_hs.policy_allowed.contains(&SuiteId(0x0001)));
+        assert!(!resp_hs.policy_allowed.contains(&SuiteId(0x0002)));
+    }
+}
+
+#[cfg(test)]
+mod disabled_suite_handshake_tests {
+    use super::*;
+    use crate::backend::DefaultBackend;
+    use crate::hybrid_sig::{LifecyclePolicy, LifecycleState};
+    use crate::keys::SoftwareKeyHandle;
+    use zeroize::Zeroizing;
+
+    /// Reproduce the CodeRabbit remark scenario: allowed=[1,2], 2=Disabled,
+    /// attempt=1. The disabled suite 2 must be filtered from BOTH advertised
+    /// lists so the handshake on suite 1 succeeds (no false DowngradeDetected).
+    #[test]
+    fn handshake_succeeds_when_higher_suite_is_disabled() {
+        let registry = SuiteRegistry::builtin(Some(Arc::new(DefaultBackend)), None);
+        let policy = Policy::new(vec![SuiteId(0x0001), SuiteId(0x0002)], SuiteId(0x0001));
+        let mut lifecycle = LifecyclePolicy::new();
+        lifecycle.set_state(0x0002, LifecycleState::Disabled);
+
+        let engine = Engine::new_with_lifecycle(registry, policy, lifecycle);
+
+        let init_key = SoftwareKeyHandle::new_x25519(Zeroizing::new(vec![0x11u8; 32])).unwrap();
+        let resp_key = SoftwareKeyHandle::new_x25519(Zeroizing::new(vec![0x22u8; 32])).unwrap();
+
+        let mut initiator = engine
+            .initiator(InitiatorConfig {
+                static_key: &init_key,
+                node_id: [0xAAu8; 16],
+                attempt: SuiteId(0x0001),
+                peer_known_new: true,
+                channel_binding: None,
+            })
+            .unwrap();
+
+        let mut responder = engine
+            .responder(ResponderConfig {
+                static_key: &resp_key,
+                node_id: [0xBBu8; 16],
+                peer_known_new: true,
+                channel_binding: None,
+            })
+            .unwrap();
+
+        let m1 = initiator.write_message(b"hello").unwrap();
+        responder.read_message(&m1).unwrap();
+        let m2 = responder.write_message(b"world").unwrap();
+        initiator.read_message(&m2).unwrap();
+        let m3 = initiator.write_message(b"done").unwrap();
+        responder.read_message(&m3).unwrap();
+
+        let est = initiator.finish().unwrap();
+        assert_eq!(est.suite, SuiteId(0x0001));
     }
 }

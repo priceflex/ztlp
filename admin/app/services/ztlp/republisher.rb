@@ -35,15 +35,20 @@ module Ztlp
         writes << [ d.ns_name, -> { publisher.publish_device!(d, admin: admin) } ]
       end
       # GW-KEY-1 fix: renew every reserved gateway KEY so a name reservation (TTL 24 h on the
-      # wire register path) survives offline gateways. Only gateways with a reserved
-      # reservation_key_hex — a gateway that self-published its own KEY renews it at boot.
-      # Guard against clobbering an out-of-band key rotation: if the live NS already holds a
-      # different key for this gateway name, skip renewing the stale cached key.
-      zone.gateways.where.not(reservation_key_hex: nil).order(:ns_name).includes(:zone).each do |gw|
-        next unless gw.zone.authority_configured?
-        next if live_gateway_key_differs?(gw)
+      # wire register path) survives offline gateways. Fetch the zone's live KEY list ONCE
+      # (not N times) and skip renewal when the live NS holds a different key or when the
+      # live lookup fails (fail-safe: never clobber an unknown live key).
+      reserved_gateways = zone.gateways.where.not(reservation_key_hex: nil).order(:ns_name).includes(:zone).to_a
+      if reserved_gateways.any?
+        live_keys = fetch_live_gateway_keys(zone)
+        if live_keys != :lookup_failed
+          reserved_gateways.each do |gw|
+            next unless gw.zone.authority_configured?
+            next if live_gateway_key_differs?(gw, live_keys)
 
-        writes << [ gw.ns_name, -> { publisher.publish_gateway_key!(gw, admin: admin) } ]
+            writes << [ gw.ns_name, -> { publisher.publish_gateway_key!(gw, admin: admin) } ]
+          end
+        end
       end
 
       ok = 0
@@ -69,19 +74,26 @@ module Ztlp
         zone.gateways.where.not(reservation_key_hex: nil).count # reserved gateway KEY renewals
     end
 
-    # Returns true only when the live NS holds a non-empty KEY record that differs
-    # from the gateway's cached reservation_key_hex (so republishing the cached key
-    # would clobber an out-of-band rotation). Returns false if the live key matches,
-    # if no KEY record exists yet, or if live lookup is unconfigured/unavailable.
-    def self.live_gateway_key_differs?(gw)
-      rec = ServiceRegistrar.key_lookup(gw.ns_name, gw.zone)
-      return false if rec == :not_configured || rec.nil?
+    # Fetch all live KEY records for `zone` in a single admin-API request.
+    # Returns a Hash (fqdn -> record), :not_configured (no admin secret), or :lookup_failed.
+    def self.fetch_live_gateway_keys(zone)
+      ServiceRegistrar.key_records(zone)
+    rescue StandardError => e
+      Rails.logger.warn("republisher #{zone.name}: live KEY list failed (#{e.class}); skipping reserved key renewals")
+      :lookup_failed
+    end
+    private_class_method :fetch_live_gateway_keys
+
+    # Returns true only when `live_keys` (from fetch_live_gateway_keys) holds a non-empty
+    # KEY record that differs from the gateway's cached reservation_key_hex.
+    def self.live_gateway_key_differs?(gw, live_keys)
+      return false if live_keys == :not_configured
+
+      rec = live_keys[gw.ns_name.to_s.strip.downcase]
+      return false if rec.nil?
 
       live_key = (rec[:data] || {})["public_key"].to_s.strip.downcase
       live_key.present? && live_key != gw.reservation_key_hex.to_s.strip.downcase
-    rescue StandardError => e
-      Rails.logger.warn("republisher #{gw.ns_name}: live KEY lookup failed (#{e.class})")
-      false
     end
     private_class_method :live_gateway_key_differs?
 

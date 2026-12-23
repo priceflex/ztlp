@@ -213,7 +213,19 @@ class RepublisherTest < ActiveSupport::TestCase
   def test_skips_gateway_key_renewal_when_live_ns_holds_a_different_key
     @zone.gateways.create!(name: "edge", kind: "rust_listen", status: "planned",
                            reservation_key_hex: "ab" * 32)
-    Ztlp::ServiceRegistrar.stubs(:key_lookup).with("edge.test.ztlp", @zone).returns({ data: { "public_key" => "cd" * 32 } })
+    Ztlp::ServiceRegistrar.stubs(:key_records).with(@zone).returns(
+      { "edge.test.ztlp" => { data: { "public_key" => "cd" * 32 } } }
+    )
+    publisher = FakePublisher.new
+    Ztlp::Republisher.run(@zone, admin: @admin, publisher: publisher, sleep: ->(_s) { nil })
+
+    refute_includes publisher.calls, [ "edge.test.ztlp", "gateway_key" ]
+  end
+
+  def test_skips_gateway_key_renewal_when_live_key_list_fails
+    @zone.gateways.create!(name: "edge", kind: "rust_listen", status: "planned",
+                           reservation_key_hex: "ab" * 32)
+    Ztlp::ServiceRegistrar.stubs(:key_records).with(@zone).raises(Timeout::Error)
     publisher = FakePublisher.new
     Ztlp::Republisher.run(@zone, admin: @admin, publisher: publisher, sleep: ->(_s) { nil })
 

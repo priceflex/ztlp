@@ -125,6 +125,47 @@ class ApplicationController < ActionController::Base
     head :forbidden unless current_admin&.super_admin?
   end
 
+  # HW-3: Require fresh WebAuthn user presence (5-minute grace period)
+  # Checks if admin has active credentials or webauthn_required flag enabled
+  # Returns 403 JSON or redirects to step-up prompt when stale/missing
+  def require_fresh_user_presence
+    return unless current_admin
+
+    # Only enforce if admin has credentials or requires WebAuthn
+    return unless current_admin.webauthn_required? || current_admin.webauthn_credentials.any?
+
+    verified_at = session[:webauthn_verified_at].to_i
+    now = Time.current.to_i
+
+    # Check if verification is within 5 minutes (300 seconds)
+    if verified_at.positive? && (now - verified_at) <= 300
+      # Fresh verification — allow
+      return
+    end
+
+    # Stale or missing — reject destructive action
+    AuditLog.record!("auth.webauthn_presence_required",
+                     admin: current_admin,
+                     ip: request.remote_ip,
+                     status: "denied",
+                     details: { action: action_name, controller: controller_name })
+
+    respond_to do |format|
+      format.json do
+        render json: {
+          error: "webauthn_presence_required",
+          message: "Fresh user presence verification required for this action",
+          verified_at: verified_at.positive? ? verified_at : nil,
+          seconds_stale: verified_at.positive? ? now - verified_at : nil
+        }, status: :forbidden
+      end
+      format.html do
+        flash.now[:alert] = "Security key verification required for this action."
+        redirect_to security_keys_path, alert: "Please verify your security key."
+      end
+    end
+  end
+
   # Current zone: the one picked in the rail (session), else the admin's default zone, else the
   # deployment's home zone. A stale session id (zone removed) silently falls back.
   def load_zone

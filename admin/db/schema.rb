@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[7.1].define(version: 2026_12_21_000001) do
+ActiveRecord::Schema[7.1].define(version: 2026_12_22_000002) do
   create_table "admins", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.string "username", null: false
     t.string "display_name", null: false
@@ -24,6 +24,7 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_21_000001) do
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
     t.bigint "default_zone_id"
+    t.boolean "webauthn_required", default: false, null: false
     t.index ["default_zone_id"], name: "idx_admins_default_zone"
     t.index ["pubkey_hex"], name: "idx_admins_pubkey", unique: true
     t.index ["user_id"], name: "idx_admins_user"
@@ -405,6 +406,21 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_21_000001) do
     t.index ["zone_id"], name: "idx_users_zone"
   end
 
+  create_table "webauthn_credentials", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "admin_id", null: false
+    t.string "external_id", null: false
+    t.text "public_key_pem", null: false
+    t.string "nickname", null: false
+    t.integer "sign_count", default: 0, null: false
+    t.string "transports"
+    t.datetime "last_used_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["admin_id", "created_at"], name: "index_webauthn_credentials_on_admin_id_and_created_at"
+    t.index ["admin_id"], name: "index_webauthn_credentials_on_admin_id"
+    t.index ["external_id"], name: "index_webauthn_credentials_on_external_id", unique: true
+  end
+
   create_table "zones", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.string "name", null: false
     t.string "ns_addr", null: false
@@ -434,4 +450,5 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_21_000001) do
   add_foreign_key "solid_queue_recurring_executions", "solid_queue_jobs", column: "job_id", on_delete: :cascade
   add_foreign_key "solid_queue_scheduled_executions", "solid_queue_jobs", column: "job_id", on_delete: :cascade
   add_foreign_key "trusted_domains", "zones"
+  add_foreign_key "webauthn_credentials", "admins"
 end

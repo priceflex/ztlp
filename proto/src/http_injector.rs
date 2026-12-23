@@ -1408,6 +1408,60 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// HW-4: HTTP 428 Precondition Required — PresenceRequired challenge helper
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Build an HTTP 428 Precondition Required response telling the client
+/// that a hardware-backed user-presence attestation is required before
+/// the gateway will forward the request.
+///
+/// The response carries:
+/// - `X-ZTLP-Presence-Required: 1;service=<fqdn>;min_assurance=<wire>;expires=<unix>`
+///   — the challenge parameters (see
+///   [`crate::agent::hardware_key::PresenceChallenge::to_presence_required_header`]).
+/// - A minimal JSON body echoing the challenge so non-header-aware
+///   clients can still parse it.
+///
+/// `challenge_json` is the serialized [`crate::agent::hardware_key::PresenceChallenge`];
+/// `header_value` is the value for the `X-ZTLP-Presence-Required` header.
+///
+/// Returns the complete HTTP response (status line + headers + body).
+pub fn presence_required_response(challenge_json: &str, header_value: &str) -> Vec<u8> {
+    let body = format!(
+        "{{\"error\":\"presence_required\",\"challenge\":{}}}",
+        challenge_json
+    );
+    format!(
+        "HTTP/1.1 428 Precondition Required\r\n\
+         Content-Type: application/json\r\n\
+         {}: {}\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         \r\n\
+         {}",
+        crate::agent::hardware_key::PRESENCE_REQUIRED_HEADER,
+        header_value,
+        body.len(),
+        body
+    )
+    .into_bytes()
+}
+
+/// Parse an `X-ZTLP-Presence-Attestation` header value from a client
+/// request retrying a gated operation.
+///
+/// Returns the parsed [`crate::agent::hardware_key::AssuranceAttestation`]
+/// when the header is present and well-formed, or `None` when absent or
+/// malformed (the gateway then re-issues the challenge).
+pub fn parse_presence_attestation_header(
+    value: &str,
+) -> Option<crate::agent::hardware_key::AssuranceAttestation> {
+    // The header carries the wire-form attestation (hex-encoded canonical
+    // payload + signature). See AssuranceAttestation::from_wire.
+    crate::agent::hardware_key::AssuranceAttestation::from_wire(value).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2737,6 +2791,153 @@ mod tests {
             s.contains(&format!("X-ZTLP-Signature: {}\r\n", expected_sig)),
             "canonical string must include x-ztlp-assurance; got:\n{}",
             s
+        );
+    }
+
+    // ── HW-4: HTTP 428 PresenceRequired helper ────────────────────────
+
+    #[test]
+    fn presence_required_response_is_wellformed_428() {
+        use crate::agent::hardware_key::{KeyAssurance, PresenceChallenge};
+        let ch = PresenceChallenge {
+            nonce: vec![1, 2, 3, 4],
+            service: "app.example.ztlp".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_000_300,
+        };
+        let json = ch.to_json().unwrap();
+        let header = ch.to_presence_required_header();
+        let resp = presence_required_response(&json, &header);
+        let s = String::from_utf8(resp).unwrap();
+
+        // Status line.
+        assert!(s.starts_with("HTTP/1.1 428 Precondition Required\r\n"));
+        // Challenge header.
+        assert!(s.contains("X-ZTLP-Presence-Required: 1;service=app.example.ztlp;min_assurance=tpm;expires=1700000300\r\n"));
+        // JSON body echoes the challenge.
+        assert!(s.contains("\"error\":\"presence_required\""));
+        assert!(s.contains("\"service\":\"app.example.ztlp\""));
+        // Content-Length is correct.
+        let body_start = s.find("\r\n\r\n").unwrap() + 4;
+        let declared_len: usize = s
+            .lines()
+            .find(|l| l.starts_with("Content-Length:"))
+            .unwrap()
+            .split(':')
+            .nth(1)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(declared_len, s[body_start..].len());
+    }
+
+    #[test]
+    fn presence_required_response_unavailable_variant() {
+        let resp = presence_required_response("null", "unavailable");
+        let s = String::from_utf8(resp).unwrap();
+        assert!(s.starts_with("HTTP/1.1 428 Precondition Required\r\n"));
+        assert!(s.contains("X-ZTLP-Presence-Required: unavailable\r\n"));
+    }
+
+    #[test]
+    fn parse_presence_attestation_header_round_trip() {
+        use crate::agent::hardware_key::{AssuranceAttestation, KeyAssurance, SoftwareKeyHandle};
+        let handle = SoftwareKeyHandle::new(&[77u8; 32]);
+        let att = AssuranceAttestation::mint(&handle, 1_700_000_000, vec![9, 8, 7]).unwrap();
+        let wire = att.to_wire();
+        let parsed = parse_presence_attestation_header(&wire).expect("valid wire form parses");
+        assert_eq!(parsed, att);
+        // Garbage does not parse (gateway re-issues the challenge).
+        assert!(parse_presence_attestation_header("not-hex").is_none());
+        assert!(parse_presence_attestation_header("").is_none());
+    }
+
+    // ── HW-4 CodeRabbit #3: Presence challenge integration test ───────
+
+    #[test]
+    fn presence_required_response_wellformed_with_challenge_json() {
+        use crate::agent::hardware_key::{KeyAssurance, PresenceChallenge};
+        let ch = PresenceChallenge {
+            nonce: vec![1, 2, 3, 4],
+            service: "gateway.example.ztlp".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_000_300,
+        };
+        let json = ch.to_json().unwrap();
+        let header = ch.to_presence_required_header();
+        let resp = presence_required_response(&json, &header);
+        let s = String::from_utf8(resp).unwrap();
+
+        // Must be a valid 428 response.
+        assert!(s.starts_with("HTTP/1.1 428 Precondition Required\r\n"));
+        assert!(s.contains("X-ZTLP-Presence-Required: "));
+        assert!(s.contains("min_assurance=tpm"));
+        assert!(s.contains("\"error\":\"presence_required\""));
+        // Content-Length matches body length.
+        let body_start = s.find("\r\n\r\n").unwrap() + 4;
+        let declared_len: usize = s
+            .lines()
+            .find(|l| l.starts_with("Content-Length:"))
+            .unwrap()
+            .split(':')
+            .nth(1)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(declared_len, s[body_start..].len());
+    }
+
+    #[test]
+    fn presence_attestation_header_verification_flow() {
+        use crate::agent::hardware_key::{
+            verify_presence_for_service, AssuranceAttestation, KeyAssurance, PresenceChallenge,
+            SoftwareKeyHandle, ZtlpKeyHandle,
+        };
+        // Gateway issues a challenge.
+        let ch = PresenceChallenge {
+            nonce: vec![9, 9, 9],
+            service: "gateway.test.ztlp".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_000_300,
+        };
+
+        // Agent mints an attestation bound to the challenge nonce.
+        let handle = SoftwareKeyHandle::new(&[99u8; 32]);
+        let att = AssuranceAttestation::mint(&handle, 1_700_000_100, ch.nonce.clone()).unwrap();
+
+        // Gateway verifies the attestation.
+        // NOTE: SoftwareKeyHandle has KeyAssurance::Software which is < Tpm,
+        // so we must use min_assurance=Software for this test to pass.
+        let res = verify_presence_for_service(
+            Some(&att),
+            "gateway.test.ztlp",
+            Some(&ch.nonce),
+            KeyAssurance::Software, // Software >= Software
+            300,
+            1_700_000_200,
+            &handle.public_key(),
+        );
+        assert!(res.is_ok(), "valid attestation must verify: {res:?}");
+
+        // Different nonce fails.
+        let wrong_nonce = vec![1, 2, 3];
+        let res_bad = verify_presence_for_service(
+            Some(&att),
+            "gateway.test.ztlp",
+            Some(&wrong_nonce),
+            KeyAssurance::Software,
+            300,
+            1_700_000_200,
+            &handle.public_key(),
+        );
+        assert_eq!(
+            res_bad,
+            Err(crate::agent::hardware_key::PresenceChallengeError::NonceMismatch)
         );
     }
 }

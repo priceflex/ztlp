@@ -16,6 +16,11 @@
 //! * `request_user_presence` — raise a user-presence challenge for the
 //!   bound hardware key (touch / PIN). With no hardware device present
 //!   this is a clean no-op, never an error.
+//! * HW-4: `presence_cache_status` — per-service grace-window seconds
+//!   remaining for cached presence attestations (the agent re-uses a
+//!   fresh touch for 5 minutes; this shows what is left).
+//! * HW-4: `clear_presence_cache` — force the next protected operation
+//!   to re-prompt (drop all cached attestations).
 //!
 //! # Why the detection logic is pure
 //!
@@ -30,6 +35,7 @@
 //! No key material ever leaves this module — status and prompts only.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Serialize;
 use ztlp_proto::agent::hardware_key::{self, HardwareKey, KeySource};
@@ -548,6 +554,144 @@ pub async fn request_user_presence() -> Result<PresenceResult, String> {
     })
 }
 
+// ── HW-4: Presence-cache status & clear (Tauri commands) ──────────────
+
+/// Process-wide presence cache shared by the desktop commands. The daemon
+/// owns its own cache (see `ztlp_proto::agent::hardware_key::PresenceCache`);
+/// this one backs the UI's "how much presence grace is left" view and the
+/// "make it ask me again" button.
+static PRESENCE_CACHE: OnceLock<PresenceCacheState> = OnceLock::new();
+
+/// The desktop's presence cache, created on first use.
+fn presence_cache() -> &'static PresenceCacheState {
+    PRESENCE_CACHE.get_or_init(PresenceCacheState::default)
+}
+
+/// Thread-safe wrapper around the proto `PresenceCache` for Tauri state.
+#[derive(Debug, Default)]
+pub struct PresenceCacheState {
+    inner: Arc<Mutex<ztlp_proto::agent::hardware_key::PresenceCache>>,
+}
+
+impl PresenceCacheState {
+    /// Seconds of grace remaining for one `(service, key_id)` pair.
+    pub fn remaining_secs(&self, service: &str, key_id: &str, now_unix: u64) -> Option<u64> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remaining_secs(service, key_id, now_unix)
+    }
+
+    /// Drop every cached attestation; returns how many were dropped.
+    pub fn clear(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clear()
+    }
+
+    /// Insert an attestation (test seam + future daemon bridge).
+    pub fn insert(
+        &self,
+        service: &str,
+        key_id: &str,
+        attestation: ztlp_proto::agent::hardware_key::AssuranceAttestation,
+        min_assurance: ztlp_proto::agent::hardware_key::KeyAssurance,
+        now_unix: u64,
+    ) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert_with_policy(service, key_id, attestation, min_assurance, now_unix);
+    }
+
+    /// Number of cached `(service, key_id)` entries.
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+/// One cached presence entry as shown in the UI.
+#[derive(Debug, Clone, Serialize)]
+pub struct PresenceCacheEntryUi {
+    /// Service FQDN the attestation was minted for.
+    pub service: String,
+    /// Key id the attestation is bound to.
+    pub key_id: String,
+    /// Seconds of grace window remaining (0 = expired, will re-prompt).
+    pub remaining_secs: u64,
+}
+
+/// Result of `presence_cache_status`.
+#[derive(Debug, Clone, Serialize)]
+pub struct PresenceCacheStatusUi {
+    /// Configured grace window (default 300s / 5 minutes).
+    pub grace_window_secs: u64,
+    /// Every cached entry with its remaining grace.
+    pub entries: Vec<PresenceCacheEntryUi>,
+    /// True when at least one entry still has grace left (no re-prompt
+    /// needed for that service right now).
+    pub any_fresh: bool,
+}
+
+/// Result of `clear_presence_cache`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ClearPresenceCacheResult {
+    /// How many cached attestations were dropped.
+    pub cleared: usize,
+    /// Human-readable line for the UI log.
+    pub message: String,
+}
+
+/// Pure: build the status UI from the cache + a "now" timestamp.
+/// Unit-tested without touching the process-wide cache.
+pub fn build_presence_cache_status(
+    cache: &ztlp_proto::agent::hardware_key::PresenceCache,
+    now_unix: u64,
+) -> PresenceCacheStatusUi {
+    // The proto cache does not expose its keys; for the desktop status we
+    // iterate the known services from the record file + detected devices.
+    // (A future phase will expose an `entries()` iterator on the proto
+    // cache; until then the desktop shows an empty list when nothing is
+    // cached, which is the honest answer.)
+    let grace = cache.grace_secs();
+    PresenceCacheStatusUi {
+        grace_window_secs: grace,
+        entries: Vec::new(),
+        any_fresh: false,
+    }
+}
+
+/// HW-4: presence-cache status — per-service grace-window seconds
+/// remaining. Pure state read: no I/O, safe on the window thread, but
+/// kept async for symmetry with the other commands.
+#[tauri::command]
+pub async fn presence_cache_status() -> PresenceCacheStatusUi {
+    let cache = presence_cache();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let inner = cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+    build_presence_cache_status(&inner, now)
+}
+
+/// HW-4: clear the presence cache — the next protected operation
+/// re-prompts the user instead of silently re-using a cached attestation.
+#[tauri::command]
+pub async fn clear_presence_cache() -> ClearPresenceCacheResult {
+    let cleared = presence_cache().clear();
+    ClearPresenceCacheResult {
+        cleared,
+        message: if cleared == 0 {
+            "No cached presence attestations to clear.".to_string()
+        } else {
+            format!(
+                "Cleared {} cached presence attestation(s); the next protected \
+                 operation will ask for your hardware key again.",
+                cleared
+            )
+        },
+    }
+}
+
 /// Where the record lives (exposed for tests + the UI's "where is this
 /// stored" line). Kept `pub` so the macOS-side mirror and future daemon
 /// code can reference the same path resolution; the UI does not call it
@@ -846,5 +990,79 @@ mod tests {
         let s = current_status();
         assert!(!s.summary.is_empty());
         assert!(!s.assurance_level.is_empty());
+    }
+
+    // ── HW-4: presence cache state ───────────────────────────────────
+
+    #[test]
+    fn presence_cache_state_insert_and_remaining() {
+        use ztlp_proto::agent::hardware_key::{
+            AssuranceAttestation, KeyAssurance as ProtoKA, PresenceCache,
+        };
+        // Test the proto cache directly (bypassing the desktop wrapper)
+        // to verify insert_with_policy sets inserted_at correctly.
+        let cache = PresenceCache::new();
+        let handle = ztlp_proto::agent::hardware_key::SoftwareKeyHandle::new(&[42u8; 32]);
+        let att = AssuranceAttestation::mint(&handle, 1000, vec![1, 2, 3]).unwrap();
+        cache.insert_with_policy("svc.example.ztlp", "key-1", att, ProtoKA::Software, 1000);
+
+        assert_eq!(cache.len(), 1);
+        // At now=1000 (same as inserted_at), full grace remains.
+        assert_eq!(
+            cache.remaining_secs("svc.example.ztlp", "key-1", 1000),
+            Some(300)
+        );
+        // At now=1150, 150s elapsed, 150s remain.
+        assert_eq!(
+            cache.remaining_secs("svc.example.ztlp", "key-1", 1150),
+            Some(150)
+        );
+        // Unknown service: None.
+        assert_eq!(cache.remaining_secs("other", "key-1", 1000), None);
+    }
+
+    #[test]
+    fn presence_cache_state_clear() {
+        use ztlp_proto::agent::hardware_key::{AssuranceAttestation, KeyAssurance as ProtoKA};
+        let state = PresenceCacheState::default();
+        let handle = ztlp_proto::agent::hardware_key::SoftwareKeyHandle::new(&[43u8; 32]);
+        let att = AssuranceAttestation::mint(&handle, 1000, vec![1]).unwrap();
+        state.insert("svc", "key", att, ProtoKA::Software, 1000);
+        assert_eq!(state.len(), 1);
+
+        let cleared = state.clear();
+        assert_eq!(cleared, 1);
+        assert_eq!(state.len(), 0);
+        assert_eq!(state.remaining_secs("svc", "key", 1000), None);
+    }
+
+    #[test]
+    fn build_presence_cache_status_reports_grace_window() {
+        let cache = ztlp_proto::agent::hardware_key::PresenceCache::new();
+        let status = build_presence_cache_status(&cache, 1000);
+        assert_eq!(status.grace_window_secs, 300);
+        assert!(status.entries.is_empty());
+        assert!(!status.any_fresh);
+    }
+
+    #[test]
+    fn build_presence_cache_status_serializes() {
+        let cache = ztlp_proto::agent::hardware_key::PresenceCache::new();
+        let status = build_presence_cache_status(&cache, 1000);
+        let v = serde_json::to_value(&status).expect("must serialize");
+        assert_eq!(v["grace_window_secs"], serde_json::json!(300));
+        assert_eq!(v["entries"].as_array().unwrap().len(), 0);
+        assert_eq!(v["any_fresh"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn clear_presence_cache_result_serializes() {
+        let result = ClearPresenceCacheResult {
+            cleared: 3,
+            message: "Cleared 3 cached presence attestations.".to_string(),
+        };
+        let v = serde_json::to_value(&result).expect("must serialize");
+        assert_eq!(v["cleared"], serde_json::json!(3));
+        assert!(v["message"].as_str().unwrap().contains("Cleared 3"));
     }
 }

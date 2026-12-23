@@ -207,7 +207,10 @@ final class HardwareKeyViewModel: ObservableObject {
                     try data.write(
                         to: URL(fileURLWithPath: Self.recordPath), options: .atomic
                     )
-                    message = "Hardware enrollment prepared for \(source). Finish with: ztlp setup --force --bind-user --hardware-key \(source)"
+                    // The shipped CLI has no --hardware-key flag; the intent
+                    // is persisted here and awaits daemon hardware-key
+                    // binding support.
+                    message = "Hardware enrollment prepared for \(source). The binding preference is saved to \(Self.recordPath). Finish with: ztlp setup --force --bind-user"
                 } catch {
                     message = "Could not write the hardware-key record to \(Self.recordPath): \(error.localizedDescription)"
                 }

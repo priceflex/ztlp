@@ -405,18 +405,19 @@ pub struct HardwareKeyEnrollResult {
 /// Kept as a pure function so the UI never hardcodes command text that can
 /// drift from the CLI's real surface.
 ///
-/// Honest note: today's `ztlp` CLI re-binds the identity through
-/// `ztlp setup --force --bind-user` (there is no dedicated
-/// `ztlp key migrate` subcommand yet). This helper is the single place the
-/// UI learns that command, so when a real migration subcommand lands, only
-/// this function changes.
-pub fn enrollment_command(key_source: &str) -> String {
-    let source = if key_source.is_empty() {
-        "auto"
-    } else {
-        key_source
-    };
-    format!("ztlp setup --force --bind-user --hardware-key {source}")
+/// Honest note: the shipped `ztlp` CLI re-binds the identity through
+/// `ztlp setup --force --bind-user` — there is no dedicated
+/// `ztlp key migrate` subcommand yet and no `--hardware-key` flag. The
+/// detected key source (`yubikey`, `tpm`, ...) is persisted in
+/// `~/.ztlp/hardware_key.json` and awaits daemon hardware-key binding
+/// support. This helper is the single place the UI learns the command, so
+/// when a real migration subcommand lands, only this function changes.
+pub fn enrollment_command(_key_source: &str) -> String {
+    // The shipped CLI has no `--hardware-key` flag. `ztlp setup --force
+    // --bind-user` is the real re-bind path; the detected key source is
+    // persisted in `~/.ztlp/hardware_key.json` and awaits daemon
+    // hardware-key binding support.
+    "ztlp setup --force --bind-user".to_string()
 }
 
 /// Validate + record an enrollment intent. Pure core (`enroll_plan`) plus a
@@ -463,8 +464,10 @@ pub fn enroll_plan(
         success: true,
         key_source: key_source.clone(),
         message: format!(
-            "Hardware enrollment prepared for {key_source}. \
-             Run the command below to finish binding this identity to the device."
+            "Hardware enrollment prepared for {key_source}. The binding \
+             preference is saved to {}; run the command below to re-bind this \
+             identity (the daemon does not consume the hardware binding yet).",
+            record_path().display()
         ),
         command: enrollment_command(&key_source),
     })
@@ -781,15 +784,15 @@ mod tests {
     }
 
     #[test]
-    fn enrollment_command_names_the_device_and_binds_the_user() {
+    fn enrollment_command_is_the_shipped_cli_command_only() {
+        // The shipped CLI has no --hardware-key flag; the command must be
+        // exactly the real re-bind path, regardless of the key source.
         assert_eq!(
             enrollment_command("yubikey"),
-            "ztlp setup --force --bind-user --hardware-key yubikey"
+            "ztlp setup --force --bind-user"
         );
-        assert_eq!(
-            enrollment_command(""),
-            "ztlp setup --force --bind-user --hardware-key auto"
-        );
+        assert_eq!(enrollment_command(""), "ztlp setup --force --bind-user");
+        assert_eq!(enrollment_command("tpm"), "ztlp setup --force --bind-user");
     }
 
     // ── presence state machine ───────────────────────────────────────

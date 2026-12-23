@@ -97,11 +97,15 @@ struct HardwareKeyView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(Color.ztlpBlue)
                 .controlSize(.small)
-                .disabled(viewModel.actionInFlight || !viewModel.status.hardwareBacked)
+                // Enrollment eligibility comes from detected candidates, not
+                // verified assurance: the local probe can see a Secure Enclave
+                // or YubiKey while assurance stays .unknown (unverified
+                // binding), and users must still be able to prepare enrollment.
+                .disabled(viewModel.actionInFlight || viewModel.status.devices.isEmpty)
                 .help(
-                    viewModel.status.hardwareBacked
-                        ? "Bind this identity's key to the detected hardware device."
-                        : "No hardware device detected — plug in a YubiKey or enable the TPM first."
+                    viewModel.status.devices.isEmpty
+                        ? "No hardware device detected — plug in a YubiKey or enable the TPM first."
+                        : "Record the enrollment intent for the detected hardware device."
                 )
 
                 Button {
@@ -111,6 +115,8 @@ struct HardwareKeyView: View {
                         .font(.callout)
                 }
                 .controlSize(.small)
+                // Presence stays gated on a verified hardware binding: an
+                // unverified (.unknown) key must never claim presence support.
                 .disabled(viewModel.actionInFlight || !viewModel.status.hardwareBacked)
                 .help("Ask the bound hardware key to confirm your presence (touch / PIN).")
 

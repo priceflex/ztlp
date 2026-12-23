@@ -101,8 +101,8 @@ w.invoke = (cmd, args) => {
     return Promise.resolve({
       success: true,
       key_source: 'yubikey',
-      message: 'Hardware enrollment prepared for yubikey.',
-      command: 'ztlp setup --force --bind-user --hardware-key yubikey',
+      message: 'Hardware enrollment prepared for yubikey. The binding preference is saved to ~/.ztlp/hardware_key.json; run the command below to re-bind this identity (the daemon does not consume the hardware binding yet).',
+      command: 'ztlp setup --force --bind-user',
     });
   }
   if (cmd === 'request_user_presence') {
@@ -139,6 +139,8 @@ const HKDom = w.window.HardwareKeyComponent;
     );
     const msg = w.document.getElementById('hw-message');
     assert.ok(msg && msg.textContent.includes('ztlp setup --force --bind-user'), msg && msg.textContent);
+    // The command must not contain the nonexistent --hardware-key flag.
+    assert.ok(!msg.textContent.includes('--hardware-key'), msg && msg.textContent);
   });
 
   test('presence click invokes request_user_presence for a verified bound key', async () => {

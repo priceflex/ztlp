@@ -406,11 +406,12 @@ final class ZTLPTests: XCTestCase {
         XCTAssertEqual(HardwareKeyDerivation.deriveAssurance(from: [tpm]), .tpm)
         XCTAssertEqual(HardwareKeyDerivation.deriveAssurance(from: [tpm, se]), .secureEnclave)
         XCTAssertEqual(HardwareKeyDerivation.deriveAssurance(from: [tpm, se, yk]), .yubikey)
-        // Unrecognized source => unknown, but still hardware-backed.
+        // Unrecognized source => unknown; conservative, never implies
+        // hardware backing (matches the production hardwareBacked rule).
         let weird = HardwareKeyDevice(source: "hsm", description: "HSM", serial: nil, firmwareVersion: nil)
         let a = HardwareKeyDerivation.deriveAssurance(from: [weird])
         XCTAssertEqual(a, .unknown)
-        XCTAssertTrue(a.isHardwareBacked)
+        XCTAssertFalse(a.isHardwareBacked)
     }
 
     func testHardwareKeyBestKeySourceString() {

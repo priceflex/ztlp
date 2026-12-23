@@ -2526,4 +2526,217 @@ mod tests {
             );
         }
     }
+
+    // ── HW-1: X-ZTLP-Assurance header propagation + anti-spoofing ──────
+
+    #[test]
+    fn test_inject_headers_assurance_hardware() {
+        // Bundle with hardware assurance (e.g., TPM, YubiKey)
+        let bundle = IdentityBundle {
+            owner_email: "admin@example.com".to_string(),
+            device_name: "test-device.ztlp".to_string(),
+            zone: "test.ztlp".to_string(),
+            group: "admins@test.ztlp".to_string(),
+            assurance: "tpm".to_string(), // from KeyAssurance::Tpm.as_wire_str()
+            pubkey_fingerprint: "abcdef01".to_string(),
+        };
+        let raw_req = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let audience = "svc.test.ztlp";
+        let timestamp = "2026-12-22T12:00:00Z";
+        let hmac_key = b"test-key";
+
+        let out = inject_headers(raw_req, &bundle, audience, timestamp, hmac_key).unwrap();
+        let s = String::from_utf8(out).unwrap();
+
+        // The X-ZTLP-Assurance header MUST be injected with the bundle value.
+        assert!(s.contains("X-ZTLP-Assurance: tpm\r\n"));
+        // And the signature covers it (canonical string includes it).
+        assert!(s.contains("X-ZTLP-Signature: "));
+    }
+
+    #[test]
+    fn test_inject_headers_assurance_software() {
+        // Bundle with software assurance (fallback).
+        let bundle = IdentityBundle {
+            owner_email: "user@example.com".to_string(),
+            device_name: "laptop.ztlp".to_string(),
+            zone: "home.ztlp".to_string(),
+            group: "users@home.ztlp".to_string(),
+            assurance: "software".to_string(),
+            pubkey_fingerprint: "12345678".to_string(),
+        };
+        let raw_req = b"POST /api HTTP/1.1\r\nHost: api.home.ztlp\r\nContent-Length: 0\r\n\r\n";
+        let out = inject_headers(
+            raw_req,
+            &bundle,
+            "api.home.ztlp",
+            "2026-12-22T13:00:00Z",
+            b"key",
+        )
+        .unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("X-ZTLP-Assurance: software\r\n"));
+    }
+
+    #[test]
+    fn test_inject_headers_strips_client_forged_assurance() {
+        // Anti-spoofing: a client that forges X-ZTLP-Assurance in its request
+        // MUST have it stripped; only the NS-resolved bundle assurance is used.
+        let bundle = IdentityBundle {
+            owner_email: "real@example.com".to_string(),
+            device_name: "real.ztlp".to_string(),
+            zone: "prod.ztlp".to_string(),
+            group: "staff@prod.ztlp".to_string(),
+            assurance: "secure_enclave".to_string(),
+            pubkey_fingerprint: "deadbeef".to_string(),
+        };
+        // Client forges X-ZTLP-Assurance: tpm (or any value).
+        let raw_req = b"GET /admin HTTP/1.1\r\n\
+                        Host: admin.prod.ztlp\r\n\
+                        X-ZTLP-Assurance: tpm\r\n\
+                        X-ZTLP-Admin-Email: fake@example.com\r\n\
+                        \r\n";
+        let out = inject_headers(
+            raw_req,
+            &bundle,
+            "admin.prod.ztlp",
+            "2026-12-22T14:00:00Z",
+            b"secret",
+        )
+        .unwrap();
+        let s = String::from_utf8(out).unwrap();
+
+        // The forged headers MUST be gone.
+        assert!(!s.contains("fake@example.com"));
+        // The injected assurance is the bundle's (secure_enclave), NOT the client's (tpm).
+        assert!(s.contains("X-ZTLP-Assurance: secure_enclave\r\n"));
+        // And there's only ONE X-ZTLP-Assurance header (no duplicate from forgery).
+        assert_eq!(s.matches("X-ZTLP-Assurance: ").count(), 1);
+    }
+
+    #[test]
+    fn test_inject_headers_assurance_case_insensitive_forgery() {
+        // Header names are case-insensitive per RFC 7230; a client sending
+        // "x-ztlp-assurance" (lowercase) must also be stripped.
+        let bundle = IdentityBundle {
+            owner_email: "ops@example.com".to_string(),
+            device_name: "server.ztlp".to_string(),
+            zone: "corp.ztlp".to_string(),
+            group: "ops@corp.ztlp".to_string(),
+            assurance: "yubikey".to_string(),
+            pubkey_fingerprint: "cafe".to_string(),
+        };
+        let raw_req = b"GET / HTTP/1.1\r\n\
+                        Host: svc.corp.ztlp\r\n\
+                        x-ztlp-assurance: software\r\n\
+                        \r\n";
+        let out = inject_headers(
+            raw_req,
+            &bundle,
+            "svc.corp.ztlp",
+            "2026-12-22T15:00:00Z",
+            b"k",
+        )
+        .unwrap();
+        let s = String::from_utf8(out).unwrap();
+        // The lowercase forged header is stripped (case-insensitive prefix match).
+        // Only the injected one remains.
+        assert_eq!(s.matches("X-ZTLP-Assurance: ").count(), 1);
+        assert!(s.contains("X-ZTLP-Assurance: yubikey\r\n"));
+        assert!(!s.contains("x-ztlp-assurance: software"));
+    }
+
+    #[test]
+    fn test_inject_headers_assurance_empty_string() {
+        // Edge case: bundle.assurance is "" (unknown/legacy device).
+        // The header is still injected with empty value, signed.
+        let bundle = IdentityBundle {
+            owner_email: "legacy@example.com".to_string(),
+            device_name: "old-device.ztlp".to_string(),
+            zone: "legacy.ztlp".to_string(),
+            group: "legacy@legacy.ztlp".to_string(),
+            assurance: "".to_string(),
+            pubkey_fingerprint: "00".to_string(),
+        };
+        let raw_req = b"GET / HTTP/1.1\r\nHost: legacy.ztlp\r\n\r\n";
+        let out = inject_headers(
+            raw_req,
+            &bundle,
+            "legacy.ztlp",
+            "2026-12-22T16:00:00Z",
+            b"key",
+        )
+        .unwrap();
+        let s = String::from_utf8(out).unwrap();
+        // Empty assurance value is still injected (backward compat).
+        assert!(s.contains("X-ZTLP-Assurance: \r\n") || s.contains("X-ZTLP-Assurance:\r\n"));
+        assert!(s.contains("X-ZTLP-Signature: "));
+    }
+
+    #[test]
+    fn test_request_injector_assurance_persists_across_keepalive() {
+        // Streaming injector: assurance header is injected on EVERY request
+        // on a keep-alive connection, not just the first.
+        let key = b"supersecret";
+        let mut inj = RequestInjector::new(test_bundle("user@example.com"), "svc.ztlp", key);
+
+        // First request.
+        let out1 = inj
+            .feed(b"GET /first HTTP/1.1\r\nHost: example.com\r\n\r\n", "t1")
+            .unwrap();
+        let s1 = String::from_utf8_lossy(&out1);
+        assert!(s1.contains("X-ZTLP-Assurance: hardware\r\n"));
+
+        // Second request (keep-alive).
+        let out2 = inj
+            .feed(b"GET /second HTTP/1.1\r\nHost: example.com\r\n\r\n", "t2")
+            .unwrap();
+        let s2 = String::from_utf8_lossy(&out2);
+        assert!(s2.contains("X-ZTLP-Assurance: hardware\r\n"));
+
+        // Both have signatures.
+        assert_eq!(s1.matches("X-ZTLP-Signature: ").count(), 1);
+        assert_eq!(s2.matches("X-ZTLP-Signature: ").count(), 1);
+    }
+
+    #[test]
+    fn test_canonical_string_includes_assurance() {
+        // BDD: the canonical HMAC string includes x-ztlp-assurance in its
+        // sorted field list. This locks the contract for downstream verifiers.
+        let bundle = IdentityBundle {
+            owner_email: "test@example.com".to_string(),
+            device_name: "dev.ztlp".to_string(),
+            zone: "test.ztlp".to_string(),
+            group: "testers@test.ztlp".to_string(),
+            assurance: "fido2".to_string(),
+            pubkey_fingerprint: "ff".to_string(),
+        };
+        let raw_req = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+        let audience = "h";
+        let timestamp = "2026-12-22T17:00:00Z";
+        let hmac_key = b"key";
+
+        // Expected canonical string (8 fields, sorted, joined by \n):
+        let expected_canonical = "x-ztlp-admin-email:test@example.com\n\
+             x-ztlp-assurance:fido2\n\
+             x-ztlp-audience:h\n\
+             x-ztlp-authenticated:1\n\
+             x-ztlp-device-name:dev.ztlp\n\
+             x-ztlp-group:testers@test.ztlp\n\
+             x-ztlp-timestamp:2026-12-22T17:00:00Z\n\
+             x-ztlp-zone:test.ztlp";
+
+        let mut mac = HmacSha256::new_from_slice(hmac_key).unwrap();
+        mac.update(expected_canonical.as_bytes());
+        let expected_sig = hex::encode(mac.finalize().into_bytes());
+
+        let out = inject_headers(raw_req, &bundle, audience, timestamp, hmac_key).unwrap();
+        let s = String::from_utf8(out).unwrap();
+
+        assert!(
+            s.contains(&format!("X-ZTLP-Signature: {}\r\n", expected_sig)),
+            "canonical string must include x-ztlp-assurance; got:\n{}",
+            s
+        );
+    }
 }

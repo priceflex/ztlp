@@ -207,10 +207,10 @@ final class HardwareKeyViewModel: ObservableObject {
                     try data.write(
                         to: URL(fileURLWithPath: Self.recordPath), options: .atomic
                     )
-                    // The shipped CLI has no --hardware-key flag; the intent
-                    // is persisted here and awaits daemon hardware-key
-                    // binding support.
-                    message = "Hardware enrollment prepared for \(source). The binding preference is saved to \(Self.recordPath). Finish with: ztlp setup --force --bind-user"
+                    // The shipped CLI does not yet perform hardware-key binding;
+                    // record the preference honestly without presenting standard
+                    // network re-enrollment as hardware-binding completion.
+                    message = "Hardware key preference for \(source) saved to \(Self.recordPath). Hardware-backed binding will activate once daemon hardware-key signing support is enabled."
                 } catch {
                     message = "Could not write the hardware-key record to \(Self.recordPath): \(error.localizedDescription)"
                 }

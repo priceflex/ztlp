@@ -721,8 +721,9 @@
   // no inline scripts, no eval).
 
   function webauthnSupported() {
-    return !!(window.navigator && window.navigator.credentials &&
-      window.PublicKeyCredential && typeof window.PublicKeyCredential.parseCreationOptionsFromJSON === 'function')
+    return !!(window.PublicKeyCredential && window.navigator && window.navigator.credentials &&
+      typeof window.navigator.credentials.create === 'function' &&
+      typeof window.navigator.credentials.get === 'function')
   }
 
   function waSetStatus(msg, isError) {

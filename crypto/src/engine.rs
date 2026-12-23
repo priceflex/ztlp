@@ -97,15 +97,18 @@ impl Engine {
     }
 
     /// Snapshot the policy-allowed suite list, excluding policy-revoked suites
-    /// and any suite hard-rejected by lifecycle policy (Disabled/Revoked), so
-    /// lifecycle-rejected suites are never advertised in SuiteOffer/SuiteAck.
+    /// and any suite hard-rejected by lifecycle policy (Disabled/Revoked) or
+    /// unsupported by the active backend, so unusable suites are never
+    /// advertised in SuiteOffer/SuiteAck.
     fn advertised_allowed(&self) -> Vec<SuiteId> {
         self.policy
             .allowed
             .iter()
             .copied()
             .filter(|s| {
-                !self.policy.revoked.contains(s) && !self.lifecycle_policy.should_reject(s.0)
+                !self.policy.revoked.contains(s)
+                    && !self.lifecycle_policy.should_reject(s.0)
+                    && self.registry.backend_for(*s).is_ok()
             })
             .collect()
     }

@@ -248,6 +248,7 @@ impl Backend for FipsBackend {
     fn noise_resolver(
         &self,
         _static_key: Option<&dyn KeyHandle>,
+        _suite: &crate::suite::Suite,
     ) -> Box<dyn snow::resolvers::CryptoResolver + Send + Sync> {
         // Return a resolver that fails all operations - this allows Snow to return
         // a proper error rather than panicking

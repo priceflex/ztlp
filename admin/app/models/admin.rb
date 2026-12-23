@@ -9,6 +9,7 @@ class Admin < ApplicationRecord
   has_many :login_challenges, dependent: :delete_all
   has_many :session_tokens, dependent: :delete_all
   has_many :audit_logs
+  has_many :webauthn_credentials, dependent: :delete_all
 
   before_validation do
     self.username = username.to_s.strip.downcase

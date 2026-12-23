@@ -98,6 +98,7 @@ pub struct Suite {
     pub record_sig: SigAlg,
     pub token_mac: MacAlg,
     pub legacy_derivation: bool,
+    pub lifecycle: SuiteLifecycle,
 }
 
 pub struct SuiteRegistry {
@@ -131,11 +132,14 @@ impl SuiteRegistry {
             record_sig: SigAlg::Ed25519,
             token_mac: MacAlg::HmacBlake2s,
             legacy_derivation: true,
+            lifecycle: SuiteLifecycle::Active,
         });
         registry.register(Suite {
             id: SuiteId::DEFAULT_HYBRID_KEX,
             name: "DEFAULT-HYBRID-KEX",
-            noise_pattern: "Noise_XXhfs_25519_ChaChaPoly_BLAKE2s_MlKem768",
+            // Note: snow 0.10.3 only supports Kyber1024 for hfs, not ML-KEM-768 yet.
+            // We use Kyber1024 as a placeholder; ML-KEM-768 support requires snow fork or update.
+            noise_pattern: "Noise_XXhfs_25519+Kyber1024_ChaChaPoly_BLAKE2s",
             kem: Some(KemAlg::MlKem768),
             static_key: KeyType::X25519,
             aead: AeadAlg::ChaCha20Poly1305,
@@ -143,6 +147,7 @@ impl SuiteRegistry {
             record_sig: SigAlg::Ed25519,
             token_mac: MacAlg::HmacBlake2s,
             legacy_derivation: false,
+            lifecycle: SuiteLifecycle::Experimental, // Default-off, opt-in per S7 spec
         });
         registry.register(Suite {
             id: SuiteId::FIPS_CLASSIC,
@@ -155,11 +160,12 @@ impl SuiteRegistry {
             record_sig: SigAlg::EcdsaP256Sha256,
             token_mac: MacAlg::HmacSha256,
             legacy_derivation: false,
+            lifecycle: SuiteLifecycle::Active,
         });
         registry.register(Suite {
             id: SuiteId::FIPS_HYBRID_KEX,
             name: "FIPS-HYBRID-KEX",
-            noise_pattern: "Noise_XXhfs_P256_AESGCM_SHA256_MlKem768",
+            noise_pattern: "Noise_XXhfs_P256+Kyber1024_AESGCM_SHA256",
             kem: Some(KemAlg::MlKem768),
             static_key: KeyType::P256,
             aead: AeadAlg::Aes256Gcm,
@@ -167,6 +173,7 @@ impl SuiteRegistry {
             record_sig: SigAlg::EcdsaP256Sha256,
             token_mac: MacAlg::HmacSha256,
             legacy_derivation: false,
+            lifecycle: SuiteLifecycle::Experimental,
         });
 
         if let Some(backend) = default {

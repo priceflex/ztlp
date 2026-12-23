@@ -1,3 +1,4 @@
+use ztlp_crypto::suite::SuiteLifecycle;
 use ztlp_crypto::*;
 
 #[test]
@@ -16,6 +17,7 @@ fn test_suite_0x0101_fips_classic() {
         record_sig: SigAlg::EcdsaP256Sha256,
         token_mac: MacAlg::HmacSha256,
         legacy_derivation: false,
+        lifecycle: SuiteLifecycle::Active,
     });
 
     let suite = registry.get(SuiteId::FIPS_CLASSIC).unwrap();
@@ -41,6 +43,7 @@ fn test_suite_0x0102_fips_hybrid_kex() {
         record_sig: SigAlg::EcdsaP256Sha256,
         token_mac: MacAlg::HmacSha256,
         legacy_derivation: false,
+        lifecycle: SuiteLifecycle::Experimental,
     });
 
     let suite = registry.get(SuiteId::FIPS_HYBRID_KEX).unwrap();
@@ -65,6 +68,7 @@ fn test_fips_backend_rejects_non_fips_suites() {
         record_sig: SigAlg::EcdsaP256Sha256,
         token_mac: MacAlg::HmacSha256,
         legacy_derivation: false,
+        lifecycle: SuiteLifecycle::Active,
     };
 
     let non_fips_suite = Suite {
@@ -78,6 +82,7 @@ fn test_fips_backend_rejects_non_fips_suites() {
         record_sig: SigAlg::Ed25519,
         token_mac: MacAlg::HmacBlake2s,
         legacy_derivation: true,
+        lifecycle: SuiteLifecycle::Active,
     };
 
     assert!(backend.supports(&fips_suite));

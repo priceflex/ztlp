@@ -3,6 +3,10 @@
 class AdminsController < ApplicationController
   before_action :require_super_admin, except: [ :index ]
   before_action :set_admin, only: %i[edit update]
+  # HW-3: admin management actions are destructive (create/update/disable/enable admin accounts)
+  # -> require fresh WebAuthn user presence within 5 minutes (transparent no-op when the admin has
+  # no credentials and webauthn_required is false).
+  before_action :require_fresh_user_presence, only: %i[toggle create update]
 
   def index
     @admins = Admin.order(:username)

@@ -1,6 +1,8 @@
 pub mod backend;
 pub mod engine;
 pub mod error;
+pub mod ffi;
+pub mod hybrid_kem;
 pub mod hybrid_sig;
 pub mod key_handle;
 pub mod keys;

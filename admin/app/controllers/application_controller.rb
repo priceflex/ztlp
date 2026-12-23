@@ -58,6 +58,24 @@ class ApplicationController < ActionController::Base
     @current_admin
   end
 
+  # HW-3: the admin behind a PENDING WebAuthn step-up login (sessions#exchange).
+  # A pending session is NOT an authenticated session: current_admin stays nil,
+  # so every page/action that requires sign-in redirects to /login. Only the
+  # step-up endpoints (challenge/presence_challenge/presence_verify/register on
+  # /security_keys) accept it, and a successful presence_verify promotes it to a
+  # full session[:admin_id] (see WebauthnCredentialsController#presence_verify).
+  def pending_webauthn_admin
+    @pending_webauthn_admin ||= begin
+      pid = session[:pending_webauthn_admin_id]
+      pid.present? ? Admin.active.find_by(id: pid) : nil
+    end
+  end
+
+  # True when the request carries a pending step-up (no full session yet).
+  def webauthn_stepup_pending?
+    session[:pending_webauthn_admin_id].present? && session[:admin_id].blank?
+  end
+
   def signed_in? = current_admin.present?
   def operator? = current_admin&.operator? || false
 
@@ -118,11 +136,57 @@ class ApplicationController < ActionController::Base
   end
 
   def require_operator
+    # A pending step-up session is an operator who has not yet completed
+    # WebAuthn; the step-up endpoints must stay reachable for them.
+    return if webauthn_stepup_pending?
+
     head :forbidden unless current_admin&.operator?
   end
 
   def require_super_admin
     head :forbidden unless current_admin&.super_admin?
+  end
+
+  # HW-3: Require fresh WebAuthn user presence (5-minute grace period)
+  # Checks if admin has active credentials or webauthn_required flag enabled
+  # Returns 403 JSON or redirects to step-up prompt when stale/missing
+  def require_fresh_user_presence
+    return unless current_admin
+
+    # Only enforce if admin has credentials or requires WebAuthn
+    return unless current_admin.webauthn_required? || current_admin.webauthn_credentials.any?
+
+    verified_at = session[:webauthn_verified_at].to_i
+    now = Time.current.to_i
+
+    # Check if verification is within 5 minutes (300 seconds)
+    if verified_at.positive? && (now - verified_at) <= 300
+      # Fresh verification — allow
+      return
+    end
+
+    # Stale or missing — reject destructive action
+    AuditLog.record!("auth.webauthn_presence_required",
+                     admin: current_admin,
+                     ip: request.remote_ip,
+                     status: "denied",
+                     details: { action: action_name, controller: controller_name })
+
+    respond_to do |format|
+      format.json do
+        render json: {
+          error: "webauthn_presence_required",
+          message: "Fresh user presence verification required for this action",
+          verified_at: verified_at.positive? ? verified_at : nil,
+          seconds_stale: verified_at.positive? ? now - verified_at : nil
+        }, status: :forbidden
+      end
+      format.html do
+        # flash[:alert], NOT flash.now: the redirect renders the alert itself (the flash.now
+        # value would be overwritten before the next response is rendered).
+        redirect_to security_keys_path, alert: "Please verify your security key."
+      end
+    end
   end
 
   # Current zone: the one picked in the rail (session), else the admin's default zone, else the

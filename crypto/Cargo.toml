@@ -5,9 +5,12 @@ edition = "2021"
 description = "ZTLP Cryptographic Agility Engine — standalone crypto crate for suite registry, policy, backends, and handshake"
 license = "MIT"
 
+[lib]
+crate-type = ["lib", "cdylib", "staticlib"]
+
 [dependencies]
 # Core crypto crates (aligned with proto/Cargo.toml versions)
-snow = { version = "0.10.3", features = ["risky-raw-split"] }
+snow = { version = "0.10.3", features = ["risky-raw-split", "hfs"] }
 chacha20poly1305 = "0.10"
 blake2 = "0.10"
 sha2 = { version = "0.10", default-features = false }

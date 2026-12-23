@@ -6,6 +6,10 @@
 # (enqueue the solid_queue jobs; write access only).
 class ZoneController < ApplicationController
   before_action :require_operator, only: [ :publish, :reconcile, :update_ns_key ]
+  # HW-3: the zone's name server key decides which server every newly enrolled device trusts
+  # -> require fresh WebAuthn user presence within 5 minutes (transparent no-op when the admin
+  # has no credentials and webauthn_required is false).
+  before_action :require_fresh_user_presence, only: [ :update_ns_key ]
 
   def show
     @drift = drift_record

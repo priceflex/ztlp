@@ -33,6 +33,7 @@ pub trait Backend: Send + Sync + 'static {
     fn noise_resolver(
         &self,
         static_key: Option<&dyn KeyHandle>,
+        suite: &Suite,
     ) -> Box<dyn snow::resolvers::CryptoResolver + Send + Sync>;
 }
 

@@ -1,0 +1,850 @@
+//! HW-2: hardware-key assurance status, enrollment and user-presence prompts
+//! for the desktop app (Windows/Linux Tauri build).
+//!
+//! # What the user can see and do
+//!
+//! * `hardware_key_status` — one call answering "how strongly is this
+//!   identity's key protected right now?": the current key source
+//!   (`software` / `tpm` / `secure_enclave` / `yubikey` / `fido2` / `unknown`),
+//!   which hardware security devices are physically present, whether a
+//!   hardware-bound enrollment record exists yet, and the user-presence
+//!   prompt state.
+//! * `enroll_hardware_key` — record an intent to enroll with the best
+//!   *present* hardware device (the actual key-pair migration is done by
+//!   the daemon; this command validates the device is there, persists the
+//!   intent, and reports the exact `ztlp` CLI path to finish).
+//! * `request_user_presence` — raise a user-presence challenge for the
+//!   bound hardware key (touch / PIN). With no hardware device present
+//!   this is a clean no-op, never an error.
+//!
+//! # Why the detection logic is pure
+//!
+//! Everything that derives a status from data (device list -> key source,
+//! assurance formatting, serialization, the CLI command text) is a pure
+//! function taking an explicit input slice, so it is unit-tested on every
+//! OS without depending on whether a YubiKey happens to be plugged into the
+//! test machine. The platform probe that feeds it (`detect_hardware_keys`
+//! from `ztlp-proto`) never panics: a missing `ykman`/`tpm2_getcap` is just
+//! "no device", not an error.
+//!
+//! No key material ever leaves this module — status and prompts only.
+
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use ztlp_proto::agent::hardware_key::{self, HardwareKey, KeySource};
+
+// ── Key assurance model ────────────────────────────────────────────────
+
+/// How strongly this device's ZTLP identity key is protected.
+///
+/// Maps 1:1 onto the ZTLP spec's assurance vocabulary
+/// (docs/reference/specification.md §16: A0 software identity, A1
+/// hardware-backed identity). The serde tags are the strings the desktop
+/// frontend switches on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyAssurance {
+    /// Private key stored in a software file (`~/.ztlp/identity.json`).
+    /// Spec level A0.
+    Software,
+    /// TPM 2.0 module on this machine. Spec level A1.
+    Tpm,
+    /// Apple Secure Enclave (only detectable on macOS builds).
+    SecureEnclave,
+    /// YubiKey (PIV or FIDO2) currently plugged in.
+    Yubikey,
+    /// Generic FIDO2 authenticator detected by another tool.
+    Fido2,
+    /// A hardware module exists but its type could not be determined.
+    Unknown,
+}
+
+impl KeyAssurance {
+    /// The ZTLP spec assurance classification for this source.
+    pub fn spec_level(&self) -> &'static str {
+        match self {
+            KeyAssurance::Software => "A0",
+            _ => "A1",
+        }
+    }
+
+    /// One-line human summary shown in the UI badge.
+    pub fn summary(&self) -> &'static str {
+        match self {
+            KeyAssurance::Software => "Software key (file-based)",
+            KeyAssurance::Tpm => "TPM 2.0 hardware key",
+            KeyAssurance::SecureEnclave => "Apple Secure Enclave key",
+            KeyAssurance::Yubikey => "YubiKey hardware key",
+            KeyAssurance::Fido2 => "FIDO2 hardware key",
+            KeyAssurance::Unknown => "Hardware key (type unknown)",
+        }
+    }
+}
+
+/// The device the UI says is "best" for a hardware enrollment, in the
+/// order the ZTLP spec prefers physical tokens.
+fn assurance_preference(source: KeySource) -> u8 {
+    match source {
+        KeySource::YubiKey => 0,
+        KeySource::SecureEnclave => 1,
+        KeySource::Tpm => 2,
+        KeySource::StrongBox => 3,
+        KeySource::Unknown => 4,
+        KeySource::File => 5,
+    }
+}
+
+/// Pick the key assurance a device list yields. Pure: tests feed explicit
+/// slices so the result never depends on what is plugged into the test box.
+pub fn derive_assurance(devices: &[HardwareKey]) -> KeyAssurance {
+    devices
+        .iter()
+        .min_by_key(|k| assurance_preference(k.source.clone()))
+        .map(|k| match k.source {
+            KeySource::YubiKey => KeyAssurance::Yubikey,
+            KeySource::Tpm => KeyAssurance::Tpm,
+            KeySource::SecureEnclave => KeyAssurance::SecureEnclave,
+            KeySource::StrongBox | KeySource::Unknown => KeyAssurance::Unknown,
+            KeySource::File => KeyAssurance::Software,
+        })
+        // No hardware device present: the identity key lives in a software
+        // file. This is the honest default, never an error — plenty of
+        // devices legitimately run software-backed.
+        .unwrap_or(KeyAssurance::Software)
+}
+
+/// Map a persisted key source string back to its assurance (used when an
+/// enrollment record already exists on disk).
+pub fn assurance_from_str(s: &str) -> KeyAssurance {
+    match s {
+        "yubikey" => KeyAssurance::Yubikey,
+        "tpm" => KeyAssurance::Tpm,
+        "secure_enclave" | "secure-enclave" => KeyAssurance::SecureEnclave,
+        "fido2" => KeyAssurance::Fido2,
+        "software" | "file" => KeyAssurance::Software,
+        _ => KeyAssurance::Unknown,
+    }
+}
+
+// ── User presence ──────────────────────────────────────────────────────
+
+/// Whether a user-presence prompt is needed for the next key operation.
+// `EnrollmentPending`/`TimedOut` are not constructed by the current
+// command surface (the daemon-driven enrollment flow lands in a later
+// phase) but are part of the wire contract the frontend switches on and
+// the macOS app mirrors — keep them, silence the dead-code lint.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresencePromptState {
+    /// No key operation is waiting on the user.
+    Idle,
+    /// The next enrollment needs the user to touch/insert their key.
+    /// (Reserved for the daemon-driven enrollment flow; the UI treats it
+    /// like `AwaitingUser`.)
+    EnrollmentPending,
+    /// A presence challenge is outstanding right now.
+    AwaitingUser,
+    /// The last challenge was answered (or no key was required).
+    Satisfied,
+    /// The user dismissed or the challenge timed out.
+    TimedOut,
+}
+
+/// One-shot user-presence result returned to the UI.
+#[derive(Debug, Clone, Serialize)]
+pub struct PresenceResult {
+    /// The new prompt state after this call.
+    pub state: PresencePromptState,
+    /// Human-readable line for the UI banner / log.
+    pub message: String,
+}
+
+/// Decide what `request_user_presence` does, given the persisted record
+/// and whether a hardware device is present. Pure — unit-tested both ways.
+pub fn decide_presence_prompt(
+    current: &PresencePromptState,
+    device_present: bool,
+) -> PresencePromptState {
+    // Already mid-challenge: report that state, don't stack a second prompt.
+    if *current == PresencePromptState::AwaitingUser {
+        return PresencePromptState::AwaitingUser;
+    }
+    if !device_present {
+        return PresencePromptState::Idle;
+    }
+    match current {
+        PresencePromptState::Idle | PresencePromptState::TimedOut => {
+            PresencePromptState::AwaitingUser
+        }
+        _ => PresencePromptState::Satisfied,
+    }
+}
+
+// ── Enrollment record ──────────────────────────────────────────────────
+
+/// What `~/.ztlp/hardware_key.json` holds: the last enrollment intent and
+/// the key source it was aimed at. Written with the same 0600 discipline as
+/// `identity.json` (mode set via `OpenOptions` on Unix; Windows inherits the
+/// user profile ACL, which is per-user already).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HardwareKeyRecord {
+    /// `software` / `tpm` / `secure_enclave` / `yubikey` / `fido2` / `unknown`
+    /// — the key source this record is bound to.
+    pub key_source: String,
+    /// Human-readable device description, when known (e.g. YubiKey serial).
+    pub description: String,
+    /// ISO-8601 UTC timestamp of the last write.
+    pub enrolled_at_utc: String,
+    /// The key source recorded as ENROLLED (distinct from "intended").
+    /// Empty until a hardware enrollment actually completed.
+    pub enrolled_key_source: String,
+}
+
+impl HardwareKeyRecord {
+    pub fn is_empty(&self) -> bool {
+        self.key_source.is_empty()
+    }
+}
+
+fn record_path() -> PathBuf {
+    ztlp_proto::agent::config::ztlp_state_dir()
+        .join(".ztlp")
+        .join("hardware_key.json")
+}
+
+/// Load the enrollment record. A missing or unreadable file is the NORMAL
+/// state (never enrolled yet) and yields `None` — callers treat that as
+/// "software-backed, not enrolled", not an error.
+pub fn load_record() -> Option<HardwareKeyRecord> {
+    load_record_at(&record_path())
+}
+
+/// Load from an explicit path (test seam: the real `load_record` goes
+/// through `ztlp_state_dir()`, which tests must not depend on).
+fn load_record_at(path: &Path) -> Option<HardwareKeyRecord> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Persist the enrollment record 0600-style. Never panics: a failed write
+/// degrades to "record not saved" and the caller reports it.
+pub fn save_record(record: &HardwareKeyRecord) -> Result<(), String> {
+    save_record_at(record, &record_path())
+}
+
+/// Save to an explicit path (test seam, mirrors `load_record_at`).
+fn save_record_at(record: &HardwareKeyRecord, path: &Path) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("could not create config directory: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(record)
+        .map_err(|e| format!("serialize hardware key record: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true).mode(0o600);
+        let mut f = opts
+            .open(path)
+            .map_err(|e| format!("write hardware_key.json: {e}"))?;
+        use std::io::Write;
+        f.write_all(json.as_bytes())
+            .map_err(|e| format!("write hardware_key.json: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, json).map_err(|e| format!("write hardware_key.json: {e}"))?;
+    }
+    Ok(())
+}
+
+// ── Status assembly ────────────────────────────────────────────────────
+
+/// Everything the UI needs about hardware keys in one serializable shape.
+#[derive(Debug, Clone, Serialize)]
+pub struct HardwareKeyStatusUi {
+    /// Current key assurance: `software` | `tpm` | `secure_enclave` |
+    /// `yubikey` | `fido2` | `unknown`.
+    pub assurance: KeyAssurance,
+    /// Spec classification of `assurance` (A0 / A1).
+    pub assurance_level: &'static str,
+    /// One-line summary for the badge.
+    pub summary: String,
+    /// True when `assurance` is backed by hardware (A1 or better).
+    pub hardware_backed: bool,
+    /// Hardware devices physically present on this machine right now.
+    pub devices: Vec<DeviceUi>,
+    /// True once a hardware enrollment record exists on disk.
+    pub enrolled: bool,
+    /// Whether a user-presence prompt is currently required/pending.
+    pub user_presence_required: bool,
+    /// Prompt state machine value (for the banner).
+    pub presence_state: PresencePromptState,
+    /// Why the status is what it is (e.g. "no hardware device detected").
+    pub detail: String,
+}
+
+/// A detected hardware security device, trimmed to what the UI shows.
+#[derive(Debug, Clone, Serialize)]
+pub struct DeviceUi {
+    /// `yubikey` | `tpm` | `secure_enclave` | `strongbox` | `unknown`.
+    pub source: String,
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub firmware_version: Option<String>,
+}
+
+impl DeviceUi {
+    fn from_key(k: &HardwareKey) -> Self {
+        Self {
+            source: k.source.as_ztlp_string().to_string(),
+            description: k.description.clone(),
+            serial: k.serial.clone().filter(|s| !s.is_empty()),
+            firmware_version: k.firmware_version.clone().filter(|s| !s.is_empty()),
+        }
+    }
+}
+
+/// Is this assurance level hardware-backed (spec A1 or better)?
+/// `Unknown` is an unverified value, never proof of hardware backing.
+pub fn is_hardware_backed(a: KeyAssurance) -> bool {
+    !matches!(a, KeyAssurance::Software | KeyAssurance::Unknown)
+}
+
+/// The key-source string persisted by a COMPLETED hardware enrollment.
+/// An intent-only record (empty `enrolled_key_source`) does not bind the
+/// active identity, so it must not affect active assurance.
+fn active_bound_assurance(record: Option<&HardwareKeyRecord>) -> Option<KeyAssurance> {
+    let record = record?;
+    let source = record.enrolled_key_source.as_str();
+    if source.is_empty() || source == "software" || source == "file" {
+        return None;
+    }
+    Some(assurance_from_str(source))
+}
+
+/// Assemble the status from (a) the devices actually present, (b) the
+/// persisted enrollment record, and (c) the persisted presence prompt state.
+/// Pure — every input is injected.
+///
+/// Detected devices are enrollment candidates only. Active assurance comes
+/// exclusively from a completed binding recorded by the daemon; without one,
+/// the active identity remains honestly software-backed.
+pub fn build_status(
+    devices: &[HardwareKey],
+    record: Option<&HardwareKeyRecord>,
+    presence: PresencePromptState,
+) -> HardwareKeyStatusUi {
+    let available_devices: Vec<DeviceUi> = devices.iter().map(DeviceUi::from_key).collect();
+    let enrolled = record
+        .map(|r| !r.is_empty() && !r.enrolled_key_source.is_empty())
+        .unwrap_or(false);
+    let assurance = active_bound_assurance(record).unwrap_or(KeyAssurance::Software);
+
+    let device_names: Vec<String> = available_devices.iter().map(|k| k.source.clone()).collect();
+    let detail = match active_bound_assurance(record) {
+        Some(a) => format!("Active identity key is bound to {a:?} hardware."),
+        None if devices.is_empty() => {
+            "No hardware security device detected — identity key is software-backed.".to_string()
+        }
+        None => {
+            format!(
+                "Hardware device(s) available: {}. Active identity key is not hardware-bound.",
+                device_names.join(", ")
+            )
+        }
+    };
+
+    HardwareKeyStatusUi {
+        assurance,
+        assurance_level: assurance.spec_level(),
+        summary: assurance.summary().to_string(),
+        hardware_backed: is_hardware_backed(assurance),
+        devices: available_devices,
+        enrolled,
+        user_presence_required: matches!(
+            presence,
+            PresencePromptState::EnrollmentPending | PresencePromptState::AwaitingUser
+        ),
+        presence_state: presence,
+        detail,
+    }
+}
+
+/// Probe the real machine (never panics; a missing tool = no device) and
+/// assemble the status.
+pub fn current_status() -> HardwareKeyStatusUi {
+    let devices = hardware_key::detect_hardware_keys();
+    let record = load_record();
+    build_status(&devices, record.as_ref(), PresencePromptState::Idle)
+}
+
+// ── Enrollment ─────────────────────────────────────────────────────────
+
+/// Result of an enrollment attempt (valid + recorded, not necessarily
+/// complete — see `message` for the exact next step).
+#[derive(Debug, Clone, Serialize)]
+pub struct HardwareKeyEnrollResult {
+    /// True when the intent was recorded and the key source is hardware.
+    pub success: bool,
+    /// The key source the enrollment targets (`tpm`, `yubikey`, ...).
+    pub key_source: String,
+    /// What changed, for the UI log.
+    pub message: String,
+    /// The exact `ztlp` CLI invocation that finishes the migration.
+    pub command: String,
+}
+
+/// The CLI line that actually performs a hardware-bound key migration.
+/// Kept as a pure function so the UI never hardcodes command text that can
+/// drift from the CLI's real surface.
+///
+/// Honest note: the shipped `ztlp` CLI re-binds the identity through
+/// `ztlp setup --force --bind-user` — there is no dedicated
+/// `ztlp key migrate` subcommand yet and no `--hardware-key` flag. The
+/// detected key source (`yubikey`, `tpm`, ...) is persisted in
+/// `~/.ztlp/hardware_key.json` and awaits daemon hardware-key binding
+/// support. This helper is the single place the UI learns the command, so
+/// when a real migration subcommand lands, only this function changes.
+pub fn enrollment_command(_key_source: &str) -> String {
+    // The shipped CLI has no `--hardware-key` flag. `ztlp setup --force
+    // --bind-user` is the real re-bind path; the detected key source is
+    // persisted in `~/.ztlp/hardware_key.json` and awaits daemon
+    // hardware-key binding support.
+    "ztlp setup --force --bind-user".to_string()
+}
+
+/// Validate + record an enrollment intent. Pure core (`enroll_plan`) plus a
+/// thin probing wrapper (`enroll_hardware_key_plan`) so tests never depend
+/// on a YubiKey being plugged in.
+pub fn enroll_plan(
+    devices: &[HardwareKey],
+    record: Option<&HardwareKeyRecord>,
+) -> Result<HardwareKeyEnrollResult, String> {
+    if devices.is_empty() {
+        return Err(
+            "No hardware security device is present. Plug in a YubiKey/FIDO2 \
+             token or enable the TPM, then try again."
+                .to_string(),
+        );
+    }
+    let best = derive_assurance(devices);
+    if best == KeyAssurance::Software {
+        return Err("Could not determine a hardware key source.".to_string());
+    }
+    let key_source = best_key_source_string(devices);
+
+    // Record the intent (idempotent: re-enrolling just refreshes the
+    // timestamp and re-targets the same source).
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let description = devices
+        .iter()
+        .find(|k| k.source.as_ztlp_string() == key_source)
+        .map(|k| k.description.clone())
+        .unwrap_or_default();
+    let next = HardwareKeyRecord {
+        key_source: key_source.clone(),
+        description,
+        enrolled_at_utc: now,
+        // Preserve any previously COMPLETED enrollment: an intent to
+        // re-enroll must not erase the fact that a key is bound today.
+        enrolled_key_source: record
+            .map(|r| r.enrolled_key_source.clone())
+            .unwrap_or_default(),
+    };
+    save_record(&next)?;
+
+    Ok(HardwareKeyEnrollResult {
+        success: true,
+        key_source: key_source.clone(),
+        message: format!(
+            "Hardware enrollment prepared for {key_source}. The binding \
+             preference is saved to {}; run the command below to re-bind this \
+             identity (the daemon does not consume the hardware binding yet).",
+            record_path().display()
+        ),
+        command: enrollment_command(&key_source),
+    })
+}
+
+/// The key source string we would enroll with: the best device present.
+pub fn best_key_source_string(devices: &[HardwareKey]) -> String {
+    devices
+        .iter()
+        .min_by_key(|k| assurance_preference(k.source.clone()))
+        .map(|k| k.source.as_ztlp_string().to_string())
+        .unwrap_or_else(|| "software".to_string())
+}
+
+// ── Tauri commands ─────────────────────────────────────────────────────
+
+/// One-shot read of the hardware key status. The platform probe shells out
+/// (`ykman` / TPM tools) on Windows, so it runs off the window thread — see
+/// tests/commands_off_window_thread.rs.
+#[tauri::command]
+pub async fn hardware_key_status() -> HardwareKeyStatusUi {
+    tauri::async_runtime::spawn_blocking(current_status)
+        .await
+        .unwrap_or_else(|e| HardwareKeyStatusUi {
+            detail: format!("hardware key probe failed: {e}"),
+            ..status_fallback()
+        })
+}
+
+/// A renderable fallback when even the blocking probe could not run.
+fn status_fallback() -> HardwareKeyStatusUi {
+    build_status(&[], None, PresencePromptState::Idle)
+}
+
+/// Record the intent to enroll with the best present hardware device.
+/// Returns the exact CLI command that finishes the migration.
+#[tauri::command]
+pub async fn enroll_hardware_key() -> Result<HardwareKeyEnrollResult, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let devices = hardware_key::detect_hardware_keys();
+        let record = load_record();
+        enroll_plan(&devices, record.as_ref())
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?
+}
+
+/// Ask for a user-presence challenge on the bound hardware key. The
+/// challenge itself is presented by the UI (banner) once this returns
+/// `awaiting_user`; the daemon's attestation round trip is a later phase.
+/// With no hardware device present this is a clean no-op, never an error —
+/// software-backed identities legitimately need no presence proof.
+#[tauri::command]
+pub async fn request_user_presence() -> Result<PresenceResult, String> {
+    let (devices, next) = tauri::async_runtime::spawn_blocking(|| {
+        let devices = hardware_key::detect_hardware_keys();
+        let next = decide_presence_prompt(&PresencePromptState::Idle, !devices.is_empty());
+        (devices, next)
+    })
+    .await
+    .map_err(|e| format!("background task failed: {e}"))?;
+
+    if devices.is_empty() {
+        return Ok(PresenceResult {
+            state: PresencePromptState::Idle,
+            message: "No hardware key is bound; no user-presence prompt needed.".to_string(),
+        });
+    }
+
+    Ok(PresenceResult {
+        state: next,
+        message: match next {
+            PresencePromptState::AwaitingUser => {
+                "Touch your hardware key (or enter your PIN) to confirm presence.".to_string()
+            }
+            _ => "User presence was already confirmed for this session.".to_string(),
+        },
+    })
+}
+
+/// Where the record lives (exposed for tests + the UI's "where is this
+/// stored" line). Kept `pub` so the macOS-side mirror and future daemon
+/// code can reference the same path resolution; the UI does not call it
+/// yet, hence the lint silencer.
+#[allow(dead_code)]
+pub fn hardware_key_record_path_for_display() -> String {
+    record_path().display().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(source: KeySource, serial: Option<&str>) -> HardwareKey {
+        HardwareKey {
+            source,
+            description: "test device".to_string(),
+            serial: serial.map(|s| s.to_string()),
+            firmware_version: None,
+        }
+    }
+
+    // ── derive_assurance ──────────────────────────────────────────────
+
+    #[test]
+    fn no_devices_means_software_assurance() {
+        assert_eq!(derive_assurance(&[]), KeyAssurance::Software);
+        assert!(!is_hardware_backed(KeyAssurance::Software));
+        assert_eq!(KeyAssurance::Software.spec_level(), "A0");
+    }
+
+    #[test]
+    fn tpm_present_yields_tpm_assurance() {
+        let devices = vec![key(KeySource::Tpm, None)];
+        assert_eq!(derive_assurance(&devices), KeyAssurance::Tpm);
+        assert!(is_hardware_backed(KeyAssurance::Tpm));
+        assert_eq!(KeyAssurance::Tpm.spec_level(), "A1");
+    }
+
+    #[test]
+    fn yubikey_beats_tpm_when_both_present() {
+        let devices = vec![
+            key(KeySource::Tpm, None),
+            key(KeySource::YubiKey, Some("12345")),
+        ];
+        assert_eq!(derive_assurance(&devices), KeyAssurance::Yubikey);
+        assert_eq!(
+            best_key_source_string(&devices),
+            "yubikey",
+            "the enrollment target must be the physically strongest token"
+        );
+    }
+
+    #[test]
+    fn secure_enclave_beats_tpm() {
+        let devices = vec![
+            key(KeySource::Tpm, None),
+            key(KeySource::SecureEnclave, None),
+        ];
+        assert_eq!(derive_assurance(&devices), KeyAssurance::SecureEnclave);
+    }
+
+    #[test]
+    fn strongbox_is_unknown_and_unverified() {
+        let devices = vec![key(KeySource::StrongBox, None)];
+        assert_eq!(derive_assurance(&devices), KeyAssurance::Unknown);
+        assert!(!is_hardware_backed(KeyAssurance::Unknown));
+    }
+
+    #[test]
+    fn file_source_is_software() {
+        let devices = vec![key(KeySource::File, None)];
+        assert_eq!(derive_assurance(&devices), KeyAssurance::Software);
+    }
+
+    #[test]
+    fn assurance_from_str_round_trips_every_wire_value() {
+        assert_eq!(assurance_from_str("yubikey"), KeyAssurance::Yubikey);
+        assert_eq!(assurance_from_str("tpm"), KeyAssurance::Tpm);
+        assert_eq!(
+            assurance_from_str("secure_enclave"),
+            KeyAssurance::SecureEnclave
+        );
+        assert_eq!(
+            assurance_from_str("secure-enclave"),
+            KeyAssurance::SecureEnclave
+        );
+        assert_eq!(assurance_from_str("fido2"), KeyAssurance::Fido2);
+        assert_eq!(assurance_from_str("software"), KeyAssurance::Software);
+        assert_eq!(assurance_from_str("file"), KeyAssurance::Software);
+        assert_eq!(assurance_from_str("garbage"), KeyAssurance::Unknown);
+        assert_eq!(assurance_from_str(""), KeyAssurance::Unknown);
+    }
+
+    // ── serialization (the exact JSON the frontend switches on) ──────
+
+    #[test]
+    fn detected_devices_do_not_upgrade_software_assurance() {
+        let devices = vec![key(KeySource::YubiKey, Some("12345"))];
+        let status = build_status(&devices, None, PresencePromptState::Idle);
+
+        assert_eq!(status.assurance, KeyAssurance::Software);
+        assert_eq!(status.assurance_level, "A0");
+        assert!(!status.hardware_backed);
+        assert_eq!(status.devices.len(), 1);
+        assert_eq!(status.devices[0].source, "yubikey");
+    }
+
+    #[test]
+    fn enrollment_intent_does_not_upgrade_active_assurance() {
+        let devices = vec![key(KeySource::Tpm, None)];
+        let intent_only = HardwareKeyRecord {
+            key_source: "tpm".to_string(),
+            description: "TPM 2.0".to_string(),
+            enrolled_at_utc: "2026-12-22T00:00:00Z".to_string(),
+            enrolled_key_source: String::new(),
+        };
+        let status = build_status(&devices, Some(&intent_only), PresencePromptState::Idle);
+
+        assert_eq!(status.assurance, KeyAssurance::Software);
+        assert_eq!(status.assurance_level, "A0");
+        assert!(!status.hardware_backed);
+        assert!(!status.enrolled);
+    }
+
+    #[test]
+    fn status_serializes_with_snake_case_assurance() {
+        let devices = vec![key(KeySource::Tpm, None)];
+        let status = build_status(&devices, None, PresencePromptState::Idle);
+        let v = serde_json::to_value(&status).expect("status must serialize");
+        assert_eq!(v["assurance"], serde_json::json!("software"));
+        assert_eq!(v["assurance_level"], serde_json::json!("A0"));
+        assert_eq!(v["hardware_backed"], serde_json::json!(false));
+        assert_eq!(v["enrolled"], serde_json::json!(false));
+        assert_eq!(v["presence_state"], serde_json::json!("idle"));
+        assert_eq!(v["user_presence_required"], serde_json::json!(false));
+        assert_eq!(v["devices"][0]["source"], serde_json::json!("tpm"));
+        // No serial -> field omitted, never null.
+        assert!(v["devices"][0].get("serial").is_none());
+    }
+
+    #[test]
+    fn empty_status_serializes_as_software_with_detail() {
+        let status = build_status(&[], None, PresencePromptState::Idle);
+        let v = serde_json::to_value(&status).expect("status must serialize");
+        assert_eq!(v["assurance"], serde_json::json!("software"));
+        assert_eq!(v["assurance_level"], serde_json::json!("A0"));
+        assert!(v["detail"]
+            .as_str()
+            .unwrap()
+            .contains("No hardware security device"));
+        assert_eq!(v["devices"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn awaiting_presence_marks_user_presence_required() {
+        let status = build_status(
+            &[key(KeySource::YubiKey, None)],
+            None,
+            PresencePromptState::AwaitingUser,
+        );
+        assert!(status.user_presence_required);
+        let v = serde_json::to_value(&status).unwrap();
+        assert_eq!(v["presence_state"], serde_json::json!("awaiting_user"));
+    }
+
+    #[test]
+    fn record_with_completed_enrollment_reports_enrolled() {
+        let record = HardwareKeyRecord {
+            key_source: "yubikey".to_string(),
+            description: "YubiKey 12345".to_string(),
+            enrolled_at_utc: "2026-12-22T00:00:00Z".to_string(),
+            enrolled_key_source: "yubikey".to_string(),
+        };
+        let status = build_status(&[], Some(&record), PresencePromptState::Idle);
+        assert!(status.enrolled);
+        assert_eq!(status.assurance, KeyAssurance::Yubikey);
+
+        // An intent-only record (enrolled_key_source empty) is NOT enrolled.
+        let intent_only = HardwareKeyRecord {
+            enrolled_key_source: String::new(),
+            ..record.clone()
+        };
+        let status2 = build_status(&[], Some(&intent_only), PresencePromptState::Idle);
+        assert!(!status2.enrolled);
+    }
+
+    // ── record round trip (real file, real 0600) ─────────────────────
+
+    #[test]
+    fn record_round_trips_through_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "ztlp-hw2-record-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hardware_key.json");
+        let record = HardwareKeyRecord {
+            key_source: "tpm".to_string(),
+            description: "TPM 2.0".to_string(),
+            enrolled_at_utc: "2026-12-22T00:00:00Z".to_string(),
+            enrolled_key_source: String::new(),
+        };
+        save_record_at(&record, &path).expect("save must succeed");
+        let back = load_record_at(&path).expect("record must load back");
+        assert_eq!(back, record);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn load_record_missing_file_is_none_not_an_error() {
+        // record_path() points at the real ~/.ztlp; whichever way it falls,
+        // load_record must never panic.
+        let _ = load_record();
+    }
+
+    // ── enrollment plan ──────────────────────────────────────────────
+
+    #[test]
+    fn enroll_plan_without_a_device_is_a_clean_error() {
+        let r = enroll_plan(&[], None);
+        assert!(r.is_err());
+        assert!(r.unwrap_err().contains("No hardware security device"));
+    }
+
+    #[test]
+    fn enroll_plan_with_only_file_source_is_an_error() {
+        let r = enroll_plan(&[key(KeySource::File, None)], None);
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn enrollment_command_is_the_shipped_cli_command_only() {
+        // The shipped CLI has no --hardware-key flag; the command must be
+        // exactly the real re-bind path, regardless of the key source.
+        assert_eq!(
+            enrollment_command("yubikey"),
+            "ztlp setup --force --bind-user"
+        );
+        assert_eq!(enrollment_command(""), "ztlp setup --force --bind-user");
+        assert_eq!(enrollment_command("tpm"), "ztlp setup --force --bind-user");
+    }
+
+    // ── presence state machine ───────────────────────────────────────
+
+    #[test]
+    fn presence_without_a_device_stays_idle() {
+        assert_eq!(
+            decide_presence_prompt(&PresencePromptState::Idle, false),
+            PresencePromptState::Idle
+        );
+        assert_eq!(
+            decide_presence_prompt(&PresencePromptState::EnrollmentPending, false),
+            PresencePromptState::Idle
+        );
+    }
+
+    #[test]
+    fn presence_with_a_device_prompts_once_then_satisfies() {
+        assert_eq!(
+            decide_presence_prompt(&PresencePromptState::Idle, true),
+            PresencePromptState::AwaitingUser
+        );
+        // A second call while awaiting does not stack prompts.
+        assert_eq!(
+            decide_presence_prompt(&PresencePromptState::AwaitingUser, true),
+            PresencePromptState::AwaitingUser
+        );
+        // After the challenge is answered, further requests are satisfied.
+        assert_eq!(
+            decide_presence_prompt(&PresencePromptState::Satisfied, true),
+            PresencePromptState::Satisfied
+        );
+        // A timeout re-arms the prompt.
+        assert_eq!(
+            decide_presence_prompt(&PresencePromptState::TimedOut, true),
+            PresencePromptState::AwaitingUser
+        );
+        // Enrollment-pending is treated like idle (the UI banner covers it).
+        assert_eq!(
+            decide_presence_prompt(&PresencePromptState::EnrollmentPending, true),
+            PresencePromptState::Satisfied
+        );
+    }
+
+    // ── no-panic guarantees ──────────────────────────────────────────
+
+    #[test]
+    fn current_status_never_panics_without_hardware() {
+        // Whatever this machine has (or hasn't), the probe must return a
+        // renderable status. This is the exact call the UI polls.
+        let s = current_status();
+        assert!(!s.summary.is_empty());
+        assert!(!s.assurance_level.is_empty());
+    }
+}

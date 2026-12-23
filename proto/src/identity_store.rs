@@ -437,6 +437,12 @@ mod os_seal {
 
         match link_res {
             Ok(()) => {
+                // Fsync parent directory so the .seal_key directory entry is durable across crashes
+                if let Some(parent) = path.parent() {
+                    if let Ok(dir) = std::fs::File::open(parent) {
+                        let _ = dir.sync_all();
+                    }
+                }
                 *cache = Some(secret.clone());
                 Ok(secret)
             }

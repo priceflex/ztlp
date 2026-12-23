@@ -2914,6 +2914,7 @@ dependencies = [
  "dirs",
  "ed25519-dalek",
  "hex",
+ "hkdf 0.12.4",
  "hmac 0.12.1",
  "hostname",
  "httparse",

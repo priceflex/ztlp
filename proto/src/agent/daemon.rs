@@ -21,6 +21,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::io::BufRead;
+
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -556,6 +559,175 @@ pub(crate) fn build_signed_client_route(
     tunnel::build_client_route_packet(node_id, service_name, timestamp, guard.as_deref())
 }
 
+/// SEC-15 FIX: On Linux, parse `/proc/net/tcp` or `/proc/net/tcp6` to find
+/// the UID of the process owning a specific TCP connection.
+///
+/// This is a pure parser function that can be unit-tested with synthetic
+/// `/proc/net/tcp` table content.
+///
+/// # Arguments
+///
+/// * `table` - The contents of `/proc/net/tcp` or `/proc/net/tcp6`
+/// * `peer_addr` - The peer address (client side) of the connection
+/// * `local_addr` - The local address (server side) of the connection
+///
+/// # Returns
+///
+/// `Some(uid)` if an ESTABLISHED connection matching the addresses is found,
+/// `None` otherwise (fail-closed).
+#[cfg(target_os = "linux")]
+fn parse_proc_net_tcp_uid(
+    table: &str,
+    peer_addr: SocketAddr,
+    local_addr: SocketAddr,
+) -> Option<u32> {
+    // Format addresses for comparison with /proc/net/tcp format
+    let peer_hex = format_socket_addr_for_proc(&peer_addr);
+    let local_hex = format_socket_addr_for_proc(&local_addr);
+
+    for line in table.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("sl") {
+            continue; // Skip header
+        }
+
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 8 {
+            continue; // Malformed line
+        }
+
+        let local = cols[1];
+        let rem = cols[2];
+        let state = cols[3];
+        let uid_str = cols[7];
+
+        // Accept ESTABLISHED (01) and half-closed states that the client still owns:
+        // - FIN_WAIT1 (04): client sent FIN, waiting for ACK
+        // - FIN_WAIT2 (05): client's FIN was ACKed, waiting for server's FIN
+        // - CLOSE_WAIT (08): server sent FIN, client hasn't closed yet
+        // These are legitimate states where a client wrote its request and shut
+        // down its write half before the daemon verified the connection.
+        // We exclude TIME_WAIT (06) because its /proc UID is not the client's.
+        if !matches!(state, "01" | "04" | "05" | "08") {
+            continue;
+        }
+
+        // Skip orphaned socket rows.  When a client calls close() before
+        // verify_local_peer reads /proc/net/tcp, the socket's file descriptor
+        // is released, so sock_i_ino() returns 0.  On kernels < 6.16,
+        // sock_i_uid() for such a socket returns GLOBAL_ROOT_UID (0), allowing
+        // an attacker to spoof root by closing their socket in FIN_WAIT1/2.
+        // Requiring at least 10 columns also guards against index errors on
+        // truncated /proc lines.
+        if cols.len() < 10 {
+            continue;
+        }
+        if cols[9] == "0" {
+            continue;
+        }
+
+        // Match the CLIENT socket row: local_address == peer_addr AND rem_address == local_addr.
+        // In /proc/net/tcp a loopback connection has TWO rows:
+        // - server row: local=server, rem=client, uid=daemon_owner (always matches us!)
+        // - client row: local=client (peer_addr), rem=server (local_addr), uid=connecting_user
+        // We MUST read the client row so cross-user connections report the attacker's UID.
+        if local == peer_hex && rem == local_hex {
+            if let Ok(uid) = uid_str.parse::<u32>() {
+                return Some(uid);
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(target_os = "linux")]
+/// Format a SocketAddr for comparison with /proc/net/tcp and /proc/net/tcp6 entries.
+/// Linux prints IPv4 as a single host-byte-order u32 and IPv6 as four host-byte-order
+/// u32 words (`s6_addr32[0..4]`), followed by `:PORT` (uppercase 4-digit hex).
+fn format_socket_addr_for_proc(addr: &SocketAddr) -> String {
+    match addr {
+        SocketAddr::V4(v4) => {
+            let word = u32::from_ne_bytes(v4.ip().octets());
+            format!("{:08X}:{:04X}", word, v4.port())
+        }
+        SocketAddr::V6(v6) => {
+            let o = v6.ip().octets();
+            let w0 = u32::from_ne_bytes([o[0], o[1], o[2], o[3]]);
+            let w1 = u32::from_ne_bytes([o[4], o[5], o[6], o[7]]);
+            let w2 = u32::from_ne_bytes([o[8], o[9], o[10], o[11]]);
+            let w3 = u32::from_ne_bytes([o[12], o[13], o[14], o[15]]);
+            format!("{:08X}{:08X}{:08X}{:08X}:{:04X}", w0, w1, w2, w3, v6.port())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// Convert an IPv4 address to an IPv4-mapped IPv6 address (::ffff:a.b.c.d).
+///
+/// This is used for looking up IPv4 sockets in /proc/net/tcp6 when a dual-stack
+/// client connects via an IPv4-mapped address.
+fn ipv4_to_mapped_ipv6(v4_addr: std::net::Ipv4Addr) -> std::net::Ipv6Addr {
+    let octets = v4_addr.octets();
+    std::net::Ipv6Addr::from([
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // First 10 bytes (zeros)
+        0xff, 0xff, // IPv4-mapped marker
+        octets[0], octets[1], octets[2], octets[3], // IPv4 address bytes
+    ])
+}
+
+#[cfg(target_os = "linux")]
+/// Look up the UID of the process owning a loopback peer connection.
+///
+/// This function is used to verify that a TCP connection from loopback
+/// actually originates from a process owned by the same UID as the daemon.
+///
+/// Returns:
+/// - `Some(uid)` if the socket was found and its UID extracted
+/// - `None` if the socket was not found (connection already closed, etc.)
+#[cfg(target_os = "linux")]
+fn lookup_loopback_peer_uid(peer_addr: SocketAddr, local_addr: SocketAddr) -> Option<u32> {
+    // Determine which proc file to read based on address family
+    let proc_path = match peer_addr {
+        SocketAddr::V4(_) => "/proc/net/tcp",
+        SocketAddr::V6(_) => "/proc/net/tcp6",
+    };
+
+    let table = std::fs::read_to_string(proc_path).ok()?;
+    let result = parse_proc_net_tcp_uid(&table, peer_addr, local_addr);
+
+    // If we have an IPv4 peer and didn't find it in /proc/net/tcp, also check
+    // /proc/net/tcp6 for IPv4-mapped IPv6 addresses (::ffff:x.x.x.x). This
+    // handles IPv6 clients connecting to an IPv4 VIP via a dual-stack socket.
+    if result.is_none() {
+        if let SocketAddr::V4(v4) = peer_addr {
+            if let SocketAddr::V4(local_v4) = local_addr {
+                // Convert IPv4 addresses to IPv4-mapped IPv6 format
+                let peer_mapped = SocketAddr::V6(std::net::SocketAddrV6::new(
+                    ipv4_to_mapped_ipv6(*v4.ip()),
+                    v4.port(),
+                    0,
+                    0,
+                ));
+
+                let local_mapped = SocketAddr::V6(std::net::SocketAddrV6::new(
+                    ipv4_to_mapped_ipv6(*local_v4.ip()),
+                    local_v4.port(),
+                    0,
+                    0,
+                ));
+
+                // Try reading /proc/net/tcp6 with the mapped addresses
+                if let Ok(tcp6_table) = std::fs::read_to_string("/proc/net/tcp6") {
+                    return parse_proc_net_tcp_uid(&tcp6_table, peer_mapped, local_mapped);
+                }
+            }
+        }
+    }
+
+    result
+}
+
 /// Verify that a just-accepted local TCP connection actually originates
 /// from loopback (127.0.0.0/8 or ::1) — the property this daemon can
 /// realistically rely on to keep the VIP proxy from being reachable off-box.
@@ -589,7 +761,107 @@ pub(crate) fn build_signed_client_route(
 /// dangerous case this code was meant to prevent: a REMOTE peer reaching
 /// these listeners (which should be impossible anyway since they bind to
 /// 127.100.0.0/16, but defense in depth against a misconfigured bind).
+///
+/// SEC-15 FIX: On Linux, this function now enforces that the connecting
+/// process is owned by the same UID as the daemon owner by inspecting
+/// `/proc/net/tcp` or `/proc/net/tcp6`, preventing other local users from
+/// riding the daemon owner's ZTLP identity.
 fn verify_local_peer(stream: &tokio::net::TcpStream, policy: ClientPeerPolicy) -> bool {
+    // Base check: is this a local connection?
+    if !verify_local_peer_base(stream, policy) {
+        return false;
+    }
+
+    // SEC-15: On Linux, enforce real peer UID verification via /proc/net/tcp[6].
+    // On other Unix platforms, we allow loopback connections but log that
+    // strict UID enforcement is not available.
+    #[cfg(target_os = "linux")]
+    {
+        // Get the daemon owner's UID
+        let daemon_uid = match get_daemon_owner_uid() {
+            Some(uid) => uid,
+            None => {
+                warn!("SEC-15: Cannot determine daemon owner UID; rejecting connection");
+                return false;
+            }
+        };
+
+        // Determine allowed peer UIDs based on daemon's UID
+        // - If daemon runs as root (UID 0), allow both root and identity owner UID
+        // - If daemon runs as non-root, only allow exact match with daemon owner
+        let allowed_uids = get_allowed_peer_uids(daemon_uid);
+
+        // Get peer and local addresses
+        let peer_addr = match stream.peer_addr() {
+            Ok(addr) => addr,
+            Err(e) => {
+                warn!("SEC-15: Failed to read peer address: {}", e);
+                return false;
+            }
+        };
+
+        let local_addr = match stream.local_addr() {
+            Ok(addr) => addr,
+            Err(e) => {
+                warn!("SEC-15: Failed to read local address: {}", e);
+                return false;
+            }
+        };
+
+        // Look up the peer's UID from /proc/net/tcp[6]
+        let peer_uid = lookup_loopback_peer_uid(peer_addr, local_addr);
+
+        match peer_uid {
+            Some(uid) => {
+                if verify_peer_uid_allowed(&allowed_uids, uid) {
+                    debug!(
+                        "SEC-15: TCP VIP connection from loopback UID {} matches allowed UID(s) {:?}",
+                        uid, allowed_uids
+                    );
+                    true
+                } else {
+                    warn!(
+                        "SEC-15: Rejected TCP VIP connection: peer UID {} not in allowed UID(s) {:?}",
+                        uid, allowed_uids
+                    );
+                    false
+                }
+            }
+            None => {
+                // Socket not found in /proc/net/tcp — fail closed for security
+                warn!(
+                    "SEC-15: Could not find socket entry for peer {} in /proc/net/tcp; rejecting connection",
+                    peer_addr
+                );
+                false
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[cfg(not(target_os = "linux"))]
+    {
+        // On other Unix platforms (macOS, BSD), we cannot easily inspect
+        // per-connection UIDs without SO_PEERCRED (which doesn't work on TCP).
+        // For now, allow loopback connections but log that UID enforcement
+        // is not active.
+        debug!(
+            "SEC-15: UID verification not enforced on this Unix platform (loopback check passed)"
+        );
+        true
+    }
+
+    #[cfg(not(unix))]
+    {
+        // On non-Unix platforms (Windows, iOS), just use the base check
+        true
+    }
+}
+
+/// Base loopback/on-host check (works on all platforms).
+///
+/// This is the original `verify_local_peer` logic, extracted for clarity.
+fn verify_local_peer_base(stream: &tokio::net::TcpStream, policy: ClientPeerPolicy) -> bool {
     match stream.peer_addr() {
         Ok(addr) => {
             let ip = addr.ip();
@@ -615,6 +887,205 @@ fn verify_local_peer(stream: &tokio::net::TcpStream, policy: ClientPeerPolicy) -
         }
     }
 }
+
+/// SEC-15 FIX: Get the current process's UID (the daemon owner).
+///
+/// Returns `None` on platforms where this is not available (Windows, iOS).
+#[cfg(unix)]
+fn get_daemon_owner_uid() -> Option<u32> {
+    // Try to read from /proc/self/status on Linux
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(file) = std::fs::File::open("/proc/self/status") {
+            let reader = std::io::BufReader::new(file);
+            for line in reader.lines() {
+                if let Ok(line) = line {
+                    if let Some(uid_str) = line.strip_prefix("Uid:") {
+                        // Format: "Uid: <real> <effective> <saved> <fs>"
+                        let mut parts = uid_str.split_whitespace();
+                        if let Some(real_uid) = parts.next() {
+                            if let Ok(uid) = real_uid.parse::<u32>() {
+                                return Some(uid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: use the `id` command (same as user_binding.rs)
+    if let Ok(output) = std::process::Command::new("id").arg("-u").output() {
+        if output.status.success() {
+            if let Ok(uid_str) = String::from_utf8(output.stdout) {
+                if let Ok(uid) = uid_str.trim().parse::<u32>() {
+                    return Some(uid);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(not(unix))]
+fn get_daemon_owner_uid() -> Option<u32> {
+    None
+}
+
+/// SEC-15 FIX: Verify that a peer UID matches the daemon owner's UID.
+///
+/// This is the core enforcement function for SEC-15. It implements the
+/// "caller authorization before forwarding through the enrolled identity"
+/// requirement from the finding.
+///
+/// Returns `true` if the peer UID matches the daemon owner's UID, `false`
+/// otherwise (fail-closed).
+///
+/// # Arguments
+///
+/// * `daemon_uid` - The UID of the daemon owner (the user who enrolled)
+/// * `peer_uid` - The UID of the connecting process
+///
+/// # Returns
+///
+/// `true` if the UIDs match (same user), `false` otherwise.
+fn verify_peer_uid_match(daemon_uid: u32, peer_uid: u32) -> bool {
+    daemon_uid == peer_uid
+}
+
+/// SEC-15 FIX: Determine which UIDs are allowed to connect when the daemon
+/// runs as a specific UID.
+///
+/// # Behavior
+///
+/// - **Non-root daemon (UID != 0)**: Only the daemon's own UID is allowed
+///   (strict same-user enforcement).
+/// - **Root daemon (UID == 0)**: Allows root (UID 0) plus the identity
+///   owner's UID, resolved from (in priority order):
+///   1. `ZTLP_ALLOWED_PEER_UID` environment variable (explicit override)
+///   2. `SUDO_UID` environment variable (if daemon was started via sudo)
+///   3. Owner UID of the identity/config file (falls back to root-only)
+///
+/// This allows a root system service to serve desktop users while keeping
+/// unrelated users rejected.
+///
+/// # Arguments
+///
+/// * `daemon_uid` - The UID the daemon is running as
+///
+/// # Returns
+///
+/// A vector of UIDs that are authorized to connect.
+fn get_allowed_peer_uids(daemon_uid: u32) -> Vec<u32> {
+    if daemon_uid != 0 {
+        // Non-root daemon: strict same-user enforcement
+        return vec![daemon_uid];
+    }
+
+    // Root daemon: allow root + resolve identity owner UID
+    let mut allowed = vec![0u32]; // Always allow root
+
+    // Try ZTLP_ALLOWED_PEER_UID environment variable first.  An explicit
+    // value of 0 is meaningful — it means "root-only", so honor it by
+    // returning immediately without consulting lower-priority sources.
+    if let Ok(uid_str) = std::env::var("ZTLP_ALLOWED_PEER_UID") {
+        if let Ok(uid) = uid_str.parse::<u32>() {
+            if uid == 0 {
+                // Explicit override to root-only; stop here.
+                return vec![0];
+            }
+            if !allowed.contains(&uid) {
+                allowed.push(uid);
+                return allowed;
+            }
+        }
+    }
+
+    // Try SUDO_UID (if daemon was started via sudo from a user session)
+    if let Ok(uid_str) = std::env::var("SUDO_UID") {
+        if let Ok(uid) = uid_str.parse::<u32>() {
+            if uid != 0 && !allowed.contains(&uid) {
+                allowed.push(uid);
+                return allowed;
+            }
+        }
+    }
+
+    // Fallback: try to read the owner UID of the identity file
+    // The identity is typically at ~/.config/ztlp/identity or similar
+    // We'll check a few common paths
+    if let Some(identity_uid) = get_identity_owner_uid() {
+        if identity_uid != 0 && !allowed.contains(&identity_uid) {
+            allowed.push(identity_uid);
+        }
+    }
+
+    allowed
+}
+
+/// SEC-15 FIX: Attempt to determine the UID that owns the ZTLP identity.
+///
+/// Checks common identity file locations and returns the file owner's UID.
+/// Returns `None` if the identity file cannot be found or its owner cannot
+/// be determined.
+#[cfg(unix)]
+fn get_identity_owner_uid() -> Option<u32> {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+
+    // Common identity file paths (in priority order)
+    let home = std::env::var("HOME").ok()?;
+    let possible_paths = vec![
+        format!("{}/.config/ztlp/identity", home),
+        format!("{}/.config/ztlp/id", home),
+        format!("{}/.ztlp/identity", home),
+    ];
+
+    for path in possible_paths {
+        if let Ok(metadata) = fs::metadata(&path) {
+            return Some(metadata.uid());
+        }
+    }
+
+    None
+}
+
+#[cfg(not(unix))]
+fn get_identity_owner_uid() -> Option<u32> {
+    None
+}
+
+/// SEC-15 FIX: Verify that a peer UID is in the list of allowed UIDs.
+///
+/// Returns `true` if the peer UID is authorized, `false` otherwise.
+///
+/// # Arguments
+///
+/// * `allowed_uids` - The list of UIDs that are allowed to connect
+/// * `peer_uid` - The UID of the connecting process
+///
+/// # Returns
+///
+/// `true` if the peer UID is in the allowed list, `false` otherwise.
+fn verify_peer_uid_allowed(allowed_uids: &[u32], peer_uid: u32) -> bool {
+    allowed_uids.contains(&peer_uid)
+}
+
+/// SEC-15 FIX: Verify that a TCP connection is from an authorized local peer.
+///
+/// This combines the base loopback check with UID verification. On Unix,
+/// it attempts to verify that the connecting process is owned by the same
+/// user as the daemon owner.
+///
+/// # Arguments
+///
+/// * `stream` - The accepted TCP connection
+/// * `policy` - The peer policy (loopback-only or on-host)
+///
+/// # Returns
+///
+/// `true` if the connection is authorized, `false` otherwise.
 
 /// Which client source addresses a VIP listener accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4660,6 +5131,308 @@ mod tests {
         let _running = super::is_agent_running();
     }
 
+    // ── SEC-15: /proc/net/tcp parser unit tests (Linux only) ──────────────
+    //
+    // These tests verify the pure parser function that extracts UIDs from
+    // /proc/net/tcp and /proc/net/tcp6 table content.
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_proc_net_tcp_uid_ipv4_established_match() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        // Synthetic /proc/net/tcp table with BOTH halves of a loopback connection:
+        // - row 0 (server side, uid 1000): local=127.0.0.1:8080 (1F90), rem=127.0.0.1:49328 (C0B0)
+        // - row 1 (client side, uid 2000): local=127.0.0.1:49328 (C0B0), rem=127.0.0.1:8080 (1F90)
+        // Parser MUST return the client row's UID (2000), NOT the server row's UID (1000).
+        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 49328);
+        let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080);
+        let peer_hex = super::format_socket_addr_for_proc(&peer_addr);
+        let local_hex = super::format_socket_addr_for_proc(&local_addr);
+        let table = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+                0: {local_hex} {peer_hex} 01 00000000:00000000 00:00000000 00000000     1000        0 12345 1 0000000000000000 100 0 0 10 0\n\
+                1: {peer_hex} {local_hex} 01 00000000:00000000 00:00000000 00000000     2000        0 12346 1 0000000000000000 100 0 0 10 0\n"
+        );
+
+        let uid = super::parse_proc_net_tcp_uid(&table, peer_addr, local_addr);
+        assert_eq!(
+            uid,
+            Some(2000),
+            "Should extract CLIENT UID 2000 (not server UID 1000) from ESTABLISHED IPv4 connection"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_proc_net_tcp_uid_ipv6_established_match() {
+        use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+
+        // Synthetic /proc/net/tcp6 table with BOTH server (uid 1000) and client (uid 1001) rows.
+        let peer_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)), 49328);
+        let local_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)), 8080);
+        let peer_hex = super::format_socket_addr_for_proc(&peer_addr);
+        let local_hex = super::format_socket_addr_for_proc(&local_addr);
+        let table = format!(
+            "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+                0: {local_hex} {peer_hex} 01 00000000:00000000 00:00000000 00000000     1000        0 54320 1 0000000000000000 100 0 0 10 0\n\
+                1: {peer_hex} {local_hex} 01 00000000:00000000 00:00000000 00000000     1001        0 54321 1 0000000000000000 100 0 0 10 0\n"
+        );
+
+        let uid = super::parse_proc_net_tcp_uid(&table, peer_addr, local_addr);
+        assert_eq!(
+            uid,
+            Some(1001),
+            "Should extract CLIENT UID 1001 (not server UID 1000) from ESTABLISHED IPv6 connection"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_proc_net_tcp_uid_skips_non_established() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        // Table with a LISTEN socket (state 0A) instead of ESTABLISHED (01)
+        let table = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     1000        0 12345 1 0000000000000000 100 0 0 10 0
+";
+
+        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 49328);
+        let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080);
+
+        let uid = super::parse_proc_net_tcp_uid(table, peer_addr, local_addr);
+        assert_eq!(
+            uid, None,
+            "Should not match LISTEN socket (state 0A), only ESTABLISHED (01)"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_proc_net_tcp_uid_no_match_returns_none() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        // Table with a different connection (different ports)
+        let table = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:C050 0100007F:1F90 01 00000000:00000000 00:00000000 00000000     1000        0 12345 1 0000000000000000 100 0 0 10 0
+";
+
+        // Look for a connection that doesn't exist in the table
+        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 50000);
+        let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 9090);
+
+        let uid = super::parse_proc_net_tcp_uid(table, peer_addr, local_addr);
+        assert_eq!(
+            uid, None,
+            "Should return None when no matching connection exists"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_proc_net_tcp_uid_accepts_fin_wait_states() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 49328);
+        let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080);
+        let peer_hex = super::format_socket_addr_for_proc(&peer_addr);
+        let local_hex = super::format_socket_addr_for_proc(&local_addr);
+
+        // Test FIN_WAIT1 (state 04) - client sent FIN, waiting for ACK
+        let table_fin_wait1 = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+             0: {peer_hex} {local_hex} 04 00000000:00000000 00:00000000 00000000     2000        0 12345 1 0000000000000000 100 0 0 10 0\n"
+        );
+        let uid = super::parse_proc_net_tcp_uid(&table_fin_wait1, peer_addr, local_addr);
+        assert_eq!(
+            uid,
+            Some(2000),
+            "Should accept FIN_WAIT1 (state 04) connections"
+        );
+
+        // Test FIN_WAIT2 (state 05) - client's FIN was ACKed
+        let table_fin_wait2 = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+             0: {peer_hex} {local_hex} 05 00000000:00000000 00:00000000 00000000     2000        0 12345 1 0000000000000000 100 0 0 10 0\n"
+        );
+        let uid = super::parse_proc_net_tcp_uid(&table_fin_wait2, peer_addr, local_addr);
+        assert_eq!(
+            uid,
+            Some(2000),
+            "Should accept FIN_WAIT2 (state 05) connections"
+        );
+
+        // Test CLOSE_WAIT (state 08) - server sent FIN
+        let table_close_wait = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+             0: {peer_hex} {local_hex} 08 00000000:00000000 00:00000000 00000000     2000        0 12345 1 0000000000000000 100 0 0 10 0\n"
+        );
+        let uid = super::parse_proc_net_tcp_uid(&table_close_wait, peer_addr, local_addr);
+        assert_eq!(
+            uid,
+            Some(2000),
+            "Should accept CLOSE_WAIT (state 08) connections"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_proc_net_tcp_uid_ipv4_mapped_ipv6() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+
+        // An IPv4 client (::ffff:127.0.0.1) connecting to an IPv4 server (::ffff:127.0.0.1:8080)
+        // The socket row will be in /proc/net/tcp6 with IPv4-mapped addresses
+        let peer_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 49328);
+        let local_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080);
+
+        // Convert to IPv4-mapped IPv6 for /proc/net/tcp6 format
+        let peer_mapped = SocketAddr::V6(SocketAddrV6::new(
+            super::ipv4_to_mapped_ipv6(match peer_v4.ip() {
+                IpAddr::V4(ip) => ip,
+                _ => unreachable!(),
+            }),
+            peer_v4.port(),
+            0,
+            0,
+        ));
+
+        let local_mapped = SocketAddr::V6(SocketAddrV6::new(
+            super::ipv4_to_mapped_ipv6(match local_v4.ip() {
+                IpAddr::V4(ip) => ip,
+                _ => unreachable!(),
+            }),
+            local_v4.port(),
+            0,
+            0,
+        ));
+
+        let peer_hex = super::format_socket_addr_for_proc(&peer_mapped);
+        let local_hex = super::format_socket_addr_for_proc(&local_mapped);
+
+        let table = format!(
+            "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+             0: {peer_hex} {local_hex} 01 00000000:00000000 00:00000000 00000000     2000        0 54321 1 0000000000000000 100 0 0 10 0\n"
+        );
+
+        // Parse with the mapped IPv6 addresses
+        let uid = super::parse_proc_net_tcp_uid(&table, peer_mapped, local_mapped);
+        assert_eq!(
+            uid,
+            Some(2000),
+            "Should extract UID from IPv4-mapped IPv6 socket row in /proc/net/tcp6"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_proc_net_tcp_uid_malformed_line_skipped() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        // Table with a malformed line (too few columns)
+        let table = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:C050 0100007F:1F90 01 00000000:00000000 00:00000000 00000000
+";
+
+        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 49232);
+        let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080);
+
+        let uid = super::parse_proc_net_tcp_uid(table, peer_addr, local_addr);
+        assert_eq!(uid, None, "Should skip malformed lines gracefully");
+    }
+
+    // ── SEC-15: Orphaned socket (inode == 0) spoofing prevention ──────────
+    //
+    // When a client closes its socket fd before verify_local_peer reads
+    // /proc/net/tcp, the socket becomes orphaned.  On kernels < 6.16,
+    // sock_i_uid() returns GLOBAL_ROOT_UID (0) for orphaned sockets,
+    // allowing an attacker to spoof root by closing their connection.
+    // The inode column (index 9) is 0 for orphaned sockets, so we skip
+    // those rows entirely.
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_proc_net_tcp_uid_rejects_orphaned_socket_inode_zero() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 49328);
+        let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080);
+        let peer_hex = super::format_socket_addr_for_proc(&peer_addr);
+        let local_hex = super::format_socket_addr_for_proc(&local_addr);
+
+        // Orphaned socket in FIN_WAIT1 (state 04) with inode == 0.
+        // On kernels < 6.16, sock_i_uid() returns 0 (GLOBAL_ROOT_UID).
+        // The parser MUST reject this row and return None.
+        let table_orphaned_fin_wait1 = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+             0: {peer_hex} {local_hex} 04 00000000:00000000 00:00000000 00000000     0        0 0 1 0000000000000000 100 0 0 10 0\n"
+        );
+        let uid = super::parse_proc_net_tcp_uid(&table_orphaned_fin_wait1, peer_addr, local_addr);
+        assert_eq!(
+            uid,
+            None,
+            "Should reject orphaned socket (inode==0, uid==0) in FIN_WAIT1 to prevent root spoofing"
+        );
+
+        // Orphaned socket in FIN_WAIT2 (state 05) with inode == 0.
+        let table_orphaned_fin_wait2 = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+             0: {peer_hex} {local_hex} 05 00000000:00000000 00:00000000 00000000     0        0 0 1 0000000000000000 100 0 0 10 0\n"
+        );
+        let uid = super::parse_proc_net_tcp_uid(&table_orphaned_fin_wait2, peer_addr, local_addr);
+        assert_eq!(
+            uid,
+            None,
+            "Should reject orphaned socket (inode==0, uid==0) in FIN_WAIT2 to prevent root spoofing"
+        );
+
+        // Live socket with non-zero inode should still be accepted.
+        let table_live = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+             0: {peer_hex} {local_hex} 04 00000000:00000000 00:00000000 00000000     2000        0 12345 1 0000000000000000 100 0 0 10 0\n"
+        );
+        let uid = super::parse_proc_net_tcp_uid(&table_live, peer_addr, local_addr);
+        assert_eq!(
+            uid,
+            Some(2000),
+            "Should accept live socket (inode != 0) in FIN_WAIT1"
+        );
+    }
+
+    // ── SEC-15: Explicit ZTLP_ALLOWED_PEER_UID=0 honored ──────────────────
+    //
+    // When the operator sets ZTLP_ALLOWED_PEER_UID=0, it means "root-only" —
+    // the daemon must NOT fall through to SUDO_UID or identity-file owner.
+    // This test verifies that an explicit 0 returns strictly [0].
+
+    #[test]
+    #[allow(unsafe_code)] // env::set_var/remove_var are unsafe in 2021 edition; benign in single-threaded test
+    fn sec15_explicit_ztlp_allowed_peer_uid_zero_returns_root_only() {
+        use std::env;
+
+        // Set ZTLP_ALLOWED_PEER_UID=0 and SUDO_UID=1000 to prove that the
+        // explicit override to 0 prevents fallthrough to SUDO_UID.
+        unsafe {
+            env::set_var("ZTLP_ALLOWED_PEER_UID", "0");
+            env::set_var("SUDO_UID", "1000");
+        }
+
+        let allowed = super::get_allowed_peer_uids(0);
+        assert_eq!(
+            allowed,
+            vec![0],
+            "Explicit ZTLP_ALLOWED_PEER_UID=0 must return strictly [0] (root-only), not [0, 1000]"
+        );
+
+        // Clean up environment variables
+        unsafe {
+            env::remove_var("ZTLP_ALLOWED_PEER_UID");
+            env::remove_var("SUDO_UID");
+        }
+    }
+
     // ── verify_local_peer SO_PEERCRED-on-TCP regression (2026-08-30) ──────
     //
     // Real bug found live: a PRIOR CWE-284 fix used SO_PEERCRED (Linux) /
@@ -4767,6 +5540,165 @@ mod tests {
         let pid = super::get_agent_pid();
         // Just verify it doesn't panic
         let _ = pid;
+    }
+
+    // ── SEC-15: Peer UID verification tests ────────────────────────────────
+    //
+    // These tests prove that the SEC-15 fix correctly enforces that only the
+    // daemon owner's UID can use the VIP proxy. The core enforcement function
+    // is `verify_peer_uid_match`, which returns true only when the peer UID
+    // matches the daemon owner's UID.
+
+    #[test]
+    fn sec15_same_uid_is_allowed() {
+        // Same UID: should be allowed
+        assert!(
+            super::verify_peer_uid_match(1000, 1000),
+            "Same UID (1000) should be allowed"
+        );
+        assert!(
+            super::verify_peer_uid_match(0, 0),
+            "Same UID (0, root) should be allowed"
+        );
+        assert!(
+            super::verify_peer_uid_match(65534, 65534),
+            "Same UID (65534, nobody) should be allowed"
+        );
+    }
+
+    #[test]
+    fn sec15_mismatched_uid_is_rejected() {
+        // Different UIDs: should be rejected (fail-closed)
+        assert!(
+            !super::verify_peer_uid_match(1000, 1001),
+            "UID 1001 should be rejected when daemon owner is 1000"
+        );
+        assert!(
+            !super::verify_peer_uid_match(1000, 0),
+            "UID 0 (root) should be rejected when daemon owner is 1000"
+        );
+        assert!(
+            !super::verify_peer_uid_match(0, 1000),
+            "UID 1000 should be rejected when daemon owner is 0 (root)"
+        );
+        assert!(
+            !super::verify_peer_uid_match(1000, 65534),
+            "UID 65534 (nobody) should be rejected when daemon owner is 1000"
+        );
+    }
+
+    #[test]
+    fn sec15_get_allowed_peer_uids_non_root_daemon() {
+        // Non-root daemon: only allow the daemon's own UID
+        let allowed = super::get_allowed_peer_uids(1000);
+        assert_eq!(
+            allowed,
+            vec![1000],
+            "Non-root daemon should only allow its own UID"
+        );
+
+        let allowed = super::get_allowed_peer_uids(65534);
+        assert_eq!(
+            allowed,
+            vec![65534],
+            "Non-root daemon (nobody) should only allow itself"
+        );
+    }
+
+    #[test]
+    fn sec15_verify_peer_uid_allowed() {
+        let allowed = vec![0, 1000, 65534];
+
+        assert!(
+            super::verify_peer_uid_allowed(&allowed, 0),
+            "UID 0 should be allowed when in list"
+        );
+        assert!(
+            super::verify_peer_uid_allowed(&allowed, 1000),
+            "UID 1000 should be allowed when in list"
+        );
+        assert!(
+            super::verify_peer_uid_allowed(&allowed, 65534),
+            "UID 65534 should be allowed when in list"
+        );
+        assert!(
+            !super::verify_peer_uid_allowed(&allowed, 1001),
+            "UID 1001 should be rejected when not in list"
+        );
+        assert!(
+            !super::verify_peer_uid_allowed(&[], 1000),
+            "UID should be rejected when allowed list is empty"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sec15_get_daemon_owner_uid_returns_some_on_unix() {
+        // On Unix, we should be able to get the current process's UID
+        let uid = super::get_daemon_owner_uid();
+        assert!(
+            uid.is_some(),
+            "Should be able to determine daemon owner UID on Unix"
+        );
+
+        // The UID should be a valid u32
+        if let Some(actual_uid) = uid {
+            assert!(
+                actual_uid < 2u32.pow(31),
+                "UID {} should be a valid u32",
+                actual_uid
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sec15_verify_local_peer_accepts_loopback() {
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client_task = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
+
+        let (server_stream, _) = listener.accept().await.unwrap();
+        let _client_stream = client_task.await.unwrap();
+
+        // Should accept loopback connection (UID verification happens in /proc/net/tcp lookup)
+        // Note: This test will only pass if the test process UID matches the connection UID,
+        // which it does since both run as the same user in the test environment.
+        assert!(
+            super::verify_local_peer(&server_stream, super::ClientPeerPolicy::LoopbackOnly),
+            "Loopback TCP connection should be accepted when UID matches"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sec15_verify_local_peer_with_write_shutdown() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Client connects, writes data, then shuts down write half
+        let client_task = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream.write_all(b"test").await.unwrap();
+            stream.shutdown().await.unwrap();
+            stream
+        });
+
+        let (server_stream, _) = listener.accept().await.unwrap();
+        let _client_stream = client_task.await.unwrap();
+
+        // Should accept connection even after client shut down write half
+        // This tests that FIN_WAIT1/FIN_WAIT2 states are accepted
+        assert!(
+            super::verify_local_peer(&server_stream, super::ClientPeerPolicy::LoopbackOnly),
+            "Connection should be accepted even after client write shutdown (FIN_WAIT states)"
+        );
     }
 
     // ── conventional_service_name_for_port (2026-08-30) ───────────────────

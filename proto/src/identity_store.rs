@@ -219,9 +219,14 @@ impl Envelope {
 
         #[cfg(target_os = "windows")]
         let (key, wrapped_key) = os_seal::wrap_key(&salt)?;
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        let (key, wrapped_key) = {
+            let master = os_seal::keychain_master_key()?;
+            (os_seal::derive_from_master(&master, &salt)?, Vec::new())
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let key = os_seal::derive_key(&salt)?;
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         let wrapped_key: Vec<u8> = Vec::new();
 
         let cipher = ChaCha20Poly1305::new_from_slice(key.as_slice())
@@ -303,13 +308,14 @@ impl Envelope {
                 ));
             }
             match self.sealer {
-                Sealer::UnixMachineHkdf => os_seal::derive_key(&self.salt),
                 #[cfg(target_os = "macos")]
                 Sealer::MacosKeychain => {
                     let master = os_seal::keychain_master_key()?;
                     os_seal::derive_from_master(&master, &self.salt)
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                Sealer::UnixMachineHkdf => os_seal::derive_key(&self.salt),
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                 other => Err(IdentityError::InvalidKey(format!(
                     "envelope sealer {other:?} cannot be opened on this platform"
                 ))),
@@ -322,10 +328,60 @@ impl Envelope {
 // Platform sealing backends
 // ============================================================================
 
-/// Linux/Unix: machine-id + uid HKDF sealing + flock advisory locking.
+/// Unix backend: machine-id + uid HKDF sealing + per-user seal secret + flock advisory locking.
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod os_seal {
     use super::*;
+    use std::sync::OnceLock;
+
+    static SEAL_SECRET: OnceLock<Option<Zeroizing<Vec<u8>>>> = OnceLock::new();
+
+    /// Per-user seal secret (0600, random 32 bytes) stored in the user config directory.
+    pub fn seal_secret() -> Option<&'static Zeroizing<Vec<u8>>> {
+        SEAL_SECRET
+            .get_or_init(|| {
+                // ~/.config/ztlp/.seal_key
+                let home = std::env::var_os("HOME")?;
+                let mut path = std::path::PathBuf::from(home);
+                path.push(".config");
+                path.push("ztlp");
+                path.push(".seal_key");
+
+                // Try to read existing
+                if let Ok(contents) = std::fs::read(&path) {
+                    if contents.len() == KEY_LEN {
+                        return Some(Zeroizing::new(contents));
+                    }
+                }
+
+                // Create new random secret with 0600
+                use std::io::Write;
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+
+                #[allow(unsafe_code)]
+                let mut file = {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(&path)
+                        .ok()?
+                };
+
+                let mut secret = Zeroizing::new(vec![0u8; KEY_LEN]);
+                rand::thread_rng().fill_bytes(secret.as_mut());
+                file.write_all(&secret).ok()?;
+                file.sync_all().ok()?;
+                drop(file);
+
+                Some(secret)
+            })
+            .as_ref()
+    }
 
     /// Read the machine-id (stable per physical/VM install).
     pub fn get_machine_id() -> Result<Vec<u8>, IdentityError> {
@@ -342,15 +398,19 @@ mod os_seal {
         ))
     }
 
-    /// Derive the per-file AEAD key: HKDF-SHA256(ikm = machine_id || uid,
+    /// Derive the per-file AEAD key: HKDF-SHA256(ikm = machine_id || seal_secret || uid,
     /// salt = salt, info = DOMAIN_SEPARATOR).
     pub fn derive_key(salt: &[u8]) -> Result<Zeroizing<[u8; KEY_LEN]>, IdentityError> {
         let machine_id = get_machine_id()?;
+        let secret = seal_secret().ok_or_else(|| {
+            IdentityError::InvalidKey("cannot create/read seal secret".to_string())
+        })?;
         #[allow(unsafe_code)]
         let uid = unsafe { libc::getuid() };
 
-        let mut ikm = Vec::with_capacity(machine_id.len() + 4);
+        let mut ikm = Vec::with_capacity(machine_id.len() + secret.len() + 4);
         ikm.extend_from_slice(&machine_id);
+        ikm.extend_from_slice(secret.as_slice());
         ikm.extend_from_slice(&uid.to_le_bytes());
 
         let hkdf = Hkdf::<Sha256>::new(Some(&ikm), salt);
@@ -401,6 +461,30 @@ mod os_seal {
     #[allow(non_camel_case_types)]
     struct OSStatus(i32);
 
+    // Apple framework constants are DATA symbols, not functions.
+    #[link(name = "CoreFoundation", kind = "raw-dylib")]
+    extern "C" {
+        static kCFAllocatorDefault: *const std::ffi::c_void;
+        static kCFBooleanTrue: *const std::ffi::c_void;
+        static kCFBooleanFalse: *const std::ffi::c_void;
+        static kCFTypeDictionaryKeyCallBacks: *const std::ffi::c_void;
+        static kCFTypeDictionaryValueCallBacks: *const std::ffi::c_void;
+    }
+
+    #[link(name = "Security", kind = "raw-dylib")]
+    extern "C" {
+        static kSecClass: CFStringRef;
+        static kSecClassGenericPassword: CFStringRef;
+        static kSecAttrService: CFStringRef;
+        static kSecAttrAccount: CFStringRef;
+        static kSecAttrAccessible: CFStringRef;
+        static kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly: CFStringRef;
+        static kSecValueData: CFStringRef;
+        static kSecReturnData: CFStringRef;
+        static kSecMatchLimit: CFStringRef;
+        static kSecMatchLimitOne: CFStringRef;
+    }
+
     extern "C" {
         fn CFStringCreateWithBytes(
             alloc: *const std::ffi::c_void,
@@ -430,26 +514,9 @@ mod os_seal {
             theDict: CFDictionaryRef,
             key: *const std::ffi::c_void,
         ) -> *const std::ffi::c_void;
-        fn kCFAllocatorDefault() -> *const std::ffi::c_void;
-        fn kCFTypeDictionaryKeyCallBacks() -> *const std::ffi::c_void;
-        fn kCFTypeDictionaryValueCallBacks() -> *const std::ffi::c_void;
 
         fn SecItemAdd(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
         fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut std::ffi::c_void) -> OSStatus;
-
-        // kSecClass constant: "sec" class string CFString
-        fn kSecClass() -> CFStringRef;
-        fn kSecClassGenericPassword() -> CFStringRef;
-        fn kSecAttrService() -> CFStringRef;
-        fn kSecAttrAccount() -> CFStringRef;
-        fn kSecAttrAccessible() -> CFStringRef;
-        fn kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly() -> CFStringRef;
-        fn kSecValueData() -> CFStringRef;
-        fn kSecReturnData() -> CFStringRef;
-        fn kSecMatchLimit() -> CFStringRef;
-        fn kSecMatchLimitOne() -> CFStringRef;
-        fn kCFBooleanTrue() -> *const std::ffi::c_void;
-        fn kCFBooleanFalse() -> *const std::ffi::c_void;
     }
 
     // errSecSuccess = 0, errSecItemNotFound = -25300, errSecDuplicateItem = -25299
@@ -481,7 +548,7 @@ mod os_seal {
         #[allow(unsafe_code)]
         unsafe {
             let service = CFStringCreateWithBytes(
-                kCFAllocatorDefault(),
+                kCFAllocatorDefault,
                 KEYCHAIN_SERVICE.as_ptr(),
                 KEYCHAIN_SERVICE.len() as CFIndex,
                 true,
@@ -495,7 +562,7 @@ mod os_seal {
             let _service_guard = CfGuard(service);
 
             let account = CFStringCreateWithBytes(
-                kCFAllocatorDefault(),
+                kCFAllocatorDefault,
                 KEYCHAIN_ACCOUNT.as_ptr(),
                 KEYCHAIN_ACCOUNT.len() as CFIndex,
                 true,
@@ -510,27 +577,27 @@ mod os_seal {
 
             // Try to copy the existing item first.
             let keys: [*const std::ffi::c_void; 5] = [
-                kSecClass().0 as *const std::ffi::c_void,
-                kSecAttrService().0 as *const std::ffi::c_void,
-                kSecAttrAccount().0 as *const std::ffi::c_void,
-                kSecReturnData().0 as *const std::ffi::c_void,
-                kSecMatchLimit().0 as *const std::ffi::c_void,
+                kSecClass.0 as *const std::ffi::c_void,
+                kSecAttrService.0 as *const std::ffi::c_void,
+                kSecAttrAccount.0 as *const std::ffi::c_void,
+                kSecReturnData.0 as *const std::ffi::c_void,
+                kSecMatchLimit.0 as *const std::ffi::c_void,
             ];
             let values: [*const std::ffi::c_void; 5] = [
-                kSecClassGenericPassword().0 as *const std::ffi::c_void,
+                kSecClassGenericPassword.0 as *const std::ffi::c_void,
                 service.0 as *const std::ffi::c_void,
                 account.0 as *const std::ffi::c_void,
-                kCFBooleanTrue(),
-                kSecMatchLimitOne().0 as *const std::ffi::c_void,
+                kCFBooleanTrue,
+                kSecMatchLimitOne.0 as *const std::ffi::c_void,
             ];
 
             let query = CFDictionaryCreate(
-                kCFAllocatorDefault(),
+                kCFAllocatorDefault,
                 keys.as_ptr(),
                 values.as_ptr(),
                 5,
-                kCFTypeDictionaryKeyCallBacks(),
-                kCFTypeDictionaryValueCallBacks(),
+                kCFTypeDictionaryKeyCallBacks,
+                kCFTypeDictionaryValueCallBacks,
             );
             if query.0.is_null() {
                 return Err(IdentityError::InvalidKey(
@@ -539,14 +606,14 @@ mod os_seal {
             }
             let _query_guard = CfGuard(query);
 
-            let mut result: std::ffi::c_void = std::ptr::null();
+            let mut result: *mut std::ffi::c_void = std::ptr::null_mut();
             let status = SecItemCopyMatching(query, &mut result);
 
             if status == ERR_SEC_SUCCESS && !result.is_null() {
                 let data_ref = CFDataRef(result);
+                let data_guard = CfGuard(CFTypeRef(result));
                 let len = CFDataGetLength(data_ref);
                 let ptr = CFDataGetBytePtr(data_ref);
-                CFRelease(CFTypeRef(result)); // release the returned CFData
                 if len as usize != KEY_LEN || ptr.is_null() {
                     return Err(IdentityError::InvalidKey(format!(
                         "keychain master key has wrong length: {}",
@@ -568,18 +635,15 @@ mod os_seal {
             let mut master = Zeroizing::new([0u8; KEY_LEN]);
             rand::thread_rng().fill_bytes(master.as_mut());
 
-            let add_keys: [*const std::ffi::c_void; 6] = [
-                kSecClass().0 as *const std::ffi::c_void,
-                kSecAttrService().0 as *const std::ffi::c_void,
-                kSecAttrAccount().0 as *const std::ffi::c_void,
-                kSecAttrAccessible().0 as *const std::ffi::c_void,
-                kSecValueData().0 as *const std::ffi::c_void,
-                std::ptr::null(),
+            let add_keys: [*const std::ffi::c_void; 5] = [
+                kSecClass.0 as *const std::ffi::c_void,
+                kSecAttrService.0 as *const std::ffi::c_void,
+                kSecAttrAccount.0 as *const std::ffi::c_void,
+                kSecAttrAccessible.0 as *const std::ffi::c_void,
+                kSecValueData.0 as *const std::ffi::c_void,
             ];
-            let accessible = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly();
-            let _accessible_guard = CfGuard(accessible);
-            let value_data =
-                CFDataCreate(kCFAllocatorDefault(), master.as_ptr(), KEY_LEN as CFIndex);
+            let accessible = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
+            let value_data = CFDataCreate(kCFAllocatorDefault, master.as_ptr(), KEY_LEN as CFIndex);
             if value_data.0.is_null() {
                 return Err(IdentityError::InvalidKey(
                     "CFDataCreate(master key) failed".to_string(),
@@ -587,22 +651,21 @@ mod os_seal {
             }
             let _value_guard = CfGuard(value_data);
 
-            let add_values: [*const std::ffi::c_void; 6] = [
-                kSecClassGenericPassword().0 as *const std::ffi::c_void,
+            let add_values: [*const std::ffi::c_void; 5] = [
+                kSecClassGenericPassword.0 as *const std::ffi::c_void,
                 service.0 as *const std::ffi::c_void,
                 account.0 as *const std::ffi::c_void,
                 accessible.0 as *const std::ffi::c_void,
                 value_data.0 as *const std::ffi::c_void,
-                std::ptr::null(),
             ];
 
             let add_query = CFDictionaryCreate(
-                kCFAllocatorDefault(),
+                kCFAllocatorDefault,
                 add_keys.as_ptr(),
                 add_values.as_ptr(),
                 5,
-                kCFTypeDictionaryKeyCallBacks(),
-                kCFTypeDictionaryValueCallBacks(),
+                kCFTypeDictionaryKeyCallBacks,
+                kCFTypeDictionaryValueCallBacks,
             );
             if add_query.0.is_null() {
                 return Err(IdentityError::InvalidKey(
@@ -612,7 +675,30 @@ mod os_seal {
             let _add_query_guard = CfGuard(add_query);
 
             let add_status = SecItemAdd(add_query, std::ptr::null_mut());
-            if add_status != ERR_SEC_SUCCESS && add_status != ERR_SEC_DUPLICATE_ITEM {
+            if add_status == ERR_SEC_DUPLICATE_ITEM {
+                // Another process stored a master first — reload it.
+                let mut result: *mut std::ffi::c_void = std::ptr::null_mut();
+                let status = SecItemCopyMatching(query, &mut result);
+                if status != ERR_SEC_SUCCESS || result.is_null() {
+                    return Err(IdentityError::InvalidKey(format!(
+                        "SecItemAdd duplicate but SecItemCopyMatching failed: {status}"
+                    )));
+                }
+                let data_ref = CFDataRef(result);
+                let data_guard = CfGuard(CFTypeRef(result));
+                let len = CFDataGetLength(data_ref);
+                let ptr = CFDataGetBytePtr(data_ref);
+                if len as usize != KEY_LEN || ptr.is_null() {
+                    return Err(IdentityError::InvalidKey(format!(
+                        "reloaded keychain master key has wrong length: {}",
+                        len
+                    )));
+                }
+                let mut key = Zeroizing::new([0u8; KEY_LEN]);
+                std::ptr::copy_nonoverlapping(ptr, key.as_mut_ptr(), KEY_LEN);
+                return Ok(key);
+            }
+            if add_status != ERR_SEC_SUCCESS {
                 return Err(IdentityError::InvalidKey(format!(
                     "SecItemAdd(master key) failed: {add_status}"
                 )));
@@ -938,6 +1024,18 @@ impl Drop for IdentityFileLock {
 // Public store API
 // ============================================================================
 
+/// Compute the stable `.lock` sidecar path for an identity file.
+///
+/// The sidecar is a persistent file (e.g. `identity.json.lock`) that survives
+/// atomic renames of the target. Locking this sidecar instead of the target
+/// itself ensures that concurrent writers/readers always lock the SAME object,
+/// even when a rename swaps the target's inode (MAJ[6] fix).
+pub fn lock_sidecar_path(path: &Path) -> std::path::PathBuf {
+    let mut lock = path.as_os_str().to_os_string();
+    lock.push(".lock");
+    std::path::PathBuf::from(lock)
+}
+
 /// Encrypted identity store operations.
 pub struct IdentityStore;
 
@@ -945,16 +1043,24 @@ impl IdentityStore {
     /// Encrypt `identity_json` and write it atomically to `path`
     /// (temp file + fsync + rename, mode `0600` on Unix).
     ///
-    /// Takes an exclusive [`IdentityFileLock`] when the file already exists
-    /// so a concurrent reader/writer cannot interleave.
+    /// Takes an exclusive [`IdentityFileLock`] on the stable `.lock` sidecar
+    /// (not the target file) so a concurrent writer cannot interleave even
+    /// when the target inode is replaced by an atomic rename.
     pub fn save_encrypted(path: &Path, identity_json: &str) -> Result<(), IdentityError> {
-        // Lock the existing file (if any) against concurrent writers/readers.
-        let _lock = if path.exists() {
-            Some(IdentityFileLock::acquire(path)?)
-        } else {
-            None
-        };
+        // Lock the stable sidecar (survives renames) against concurrent writers/readers.
+        let lock_path = lock_sidecar_path(path);
+        let _lock = IdentityFileLock::acquire(&lock_path)?;
 
+        Self::save_encrypted_unlocked(path, identity_json)
+    }
+
+    /// Internal: write encrypted envelope without acquiring the lock.
+    ///
+    /// Caller MUST already hold the lock on `lock_sidecar_path(path)`.
+    pub(crate) fn save_encrypted_unlocked(
+        path: &Path,
+        identity_json: &str,
+    ) -> Result<(), IdentityError> {
         let envelope_bytes = Envelope::seal(identity_json.as_bytes())?;
 
         // Atomic write: temp file in the same dir -> fsync -> rename.
@@ -1149,6 +1255,10 @@ mod tests {
             let uid = unsafe { libc::getuid() };
             let mut ikm = Vec::new();
             ikm.extend_from_slice(&fake_machine);
+            // Include the real seal secret (simulating a different machine but same user)
+            if let Some(secret) = os_seal::seal_secret() {
+                ikm.extend_from_slice(secret.as_slice());
+            }
             ikm.extend_from_slice(&uid.to_le_bytes());
             let hkdf = Hkdf::<Sha256>::new(Some(&ikm), &env.salt);
             let mut wrong_key = [0u8; KEY_LEN];
@@ -1163,6 +1273,38 @@ mod tests {
                 },
             );
             assert!(res.is_err(), "wrong machine-id must fail decryption");
+        }
+    }
+
+    #[test]
+    fn different_seal_secret_fails_decryption() {
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let bytes = Envelope::seal(b"secret test").unwrap();
+            let (env, aad) = Envelope::parse(&bytes).unwrap();
+
+            // Use a fake seal secret instead of the real one
+            let fake_secret = vec![0xFFu8; KEY_LEN];
+            let machine_id = os_seal::get_machine_id().unwrap();
+            #[allow(unsafe_code)]
+            let uid = unsafe { libc::getuid() };
+            let mut ikm = Vec::new();
+            ikm.extend_from_slice(&machine_id);
+            ikm.extend_from_slice(&fake_secret);
+            ikm.extend_from_slice(&uid.to_le_bytes());
+            let hkdf = Hkdf::<Sha256>::new(Some(&ikm), &env.salt);
+            let mut wrong_key = [0u8; KEY_LEN];
+            hkdf.expand(DOMAIN_SEPARATOR, &mut wrong_key).unwrap();
+
+            let cipher = ChaCha20Poly1305::new_from_slice(&wrong_key).unwrap();
+            let res = cipher.decrypt(
+                Nonce::from_slice(&env.nonce),
+                Payload {
+                    msg: &env.ciphertext,
+                    aad: &aad,
+                },
+            );
+            assert!(res.is_err(), "different seal secret must fail decryption");
         }
     }
 

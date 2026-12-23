@@ -279,7 +279,7 @@ impl NodeIdentity {
                 .map_err(|_| IdentityError::InvalidKey("decrypted identity is not UTF-8".into()))?
         } else {
             // Legacy plaintext: validate UTF-8, then migrate after parse.
-            String::from_utf8(raw)
+            String::from_utf8(raw.clone())
                 .map_err(|_| IdentityError::InvalidKey("identity file is not UTF-8".into()))?
         };
 
@@ -289,9 +289,28 @@ impl NodeIdentity {
         let mut identity: Self = serde_json::from_str(&data)?;
 
         // Migrate legacy plaintext to encrypted envelope (best-effort).
+        // MAJ[7] fix: hold the stable `.lock` sidecar around the migration
+        // decision AND re-read the file under that lock, verifying it is
+        // still the exact same legacy snapshot read above before overwriting
+        // it. A concurrent save() that replaced the file between the initial
+        // read and the migration is never clobbered. Migration failure
+        // (e.g. read-only directory) is non-fatal: the plaintext identity
+        // still loads.
         #[cfg(not(any(target_os = "ios", feature = "ios-sync")))]
         if !is_envelope {
-            let _ = crate::identity_store::IdentityStore::save_encrypted(path, &data);
+            let lock_path = crate::identity_store::lock_sidecar_path(path);
+            if let Ok(_lock) = crate::identity_store::IdentityFileLock::acquire(&lock_path) {
+                if let Ok(current_raw) = std::fs::read(path) {
+                    if current_raw == raw {
+                        // Still the same legacy snapshot — safe to migrate.
+                        // Use the unlocked variant since we already hold the lock.
+                        let _ = crate::identity_store::IdentityStore::save_encrypted_unlocked(
+                            path, &data,
+                        );
+                    }
+                    // else: another process replaced the file; do NOT migrate.
+                }
+            }
         }
 
         if identity.signing_key_seed.is_none() {
@@ -599,6 +618,8 @@ mod tests {
         assert_eq!(first.signing_key_seed, Some(vec![0x42; 32]));
         // SEC-19: the file is migrated to an encrypted envelope on first
         // load; the provisioned seed must survive the migration unchanged.
+        // MAJ[9] fix: gate the envelope assertion to desktop/server builds only.
+        #[cfg(not(any(target_os = "ios", feature = "ios-sync")))]
         assert!(
             std::fs::read(&path).unwrap().starts_with(b"ZTLPID2\0"),
             "loaded keygen file must be migrated to the encrypted envelope"
@@ -623,6 +644,8 @@ mod tests {
         assert_eq!(ident.signing_key_seed, Some(vec![0x07; 32]));
         assert_eq!(ident.signing_public_key_hex(), public_key_hex_for(&seed));
         // SEC-19: migrated to the encrypted envelope, same key material.
+        // MAJ[9] fix: gate the envelope assertion to desktop/server builds only.
+        #[cfg(not(any(target_os = "ios", feature = "ios-sync")))]
         assert!(std::fs::read(&path).unwrap().starts_with(b"ZTLPID2\0"));
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -1329,10 +1329,14 @@ async fn cmd_setup_status(state: &AgentState) -> ControlResponse {
     // ran, and a real Chrome navigation to the zone hostname failed with
     // ERR_NAME_NOT_RESOLVED because the NRPT rule was never (correctly)
     // installed.
-    let identity_present = std::fs::read_to_string(&identity_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .is_some();
+    //
+    // MAJ[8] fix: use the envelope-aware identity reader instead of raw JSON
+    // parsing, so both encrypted ZTLPID2\0 envelopes AND legacy plaintext JSON
+    // are recognized.
+    let identity_present = {
+        // Try to load as an encrypted identity (handles both envelope and legacy)
+        crate::identity::NodeIdentity::load(&identity_path).is_ok()
+    };
 
     let zone = read_zone_from_config(&home).unwrap_or_default();
     let identity_enrolled = identity_present && !zone.is_empty();

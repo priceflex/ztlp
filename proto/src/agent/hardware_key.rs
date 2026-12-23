@@ -1019,28 +1019,61 @@ fn detect_secure_enclave() -> Option<HardwareKey> {
     None
 }
 
+/// Check if a hardware provider is actually usable for signing.
+///
+/// Returns true only if the provider's sign() method is functional (not just Unavailable).
+/// Currently all hardware providers are detection-only and cannot sign, so this always
+/// returns false until Phase 2 native signing bindings land.
+fn is_hardware_provider_signing_capable(_provider_name: &str) -> bool {
+    // Phase 2 will implement native signing bindings for:
+    // - "secure_enclave" (macOS)
+    // - "tpm_cng" (Windows)
+    // - "yubikey_piv" (cross-platform)
+    // Until then, all providers are detection-only.
+    false
+}
+
 /// Build a [`ZtlpKeyHandle`] for the best available backing store.
 ///
-/// Falls back to a fresh software key when no hardware is present. Never
-/// panics; hardware-absent providers surface as [`HardwareKeyError::Unavailable`]
+/// Falls back to a fresh software key when no hardware provider can actually sign.
+/// Detection-only providers (whose `sign()` returns `Unavailable`) are excluded from
+/// selection until native signing bindings land in Phase 2.
+///
+/// Never panics; hardware-absent providers surface as [`HardwareKeyError::Unavailable`]
 /// from their own constructors.
 pub fn best_key_handle() -> Result<Box<dyn ZtlpKeyHandle>, HardwareKeyError> {
+    // Hardware detection is separate from signing capability.
+    // We only select hardware handles when their sign() implementation is ready.
+    // For now, all hardware providers are detection-only, so we fall through to software.
+
+    // Secure Enclave (macOS) - detection only until signing lands
     #[cfg(target_os = "macos")]
     {
-        if let Ok(h) = SecureEnclaveKeyHandle::new("ztlp-device") {
-            return Ok(Box::new(h));
+        if SecureEnclaveKeyHandle::new("ztlp-device").is_ok()
+            && is_hardware_provider_signing_capable("secure_enclave")
+        {
+            return Ok(Box::new(
+                SecureEnclaveKeyHandle::new("ztlp-device").unwrap(),
+            ));
         }
     }
+
+    // TPM/CNG (Windows) - detection only until signing lands
     #[cfg(target_os = "windows")]
     {
-        if let Ok(h) = TpmCngKeyHandle::new("ztlp-device") {
-            return Ok(Box::new(h));
+        if TpmCngKeyHandle::new("ztlp-device").is_ok()
+            && is_hardware_provider_signing_capable("tpm_cng")
+        {
+            return Ok(Box::new(TpmCngKeyHandle::new("ztlp-device").unwrap()));
         }
     }
-    if let Ok(h) = YubiKeyPivKeyHandle::probe() {
-        return Ok(Box::new(h));
+
+    // YubiKey PIV (cross-platform) - detection only until signing lands
+    if YubiKeyPivKeyHandle::probe().is_ok() && is_hardware_provider_signing_capable("yubikey_piv") {
+        return Ok(Box::new(YubiKeyPivKeyHandle::probe().unwrap()));
     }
-    debug!("No hardware key available; using software fallback");
+
+    debug!("No hardware key with signing capability available; using software fallback");
     Ok(Box::new(SoftwareKeyHandle::generate()))
 }
 

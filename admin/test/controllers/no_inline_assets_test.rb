@@ -19,7 +19,7 @@ class NoInlineAssetsTest < ActionDispatch::IntegrationTest
   PAGE_ROUTES = [
     "/", "/users", "/devices", "/groups", "/services", "/policies",
     "/zone", "/admins", "/audit_logs", "/login", "/claim", "/enrollments",
-    "/enrollments/new"
+    "/enrollments/new", "/security_keys"
   ].freeze
 
   PAGE_ROUTES.each do |route|

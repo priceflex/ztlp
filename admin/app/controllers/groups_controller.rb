@@ -13,6 +13,10 @@
 class GroupsController < ApplicationController
   before_action :set_group, only: %i[show edit update destroy add_member remove_member]
   before_action :require_operator, only: %i[new create edit update destroy add_member remove_member]
+  # HW-3: group destroy removes an access list; membership removal drops access immediately
+  # -> require fresh WebAuthn user presence within 5 minutes (transparent no-op when the admin
+  # has no credentials and webauthn_required is false).
+  before_action :require_fresh_user_presence, only: %i[destroy remove_member]
 
   # Form fields; the name is normalized (lowercased DNS label) by the model
   # and drives ns_name. Description is free text.

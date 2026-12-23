@@ -268,6 +268,103 @@
     return null
   }
 
+  // --- WebAuthn (HW-3) pure helpers -------------------------------------
+  // base64url helpers matching the server's unpadded encoding (W3C WebAuthn
+  // L3 §3). Browsers return clientDataJSON.challenge unpadded, so we encode
+  // without padding and strip any "=" a decoder might tolerate.
+
+  // b64urlEncode(bytes) — pure: base64url-encode a Uint8Array/array of bytes
+  // WITHOUT trailing padding. Works on a plain array of byte values so the
+  // node:test suite can exercise it without a TextEncoder.
+  function b64urlEncode(bytes) {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+    let out = ''
+    let i = 0
+    const n = bytes.length
+    for (; i + 2 < n; i += 3) {
+      const n24 = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2]
+      out += chars[(n24 >> 18) & 63] + chars[(n24 >> 12) & 63] + chars[(n24 >> 6) & 63] + chars[n24 & 63]
+    }
+    const rem = n - i
+    if (rem === 1) {
+      const n12 = bytes[i] << 4
+      out += chars[(n12 >> 6) & 63] + chars[n12 & 63]
+    } else if (rem === 2) {
+      const n18 = (bytes[i] << 10) | (bytes[i + 1] << 2)
+      out += chars[(n18 >> 12) & 63] + chars[(n18 >> 6) & 63] + chars[n18 & 63]
+    }
+    return out // no '=' padding
+  }
+
+  // b64urlDecode(str) — pure: decode a base64url string (padded or unpadded)
+  // back to an array of byte values. Returns null on invalid input.
+  function b64urlDecode(str) {
+    if (typeof str !== 'string') return null
+    const s = str.replace(/=+$/, '').replace(/-/g, '+').replace(/_/g, '/')
+    if (!/^[A-Za-z0-9+/]*$/.test(s)) return null
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    const bytes = []
+    let bits = 0
+    let acc = 0
+    for (let i = 0; i < s.length; i++) {
+      const v = chars.indexOf(s[i])
+      if (v === -1) return null
+      acc = (acc << 6) | v
+      bits += 6
+      if (bits >= 8) {
+        bits -= 8
+        bytes.push((acc >> bits) & 0xFF)
+      }
+    }
+    return bytes
+  }
+
+  // bytesToB64url(bytes) — pure: convenience wrapper used by the DOM wiring.
+  function bytesToB64url(bytes) {
+    return b64urlEncode(Array.from(bytes))
+  }
+
+  // b64UrlToBuffer(str) — pure: decode to a Uint8Array (browser-side helper).
+  function b64UrlToBuffer(str) {
+    const bytes = b64urlDecode(str)
+    return bytes ? new Uint8Array(bytes) : null
+  }
+
+  // bufferToB64url(buf) — pure: encode an ArrayBuffer/Uint8Array (browser-side).
+  function bufferToB64url(buf) {
+    return bytesToB64url(new Uint8Array(buf))
+  }
+
+  // webauthnUserHandleId(id) — pure (HW-3 CodeRabbit [1]): the server sends
+  // user.id as DECIMAL TEXT ("7"), never base64url. WebAuthn requires the
+  // credential user handle to be 1–64 bytes, so encode the decimal string as
+  // stable UTF-8 text bytes — NOT base64url-decode it (base64url-decoding "1"
+  // decodes to 0 bits = an EMPTY Uint8Array, which the browser then rejects).
+  // Exposed on the pure API so node:test can pin it without a DOM.
+  function webauthnUserHandleId(id) {
+    const text = String(id === null || id === undefined ? '' : id)
+    return new TextEncoder().encode(text)
+  }
+
+  // webauthnAssertOptions(opt, allowCredentials) — pure (HW-3 CodeRabbit [4]):
+  // build the navigator.credentials.get options from a presence_challenge
+  // response. The server returns the CONFIGURED rp_id; we must pass it back as
+  // `rpId`, otherwise the browser defaults to the panel's own origin — and a
+  // credential enrolled under a different RP ID (WEBAUTHN_RP_ID=example.com
+  // served from admin.example.com) can never be used.
+  function webauthnAssertOptions(opt, allowCredentials) {
+    const o = opt || {}
+    return {
+      challenge: b64UrlToBuffer(o.challenge),
+      timeout: o.timeout || 60000,
+      userVerification: 'required',
+      rpId: o.rp_id || o.rpId || undefined,
+      allowCredentials: (allowCredentials || []).map(function (c) {
+        return { type: 'public-key', id: b64UrlToBuffer(c) }
+      })
+    }
+  }
+
   const api = {
     THEME_KEY: THEME_KEY,
     confirmTextFor: confirmTextFor,
@@ -283,6 +380,13 @@
     copy: copy,
     shouldConfirm: shouldConfirm,
     isAutoSubmitTarget: isAutoSubmitTarget,
+    b64urlEncode: b64urlEncode,
+    b64urlDecode: b64urlDecode,
+    bytesToB64url: bytesToB64url,
+    b64UrlToBuffer: b64UrlToBuffer,
+    bufferToB64url: bufferToB64url,
+    webauthnUserHandleId: webauthnUserHandleId,
+    webauthnAssertOptions: webauthnAssertOptions,
   }
 
   // Expose for both the browser (data-act handlers below) and node:test.
@@ -608,6 +712,164 @@
     }
   }
 
+  // --- WebAuthn (HW-3) DOM wiring ---------------------------------------
+  // Enrollment (navigator.credentials.create) and presence verification
+  // (navigator.credentials.get) for the /security_keys page. The page is the
+  // step-up destination for both sign-in step-up and stale-presence rejection,
+  // so an admin redirected here can actually complete the flow. All requests
+  // are same-origin JSON with the CSRF token from the meta tag (CSP-clean:
+  // no inline scripts, no eval).
+
+  function webauthnSupported() {
+    return !!(window.PublicKeyCredential && window.navigator && window.navigator.credentials &&
+      typeof window.navigator.credentials.create === 'function' &&
+      typeof window.navigator.credentials.get === 'function')
+  }
+
+  function waSetStatus(msg, isError) {
+    const box = document.getElementById('wa-status')
+    if (!box) return
+    box.textContent = String(msg || '')
+    box.className = isError ? 'wa-status wa-error' : 'wa-status'
+  }
+
+  function waUserId(id) {
+    // HW-3 CodeRabbit [1]: the server sends the user id as DECIMAL TEXT;
+    // encode it as stable UTF-8 bytes (never base64url-decode decimal text —
+    // that produced an EMPTY Uint8Array, which WebAuthn rejects).
+    return webauthnUserHandleId(id)
+  }
+
+  // Enroll a new security key: challenge -> navigator.credentials.create ->
+  // POST /security_keys/register. On success reload so the new key lists.
+  function waEnroll(btn) {
+    if (!webauthnSupported()) { waSetStatus('This browser does not support WebAuthn security keys.', true); return }
+    const nickEl = document.getElementById('wa-nickname')
+    const nickname = nickEl && nickEl.value ? nickEl.value.trim() : ''
+    btn.disabled = true
+    waSetStatus('Waiting for your security key…')
+    fetch('/security_keys/challenge', { headers: { Accept: 'application/json' } })
+      .then(function (r) { if (!r.ok) throw new Error('challenge ' + r.status); return r.json() })
+      .then(function (opt) {
+        // HW-3 CodeRabbit [2]: the binary fields arrive as base64url strings and
+        // are decoded here, so pass the ALREADY-DECODED options object directly
+        // to navigator.credentials.create. parseCreationOptionsFromJSON expects
+        // base64url-encoded binary values and would re-decode our decoded arrays.
+        return navigator.credentials.create({
+          publicKey: {
+            challenge: b64UrlToBuffer(opt.challenge),
+            rp: { id: opt.rp_id, name: 'ZTLP Directory' },
+            user: { id: waUserId(opt.user.id), name: opt.user.name, displayName: opt.user.display_name },
+            pubKeyCredParams: [ { type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 } ],
+            timeout: 60000,
+            attestation: 'none',
+            authenticatorSelection: { userVerification: 'preferred', residentKey: 'preferred' }
+          }
+        })
+      })
+      .then(function (cred) {
+        const att = cred.response
+        return fetch('/security_keys/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRF-Token': csrfToken() },
+          body: JSON.stringify({
+            nickname: nickname,
+            client_data: bufferToB64url(att.clientDataJSON),
+            authenticator_data: bufferToB64url(att.getAuthenticatorData ? att.getAuthenticatorData() : att.authenticatorData),
+            // HW-3 CodeRabbit [6]: attestationObject is the BROWSER'S CBOR format
+            // (base64url). The server verifier decodes it; we send it unchanged.
+            attestation: bufferToB64url(att.attestationObject)
+          })
+        })
+      })
+      .then(function (r) { return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || ('register ' + r.status)); return j }) })
+      .then(function () {
+        waSetStatus('Security key enrolled. Reloading…')
+        setTimeout(function () { window.location.reload() }, 600)
+      })
+      .catch(function (e) {
+        btn.disabled = false
+        waSetStatus('Enrollment failed: ' + (e && e.message ? e.message : String(e)), true)
+      })
+  }
+
+  // Verify presence: challenge -> navigator.credentials.get ->
+  // POST /security_keys/presence_verify. On success (step-up) reload so the
+  // admin lands in the panel; on stale-presence the page simply refreshes.
+  function waVerify(btn, allowCredentials) {
+    if (!webauthnSupported()) { waSetStatus('This browser does not support WebAuthn security keys.', true); return }
+    btn.disabled = true
+    waSetStatus('Waiting for your security key…')
+    // HW-3 CodeRabbit [3]: routes.rb defines POST only for presence_challenge —
+    // a GET 404s before navigator.credentials.get ever runs. Send POST with
+    // the CSRF token, exactly like the assertion submission below.
+    fetch('/security_keys/presence_challenge', {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'X-CSRF-Token': csrfToken() }
+    })
+      .then(function (r) { if (!r.ok) throw new Error('challenge ' + r.status); return r.json() })
+      .then(function (opt) {
+        // HW-3 CodeRabbit [4]: pass the server-configured rp_id back as `rpId`
+        // so assertion verification matches the RP ID used during enrollment.
+        // The options are already decoded from base64url, so hand the raw
+        // { publicKey: ... } object to navigator.credentials.get directly
+        // (no JSON parser round-trip — same reasoning as the create call).
+        return navigator.credentials.get({ publicKey: webauthnAssertOptions(opt, allowCredentials) })
+      })
+      .then(function (assertion) {
+        const clientDataJSON = assertion.response.clientDataJSON
+        const clientData = JSON.parse(new TextDecoder().decode(clientDataJSON))
+        return fetch('/security_keys/presence_verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRF-Token': csrfToken() },
+          body: JSON.stringify({
+            credential_id: clientData.credentialId || waCredentialIdFromAssertion(assertion),
+            client_data: bufferToB64url(clientDataJSON),
+            authenticator_data: bufferToB64url(assertion.response.authenticatorData),
+            signature: bufferToB64url(assertion.response.signature)
+          })
+        })
+      })
+      .then(function (r) { return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || ('verify ' + r.status)); return j }) })
+      .then(function () {
+        waSetStatus('Presence verified. Reloading…')
+        setTimeout(function () { window.location.reload() }, 600)
+      })
+      .catch(function (e) {
+        btn.disabled = false
+        waSetStatus('Verification failed: ' + (e && e.message ? e.message : String(e)), true)
+      })
+  }
+
+  // Best-effort credential id recovery from a GetAssertion (the server keys on
+  // external_id; browsers expose it via getClientExtensionResults/rawId when
+  // available, else we fall back to the first allowCredentials id).
+  function waCredentialIdFromAssertion(assertion) {
+    try {
+      if (assertion.rawId) return bufferToB64url(assertion.rawId)
+    } catch (_e) { /* older browsers */ }
+    return ''
+  }
+
+  function wireWebauthn() {
+    const enrollBtn = document.getElementById('wa-enroll-btn')
+    if (enrollBtn) {
+      enrollBtn.addEventListener('click', function () { waEnroll(enrollBtn) })
+    }
+    const verifyBtn = document.getElementById('wa-verify-btn')
+    if (verifyBtn) {
+      const allow = []
+      document.querySelectorAll('[data-wa-cred]').forEach(function (el) {
+        const id = el.getAttribute('data-wa-cred')
+        if (id) allow.push(id)
+      })
+      verifyBtn.addEventListener('click', function () { waVerify(verifyBtn, allow) })
+    }
+    if (!webauthnSupported()) {
+      waSetStatus('This browser does not support WebAuthn security keys.', true)
+    }
+  }
+
   function wire() {
     initTheme()
 
@@ -721,6 +983,7 @@
       gs.addEventListener('keydown', onSearchKeydown)
     }
 
+    wireWebauthn()
     autoHideFlashes()
   }
 

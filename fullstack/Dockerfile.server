@@ -14,8 +14,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /build
 
 COPY proto/Cargo.toml proto/Cargo.lock* ./
-COPY crypto/Cargo.toml ./crypto/
-RUN mkdir -p src/bin && \
+COPY crypto/Cargo.toml /crypto/
+RUN mkdir -p src/bin /crypto/src && \
+    echo "" > /crypto/src/lib.rs && \
     echo "fn main() {}" > src/bin/ztlp-cli.rs && \
     echo "fn main() {}" > src/bin/ztlp-inspect.rs && \
     echo "fn main() {}" > src/bin/ztlp-load.rs && \
@@ -37,8 +38,8 @@ RUN mkdir -p src/bin && \
     rm -rf src
 
 COPY proto/ .
-COPY crypto/ ./crypto/
-RUN find src -name '*.rs' -exec touch {} + && \
+COPY crypto/ /crypto/
+RUN find src /crypto/src -name '*.rs' -exec touch {} + && \
     cargo build --release
 
 # ── Stage 2: Runtime ────────────────────────────────────────

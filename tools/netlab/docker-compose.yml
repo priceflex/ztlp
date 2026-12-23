@@ -92,8 +92,8 @@ services:
   # ───────────────────────────────────────────────
   client-a:
     build:
-      context: ../../proto
-      dockerfile: Dockerfile
+      context: ../..
+      dockerfile: proto/Dockerfile
     container_name: ztlp-client-a
     networks:
       ztlp-net:
@@ -113,8 +113,8 @@ services:
   # ───────────────────────────────────────────────
   client-b:
     build:
-      context: ../../proto
-      dockerfile: Dockerfile
+      context: ../..
+      dockerfile: proto/Dockerfile
     container_name: ztlp-client-b
     networks:
       ztlp-net:

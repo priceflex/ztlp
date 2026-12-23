@@ -4,6 +4,11 @@
 class IdentityProvidersController < ApplicationController
   before_action :set_network
   before_action :set_identity_provider, only: [:show, :edit, :update, :destroy]
+  # Prevent read_only users from changing the identity-provider
+  # configuration that enrollment trusts (SEC-10 / CWE-862).
+  # Both `super_admin` and `admin` roles may perform these actions;
+  # `read_only` is blocked by this guard.
+  before_action :require_write_access, only: [:create, :update, :destroy]
 
   def index
     @identity_providers = @network.identity_providers.order(:name)
@@ -66,6 +71,17 @@ class IdentityProvidersController < ApplicationController
   end
 
   private
+
+  # Deny write access to read_only users. Matches the pattern in
+  # MachinesController, PoliciesController, TokensController, and
+  # CertificatesController: super_admin and admin roles are allowed
+  # through, read_only is redirected with an alert.
+  def require_write_access
+    if current_admin&.read_only?
+      redirect_to network_identity_providers_path(@network),
+        alert: "You don't have permission to manage identity providers."
+    end
+  end
 
   def set_network
     @network = Network.find(params[:network_id])

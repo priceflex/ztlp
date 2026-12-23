@@ -63,7 +63,7 @@ class WebauthnPresenceVerifier
     auth_data_b64 = response_data[:authenticator_data]
     attestation_b64 = response_data[:attestation]
 
-    return { success: false, reason: RESULT_INVALID_CHALLENGE } if client_data_b64.blank? || auth_data_b64.blank?
+    return { success: false, reason: RESULT_INVALID_CHALLENGE } if client_data_b64.blank?
 
     client_data_json = JSON.parse(decode_b64url(client_data_b64))
 
@@ -80,18 +80,16 @@ class WebauthnPresenceVerifier
     # Verify origin matches exactly
     return { success: false, reason: RESULT_INVALID_ORIGIN } unless client_data_json["origin"] == expected_origin
 
-    # Parse authenticator data (minimum 37 bytes)
-    auth_data = decode_b64url(auth_data_b64)
-    return { success: false, reason: RESULT_INVALID_RP_ID } if auth_data.bytesize < 37
-
-    # Extract RP ID hash (first 32 bytes)
-    rp_id_hash = auth_data.byteslice(0, 32)
-    expected_hash = WebauthnCredential.rp_id_hash
-    return { success: false, reason: RESULT_INVALID_RP_ID } unless rp_id_hash == expected_hash
-
-    # Check UP flag (user present, bit 0)
-    flags = auth_data.byteslice(32, 1).unpack1("C")
-    return { success: false, reason: RESULT_MISSING_UP_BIT } unless (flags & 0x01).positive?
+    # Separate authenticator_data is optional when the browser sends a CBOR
+    # attestationObject whose embedded authData carries rpIdHash/flags/signCount.
+    # When provided, validate rpIdHash and UP bit immediately so error reasons
+    # stay exact even if attestation is absent/invalid.
+    explicit_auth_data = auth_data_b64.present? ? decode_b64url(auth_data_b64) : nil
+    if explicit_auth_data
+      return { success: false, reason: RESULT_INVALID_RP_ID } if explicit_auth_data.bytesize < 37
+      return { success: false, reason: RESULT_INVALID_RP_ID } unless explicit_auth_data.byteslice(0, 32) == WebauthnCredential.rp_id_hash
+      return { success: false, reason: RESULT_MISSING_UP_BIT } unless (explicit_auth_data.byteslice(32, 1).unpack1("C") & 0x01).positive?
+    end
 
     # Extract the credential id and COSE public key from the attestation.
     # HW-3 CodeRabbit [6]: the browser sends att.attestationObject — a CBOR map
@@ -99,8 +97,16 @@ class WebauthnPresenceVerifier
     # signCount AND the credential id + COSE key in the attested credential
     # data). Test fixtures may still send the JSON {id, publicKey} form, so
     # decode both shapes.
-    att_result = parse_attestation(attestation_b64, auth_data)
+    att_result = parse_attestation(attestation_b64, explicit_auth_data)
     return { success: false, reason: att_result[:reason] } unless att_result[:success]
+
+    auth_data = explicit_auth_data || att_result[:embedded_auth_data]
+    if explicit_auth_data.nil?
+      return { success: false, reason: RESULT_INVALID_CHALLENGE } if auth_data.nil?
+      return { success: false, reason: RESULT_INVALID_RP_ID } if auth_data.bytesize < 37
+      return { success: false, reason: RESULT_INVALID_RP_ID } unless auth_data.byteslice(0, 32) == WebauthnCredential.rp_id_hash
+      return { success: false, reason: RESULT_MISSING_UP_BIT } unless (auth_data.byteslice(32, 1).unpack1("C") & 0x01).positive?
+    end
 
     credential_id = att_result[:data][:credential_id]
     public_key_cose = att_result[:data][:public_key_cose]
@@ -237,11 +243,15 @@ class WebauthnPresenceVerifier
       end
       embedded = obj.is_a?(Hash) && obj["authData"].is_a?(String) ? obj["authData"].b : nil
       return { success: false, reason: RESULT_INVALID_SIGNATURE } if embedded.nil? || embedded.bytesize < 55
-      # The embedded authData must bind to the same RP/hash/flags/signCount as
-      # the auth_data the browser posted alongside it (anti-mix-and-match).
-      return { success: false, reason: RESULT_INVALID_RP_ID } unless embedded[0, 37] == auth_data[0, 37]
+      # When the browser also posted a separate authenticatorData, verify both
+      # representations agree on rpIdHash/flags/signCount (anti-mix-and-match).
+      if auth_data && embedded[0, 37] != auth_data[0, 37]
+        return { success: false, reason: RESULT_INVALID_RP_ID }
+      end
 
-      return extract_attested_credential(embedded)
+      res = extract_attested_credential(embedded)
+      res[:embedded_auth_data] = embedded if res[:success]
+      return res
     end
 
     # 2) Legacy JSON fixture format: {id, publicKey} (base64url/hex/numbers).

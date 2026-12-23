@@ -332,55 +332,158 @@ impl Envelope {
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod os_seal {
     use super::*;
-    use std::sync::OnceLock;
+    use std::sync::Mutex;
 
-    static SEAL_SECRET: OnceLock<Option<Zeroizing<Vec<u8>>>> = OnceLock::new();
+    static SEAL_SECRET: Mutex<Option<Zeroizing<Vec<u8>>>> = Mutex::new(None);
 
     /// Per-user seal secret (0600, random 32 bytes) stored in the user config directory.
-    pub fn seal_secret() -> Option<&'static Zeroizing<Vec<u8>>> {
-        SEAL_SECRET
-            .get_or_init(|| {
-                // ~/.config/ztlp/.seal_key
-                let home = std::env::var_os("HOME")?;
-                let mut path = std::path::PathBuf::from(home);
-                path.push(".config");
-                path.push("ztlp");
-                path.push(".seal_key");
+    /// Failures are never cached; existing files are never overwritten on read/corrupt errors;
+    /// creation is serialized via a sidecar lock + atomic create_new so concurrent first-runs
+    /// converge on a single secret.
+    pub fn seal_secret() -> Result<Zeroizing<Vec<u8>>, IdentityError> {
+        let mut cache = SEAL_SECRET.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref cached) = *cache {
+            return Ok(cached.clone());
+        }
 
-                // Try to read existing
-                if let Ok(contents) = std::fs::read(&path) {
-                    if contents.len() == KEY_LEN {
-                        return Some(Zeroizing::new(contents));
-                    }
-                }
+        // ~/.config/ztlp/.seal_key
+        let home = std::env::var_os("HOME").ok_or_else(|| {
+            IdentityError::InvalidKey("HOME environment variable not set".to_string())
+        })?;
+        let mut path = std::path::PathBuf::from(home);
+        path.push(".config");
+        path.push("ztlp");
+        path.push(".seal_key");
 
-                // Create new random secret with 0600
-                use std::io::Write;
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
+        let read_existing =
+            |p: &std::path::Path| -> Result<Option<Zeroizing<Vec<u8>>>, IdentityError> {
+                match std::fs::read(p) {
+                Ok(contents) if contents.len() == KEY_LEN => Ok(Some(Zeroizing::new(contents))),
+                Ok(contents) => Err(IdentityError::InvalidKey(format!(
+                    "seal secret at {} has unexpected length {} (expected {}); refusing to overwrite",
+                    p.display(),
+                    contents.len(),
+                    KEY_LEN
+                ))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(IdentityError::InvalidKey(format!(
+                    "failed to read seal secret at {}: {} (refusing to overwrite)",
+                    p.display(),
+                    e
+                ))),
+            }
+            };
 
-                #[allow(unsafe_code)]
-                let mut file = {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .create(true)
-                        .truncate(true)
-                        .mode(0o600)
-                        .open(&path)
-                        .ok()?
-                };
+        // Fast path: already exists
+        if let Some(existing) = read_existing(&path)? {
+            *cache = Some(existing.clone());
+            return Ok(existing);
+        }
 
-                let mut secret = Zeroizing::new(vec![0u8; KEY_LEN]);
-                rand::thread_rng().fill_bytes(secret.as_mut());
-                file.write_all(&secret).ok()?;
-                file.sync_all().ok()?;
-                drop(file);
+        // Ensure parent dir exists before acquiring sidecar lock
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                IdentityError::InvalidKey(format!(
+                    "failed to create seal secret directory {}: {}",
+                    parent.display(),
+                    e
+                ))
+            })?;
+        }
 
-                Some(secret)
-            })
-            .as_ref()
+        // Serialize concurrent creation across processes via stable .seal_key.lock sidecar
+        let _lock = lock_file_blocking(&path)?;
+
+        // Re-check under lock in case another process just created it
+        if let Some(existing) = read_existing(&path)? {
+            *cache = Some(existing.clone());
+            return Ok(existing);
+        }
+
+        // Write secret to a 0600 temp file, fsync, then publish via hard_link (never overwrites)
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut secret = Zeroizing::new(vec![0u8; KEY_LEN]);
+        rand::thread_rng().fill_bytes(secret.as_mut());
+
+        let tmp_name = format!(
+            ".seal_key.tmp.{}.{}",
+            std::process::id(),
+            rand::random::<u64>()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        {
+            let mut tmp = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .map_err(|e| {
+                    IdentityError::InvalidKey(format!("failed to create temp seal secret: {}", e))
+                })?;
+            tmp.write_all(&secret).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                IdentityError::InvalidKey(format!("failed to write temp seal secret: {}", e))
+            })?;
+            tmp.sync_all().map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                IdentityError::InvalidKey(format!("failed to sync temp seal secret: {}", e))
+            })?;
+        }
+
+        let link_res = std::fs::hard_link(&tmp_path, &path);
+        let _ = std::fs::remove_file(&tmp_path);
+
+        match link_res {
+            Ok(()) => {
+                *cache = Some(secret.clone());
+                Ok(secret)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let existing = read_existing(&path)?.ok_or_else(|| {
+                    IdentityError::InvalidKey(
+                        "seal secret disappeared immediately after AlreadyExists".to_string(),
+                    )
+                })?;
+                *cache = Some(existing.clone());
+                Ok(existing)
+            }
+            Err(e) => Err(IdentityError::InvalidKey(format!(
+                "failed to publish seal secret at {}: {}",
+                path.display(),
+                e
+            ))),
+        }
+    }
+
+    fn lock_file_blocking(target: &std::path::Path) -> Result<std::fs::File, IdentityError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let lock_path = lock_sidecar_path(target);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(|e| {
+                IdentityError::InvalidKey(format!(
+                    "failed to open seal secret lock {}: {}",
+                    lock_path.display(),
+                    e
+                ))
+            })?;
+        #[allow(unsafe_code)]
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(IdentityError::InvalidKey(format!(
+                "failed to lock {}: {}",
+                lock_path.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(file)
     }
 
     /// Read the machine-id (stable per physical/VM install).
@@ -402,9 +505,7 @@ mod os_seal {
     /// salt = salt, info = DOMAIN_SEPARATOR).
     pub fn derive_key(salt: &[u8]) -> Result<Zeroizing<[u8; KEY_LEN]>, IdentityError> {
         let machine_id = get_machine_id()?;
-        let secret = seal_secret().ok_or_else(|| {
-            IdentityError::InvalidKey("cannot create/read seal secret".to_string())
-        })?;
+        let secret = seal_secret()?;
         #[allow(unsafe_code)]
         let uid = unsafe { libc::getuid() };
 
@@ -1256,7 +1357,7 @@ mod tests {
             let mut ikm = Vec::new();
             ikm.extend_from_slice(&fake_machine);
             // Include the real seal secret (simulating a different machine but same user)
-            if let Some(secret) = os_seal::seal_secret() {
+            if let Ok(secret) = os_seal::seal_secret() {
                 ikm.extend_from_slice(secret.as_slice());
             }
             ikm.extend_from_slice(&uid.to_le_bytes());

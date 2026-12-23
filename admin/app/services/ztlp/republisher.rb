@@ -14,7 +14,7 @@ module Ztlp
     PUBLISH_INTERVAL = 1.1
 
     # `publisher:` must respond to `publish_user!`, `publish_group!`,
-    # `publish_device!`, and `authority!`, each taking the entity/zone first
+    # `publish_device!`, `publish_gateway_key!`, and `authority!`, each taking the entity/zone first
     # and `ns_client:`/`admin:` keyword args (the Ztlp::Publisher contract).
     # `sleep:` is a callable taking the seconds to sleep (default: Kernel).
     # Returns :no_authority (nothing written) when the zone has no authority seed yet,
@@ -33,6 +33,13 @@ module Ztlp
       zone.groups.order(:name).each { |g| writes << [ g.ns_name, -> { publisher.publish_group!(g, admin: admin) } ] }
       zone.devices.where(status: "enrolled").order(:name).each do |d|
         writes << [ d.ns_name, -> { publisher.publish_device!(d, admin: admin) } ]
+      end
+      # GW-KEY-1 fix: renew every reserved gateway KEY so a name reservation (TTL 24 h on the
+      # wire register path) survives offline gateways. Only gateways with a reserved
+      # reservation_key_hex — a gateway that self-published its own KEY renews it at boot.
+      zone.gateways.where.not(reservation_key_hex: nil).order(:ns_name).includes(:zone).each do |gw|
+        next unless gw.zone.authority_configured?
+        writes << [ gw.ns_name, -> { publisher.publish_gateway_key!(gw, admin: admin) } ]
       end
 
       ok = 0
@@ -54,7 +61,8 @@ module Ztlp
       1 + # authority KEY
         zone.users.where(status: "active").count +
         zone.groups.count +
-        zone.devices.where(status: "enrolled").count
+        zone.devices.where(status: "enrolled").count +
+        zone.gateways.where.not(reservation_key_hex: nil).count # reserved gateway KEY renewals
     end
 
     # The default publisher: Ztlp::Publisher's own class methods, wrapped so
@@ -72,6 +80,10 @@ module Ztlp
 
       def publish_device!(device, ns_client: NsClient, admin: nil, **kw)
         Publisher.publish_device!(device, ns_client: ns_client, admin: admin, **kw)
+      end
+
+      def publish_gateway_key!(gateway, ns_client: NsClient, admin: nil, **kw)
+        Publisher.publish_gateway_key!(gateway, ns_client: ns_client, admin: admin, **kw)
       end
 
       def authority!(zone, ns_client: NsClient, admin: nil, **kw)

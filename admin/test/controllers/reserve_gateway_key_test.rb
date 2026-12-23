@@ -48,6 +48,22 @@ class ReserveGatewayKeyTest < ActionDispatch::IntegrationTest
     Ztlp::Publisher.stubs(:call_register).with do |_ns_client, _addr, **kw|
       kw[:type] == "key"
     end.raises(NoMethodError, "unstubbed") # safety net: tests that do not stub must not hit the wire
+    # The replace guard consults the live NS (ServiceRegistrar.key_lookup -> NsClient.list);
+    # default: no KEY record on the NS, so the guard sees "not reserved" (live wins over a
+    # stale cached column). Tests with a cached reservation stub this to the record they need.
+    stub_live_key(nil)
+  end
+
+  # Stub the live KEY lookup the replace guard makes. Same pattern as
+  # gateway_reservation_test.rb#stub_ns (mocha block stubs do not run in this harness —
+  # see republisher_test.rb — so use .with{...}/.returns). `pub` = the public_key the NS
+  # holds at the gateway's name, nil = no KEY record there (proves "not reserved").
+  # Also stubs the SVC list (the guard only lists keys, but an unexpected svc call must
+  # not hit the real wire either).
+  def stub_live_key(pub)
+    records = pub.nil? ? [] : [ { name: @gw.ns_name, type: "key", data: { "public_key" => pub } } ]
+    Ztlp::NsClient.stubs(:list).with { |_p, _s, **kw| kw[:type] == "key" }.returns(records)
+    Ztlp::NsClient.stubs(:list).with { |_p, _s, **kw| kw[:type] == "svc" }.returns([])
   end
 
   def stub_publish(throw: nil)
@@ -137,6 +153,7 @@ class ReserveGatewayKeyTest < ActionDispatch::IntegrationTest
 
   test "a different existing key is refused unless replace is checked" do
     @gw.update!(reservation_key_hex: OTHER, reservation_checked_at: Time.current)
+    stub_live_key(OTHER) # the live NS agrees with the cache
 
     post reserve_key_service_path(@svc), params: { gateway_key: KEY }
 
@@ -148,8 +165,51 @@ class ReserveGatewayKeyTest < ActionDispatch::IntegrationTest
     refute AuditLog.exists?(action: "service.reserve_gateway_key")
   end
 
+  test "the live NS reservation alone triggers the replace guard even when the cache is stale" do
+    # Cache says KEY (stale), the live NS holds OTHER, the operator pastes a THIRD key
+    # without checking replace: the guard consults the live NS (not the stale cache),
+    # refreshes the cached reservation, and asks the operator to confirm the replacement.
+    @gw.update!(reservation_key_hex: KEY, reservation_checked_at: Time.current)
+    stub_live_key(OTHER)
+
+    post reserve_key_service_path(@svc), params: { gateway_key: "ee" + "11" * 31 }
+
+    assert_redirected_to service_path(@svc)
+    assert_match(/already reserved for key #{OTHER[0, 12]}\.\.\./, flash[:alert])
+    assert_match(/Replace existing key/, flash[:alert])
+    assert_empty @ns.calls, "no NS write without the confirmation"
+    assert_equal OTHER, @gw.reload.reservation_key_hex, "the cached reservation is refreshed from the live NS"
+    refute AuditLog.exists?(action: "service.reserve_gateway_key")
+  end
+
+  test "a live lookup failure degrades to the cached reservation instead of breaking" do
+    @gw.update!(reservation_key_hex: OTHER, reservation_checked_at: Time.current)
+    # Re-stub the live KEY lookup to fail (a later stub replaces the setup's .returns).
+    Ztlp::NsClient.stubs(:list).with { |_p, _s, **kw| kw[:type] == "key" }
+                   .raises(Ztlp::NsClient::NsError.new(0x0C, "timeout"))
+
+    post reserve_key_service_path(@svc), params: { gateway_key: KEY }
+
+    assert_redirected_to service_path(@svc)
+    assert_match(/already reserved for key #{OTHER[0, 12]}\.\.\./, flash[:alert])
+    assert_equal OTHER, @gw.reload.reservation_key_hex
+  end
+
+  test "a live NS with no KEY record lets the reservation through even with a stale cache" do
+    @gw.update!(reservation_key_hex: OTHER, reservation_checked_at: 3.days.ago)
+    stub_live_key(nil) # the NS proves the name is not reserved
+    stub_publish
+
+    post reserve_key_service_path(@svc), params: { gateway_key: KEY }
+
+    assert_redirected_to service_path(@svc)
+    assert_match(/Reserved www\.test\.ztlp for key/, flash[:notice])
+    assert_equal KEY, @gw.reload.reservation_key_hex
+  end
+
   test "replace: \"1\" publishes the new key over the old one and audits both prefixes" do
     @gw.update!(reservation_key_hex: OTHER, reservation_checked_at: Time.current)
+    stub_live_key(OTHER)
     stub_publish
 
     post reserve_key_service_path(@svc), params: { gateway_key: KEY, replace: "1" }
@@ -165,6 +225,7 @@ class ReserveGatewayKeyTest < ActionDispatch::IntegrationTest
 
   test "the same key as the existing reservation needs no replace flag" do
     @gw.update!(reservation_key_hex: KEY, reservation_checked_at: Time.current)
+    stub_live_key(KEY)
     stub_publish
 
     post reserve_key_service_path(@svc), params: { gateway_key: KEY }
@@ -217,7 +278,7 @@ class ReserveGatewayKeyTest < ActionDispatch::IntegrationTest
 
   # ── NS failure paths ──────────────────────────────────────────────
 
-  test "an NS refusal redirects with an alert and leaves the row unreserved" do
+  test "an NS refusal redirects with an alert, keeps the pasted key for the fallback, and leaves the row unreserved" do
     boom = Ztlp::NsClient::NsError.new(0x06, "key_overwrite")
     Ztlp::Publisher.stubs(:call_register).raises(boom)
 
@@ -227,6 +288,12 @@ class ReserveGatewayKeyTest < ActionDispatch::IntegrationTest
     assert_match(/name server refused the reservation/, flash[:alert])
     assert_match(/key_overwrite/, flash[:alert])
     assert_nil @gw.reload.reservation_key_hex, "a refused publish must not mark the row reserved"
+    # Fix: the format-valid key survives the failed publish so the collapsible
+    # ztlp-bootstrap --allow-gateway fallback is immediately available.
+    assert_equal KEY, @gw.reload.expected_key_hex
+    follow_redirect!
+    assert_select "[data-bootstrap-fallback]"
+    assert_select "[data-bootstrap-command]", text: "sudo ./ztlp-bootstrap --allow-gateway #{@gw.ns_name}=#{KEY}"
     refute AuditLog.exists?(action: "service.reserve_gateway_key")
   end
 
@@ -264,8 +331,16 @@ class ReserveGatewayKeyTest < ActionDispatch::IntegrationTest
     assert_select "form[action='#{reserve_key_service_path(@svc)}'] input[type='checkbox'][name='replace'][value='1']"
   end
 
-  test "a reserved name with no pasted key shows no replace checkbox" do
-    @gw.update!(reservation_key_hex: OTHER, reservation_checked_at: Time.current)
+  test "a reserved name with a matching expected key still shows the replace checkbox" do
+    # Fix: an operator replacing the key of an ALREADY-reserved name can check replace on
+    # the very first submit (the guard consults the live NS anyway).
+    @gw.update!(reservation_key_hex: OTHER, expected_key_hex: OTHER, reservation_checked_at: Time.current)
+    get service_path(@svc)
+    assert_select "form[action='#{reserve_key_service_path(@svc)}'] input[type='checkbox'][name='replace'][value='1']"
+  end
+
+  test "an unreserved name shows no replace checkbox" do
+    @gw.update!(reservation_checked_at: Time.current)
     get service_path(@svc)
     assert_select "form[action='#{reserve_key_service_path(@svc)}'] input[type='checkbox'][name='replace']", count: 0
   end

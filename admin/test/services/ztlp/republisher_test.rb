@@ -46,6 +46,12 @@ class RepublisherTest < ActiveSupport::TestCase
       :ok
     end
 
+    def publish_gateway_key!(gateway, ns_client: nil, admin: nil, **kw)
+      maybe_raise(:gateway_key, gateway.ns_name)
+      @calls << [ gateway.ns_name, "gateway_key" ]
+      :ok
+    end
+
     def authority!(zone, ns_client: nil, admin: nil, **kw)
       maybe_raise(:key, zone.name)
       @calls << [ zone.name, "key" ]
@@ -164,5 +170,43 @@ class RepublisherTest < ActiveSupport::TestCase
     publisher = FakePublisher.new
     assert_equal :no_authority, Ztlp::Republisher.run(@zone, admin: @admin, publisher: publisher, sleep: ->(_s) { nil })
     assert_equal [], publisher.calls
+  end
+
+  # ── GW-KEY-1 fix: reserved gateway KEY renewal ───────────────────
+  # A wire-register KEY carries the NS default TTL (24 h for KEY) and an offline
+  # gateway never re-publishes its own; without renewal the reserved name lapses.
+
+  def test_renews_the_gateway_key_of_a_reserved_offline_gateway
+    @zone.gateways.create!(name: "edge", kind: "rust_listen", status: "planned",
+                           reservation_key_hex: "ab" * 32) # never online: the offline case
+    publisher = FakePublisher.new
+    Ztlp::Republisher.run(@zone, admin: @admin, publisher: publisher, sleep: ->(_s) { nil })
+
+    assert_includes publisher.calls, [ "edge.test.ztlp", "gateway_key" ]
+  end
+
+  def test_renews_reserved_gateway_keys_without_touching_unreserved_gateways
+    @zone.gateways.create!(name: "edge", kind: "rust_listen", status: "planned",
+                           reservation_key_hex: "ab" * 32)
+    @zone.gateways.create!(name: "fresh", kind: "rust_listen", status: "planned") # no reservation yet
+    publisher = FakePublisher.new
+    Ztlp::Republisher.run(@zone, admin: @admin, publisher: publisher, sleep: ->(_s) { nil })
+
+    keys = publisher.calls.select { |(_n, t)| t == "gateway_key" }.map(&:first)
+    assert_equal [ "edge.test.ztlp" ], keys
+  end
+
+  def test_gateway_key_renewal_counts_in_count_writes
+    @zone.gateways.create!(name: "edge", kind: "rust_listen", status: "planned",
+                           reservation_key_hex: "ab" * 32)
+    assert_equal 5, Ztlp::Republisher.count_writes(@zone) # authority + alice + staff + device + edge
+  end
+
+  def test_real_publisher_proxy_routes_gateway_key_through_ztlp_publisher
+    @zone.gateways.create!(name: "edge", kind: "rust_listen", status: "planned",
+                           reservation_key_hex: "ab" * 32)
+    gw = @zone.gateways.find_by!(name: "edge")
+    Ztlp::Publisher.expects(:publish_gateway_key!).with(gw, ns_client: Ztlp::NsClient, admin: @admin).returns(:ok)
+    Ztlp::Republisher.run(@zone, admin: @admin)
   end
 end

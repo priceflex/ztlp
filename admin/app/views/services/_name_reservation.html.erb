@@ -5,6 +5,13 @@
 <% gw = @service.gateway %>
 <% reserved = gw.reservation_key_hex.presence %>
 <% expected = gw.expected_key_hex.presence %>
+<%
+  # Fallback command gate (GW-KEY-1 fix): show the collapsible ztlp-bootstrap command while
+  # the panel has not yet proven the reservation is in place. Hidden once the row is reserved
+  # AND the pasted key matches it — that is when the SSH path would be redundant.
+  reserved_ok = reserved.present? && reserved == expected
+  show_fallback = expected.present? && !reserved_ok
+%>
 <div class="panel" data-name-reservation>
   <div class="panel-h"><h2>Name reservation</h2>
     <span class="badge <%= reserved ? "ok" : "warn" %>"><%= reserved ? "reserved" : (gw.reservation_checked_at ? "not reserved" : "not checked") %></span></div>
@@ -30,13 +37,17 @@
       <input type="text" name="gateway_key" id="gateway_key" class="mono" size="66" maxlength="80"
              autocomplete="off" spellcheck="false" value="<%= expected %>"
              placeholder="the Gateway key line the install script printed">
-      <% if reserved && expected.present? && reserved != expected %>
+      <%# GW-KEY-1 fix: show the checkbox whenever ANY reservation exists — an operator
+          pasting a new key over an existing reservation can check it on the first submit. %>
+      <% if reserved %>
         <label class="checkbox"><input type="checkbox" name="replace" value="1"> Replace existing key</label>
       <% end %>
       <button type="submit" class="btn sm primary">Reserve key on name server</button>
     <% end %>
 
-    <% if expected %>
+    <%# Fallback gate (GW-KEY-1 fix): while the reservation is unproven (no KEY yet, or the
+        pasted key differs from the reserved one) the operator keeps the SSH path. %>
+    <% if show_fallback %>
       <details data-bootstrap-fallback>
         <summary class="hint">Fallback: run the command on the name server box</summary>
         <pre class="code-box" data-bootstrap-command>sudo ./ztlp-bootstrap --allow-gateway <%= gw.ns_name %>=<%= expected %></pre>

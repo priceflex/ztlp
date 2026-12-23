@@ -41,6 +41,22 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+# SEC-12: Create a private per-run workspace instead of predictable /tmp paths
+umask 077
+DEMO_DIR=$(mktemp -d)
+chmod 700 "$DEMO_DIR"
+# SEC-12: workspace marker — proves this directory was created by this script.
+# The cleanup guard refuses to rm -rf any directory without this marker.
+DEMO_WORKSPACE_MARKER=".ztlp-demo-workspace"
+: > "$DEMO_DIR/$DEMO_WORKSPACE_MARKER"
+chmod 600 "$DEMO_DIR/$DEMO_WORKSPACE_MARKER"
+echo "✓ Demo workspace: $DEMO_DIR (private)"
+
+# Initialize cleanup state BEFORE installing trap (CodeRabbit remark #4/#6)
+TCPDUMP_CAP_SET=false
+TCPDUMP_PATH=""
+PIDS=()
+
 if [[ -n "${ZTLP_BIN:-}" ]]; then
     ZTLP="$ZTLP_BIN"
 elif command -v ztlp >/dev/null 2>&1; then
@@ -55,7 +71,6 @@ else
     ZTLP="ztlp"  # fall through — will fail at the pre-flight check with a clear error
 fi
 
-DEMO_DIR="${DEMO_DIR:-/tmp/ztlp-demo}"
 NS_SERVER="${NS_SERVER:-127.0.0.1:23096}"
 LISTEN_PORT="${LISTEN_PORT:-23095}"
 TUNNEL_LOCAL_PORT="${TUNNEL_LOCAL_PORT:-2222}"
@@ -66,6 +81,69 @@ DEMO_CLIENT="${DEMO_CLIENT:-alice.tunnel.ztlp}"
 DEMO_EVE="${DEMO_EVE:-eve.tunnel.ztlp}"
 DEMO_ZONE="${DEMO_ZONE:-tunnel.ztlp}"
 SKIP_NS="${SKIP_NS:-false}"
+
+# SEC-12: cleanup function to remove private workspace on exit/interrupt/term
+cleanup() {
+    if [[ -n "${DEMO_DIR:-}" && -d "$DEMO_DIR" ]]; then
+        rm -rf "$DEMO_DIR"
+        echo "✓ Cleaned up private demo workspace: $DEMO_DIR"
+    fi
+}
+
+# Fix signal handlers to actually exit after cleanup (CodeRabbit remark #3/#10)
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap cleanup EXIT
+
+# -------------------------------------------------------------------
+# Safe workspace deletion (CodeRabbit remark: validate workspace before rm -rf)
+# -------------------------------------------------------------------
+# A nonempty directory is not proof of an abandoned workspace. Before any
+# `rm -rf` of a workspace path (DEMO_DIR, ZTLP_DEMO_WORKSPACE, or a path read
+# from demo-workspace-path), require that it is:
+#   - a real directory (not a symlink, -d only, ! -L)
+#   - owned by the current user (-O)
+#   - NOT $HOME and NOT /
+#   - containing the script-created marker file (.ztlp-demo-workspace)
+# Anything else is refused — the directory is left in place.
+assert_safe_workspace() {
+    local ws="$1" label="$2"
+    # Real directory, not a symlink
+    if [[ ! -d "$ws" || -L "$ws" ]]; then
+        echo "✗ Refusing to delete $label '$ws': not a real directory (or is a symlink)" >&2
+        return 1
+    fi
+    # Owned by the current user
+    if [[ ! -O "$ws" ]]; then
+        echo "✗ Refusing to delete $label '$ws': not owned by the current user" >&2
+        return 1
+    fi
+    # Never target $HOME, /, or the workspace marker itself as a parent path
+    if [[ "$ws" == "$HOME" || "$ws" == "/" ]]; then
+        echo "✗ Refusing to delete $label '$ws': protected path" >&2
+        return 1
+    fi
+    # Script-created workspace marker must be present
+    if [[ ! -f "$ws/$DEMO_WORKSPACE_MARKER" ]]; then
+        echo "✗ Refusing to delete $label '$ws': missing $DEMO_WORKSPACE_MARKER marker (not a script-created workspace)" >&2
+        return 1
+    fi
+    return 0
+}
+
+remove_workspace() {
+    local ws="$1" label="$2"
+    if [[ -z "${ws:-}" ]]; then
+        return 0
+    fi
+    if assert_safe_workspace "$ws" "$label"; then
+        rm -rf "$ws"
+        echo "✓ Removed $label: $ws"
+    else
+        warn "Left $label in place: $ws (failed safety checks)"
+        return 1
+    fi
+}
 
 # -------------------------------------------------------------------
 # Argument handling
@@ -84,7 +162,29 @@ for arg in "$@"; do
                 rm -rf "$HOME/.ztlp/users"
                 echo "✓ Cleaned up $HOME/.ztlp/users"
             fi
-            rm -rf "$DEMO_DIR" && echo "✓ Cleaned up $DEMO_DIR" && exit 0 ;;
+            # SEC-12: Clean up private demo workspace
+            if [[ -n "${DEMO_DIR:-}" && -d "$DEMO_DIR" ]]; then
+                if assert_safe_workspace "$DEMO_DIR" "private demo workspace"; then
+                    rm -rf "$DEMO_DIR"
+                    echo "✓ Cleaned up private demo workspace: $DEMO_DIR"
+                else
+                    warn "Left private demo workspace in place: $DEMO_DIR"
+                fi
+            fi
+            # Fix: Let --cleanup target an abandoned workspace (CodeRabbit remark #7)
+            # Validate marker + ownership + not-$HOME before deleting.
+            if [[ -n "${ZTLP_DEMO_WORKSPACE:-}" && -d "$ZTLP_DEMO_WORKSPACE" ]]; then
+                echo "Cleaning up abandoned workspace from previous run..."
+                if assert_safe_workspace "$ZTLP_DEMO_WORKSPACE" "abandoned workspace"; then
+                    rm -rf "$ZTLP_DEMO_WORKSPACE"
+                    rm -f "$HOME/.config/ztlp/demo-workspace-path"
+                    echo "✓ Removed abandoned workspace: $ZTLP_DEMO_WORKSPACE"
+                else
+                    warn "Left abandoned workspace in place: $ZTLP_DEMO_WORKSPACE (failed safety checks)"
+                    warn "If this is a real previous demo workspace, inspect it manually and remove the marker file if needed."
+                fi
+            fi
+            exit 0 ;;
         --help|-h)
             sed -n '2,/^# ==/p' "$0" | head -n -1 | sed 's/^# //'
             exit 0 ;;
@@ -176,6 +276,29 @@ cleanup() {
         rm -rf "$HOME/.ztlp/users"
         echo -e "  ${GREEN}✓${RESET} Cleaned up ~/.ztlp/users"
     fi
+# SEC-12: Clean up private demo workspace (validated: real dir, owned, not $HOME//, has marker)
+if [[ -n "${DEMO_DIR:-}" && -d "$DEMO_DIR" ]]; then
+    if assert_safe_workspace "$DEMO_DIR" "private demo workspace"; then
+        rm -rf "$DEMO_DIR"
+        echo -e "  ${GREEN}✓${RESET} Cleaned up private demo workspace: $DEMO_DIR"
+    else
+        warn "Left private demo workspace in place: $DEMO_DIR"
+    fi
+fi
+# Clean up abandoned workspace from previous run if one exists
+# Validate marker + ownership + not-$HOME// before deleting.
+if [[ -f "$HOME/.config/ztlp/demo-workspace-path" ]]; then
+    ABANDONED=$(cat "$HOME/.config/ztlp/demo-workspace-path" 2>/dev/null || true)
+    if [[ -n "$ABANDONED" && -d "$ABANDONED" ]]; then
+        if assert_safe_workspace "$ABANDONED" "abandoned workspace"; then
+            rm -rf "$ABANDONED"
+            rm -f "$HOME/.config/ztlp/demo-workspace-path"
+            echo -e "  ${GREEN}✓${RESET} Removed abandoned workspace: $ABANDONED"
+        else
+            warn "Left abandoned workspace in place: $ABANDONED (failed safety checks)"
+        fi
+    fi
+fi
     echo -e "${GREEN}✓${RESET} Demo processes stopped."
 }
 trap cleanup EXIT
@@ -268,16 +391,18 @@ if [[ "$SKIP_NS" != "true" ]]; then
     fi
 fi
 
-mkdir -p "$DEMO_DIR"
-success "Demo directory: $DEMO_DIR"
+# SEC-12: Private workspace already created at script start (see top)
+# No need for mkdir -p since mktemp -d created it with proper permissions
 
 # Generate a temporary SSH keypair for the demo so tunnel SSH/SCP works
 # without requiring pre-existing key auth or password prompts.
 DEMO_SSH_KEY="$DEMO_DIR/demo_ssh_key"
-if [[ ! -f "$DEMO_SSH_KEY" ]]; then
-    ssh-keygen -t ed25519 -f "$DEMO_SSH_KEY" -N "" -q -C "ztlp-demo-temp"
-    success "Generated temporary SSH keypair for demo"
-fi
+# SEC-12: Generate fresh keypair in private workspace with proper permissions
+chmod 700 "$DEMO_DIR"
+ssh-keygen -t ed25519 -f "$DEMO_SSH_KEY" -N "" -q -C "ztlp-demo-temp"
+chmod 600 "$DEMO_SSH_KEY"
+chmod 644 "${DEMO_SSH_KEY}.pub"
+success "Generated temporary SSH keypair for demo"
 
 # Add the demo key to authorized_keys (idempotent — skip if already present)
 DEMO_SSH_PUBKEY=$(cat "$DEMO_SSH_KEY.pub")
@@ -285,12 +410,15 @@ mkdir -p "$HOME/.ssh"
 chmod 700 "$HOME/.ssh"
 touch "$HOME/.ssh/authorized_keys"
 chmod 600 "$HOME/.ssh/authorized_keys"
-if ! grep -qF "ztlp-demo-temp" "$HOME/.ssh/authorized_keys" 2>/dev/null; then
-    echo "$DEMO_SSH_PUBKEY" >> "$HOME/.ssh/authorized_keys"
-    success "Added demo key to ~/.ssh/authorized_keys"
-else
-    success "Demo key already in ~/.ssh/authorized_keys"
+
+# Fix: Remove old key entry if it exists before appending new pubkey (CodeRabbit remark #1/#8)
+if grep -qF "ztlp-demo-temp" "$HOME/.ssh/authorized_keys" 2>/dev/null; then
+    grep -v "ztlp-demo-temp" "$HOME/.ssh/authorized_keys" > "$HOME/.ssh/authorized_keys.tmp" 2>/dev/null || true
+    mv "$HOME/.ssh/authorized_keys.tmp" "$HOME/.ssh/authorized_keys" 2>/dev/null || true
 fi
+
+echo "$DEMO_SSH_PUBKEY" >> "$HOME/.ssh/authorized_keys"
+success "Added demo key to ~/.ssh/authorized_keys"
 
 # ⚠ Security warning — the demo key grants SSH access to this machine.
 # The EXIT trap removes it automatically, but if the script is killed
@@ -696,7 +824,8 @@ banner "Act 9 — Throughput Saturation Test"
 
 if [[ "$HAS_SCP" == "true" ]]; then
     TEST_FILE="$DEMO_DIR/throughput_test.bin"
-    SCP_OPTS="-i $DEMO_SSH_KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+    # Fix: Build SCP options as array to preserve paths with spaces (CodeRabbit remark #9)
+    SCP_OPTS=(-i "$DEMO_SSH_KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 
     # Generate test files of increasing size
     for SIZE_MB in 10 50 100; do
@@ -708,7 +837,7 @@ if [[ "$HAS_SCP" == "true" ]]; then
         step "SCP ${SIZE_MB}MB through ZTLP tunnel (port $TUNNEL_LOCAL_PORT)"
         ZTLP_START=$(date +%s%N)
         # shellcheck disable=SC2086
-        scp -P "$TUNNEL_LOCAL_PORT" $SCP_OPTS "$TEST_FILE" "$SSH_USER@127.0.0.1:/dev/null" 2>/dev/null
+        scp -P "$TUNNEL_LOCAL_PORT" "${SCP_OPTS[@]}" "$TEST_FILE" "$SSH_USER@127.0.0.1:/dev/null" 2>/dev/null
         ZTLP_END=$(date +%s%N)
         ZTLP_MS=$(( (ZTLP_END - ZTLP_START) / 1000000 ))
         if [[ "$ZTLP_MS" -gt 0 ]]; then
@@ -721,7 +850,7 @@ if [[ "$HAS_SCP" == "true" ]]; then
         step "SCP ${SIZE_MB}MB direct SSH (port $SSH_PORT) — baseline"
         DIRECT_START=$(date +%s%N)
         # shellcheck disable=SC2086
-        scp -P "$SSH_PORT" $SCP_OPTS "$TEST_FILE" "$SSH_USER@127.0.0.1:/dev/null" 2>/dev/null
+        scp -P "$SSH_PORT" "${SCP_OPTS[@]}" "$TEST_FILE" "$SSH_USER@127.0.0.1:/dev/null" 2>/dev/null
         DIRECT_END=$(date +%s%N)
         DIRECT_MS=$(( (DIRECT_END - DIRECT_START) / 1000000 ))
         if [[ "$DIRECT_MS" -gt 0 ]]; then
@@ -834,7 +963,7 @@ print(f'SENT {count} {elapsed:.3f} {rate:.0f} {atk_total:.3f}')
 " 2>&1 | while read -r line; do
         if [[ "$line" == SENT* ]]; then
             read -r _ SENT_COUNT ELAPSED RATE ATK_CPU <<< "$line"
-            echo "$SENT_COUNT $ELAPSED $RATE $ATK_CPU" > /tmp/ztlp-flood-result
+            echo "$SENT_COUNT $ELAPSED $RATE $ATK_CPU" > "$DEMO_DIR/flood-result"
             info "  Sent $(printf "%'d" "$SENT_COUNT") packets in ${ELAPSED}s ($(printf "%'d" "$RATE") pkt/s)"
         else
             echo "  $line"
@@ -846,9 +975,9 @@ print(f'SENT {count} {elapsed:.3f} {rate:.0f} {atk_total:.3f}')
 
     # Read attacker CPU from Python's resource.getrusage
     ATK_CPU="N/A"
-    if [[ -f /tmp/ztlp-flood-result ]]; then
-        ATK_CPU=$(awk '{print $4}' /tmp/ztlp-flood-result)
-        rm -f /tmp/ztlp-flood-result
+    if [[ -f "$DEMO_DIR/flood-result" ]]; then
+        ATK_CPU=$(awk '{print $4}' "$DEMO_DIR/flood-result")
+        rm -f "$DEMO_DIR/flood-result"
     fi
 
     # Capture listener CPU ticks after and compute delta
@@ -936,7 +1065,7 @@ print(f'SENT {count} {elapsed:.3f} {rate:.0f} {atk_total:.3f}')
 " 2>&1 | while read -r line; do
         if [[ "$line" == SENT* ]]; then
             read -r _ SENT_COUNT ELAPSED RATE ATK_CPU <<< "$line"
-            echo "$SENT_COUNT $ELAPSED $RATE $ATK_CPU" > /tmp/ztlp-flood-result
+            echo "$SENT_COUNT $ELAPSED $RATE $ATK_CPU" > "$DEMO_DIR/flood-result"
             info "  Sent $(printf "%'d" "$SENT_COUNT") packets in ${ELAPSED}s ($(printf "%'d" "$RATE") pkt/s)"
         else
             echo "  $line"
@@ -948,9 +1077,9 @@ print(f'SENT {count} {elapsed:.3f} {rate:.0f} {atk_total:.3f}')
 
     # Read attacker CPU from Python's resource.getrusage
     ATK_CPU="N/A"
-    if [[ -f /tmp/ztlp-flood-result ]]; then
-        ATK_CPU=$(awk '{print $4}' /tmp/ztlp-flood-result)
-        rm -f /tmp/ztlp-flood-result
+    if [[ -f "$DEMO_DIR/flood-result" ]]; then
+        ATK_CPU=$(awk '{print $4}' "$DEMO_DIR/flood-result")
+        rm -f "$DEMO_DIR/flood-result"
     fi
 
     # Capture listener CPU ticks after and compute delta
@@ -1092,5 +1221,6 @@ What you saw:
  14. Three-layer pipeline costs nothing to defend, everything to attack
 EOF
 
-echo -e "\n  ${DIM}Demo artifacts stored in $DEMO_DIR${RESET}"
-echo -e "  ${DIM}Run with --cleanup to remove${RESET}\n"
+# Fix: Update closing message to reflect auto-deletion (CodeRabbit remark #5)
+echo -e "\n  ${DIM}Demo artifacts in $DEMO_DIR will be automatically removed when demo exits.${RESET}"
+echo -e "  ${DIM}If script crashes, run: $0 --cleanup${RESET}\n"

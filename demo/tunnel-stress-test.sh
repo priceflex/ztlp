@@ -12,8 +12,8 @@
 #   ./tunnel-stress-test.sh --cleanup          # Remove artifacts
 #
 # Output:
-#   /tmp/ztlp-stress/logs/              — per-iteration debug logs
-#   /tmp/ztlp-stress/logs/summary.txt   — pass/fail/stall summary
+#   Per-iteration debug logs and summary written to a private workspace
+#   (auto-removed on exit).
 #
 # Requires: ztlp binary in PATH or $ZTLP_BIN
 # ─────────────────────────────────────────────────────────────────────
@@ -23,8 +23,6 @@ set -euo pipefail
 ITERATIONS=20
 FILE_SIZE_MB=10
 TIMEOUT_SECS=60          # per-SCP timeout — anything over this = stall
-STRESS_DIR="/tmp/ztlp-stress"
-LOG_DIR="$STRESS_DIR/logs"
 ZTLP_PORT=23095
 TUNNEL_LOCAL_PORT=2222
 SSH_PORT=22
@@ -43,6 +41,43 @@ info()    { echo -e "  ${CYAN}ℹ${RESET} $1"; }
 success() { echo -e "  ${GREEN}✓${RESET} $1"; }
 warn()    { echo -e "  ${YELLOW}⚠${RESET} $1"; }
 fail()    { echo -e "  ${RED}✗${RESET} $1"; }
+
+# SEC-13: Create a private per-run workspace instead of predictable /tmp paths
+umask 077
+STRESS_DIR=$(mktemp -d)
+chmod 700 "$STRESS_DIR"
+LOG_DIR="$STRESS_DIR/logs"
+mkdir -p "$LOG_DIR"
+info "Stress test workspace: $STRESS_DIR (private)"
+
+# Initialize cleanup state BEFORE installing trap (CodeRabbit remark #2/#10)
+PIDS=()
+
+# Fix signal handlers to actually exit after cleanup (CodeRabbit remark #3/#10)
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+# Fix: Define a safe cleanup handler BEFORE argument parsing (CodeRabbit remark #2/#10)
+cleanup() {
+    echo -e "\n${DIM}Cleaning up...${RESET}"
+    for pid in "${PIDS[@]}"; do
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
+    # Remove demo SSH key
+    if [[ -f "$HOME/.ssh/authorized_keys" ]]; then
+        grep -v "ztlp-stress-temp" "$HOME/.ssh/authorized_keys" > "$HOME/.ssh/authorized_keys.tmp" 2>/dev/null || true
+        mv "$HOME/.ssh/authorized_keys.tmp" "$HOME/.ssh/authorized_keys" 2>/dev/null || true
+        echo -e "  ${GREEN}✓${RESET} Removed stress-test SSH key from authorized_keys"
+    fi
+    # SEC-13: Clean up private stress test workspace
+    if [[ -n "${STRESS_DIR:-}" && -d "$STRESS_DIR" ]]; then
+        rm -rf "$STRESS_DIR"
+        echo -e "  ${GREEN}✓${RESET} Cleaned up private stress test workspace: $STRESS_DIR"
+    fi
+    echo -e "${GREEN}✓${RESET} Cleanup done."
+}
+
+trap cleanup EXIT
 
 # ── Parse arguments ──────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
@@ -64,6 +99,8 @@ while [[ $# -gt 0 ]]; do
             ;;
         -h|--help)
             echo "Usage: $0 [--iterations N] [--size MB] [--timeout SECS] [--port PORT] [--cleanup]"
+            echo "Files in workspace are automatically deleted on exit."
+            echo "If script crashes, run with --cleanup to remove abandoned workspace."
             exit 0
             ;;
         *) echo "Unknown argument: $1"; exit 1 ;;
@@ -84,6 +121,11 @@ cleanup() {
         mv "$HOME/.ssh/authorized_keys.tmp" "$HOME/.ssh/authorized_keys" 2>/dev/null || true
         echo -e "  ${GREEN}✓${RESET} Removed stress-test SSH key from authorized_keys"
     fi
+    # SEC-13: Clean up private stress test workspace
+    if [[ -n "${STRESS_DIR:-}" && -d "$STRESS_DIR" ]]; then
+        rm -rf "$STRESS_DIR"
+        echo -e "  ${GREEN}✓${RESET} Cleaned up private stress test workspace: $STRESS_DIR"
+    fi
     echo -e "${GREEN}✓${RESET} Cleanup done."
 }
 trap cleanup EXIT
@@ -95,23 +137,31 @@ echo -e "${DIM}Iterations: $ITERATIONS | File size: ${FILE_SIZE_MB}MB | Timeout:
 command -v "$ZTLP_BIN" >/dev/null 2>&1 || { fail "ztlp binary not found (set ZTLP_BIN)"; exit 1; }
 info "Using: $($ZTLP_BIN --version 2>&1 || echo 'unknown version')"
 
-mkdir -p "$STRESS_DIR" "$LOG_DIR"
+# SEC-13: Private workspace already created with proper permissions
+# No need for mkdir -p since mktemp -d created it
 
 # ── Generate SSH keypair ─────────────────────────────────────────────
 SSH_KEY="$STRESS_DIR/stress_ssh_key"
-if [[ ! -f "$SSH_KEY" ]]; then
-    ssh-keygen -t ed25519 -f "$SSH_KEY" -N "" -q -C "ztlp-stress-temp"
-    success "Generated temporary SSH keypair"
-fi
+# SEC-13: Generate fresh keypair in private workspace with proper permissions
+chmod 700 "$STRESS_DIR"
+ssh-keygen -t ed25519 -f "$SSH_KEY" -N "" -q -C "ztlp-stress-temp"
+chmod 600 "$SSH_KEY"
+chmod 644 "${SSH_KEY}.pub"
+success "Generated temporary SSH keypair"
 
 mkdir -p "$HOME/.ssh"
 chmod 700 "$HOME/.ssh"
 touch "$HOME/.ssh/authorized_keys"
 chmod 600 "$HOME/.ssh/authorized_keys"
-if ! grep -qF "ztlp-stress-temp" "$HOME/.ssh/authorized_keys" 2>/dev/null; then
-    cat "$SSH_KEY.pub" >> "$HOME/.ssh/authorized_keys"
-    success "Added stress-test key to ~/.ssh/authorized_keys"
+
+# Fix: Remove old key entry if it exists before appending new pubkey (CodeRabbit remark #1/#8)
+if grep -qF "ztlp-stress-temp" "$HOME/.ssh/authorized_keys" 2>/dev/null; then
+    grep -v "ztlp-stress-temp" "$HOME/.ssh/authorized_keys" > "$HOME/.ssh/authorized_keys.tmp" 2>/dev/null || true
+    mv "$HOME/.ssh/authorized_keys.tmp" "$HOME/.ssh/authorized_keys" 2>/dev/null || true
 fi
+
+cat "$SSH_KEY.pub" >> "$HOME/.ssh/authorized_keys"
+success "Added stress-test key to ~/.ssh/authorized_keys"
 
 warn "${BOLD}⚠ SECURITY:${RESET} Temporary SSH key in ~/.ssh/authorized_keys."
 warn "  Auto-removed on exit. If script crashes: ${CYAN}$0 --cleanup${RESET}"
@@ -211,7 +261,7 @@ echo "# Iterations: $ITERATIONS | File: ${FILE_SIZE_MB}MB | Timeout: ${TIMEOUT_S
 echo "# ztlp version: $($ZTLP_BIN --version 2>&1 || echo 'unknown')" >> "$SUMMARY"
 echo "" >> "$SUMMARY"
 
-SCP_OPTS="-i $SSH_KEY -P $TUNNEL_LOCAL_PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o KexAlgorithms=curve25519-sha256"
+SCP_OPTS=(-i "$SSH_KEY" -P "$TUNNEL_LOCAL_PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o KexAlgorithms=curve25519-sha256)
 
 for i in $(seq 1 "$ITERATIONS"); do
     ITER_LOG="$LOG_DIR/iter-$(printf '%03d' "$i").log"
@@ -226,7 +276,7 @@ for i in $(seq 1 "$ITERATIONS"); do
     START_TS=$(date +%s%N)
 
     # Run SCP with timeout
-    if timeout "$TIMEOUT_SECS" scp $SCP_OPTS "$TEST_FILE" "$(whoami)@127.0.0.1:$DEST_FILE" > "$ITER_LOG" 2>&1; then
+    if timeout "$TIMEOUT_SECS" scp "${SCP_OPTS[@]}" "$TEST_FILE" "$(whoami)@127.0.0.1:$DEST_FILE" > "$ITER_LOG" 2>&1; then
         END_TS=$(date +%s%N)
         ELAPSED_MS=$(( (END_TS - START_TS) / 1000000 ))
 
@@ -281,6 +331,12 @@ for i in $(seq 1 "$ITERATIONS"); do
 done
 
 # ── Summary ──────────────────────────────────────────────────────────
+# Fix: Preserve diagnostic results before deleting workspace (CodeRabbit remark #11)
+RESULTS_DIR=$(mktemp -d)
+chmod 700 "$RESULTS_DIR"
+cp "$LOG_DIR"/*.log "$RESULTS_DIR/" 2>/dev/null || true
+cp "$SUMMARY" "$RESULTS_DIR/" 2>/dev/null || true
+
 echo ""
 echo -e "${BOLD}═══════════════════════════════════════════════════${RESET}"
 echo -e "${BOLD} Results${RESET}"
@@ -290,17 +346,17 @@ echo -e "  ${GREEN}PASS:${RESET}  $PASS / $ITERATIONS"
 echo -e "  ${RED}FAIL:${RESET}  $FAIL / $ITERATIONS"
 echo -e "  ${YELLOW}STALL:${RESET} $STALL / $ITERATIONS"
 echo ""
-echo -e "  ${DIM}Logs:    $LOG_DIR/${RESET}"
-echo -e "  ${DIM}Summary: $SUMMARY${RESET}"
+echo -e "  ${DIM}Logs preserved at: $RESULTS_DIR${RESET}"
+echo -e "  ${DIM}Summary: $RESULTS_DIR/summary.txt${RESET}"
 echo ""
 
-echo "" >> "$SUMMARY"
-echo "# TOTALS: pass=$PASS fail=$FAIL stall=$STALL total=$ITERATIONS" >> "$SUMMARY"
+echo "" >> "$RESULTS_DIR/summary.txt"
+echo "# TOTALS: pass=$PASS fail=$FAIL stall=$STALL total=$ITERATIONS" >> "$RESULTS_DIR/summary.txt"
 
 if [[ $STALL -gt 0 ]]; then
-    warn "Found $STALL stalls! Check per-iteration logs in $LOG_DIR/iter-*.log"
-    warn "Full listener log: $LOG_DIR/listener.log"
-    warn "Full client log:   $LOG_DIR/client.log"
+    warn "Found $STALL stalls! Check per-iteration logs in $RESULTS_DIR/iter-*.log"
+    warn "Full listener log: $RESULTS_DIR/listener.log"
+    warn "Full client log:   $RESULTS_DIR/client.log"
 fi
 
 if [[ $FAIL -gt 0 || $STALL -gt 0 ]]; then

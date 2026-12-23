@@ -17,6 +17,15 @@ use tauri::{Manager, WebviewWindowBuilder};
 /// proto `PresenceCallback` so any agent-side presence challenge emits a
 /// `ztlp://presence-prompt` Tauri event the tray/UI can render. Only the
 /// FIRST install wins (later installs no-op), matching the proto contract.
+///
+/// NOTE: The shipped Windows build runs the agent as a separate child process
+/// (peruser.rs:844). This registration lives in the desktop process and is
+/// NOT visible to the child agent process. The `PresenceRetryHandler` and the
+/// automatic 428 retry path are library helpers only in this PR; wiring them
+/// into the agent's production client path requires cross-process IPC (the
+/// agent would need to forward challenges to the desktop over the control
+/// socket). This PR lands the proto-side infrastructure + desktop UI bridge;
+/// the end-to-end agent↔desktop challenge flow is a follow-up.
 fn install_presence_callback(app: &tauri::App) {
     use std::sync::Arc;
     let bridge = Arc::new(hardware_key::DesktopPresenceCallback::new());

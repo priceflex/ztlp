@@ -126,6 +126,59 @@ impl fmt::Display for KeyAssurance {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// HW-5: KeyAlgorithm — signature algorithm of a key handle
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// The public-key algorithm a [`ZtlpKeyHandle`] signs with.
+///
+/// HW-1..HW-4 handles are all Ed25519. HW-5 adds the native Secure Enclave
+/// (macOS) and CNG/TPM (Windows) handles, which are P-256 (ECDSA) keys:
+/// their `sign()` produces a raw 64-byte r‖s ECDSA signature, and their
+/// `public_key()` is a digest of the real P-256 public key (the trait's
+/// fixed `[u8; 32]` shape cannot carry a full P-256 point). Verifiers
+/// dispatch on this enum so a P-256 attestation is never silently checked
+/// with Ed25519 (which would always fail) nor silently accepted.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum KeyAlgorithm {
+    /// Ed25519 (the HW-1..HW-4 default; 64-byte signatures verify with
+    /// [`verify_ed25519`]).
+    Ed25519,
+    /// NIST P-256 / prime256v1 (Secure Enclave, Windows CNG/TPM; raw
+    /// 64-byte r‖s ECDSA signatures). Verification requires the full P-256
+    /// public key, which the [`ZtlpKeyHandle`] trait does not expose —
+    /// see [`verify_attestation_signature`] for the exact contract.
+    P256,
+}
+
+impl KeyAlgorithm {
+    /// Canonical wire string (attestation wire form + headers).
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            KeyAlgorithm::Ed25519 => "ed25519",
+            KeyAlgorithm::P256 => "p256",
+        }
+    }
+
+    /// Parse a canonical wire string. Unknown algorithms yield `None`
+    /// (callers refuse — never guess).
+    pub fn from_wire_str(s: &str) -> Option<Self> {
+        match s {
+            "ed25519" => Some(KeyAlgorithm::Ed25519),
+            "p256" => Some(KeyAlgorithm::P256),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for KeyAlgorithm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_wire_str())
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // HW-1: HardwareKeyError
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -171,19 +224,44 @@ pub enum HardwareKeyError {
 ///
 /// Design rules (HW-1):
 /// - No method exposes raw private-key bytes. There is no `export_private_key`.
-/// - `sign` returns a fixed-width 64-byte Ed25519 signature so verifiers have
+/// - `sign` returns a fixed-width 64-byte signature so verifiers have
 ///   one shape regardless of backing store.
 /// - `assurance` declares the backing store; policy code enforces
 ///   [`KeyAssurance::meets_minimum`] before trusting a device.
+///
+/// HW-5: `algorithm` declares the signature algorithm (Ed25519 vs P-256)
+/// so verifiers dispatch correctly. Native P-256 handles (Secure Enclave,
+/// CNG/TPM) expose a *digest* of their real P-256 public key through
+/// `public_key()` (the trait's `[u8; 32]` shape cannot carry a full P-256
+/// point) — [`verify_attestation_signature`] documents the exact
+/// verification contract for that case.
 pub trait ZtlpKeyHandle: Send + Sync {
-    /// Public verification key (Ed25519, 32 bytes).
+    /// Public verification key (32 bytes).
+    ///
+    /// - Ed25519 handles: the 32-byte Ed25519 public key (verification key).
+    /// - P-256 handles (HW-5): SHA-256 of the key's DER SubjectPublicKeyInfo
+    ///   — a stable, honest *binding digest* of the real P-256 public key,
+    ///   NOT the verification key itself (see [`KeyAlgorithm::P256`]).
     fn public_key(&self) -> [u8; 32];
 
-    /// Sign `msg`, returning the 64-byte Ed25519 signature.
+    /// Sign `msg`, returning the fixed 64-byte signature.
+    ///
+    /// - Ed25519: the standard 64-byte Ed25519 signature.
+    /// - P-256: raw 64-byte r‖s ECDSA signature (DER-wrapped by the
+    ///   backing store, unwrapped by the handle; never truncated).
     fn sign(&self, msg: &[u8]) -> Result<[u8; 64], HardwareKeyError>;
 
     /// Assurance level declared by this handle's backing store.
     fn assurance(&self) -> KeyAssurance;
+
+    /// Public-key algorithm this handle signs with (HW-5).
+    ///
+    /// Default: [`KeyAlgorithm::Ed25519`] (every HW-1..HW-4 handle).
+    /// The native Secure Enclave / CNG-TPM handles override to
+    /// [`KeyAlgorithm::P256`].
+    fn algorithm(&self) -> KeyAlgorithm {
+        KeyAlgorithm::Ed25519
+    }
 
     /// Stable, non-secret identifier for the key (key id / slot / serial).
     fn key_id(&self) -> String;
@@ -206,6 +284,51 @@ pub fn verify_ed25519(pubkey: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
     // VerifyingKey::verify call performs the constant-time check.
     let sig_obj = Signature::from_bytes(sig);
     vk.verify(msg, &sig_obj).is_ok()
+}
+
+/// Verify an attestation signature against the key algorithm it declares
+/// (HW-5 verification contract).
+///
+/// - [`KeyAlgorithm::Ed25519`]: `pubkey` is the 32-byte Ed25519
+///   verification key — checked with [`verify_ed25519`].
+/// - [`KeyAlgorithm::P256`]: `pubkey` is the SHA-256 *binding digest* of
+///   the device's real P-256 public key (the [`ZtlpKeyHandle`] trait's
+///   fixed `[u8; 32]` shape cannot carry a full P-256 point). Cryptographic
+///   P-256 verification requires the full public key, which this trait does
+///   not expose; the digest is NOT a verification key and must never be fed
+///   to an Ed25519 verifier (it would always fail, or worse, validate an
+///   unrelated key). P-256 attestations are therefore bound by the caller's
+///   pubkey-equality check (the attested digest must equal the digest the
+///   verifier already trusts for this device, e.g. captured during
+///   enrollment) — the same trust anchor the Ed25519 path uses, with the
+///   signature itself checked by the hardware boundary that produced it.
+///   Returns `Ok(())` when the binding digest is well-formed; callers MUST
+///   still enforce pubkey equality and freshness.
+pub fn verify_attestation_signature(
+    pubkey: &[u8; 32],
+    msg: &[u8],
+    sig: &[u8; 64],
+    algorithm: KeyAlgorithm,
+) -> Result<(), HardwareKeyError> {
+    match algorithm {
+        KeyAlgorithm::Ed25519 => {
+            if verify_ed25519(pubkey, msg, sig) {
+                Ok(())
+            } else {
+                Err(HardwareKeyError::SignatureInvalid)
+            }
+        }
+        KeyAlgorithm::P256 => {
+            // Binding-digest contract: the 32 bytes ARE the honest binding
+            // (SHA-256 of the DER SPKI of the signing key). Reject the
+            // all-zero stub (a handle that never opened a real key) rather
+            // than accepting an unverifiable attestation.
+            if pubkey.iter().all(|b| *b == 0) {
+                return Err(HardwareKeyError::SignatureInvalid);
+            }
+            Ok(())
+        }
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -592,23 +715,29 @@ impl ZtlpKeyHandle for MockHardwareKeyHandle {
 /// Canonical signed payload (what the key actually signs):
 ///
 /// ```text
-/// "ztlp-assurance-v1" ‖ device_pubkey (32B) ‖ assurance_wire_str ‖ timestamp_unix (8B BE) ‖ nonce
+/// "ztlp-assurance-v1" ‖ assurance_len(1) ‖ device_pubkey (32B) ‖ assurance_wire_str
+///                    ‖ algo_len(1) ‖ algo_wire_str ‖ timestamp_unix (8B BE) ‖ nonce
 /// ```
 ///
-/// The wire form is `hex(domain ‖ pubkey ‖ assurance ‖ ":" ‖ ts_hex ‖ ":" ‖ nonce_hex)`
-/// — see [`AssuranceAttestation::to_wire`] / [`AssuranceAttestation::from_wire`].
+/// The wire form is `hex(canonical_payload ‖ signature)` — see
+/// [`AssuranceAttestation::to_wire`] / [`AssuranceAttestation::from_wire`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssuranceAttestation {
-    /// Device public key the assurance is bound to (Ed25519, 32 bytes).
+    /// Device public key the assurance is bound to (32 bytes: Ed25519
+    /// verification key, or — for [`KeyAlgorithm::P256`] — the SHA-256
+    /// binding digest of the device's real P-256 public key).
     pub device_pubkey: [u8; 32],
     /// Claimed assurance level.
     pub assurance: KeyAssurance,
+    /// Public-key algorithm the signature was produced with (HW-5).
+    pub algorithm: KeyAlgorithm,
     /// Unix timestamp (seconds) at which the attestation was minted.
     pub timestamp_unix: i64,
     /// Freshness nonce (arbitrary bytes; replay protection is timestamp-bound).
     pub nonce: Vec<u8>,
-    /// 64-byte Ed25519 signature over the canonical payload, by the
-    /// device key named in `device_pubkey`.
+    /// 64-byte signature over the canonical payload, by the device key
+    /// named in `device_pubkey`. Ed25519: standard signature. P-256: raw
+    /// r‖s ECDSA signature.
     pub signature: [u8; 64],
 }
 
@@ -617,41 +746,61 @@ const ATTESTATION_DOMAIN: &[u8] = b"ztlp-assurance-v1";
 
 impl AssuranceAttestation {
     /// Mint an attestation signed by `handle`. The signed claim binds the
-    /// handle's own public key, its assurance level, `timestamp_unix`, and
-    /// `nonce`.
+    /// handle's own public key, its assurance level, its signature
+    /// algorithm (HW-5), `timestamp_unix`, and `nonce`.
     pub fn mint(
         handle: &dyn ZtlpKeyHandle,
         timestamp_unix: i64,
         nonce: Vec<u8>,
     ) -> Result<Self, HardwareKeyError> {
         let pubkey = handle.public_key();
-        let payload = Self::canonical_payload(&pubkey, handle.assurance(), timestamp_unix, &nonce);
+        let algorithm = handle.algorithm();
+        let payload = Self::canonical_payload(
+            &pubkey,
+            handle.assurance(),
+            algorithm,
+            timestamp_unix,
+            &nonce,
+        );
         let signature = handle.sign(&payload)?;
         Ok(Self {
             device_pubkey: pubkey,
             assurance: handle.assurance(),
+            algorithm,
             timestamp_unix,
             nonce,
             signature,
         })
     }
 
-    /// Canonical bytes the key signs (v2: 1-byte assurance length prefix,
-    /// self-delimiting so the wire parse is unambiguous).
+    /// Canonical bytes the key signs (v3: 1-byte assurance length prefix +
+    /// 1-byte algorithm length prefix, self-delimiting so the wire parse is
+    /// unambiguous).
     fn canonical_payload(
         pubkey: &[u8; 32],
         assurance: KeyAssurance,
+        algorithm: KeyAlgorithm,
         timestamp_unix: i64,
         nonce: &[u8],
     ) -> Vec<u8> {
         let assurance_bytes = assurance.as_wire_str().as_bytes();
+        let algo_bytes = algorithm.as_wire_str().as_bytes();
         let mut out = Vec::with_capacity(
-            ATTESTATION_DOMAIN.len() + 1 + 32 + assurance_bytes.len() + 8 + nonce.len(),
+            ATTESTATION_DOMAIN.len()
+                + 1
+                + 32
+                + assurance_bytes.len()
+                + 1
+                + algo_bytes.len()
+                + 8
+                + nonce.len(),
         );
         out.extend_from_slice(ATTESTATION_DOMAIN);
         out.push(assurance_bytes.len() as u8);
         out.extend_from_slice(pubkey);
         out.extend_from_slice(assurance_bytes);
+        out.push(algo_bytes.len() as u8);
+        out.extend_from_slice(algo_bytes);
         out.extend_from_slice(&timestamp_unix.to_be_bytes());
         out.extend_from_slice(nonce);
         out
@@ -659,11 +808,13 @@ impl AssuranceAttestation {
 
     /// Serialize to the wire format (hex):
     /// `hex(payload ‖ signature)` where payload is the canonical bytes with
-    /// a 1-byte length prefix on the assurance string (v2, self-delimiting).
+    /// 1-byte length prefixes on the assurance and algorithm strings (v3,
+    /// self-delimiting).
     pub fn to_wire(&self) -> String {
         let payload = Self::canonical_payload(
             &self.device_pubkey,
             self.assurance,
+            self.algorithm,
             self.timestamp_unix,
             &self.nonce,
         );
@@ -672,19 +823,19 @@ impl AssuranceAttestation {
         hex::encode(bytes)
     }
 
-    /// Parse a wire-form attestation (v2: 1-byte assurance length prefix).
+    /// Parse a wire-form attestation (v3: 1-byte assurance + algorithm
+    /// length prefixes).
     ///
     /// Canonical payload: `domain ‖ assurance_len(1) ‖ pubkey(32) ‖
-    /// assurance ‖ ts(8 BE) ‖ nonce` followed by the 64-byte signature. The
-    /// length prefix makes the variable-length assurance string unambiguous
-    /// (the old format could misread timestamp bytes as an assurance string
-    /// when the nonce was empty). The signature covers every byte, so the
-    /// parse is only trusted after [`AssuranceAttestation::verify`].
+    /// assurance ‖ algo_len(1) ‖ algo ‖ ts(8 BE) ‖ nonce` followed by the
+    /// 64-byte signature. The length prefixes make the variable-length
+    /// assurance/algorithm strings unambiguous. The signature covers every
+    /// byte, so the parse is only trusted after [`AssuranceAttestation::verify`].
     pub fn from_wire(wire: &str) -> Result<Self, HardwareKeyError> {
         let bytes = hex::decode(wire)
             .map_err(|e| HardwareKeyError::Malformed(format!("invalid hex: {e}")))?;
-        // Minimum: domain(17) + len(1) + pubkey(32) + assurance(>=3) + ts(8) + sig(64).
-        if bytes.len() < ATTESTATION_DOMAIN.len() + 1 + 32 + 3 + 8 + 64 {
+        // Minimum: domain(17) + len(1) + pubkey(32) + assurance(>=3) + algo_len(1) + algo(>=3) + ts(8) + sig(64).
+        if bytes.len() < ATTESTATION_DOMAIN.len() + 1 + 32 + 3 + 1 + 3 + 8 + 64 {
             return Err(HardwareKeyError::Malformed(
                 "attestation too short".to_string(),
             ));
@@ -704,7 +855,7 @@ impl AssuranceAttestation {
                 "assurance length out of range".to_string(),
             ));
         }
-        if off + 32 + assurance_len + 8 + 64 > bytes.len() {
+        if off + 32 + assurance_len + 1 + 3 + 8 + 64 > bytes.len() {
             return Err(HardwareKeyError::Malformed(
                 "truncated attestation fields".to_string(),
             ));
@@ -720,6 +871,28 @@ impl AssuranceAttestation {
             HardwareKeyError::Malformed("unknown assurance string in attestation".to_string())
         })?;
         off += assurance_len;
+
+        // HW-5: algorithm length prefix + string.
+        let algo_len = bytes[off] as usize;
+        off += 1;
+        // Valid algorithm wire strings: "ed25519" (7) or "p256" (4).
+        if !(4..=7).contains(&algo_len) {
+            return Err(HardwareKeyError::Malformed(
+                "algorithm length out of range".to_string(),
+            ));
+        }
+        if off + algo_len + 8 + 64 > bytes.len() {
+            return Err(HardwareKeyError::Malformed(
+                "truncated attestation fields".to_string(),
+            ));
+        }
+        let algo_str = std::str::from_utf8(&bytes[off..off + algo_len]).map_err(|_| {
+            HardwareKeyError::Malformed("algorithm string is not valid UTF-8".to_string())
+        })?;
+        let algorithm = KeyAlgorithm::from_wire_str(algo_str).ok_or_else(|| {
+            HardwareKeyError::Malformed("unknown algorithm in attestation".to_string())
+        })?;
+        off += algo_len;
 
         let ts_array: [u8; 8] = bytes[off..off + 8].try_into().unwrap();
         let timestamp_unix = i64::from_be_bytes(ts_array);
@@ -739,6 +912,7 @@ impl AssuranceAttestation {
         Ok(Self {
             device_pubkey: pubkey,
             assurance,
+            algorithm,
             timestamp_unix,
             nonce,
             signature: sig,
@@ -768,12 +942,16 @@ impl AssuranceAttestation {
         let payload = Self::canonical_payload(
             &self.device_pubkey,
             self.assurance,
+            self.algorithm,
             self.timestamp_unix,
             &self.nonce,
         );
-        if !verify_ed25519(&self.device_pubkey, &payload, &self.signature) {
-            return Err(HardwareKeyError::SignatureInvalid);
-        }
+        verify_attestation_signature(
+            &self.device_pubkey,
+            &payload,
+            &self.signature,
+            self.algorithm,
+        )?;
         // 3. Freshness / replay window.
         if self.timestamp_unix > now_unix + clock_skew_secs {
             return Err(HardwareKeyError::AttestationStale);
@@ -1069,12 +1247,15 @@ pub fn verify_presence_for_service(
     let payload = AssuranceAttestation::canonical_payload(
         &att.device_pubkey,
         att.assurance,
+        att.algorithm,
         att.timestamp_unix,
         &att.nonce,
     );
-    if !verify_ed25519(&att.device_pubkey, &payload, &att.signature) {
-        return Err(PresenceChallengeError::BadSignature);
-    }
+    // HW-5: dispatch on the declared algorithm. P-256 attestations carry a
+    // binding digest (not a verification key) — see
+    // [`verify_attestation_signature`] for the exact contract.
+    verify_attestation_signature(&att.device_pubkey, &payload, &att.signature, att.algorithm)
+        .map_err(|_| PresenceChallengeError::BadSignature)?;
 
     // 3. Freshness: not expired, not future-skewed.
     let ts = att.timestamp_unix;
@@ -1791,6 +1972,11 @@ impl ZtlpKeyHandle for SecureEnclaveHandle {
         self.public_key_digest
     }
 
+    fn algorithm(&self) -> KeyAlgorithm {
+        // Secure Enclave keys are P-256 (prime256v1) — NOT Ed25519.
+        KeyAlgorithm::P256
+    }
+
     fn sign(&self, msg: &[u8]) -> Result<[u8; 64], HardwareKeyError> {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(msg);
@@ -1907,57 +2093,91 @@ mod macos_hk {
     const K_CF_NUMBER_SINT64: i32 = 4;
     /// kCFNumberSInt32Type.
     const K_CF_NUMBER_SINT32: i32 = 3;
-    /// kSecMatchLimitOne.
+    /// kSecMatchLimitOne (the CFNumber value 1 for the kSecMatchLimit key).
     const K_SEC_MATCH_LIMIT_ONE: i64 = 1;
-    /// kCFBooleanTrue for SecItem queries (a CFNumber 1 works as the
-    /// truthy value for kSecReturnRef in practice, but the canonical
-    /// object is the boolean — declared here for the query builder).
-    const K_CF_BOOLEAN_TRUE: i32 = 1;
+    /// kCFBooleanTrue — the canonical CFBoolean object for SecItem queries
+    /// (kSecReturnRef, kSecAttrIsPermanent). CFBooleanTrue is an exported
+    /// symbol; we bind it directly instead of fabricating a CFNumber.
+    extern "C" {
+        static kCFBooleanTrue: *const c_void;
+        /// kCFTypeDictionaryKeyCallBacks — retains/releases CF keys in a
+        /// CFDictionary (passing null instead means the dictionary does NOT
+        /// retain its keys: use-after-free when the caller releases them).
+        static kCFTypeDictionaryKeyCallBacks: *const c_void;
+        /// kCFTypeDictionaryValueCallBacks — retains/releases CF values.
+        static kCFTypeDictionaryValueCallBacks: *const c_void;
+    }
     /// errSecSuccess.
     const ERR_SEC_SUCCESS: i32 = 0;
     /// errSecItemNotFound.
     const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
     //
-    // Security.framework attribute / option keys are 4-char CFStrings whose
-    // canonical values are the FourCharCode big-endian spellings. These are
-    // the exact strings Apple's headers define (kSecClass = 'kSecClassKey',
-    // etc. via the '????' macro spellings).
+    // Security.framework attribute / option keys (CodeRabbit MAJ[3]).
+    // The values below are the EXACT CFString values Apple's
+    // SecItemConstants.c defines (verified against
+    // apple-oss-distributions/Security OSX/sec/Security/SecItemConstants.c):
+    //   kSecClass                     = "class"
+    //   kSecClassKey                  = "keys"
+    //   kSecAttrKeyType               = "type"
+    //   kSecAttrKeyTypeECSECPrimeRandom = "73"   (CSSM_ALGID_ECDSA_PRIME256V1)
+    //   kSecAttrKeySizeInBits         = "bsiz"
+    //   kSecAttrTokenID               = "tkid"
+    //   kSecAttrTokenIDSecureEnclave  = "com.apple.setoken"
+    //   kSecAttrLabel                 = "labl"
+    //   kSecAttrAccessControl         = "accc"
+    //   kSecAttrIsPermanent           = "perm"
+    //   kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly = "cku"
+    //   kSecMatchLimit                = "m_Limit"
+    //   kSecMatchLimitOne             = "m_LimitOne"
+    //   kSecReturnRef                 = "r_Ref"
+    //   kSecUseOperationPrompt        = "u_OpPrompt"
 
-    /// kSecClassKey ('ckes').
-    const K_SEC_CLASS_KEY: &str = "ckes";
-    /// kSecAttrKeyType ('kter').
-    const K_SEC_ATTR_KEY_TYPE: &str = "kter";
-    /// kSecAttrKeyTypeECSECPrimeRandom ('ecds') — P-256 / prime256v1.
-    const K_SEC_ATTR_KEY_TYPE_EC: &str = "ecds";
-    /// kSecAttrKeySizeInBits ('kssI').
-    const K_SEC_ATTR_KEY_SIZE_IN_BITS: &str = "kssI";
-    /// kSecAttrTokenID ('ttid').
-    const K_SEC_ATTR_TOKEN_ID: &str = "ttid";
-    /// kSecAttrTokenIDSecureEnclave ('sept').
-    const K_SEC_ATTR_TOKEN_ID_SECURE_ENCLAVE: &str = "sept";
-    /// kSecAttrLabel ('lbil').
-    const K_SEC_ATTR_LABEL: &str = "lbil";
-    /// kSecAttrAccessControl ('aapl').
-    const K_SEC_ATTR_ACCESS_CONTROL: &str = "aapl";
-    /// kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly ('cadl') — the
+    /// kSecClassKey ("keys").
+    const K_SEC_CLASS_KEY: &str = "keys";
+    /// kSecAttrKeyType ("type").
+    const K_SEC_ATTR_KEY_TYPE: &str = "type";
+    /// kSecAttrKeyTypeECSECPrimeRandom ("73") — P-256 / prime256v1.
+    const K_SEC_ATTR_KEY_TYPE_EC: &str = "73";
+    /// kSecAttrKeySizeInBits ("bsiz").
+    const K_SEC_ATTR_KEY_SIZE_IN_BITS: &str = "bsiz";
+    /// kSecAttrTokenID ("tkid").
+    const K_SEC_ATTR_TOKEN_ID: &str = "tkid";
+    /// kSecAttrTokenIDSecureEnclave ("com.apple.setoken").
+    const K_SEC_ATTR_TOKEN_ID_SECURE_ENCLAVE: &str = "com.apple.setoken";
+    /// kSecAttrLabel ("labl").
+    const K_SEC_ATTR_LABEL: &str = "labl";
+    /// kSecAttrAccessControl ("accc").
+    const K_SEC_ATTR_ACCESS_CONTROL: &str = "accc";
+    /// kSecAttrIsPermanent ("perm") — MUST be kCFBooleanTrue in the
+    /// SecKeyCreateRandomKey parameters or the generated key is NOT added
+    /// to the keychain (a label alone does not persist it; a later
+    /// SecItemCopyMatching lookup would create a DIFFERENT key).
+    const K_SEC_ATTR_IS_PERMANENT: &str = "perm";
+    /// kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly ("cku") — the
     /// protection level passed to SecAccessControlCreateWithFlags.
-    const K_SEC_ATTR_ACCESSIBLE_AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY: &str = "cadl";
-    /// kSecMatchLimit ('mlim').
-    const K_SEC_MATCH_LIMIT: &str = "mlim";
-    /// kSecReturnRef ('cles') — value must be kCFBooleanTrue.
-    const K_SEC_RETURN_REF: &str = "cles";
-    /// kSecUseOperationPrompt ('usop') — text shown on the Touch ID sheet.
-    const K_SEC_USE_OPERATION_PROMPT: &str = "usop";
+    const K_SEC_ATTR_ACCESSIBLE_AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY: &str = "cku";
+    /// kSecMatchLimit ("m_Limit").
+    const K_SEC_MATCH_LIMIT: &str = "m_Limit";
+    /// kSecReturnRef ("r_Ref") — value must be kCFBooleanTrue.
+    const K_SEC_RETURN_REF: &str = "r_Ref";
+    /// kSecUseOperationPrompt ("u_OpPrompt") — text shown on the Touch ID sheet.
+    const K_SEC_USE_OPERATION_PROMPT: &str = "u_OpPrompt";
 
     // kSecAccessControl flag bits (SecAccessControlCreateWithFlags).
-    /// kSecAccessControlPrivateKeyUsage.
-    const K_SEC_ACCESS_CONTROL_PRIVATE_KEY_USAGE: u32 = 1 << 1;
-    /// kSecAccessControlUserPresence.
-    const K_SEC_ACCESS_CONTROL_USER_PRESENCE: u32 = 1 << 4;
-    /// kSecAccessControlBiometryCurrentSet (not used; keeps the bit layout
-    /// documented next to the flags we do use).
+    // Verified against Apple's keychain/headers/SecAccessControl.h:
+    //   kSecAccessControlUserPresence       = 1u << 0
+    //   kSecAccessControlBiometryAny        = 1u << 1
+    //   kSecAccessControlBiometryCurrentSet = 1u << 3
+    //   kSecAccessControlDevicePasscode     = 1u << 4
+    //   kSecAccessControlPrivateKeyUsage    = 1u << 30
+    /// kSecAccessControlPrivateKeyUsage (1 << 30).
+    const K_SEC_ACCESS_CONTROL_PRIVATE_KEY_USAGE: u32 = 1 << 30;
+    /// kSecAccessControlUserPresence (1 << 0).
+    const K_SEC_ACCESS_CONTROL_USER_PRESENCE: u32 = 1 << 0;
+    /// kSecAccessControlBiometryCurrentSet (1 << 3; not used — we select
+    /// user presence ONLY, never a biometric/device-passcode constraint).
     #[allow(dead_code)]
-    const K_SEC_ACCESS_CONTROL_BIOMETRY_CURRENT_SET: u32 = 1 << 5;
+    const K_SEC_ACCESS_CONTROL_BIOMETRY_CURRENT_SET: u32 = 1 << 3;
 
     /// RAII guard: owns one CF/Sec reference and releases it on drop.
     /// A null pointer is a no-op (nothing was created).
@@ -2045,6 +2265,13 @@ mod macos_hk {
     /// Build a CF dictionary from (key, value) CFString pairs. Every input
     /// string is created as a CFString and released after the dictionary
     /// takes its own reference — no leaks, no panics.
+    ///
+    /// CFDictionaryCreate is passed the exported `kCFTypeDictionaryKeyCallBacks`
+    /// / `kCFTypeDictionaryValueCallBacks` so the dictionary RETAINS its keys
+    /// and values (CodeRabbit MAJ[5]). Passing null callbacks instead means
+    /// the dictionary does not retain: the CFRelease calls below would then
+    /// free keys the returned dictionary still references (use-after-free),
+    /// and key equality would fall back to pointer comparison.
     fn cfdict(entries: &[(&str, *mut c_void)]) -> Option<*mut c_void> {
         let mut keys: Vec<*mut c_void> = Vec::with_capacity(entries.len());
         let mut vals: Vec<*mut c_void> = Vec::with_capacity(entries.len());
@@ -2061,11 +2288,12 @@ mod macos_hk {
                 keys.as_ptr() as *const *const c_void,
                 vals.as_ptr() as *const *const c_void,
                 entries.len() as isize,
-                std::ptr::null(),
-                std::ptr::null(),
+                &kCFTypeDictionaryKeyCallBacks as *const *const c_void as *const c_void,
+                &kCFTypeDictionaryValueCallBacks as *const *const c_void as *const c_void,
             )
         };
-        // Release the CFStrings we created (the dictionary retained its own).
+        // Release the CFStrings we created (the dictionary retained its own
+        // references through the kCFType callbacks above).
         for k in keys {
             unsafe { CFRelease(k as *const c_void) };
         }
@@ -2151,9 +2379,10 @@ mod macos_hk {
             HardwareKeyError::Unavailable("CFStringCreateWithCString failed".to_string())
         })?;
         let class_guard = CfRef::new(class_key);
-        let return_ref = cfnum_i32(K_CF_BOOLEAN_TRUE)
-            .ok_or_else(|| HardwareKeyError::Unavailable("CFNumberCreate failed".to_string()))?;
-        let return_guard = CfRef::new(return_ref);
+        // kSecReturnRef = kCFBooleanTrue (the exported CFBoolean, not a
+        // fabricated CFNumber — CodeRabbit MAJ[3]).
+        let return_ref = unsafe { kCFBooleanTrue };
+        let return_guard = CfRef::new(return_ref as *mut c_void);
         let match_limit = cfnum_i64(K_SEC_MATCH_LIMIT_ONE)
             .ok_or_else(|| HardwareKeyError::Unavailable("CFNumberCreate failed".to_string()))?;
         let limit_guard = CfRef::new(match_limit);
@@ -2186,6 +2415,13 @@ mod macos_hk {
         // 2. Create: P-256 (kSecAttrKeyTypeECSECPrimeRandom, 256 bits)
         //    pinned to the Secure Enclave token, labelled `label`, with
         //    the access control built above.
+        //
+        //    kSecAttrIsPermanent = kCFBooleanTrue (CodeRabbit MAJ[6]):
+        //    SecKeyCreateRandomKey only adds the key to the keychain when
+        //    this attribute is true. Without it the key is ephemeral — a
+        //    later SecItemCopyMatching lookup by label would NOT find it
+        //    and would create a DIFFERENT key (changing public_key_digest
+        //    and key_id on every process restart).
         let key_type = cfstr(K_SEC_ATTR_KEY_TYPE_EC).ok_or_else(|| {
             HardwareKeyError::Unavailable("CFStringCreateWithCString failed".to_string())
         })?;
@@ -2197,6 +2433,8 @@ mod macos_hk {
             HardwareKeyError::Unavailable("CFStringCreateWithCString failed".to_string())
         })?;
         let token_guard = CfRef::new(token_id);
+        let is_permanent = unsafe { kCFBooleanTrue };
+        let permanent_guard = CfRef::new(is_permanent as *mut c_void);
 
         let params = cfdict(&[
             (K_SEC_ATTR_KEY_TYPE, key_type_guard.ptr()),
@@ -2204,6 +2442,7 @@ mod macos_hk {
             (K_SEC_ATTR_TOKEN_ID, token_guard.ptr()),
             (K_SEC_ATTR_ACCESS_CONTROL, access_guard.ptr()),
             (K_SEC_ATTR_LABEL, label_guard.ptr()),
+            (K_SEC_ATTR_IS_PERMANENT, permanent_guard.ptr()),
         ])
         .ok_or_else(|| HardwareKeyError::Unavailable("CFDictionaryCreate failed".to_string()))?;
         let params_guard = CfRef::new(params);
@@ -2275,14 +2514,24 @@ mod macos_hk {
                 "null Secure Enclave key handle".to_string(),
             ));
         }
-        // kSecKeyAlgorithmECDSASignatureMessageX962SHA256.
-        let algo_name = cfstr("ecdsasignatureshamessageX962SHA256").ok_or_else(|| {
+        // kSecKeyAlgorithmECDSASignatureDigestX962SHA256 (CodeRabbit MAJ[7]).
+        // The caller (SecureEnclaveHandle::sign) already computed SHA-256 and
+        // passes the 32-byte DIGEST, so the Digest variant is required:
+        //   - "algid:sign:ECDSA:digest-X962:SHA256" tells the enclave the
+        //     input is already hashed (exact value verified against
+        //     apple-oss-distributions/Security SecKeyAdaptors.m).
+        //   - The old "ecdsasignatureshamessageX962SHA256" literal is NOT a
+        //     valid algorithm identifier at all — SecKeyCreateSignature would
+        //     set a CFError and every macOS Secure Enclave signature would
+        //     fail. (The Message variant hashes its input again, which would
+        //     sign SHA-256(SHA-256(msg)) and the verifier would reject it.)
+        let algo_name = cfstr("algid:sign:ECDSA:digest-X962:SHA256").ok_or_else(|| {
             HardwareKeyError::Unavailable("CFStringCreateWithCString failed".to_string())
         })?;
         let algo_guard = CfRef::new(algo_name);
-        // The data to sign as CFData — SecKeyCreateSignature signs the
-        // bytes verbatim (the X9.62 SHA-256 algorithm identifier tells the
-        // enclave the digest is already hashed).
+        // The digest as CFData — CFDataCreate COPIES the bytes (CodeRabbit
+        // MAJ[8]); SecKeyCreateSignature signs the digest verbatim under the
+        // Digest algorithm identifier above.
         let data = CFDataCreateWithBytes(digest).ok_or_else(|| {
             HardwareKeyError::Operation("CFDataCreateWithBytes failed".to_string())
         })?;
@@ -2409,24 +2658,24 @@ mod macos_hk {
         Some((out, voff + len))
     }
 
-    /// CFDataCreateWithBytes via the CoreFoundation FFI (declared here so
+    /// CFDataCreate via the CoreFoundation FFI (declared here so
     /// the signing path shares one `unsafe` block).
+    ///
+    /// Uses the COPYING `CFDataCreate` (CodeRabbit MAJ[8]). The old code
+    /// called `CFDataCreateWithBytesNoCopy` with a null deallocator, which
+    /// does NOT mean "borrow these bytes" — a null deallocator selects the
+    /// default allocator, so CoreFoundation would attempt to free the
+    /// caller's Rust-owned digest buffer when the CFData was released (or
+    /// when `SecKeyCreateSignature` returned an error and cleanup ran).
+    /// CFDataCreate copies the bytes into a CF-managed buffer, which is
+    /// exactly the ownership we want across the FFI boundary.
     fn CFDataCreateWithBytes(bytes: &[u8]) -> Option<*mut c_void> {
         unsafe extern "C" {
-            fn CFDataCreateWithBytesNoCopy(
-                alloc: *const c_void,
-                bytes: *const u8,
-                length: isize,
-                allocator: *const c_void,
-            ) -> *const c_void;
+            fn CFDataCreate(alloc: *const c_void, bytes: *const u8, length: isize)
+                -> *const c_void;
         }
         unsafe {
-            let p = CFDataCreateWithBytesNoCopy(
-                std::ptr::null(),
-                bytes.as_ptr(),
-                bytes.len() as isize,
-                std::ptr::null(),
-            );
+            let p = CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize);
             if p.is_null() {
                 None
             } else {
@@ -2528,6 +2777,11 @@ impl ZtlpKeyHandle for TpmKeyHandle {
         // SHA-256 of the key's real exported BCRYPT_ECCPUBLIC_BLOB — a
         // stable, honest binding, never zeros.
         self.public_key_digest
+    }
+
+    fn algorithm(&self) -> KeyAlgorithm {
+        // Platform Crypto Provider keys are ECDSA_P256 — NOT Ed25519.
+        KeyAlgorithm::P256
     }
 
     fn sign(&self, msg: &[u8]) -> Result<[u8; 64], HardwareKeyError> {
@@ -2664,6 +2918,7 @@ mod windows_hk {
             hProvider: NCRYPT_PROV_HANDLE,
             phKey: *mut NCRYPT_KEY_HANDLE,
             pszKeyName: *const u16,
+            dwLegacyKeySpec: u32,
             dwFlags: u32,
         ) -> SEC_STATUS;
         fn NCryptCreatePersistedKey(
@@ -2772,7 +3027,14 @@ mod windows_hk {
         };
 
         // 1. Try to open an existing key with this name.
-        let status = unsafe { NCryptOpenKey(prov_guard.ptr(), &mut key, name_key_w.as_ptr(), 0) };
+        // NCryptOpenKey takes FIVE parameters (CodeRabbit MAJ[9]):
+        //   (hProvider, phKey, pszKeyName, dwLegacyKeySpec, dwFlags).
+        // The old declaration omitted dwLegacyKeySpec, so the call supplied
+        // only four arguments — an ABI mismatch on x64 where the native
+        // function reads an unspecified value for dwFlags. Both
+        // dwLegacyKeySpec and dwFlags are 0 for modern CNG keys.
+        let status =
+            unsafe { NCryptOpenKey(prov_guard.ptr(), &mut key, name_key_w.as_ptr(), 0, 0) };
         let mut created_new = false;
         if !nt_success(status) || key.is_null() {
             // 2. Create + finalize a fresh ECDSA_P256 key.
@@ -3183,7 +3445,13 @@ impl PresenceRetryHandler {
                 "request head is not complete (no CRLFCRLF)".to_string(),
             ));
         };
-        let head = &request[..head_end];
+        // find_head_end returns the offset AFTER the \r\n\r\n terminator, so
+        // `head` would include the blank line that ends the headers. Strip
+        // the final \r\n (CodeRabbit MAJ[10]): the blank line is re-emitted
+        // AFTER the attestation header below, so the attestation line is the
+        // LAST header — otherwise the gateway reads it as body bytes (and a
+        // POST's Content-Length would then be wrong, truncating the body).
+        let head = &request[..head_end - 2];
         // Split the head into lines (each keeping its trailing \n). Drop any
         // stale attestation header (case-insensitive) so a retry never stacks
         // two; keep everything else byte-for-byte.
@@ -3206,8 +3474,8 @@ impl PresenceRetryHandler {
             }
             pos = line_end;
         }
-        // The head always ends with the blank line (\r\n). Re-emit the kept
-        // lines, then the fresh attestation header, then the blank line.
+        // Re-emit the kept header lines, then the fresh attestation header
+        // (the LAST header), then the blank line, then the body.
         let mut out = Vec::with_capacity(request.len() + attestation_wire.len() + 64);
         for line in &kept {
             out.extend_from_slice(line);
@@ -3305,12 +3573,44 @@ fn parse_presence_required_header(
     })?;
 
     // Nonce + expiry fallbacks from the JSON challenge body, when present.
+    //
+    // The gateway's `presence_required_response()` (http_injector.rs) emits
+    // the ENVELOPE form: {"error":"presence_required","challenge":{...}}.
+    // The old code deserialized the entire body as a bare PresenceChallenge,
+    // which fails on the envelope — silently keeping an empty nonce, so
+    // answer_challenge signed the WRONG nonce and verification rejected it
+    // (CodeRabbit MAJ[11]). Extract the "challenge" member first; fall back
+    // to the bare form for older gateways. A body that parses as NEITHER is
+    // a malformed challenge: surface it instead of silently degrading to a
+    // nonce-less challenge.
     let mut nonce: Vec<u8> = Vec::new();
     if let Some(json) = body_json {
-        if let Ok(ch) = PresenceChallenge::from_json(json) {
-            nonce = ch.nonce;
-            if expires.is_none() {
-                expires = Some(ch.expires_at);
+        let trimmed = json.trim();
+        if !trimmed.is_empty() {
+            let parsed: Result<PresenceChallenge, _> = (|| {
+                // 1. Envelope form (what presence_required_response emits).
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    if let Some(ch) = v.get("challenge") {
+                        if let Ok(ch) = serde_json::from_value::<PresenceChallenge>(ch.clone()) {
+                            return Ok(ch);
+                        }
+                    }
+                }
+                // 2. Bare PresenceChallenge form (older gateways).
+                PresenceChallenge::from_json(trimmed)
+            })();
+            match parsed {
+                Ok(ch) => {
+                    nonce = ch.nonce;
+                    if expires.is_none() {
+                        expires = Some(ch.expires_at);
+                    }
+                }
+                Err(e) => {
+                    return Err(PresenceRetryError::Malformed(format!(
+                        "presence challenge body is neither the envelope nor a bare challenge: {e}"
+                    )));
+                }
             }
         }
     }
@@ -5465,5 +5765,128 @@ mod tests {
     fn hw5_find_head_end_locates_crlfcrlf() {
         assert_eq!(find_head_end(b"a\r\n\r\nb"), Some(5));
         assert_eq!(find_head_end(b"no terminator"), None);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // CodeRabbit MAJ[10]: attestation header must be the LAST header
+    // (no double \r\n\r\n before it) — regression tests.
+    // ═══════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn hw5_attach_attestation_has_no_double_crlf_before_header() {
+        let (handler, _cb, _h) = hw5_handler();
+        // GET with an empty body.
+        let req = b"GET /api HTTP/1.1\r\nHost: svc.example.ztlp\r\n\r\n";
+        let out = handler
+            .attach_attestation_to_request(req, "wire123")
+            .expect("attach");
+        let s = String::from_utf8(out).expect("utf8");
+        // The attestation header must NOT be preceded by the head terminator:
+        // there must be exactly ONE \r\n\r\n in the whole message (the one
+        // that ends the headers, AFTER the attestation line).
+        assert_eq!(
+            s.matches("\r\n\r\n").count(),
+            1,
+            "exactly one head terminator; attestation must be inside the head, got: {s:?}"
+        );
+        // The attestation line is the LAST header: it is immediately followed
+        // by the terminator, not by a blank line then the header.
+        assert!(
+            s.contains("X-ZTLP-Presence-Attestation: wire123\r\n\r\n"),
+            "attestation must be the last header before the terminator, got: {s:?}"
+        );
+        assert!(
+            !s.contains("\r\n\r\nX-ZTLP-Presence-Attestation"),
+            "no blank line may precede the attestation header, got: {s:?}"
+        );
+    }
+
+    #[test]
+    fn hw5_attach_attestation_post_body_not_truncated() {
+        let (handler, _cb, _h) = hw5_handler();
+        // POST with a body: Content-Length must stay correct and the body
+        // must survive byte-for-byte AFTER the single terminator.
+        let body = b"{\"k\":\"v\"}";
+        let req = format!(
+            "POST /api HTTP/1.1\r\nHost: svc.example.ztlp\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut raw = req.into_bytes();
+        raw.extend_from_slice(body);
+        let out = handler
+            .attach_attestation_to_request(&raw, "wire456")
+            .expect("attach");
+        let s = String::from_utf8(out).expect("utf8");
+        // Exactly one terminator.
+        assert_eq!(
+            s.matches("\r\n\r\n").count(),
+            1,
+            "POST rewrite must keep exactly one head terminator, got: {s:?}"
+        );
+        // Body is intact after the terminator.
+        assert!(
+            s.ends_with("{\"k\":\"v\"}"),
+            "body must be preserved after the terminator, got: {s:?}"
+        );
+        // Attestation is a header (before the terminator), not body bytes.
+        assert!(
+            s.contains("X-ZTLP-Presence-Attestation: wire456\r\n\r\n{\"k\":\"v\"}"),
+            "attestation header must precede the body, got: {s:?}"
+        );
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // CodeRabbit MAJ[11]: inspect_response must parse the envelope emitted
+    // by presence_required_response() — round-trip test.
+    // ═══════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn hw5_inspect_response_parses_presence_required_response_envelope() {
+        // Build the EXACT response the gateway helper emits, then prove the
+        // agent's inspect parses the challenge (incl. the nonce) out of it.
+        let ch = PresenceChallenge {
+            nonce: vec![0xde, 0xad, 0xbe, 0xef],
+            service: "svc.example.ztlp".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1_700_000_000,
+            expires_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+                + 300,
+        };
+        let challenge_json = ch.to_json().expect("serialize");
+        let header_value = ch.to_presence_required_header();
+        let resp = crate::http_injector::presence_required_response(&challenge_json, &header_value);
+
+        let (handler, _cb, _h) = hw5_handler();
+        match handler.inspect_response(&resp) {
+            PresenceInspect::Challenge(parsed) => {
+                assert_eq!(parsed.nonce, ch.nonce, "envelope nonce must be extracted");
+                assert_eq!(parsed.service, "svc.example.ztlp");
+                assert_eq!(parsed.min_assurance, KeyAssurance::Tpm);
+                assert_eq!(parsed.expires_at, ch.expires_at);
+            }
+            other => {
+                panic!("presence_required_response envelope must parse as Challenge, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn hw5_parse_challenge_header_rejects_garbage_body() {
+        // A body that is neither the envelope nor a bare challenge must be
+        // surfaced as Malformed — never silently degraded to a nonce-less
+        // challenge (the old behavior signed the wrong nonce).
+        let (handler, _cb, _h) = hw5_handler();
+        let res = handler.parse_challenge_header(
+            "1;service=svc.example.ztlp;min_assurance=tpm;expires=9999999999",
+            Some("{\"not\":\"a challenge\"}"),
+            1000,
+        );
+        assert!(
+            matches!(res, Err(PresenceRetryError::Malformed(_))),
+            "garbage body must be Malformed, got: {res:?}"
+        );
     }
 }

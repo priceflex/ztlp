@@ -85,6 +85,10 @@ pub mod packet;
 pub mod packet_router;
 pub mod pipeline;
 pub mod pmtu;
+/// PQ-5: post-quantum transport configuration and hybrid (0x0002) handshake
+/// adapter. Wires the ztlp-crypto Engine (ML-KEM-768 hybrid Noise suite) into
+/// the live transport behind an opt-in flag.
+pub mod pq_transport;
 pub mod pqkem;
 pub mod r3_pool_consult;
 pub mod reject;

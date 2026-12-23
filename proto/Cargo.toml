@@ -147,6 +147,10 @@ libc = "0.2"
 rustls-pemfile = "2"
 ciborium = "0.2"
 socket2 = { version = "0.5", features = ["all"] }
+# PQ-5: ztlp-crypto for hybrid post-quantum suite 0x0002 (ML-KEM-768)
+ztlp-crypto = { path = "../crypto" }
+# PQ-5: zeroize for secure key material handling in pq_transport
+zeroize = "1.8"
 
 # --- Optional: tokio runtime + CLI deps (not needed for iOS NE) ---
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "io-std", "signal", "macros", "process"], optional = true }

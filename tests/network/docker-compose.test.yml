@@ -136,8 +136,8 @@ services:
   # ── Client A (Rust ZTLP node) ────────────────────────────────
   client-a:
     build:
-      context: ../../proto
-      dockerfile: Dockerfile
+      context: ../..
+      dockerfile: proto/Dockerfile
     container_name: ztlp-test-client-a
     entrypoint: ["/bin/bash", "-c", "sleep infinity"]
     user: root
@@ -165,8 +165,8 @@ services:
   # ── Client B (Rust ZTLP node) ────────────────────────────────
   client-b:
     build:
-      context: ../../proto
-      dockerfile: Dockerfile
+      context: ../..
+      dockerfile: proto/Dockerfile
     container_name: ztlp-test-client-b
     entrypoint: ["/bin/bash", "-c", "sleep infinity"]
     user: root

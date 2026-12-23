@@ -63,6 +63,7 @@ use ztlp_proto::packet::{
 };
 use ztlp_proto::pipeline::{AdmissionResult, Pipeline};
 use ztlp_proto::policy::PolicyEngine;
+use ztlp_proto::pq_transport::{crypto_suite_config_from_env, CryptoSuiteConfig};
 use ztlp_proto::punch;
 use ztlp_proto::reject::{RejectFrame, RejectReason};
 use ztlp_proto::relay::SimulatedRelay;
@@ -400,6 +401,20 @@ enum Commands {
         /// feature/quic-churn-stability.
         #[arg(long)]
         persistent_ep: bool,
+
+        /// Cryptographic suite for the live transport (PQ-5).
+        ///
+        /// `classic` (default, suite 0x0001), `hybrid-pq` (prefer 0x0002,
+        /// fall back to 0x0001), or `hybrid-pq-only` (require 0x0002, fail
+        /// closed). Numeric spellings `0x0001`/`1` and `0x0002`/`2` are
+        /// accepted. Falls back to the `ZTLP_CRYPTO_SUITE` env var when the
+        /// flag is absent. Equivalent to `--pq` for `hybrid-pq`.
+        #[arg(long, value_name = "SUITE")]
+        crypto_suite: Option<String>,
+
+        /// Shorthand for `--crypto-suite hybrid-pq` (PQ-5 opt-in).
+        #[arg(long)]
+        pq: bool,
     },
 
     /// Listen for incoming ZTLP connections
@@ -625,6 +640,20 @@ enum Commands {
         /// `br-*`, down ifaces). `--no-advertise-interface` still applies.
         #[arg(long, default_value_t = false)]
         advertise_all_interfaces: bool,
+
+        /// Cryptographic suite for the live transport (PQ-5).
+        ///
+        /// `classic` (default, suite 0x0001), `hybrid-pq` (prefer 0x0002,
+        /// fall back to 0x0001), or `hybrid-pq-only` (require 0x0002, fail
+        /// closed). Numeric spellings `0x0001`/`1` and `0x0002`/`2` are
+        /// accepted. Falls back to the `ZTLP_CRYPTO_SUITE` env var when the
+        /// flag is absent. Equivalent to `--pq` for `hybrid-pq`.
+        #[arg(long, value_name = "SUITE")]
+        crypto_suite: Option<String>,
+
+        /// Shorthand for `--crypto-suite hybrid-pq` (PQ-5 opt-in).
+        #[arg(long)]
+        pq: bool,
     },
 
     /// Manage ZTLP relay nodes
@@ -893,6 +922,20 @@ enum AgentCommands {
         /// supervises the per-user agent on Windows)
         #[arg(long)]
         parent_pid: Option<u32>,
+
+        /// Cryptographic suite for the live transport (PQ-5).
+        ///
+        /// `classic` (default, suite 0x0001), `hybrid-pq` (prefer 0x0002,
+        /// fall back to 0x0001), or `hybrid-pq-only` (require 0x0002, fail
+        /// closed). Numeric spellings `0x0001`/`1` and `0x0002`/`2` are
+        /// accepted. Falls back to the `ZTLP_CRYPTO_SUITE` env var when the
+        /// flag is absent. Equivalent to `--pq` for `hybrid-pq`.
+        #[arg(long, value_name = "SUITE")]
+        crypto_suite: Option<String>,
+
+        /// Shorthand for `--crypto-suite hybrid-pq` (PQ-5 opt-in).
+        #[arg(long)]
+        pq: bool,
     },
 
     /// One-time machine setup for the per-user agent (DNS rule for .ztlp,
@@ -1973,6 +2016,66 @@ fn resolve_relay_secret(
     agent_cfg.tunnel.relay_secret_bytes()
 }
 
+// ─── Crypto-suite (PQ-5) resolution ─────────────────────────────────────────
+
+/// Resolve the operator-selected crypto suite for a `connect`/`listen`/`agent`
+/// invocation, combining the `--crypto-suite` flag, the `--pq` shorthand, and
+/// the `ZTLP_CRYPTO_SUITE` environment variable.
+///
+/// Precedence (highest wins):
+/// 1. `--crypto-suite <classic|hybrid-pq|hybrid-pq-only>`
+/// 2. `--pq` shorthand (equivalent to `hybrid-pq`)
+/// 3. `ZTLP_CRYPTO_SUITE` env var
+/// 4. default `classic` (suite `0x0001`)
+///
+/// Invalid values in any source return a clean user-facing error (the caller
+/// prints it and exits non-zero) — never a panic, never a silent fallback.
+fn resolve_crypto_suite(crypto_suite: Option<&str>, pq: bool) -> Result<CryptoSuiteConfig, String> {
+    // An explicit --crypto-suite always wins over the --pq shorthand.
+    if crypto_suite.is_some() || pq {
+        let flag = crypto_suite.map(|s| s.to_string()).or_else(|| {
+            if pq {
+                Some("hybrid-pq".to_string())
+            } else {
+                None
+            }
+        });
+        return crypto_suite_config_from_env(flag);
+    }
+    // No flag and no shorthand: fall back to ZTLP_CRYPTO_SUITE, then default.
+    crypto_suite_config_from_env(None)
+}
+
+/// Human-readable label for a resolved [`CryptoSuiteConfig`], used in the
+/// startup log line and the test contract.
+///
+/// Note: labels describe the *requested* suite policy, not the negotiated
+/// suite — the live transport still negotiates classic 0x0001 until the
+/// PqTransportHandshake is wired in (PQ-5).
+fn crypto_suite_label(cfg: &CryptoSuiteConfig) -> &'static str {
+    match cfg {
+        CryptoSuiteConfig::Classic => "classic (0x0001)",
+        CryptoSuiteConfig::HybridPq => "hybrid-pq (requested 0x0002)",
+        CryptoSuiteConfig::HybridPqOnly => "hybrid-pq-only (requested 0x0002)",
+    }
+}
+
+/// Build a `ztlp_crypto::Engine` (registry + policy) for the given config, so
+/// the resolved suite selection is available wherever the transport
+/// initializes. Exposed for `connect`/`listen`/`agent` startup.
+fn pq_engine_for(config: &CryptoSuiteConfig) -> ztlp_crypto::engine::Engine {
+    ztlp_proto::pq_transport::engine_for_config(config)
+}
+
+/// Log the resolved crypto suite at startup for `connect`/`listen`/`agent`.
+fn log_crypto_suite(command: &str, cfg: &CryptoSuiteConfig) {
+    info!(
+        "ztlp {command}: crypto suite = {} (preferred 0x{:04X})",
+        crypto_suite_label(cfg),
+        cfg.preferred_suite().0
+    );
+}
+
 /// Resolve which identity file to load.
 ///
 /// An explicit `--key` always wins. Otherwise `<ztlp_dir>/identity.json`
@@ -1988,6 +2091,67 @@ fn resolve_identity_path(key_path: &Option<PathBuf>, ztlp_dir: &Path) -> Option<
             } else {
                 None
             }
+        }
+    }
+}
+
+/// PQ-5 Security gate: validate that the requested crypto suite is actually
+/// enforced in the live transport handshake.
+///
+/// As of this commit, the live transport (both QUIC and legacy UDP paths) still
+/// uses the classic `0x0001` Noise handshake. The `PqTransportHandshake`
+/// adapter exists and is tested, but is not yet wired into the production
+/// transport initialization paths.
+///
+/// **Fail-closed policy**:
+/// - `hybrid-pq-only`: REJECT with a clear error (exit code 2). This suite
+///   explicitly requires `0x0002` and must never silently establish a classic
+///   session — that would be a security downgrade.
+/// - `hybrid-pq`: WARN that PQ is not yet active; the transport will negotiate
+///   `0x0001` (classic) and log the requested suite as "requested, not negotiated".
+/// - `classic`: proceed unchanged (default behavior).
+fn validate_crypto_suite_enforcement(
+    command: &str,
+    cfg: &CryptoSuiteConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match cfg {
+        CryptoSuiteConfig::Classic => {
+            // Default: classic 0x0001, already enforced by the live transport.
+            Ok(())
+        }
+        CryptoSuiteConfig::HybridPq => {
+            // Requested hybrid-pq (prefer 0x0002, allow fallback to 0x0001).
+            // The live transport is not yet wired to use PqTransportHandshake,
+            // so this will negotiate 0x0001 (classic). Warn the operator.
+            eprintln!(
+                "{}",
+                c_yellow(
+                    "⚠ WARNING: --crypto-suite hybrid-pq requested, but the live transport \
+does not yet enforce post-quantum suite 0x0002 (ML-KEM-768). The handshake will \
+negotiate classic suite 0x0001 (X25519) and log it as 'requested, not negotiated'."
+                )
+            );
+            Ok(())
+        }
+        CryptoSuiteConfig::HybridPqOnly => {
+            // Requested hybrid-pq-only (require 0x0002, fail closed otherwise).
+            // The live transport cannot enforce this yet — silently establishing
+            // a classic 0x0001 session would be a critical security downgrade.
+            // FAIL CLOSED with exit code 2.
+            let msg = format!(
+                "ERROR: --crypto-suite hybrid-pq-only is not yet supported in the live \
+transport for '{}'.\n\n\
+The transport currently negotiates only classic suite 0x0001 (X25519). \
+Requiring suite 0x0002 (ML-KEM-768) demands wiring the PqTransportHandshake into \
+the production QUIC/UDP handshake paths, which is not yet implemented.\n\n\
+Refusing to silently downgrade to 0x0001 — this would violate the explicit \
+hybrid-pq-only policy.\n\n\
+Workaround: use '--crypto-suite hybrid-pq' (fallback allowed) or wait for the \
+PQ-5 transport integration (see pq_transport.rs).",
+                command
+            );
+            eprintln!("{}", c_red(&msg));
+            Err(msg.into())
         }
     }
 }
@@ -3232,6 +3396,9 @@ async fn cmd_connect(
     multi_candidate: bool,
     persistent_ep: bool,
     relay_route_secret: Option<&[u8]>,
+    // PQ-5: resolved crypto suite for the live transport (logged + exposed
+    // to the transport initialization path).
+    crypto_suite: &CryptoSuiteConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // ── Path selection (Issue 2, 2026-05-26) ─────────────────────────
     //
@@ -3266,6 +3433,22 @@ async fn cmd_connect(
             || nat_assist
             || relay_pool_enabled
             || transport.eq_ignore_ascii_case("udp"));
+
+    // PQ-5: build the crypto Engine for the resolved suite so the selected
+    // suite (allowed/minimum/preferred) is available wherever the transport
+    // initializes. Classic (0x0001) keeps the existing behavior unchanged.
+    let _pq_engine = pq_engine_for(crypto_suite);
+    debug!(
+        "connect: crypto suite {} (allowed {:?}, minimum 0x{:04X})",
+        crypto_suite_label(crypto_suite),
+        _pq_engine
+            .policy()
+            .allowed
+            .iter()
+            .map(|s| s.0)
+            .collect::<Vec<_>>(),
+        _pq_engine.policy().minimum.0
+    );
 
     if want_legacy_path {
         // Legacy UDP fallback for NAT traversal / relays
@@ -5820,6 +6003,9 @@ async fn cmd_listen(
     no_advertise_interface: &[String],
     advertise_all_interfaces: bool,
     ns_key: Option<&str>,
+    // PQ-5: resolved crypto suite for the live transport (logged + exposed
+    // to the transport initialization path).
+    crypto_suite: &CryptoSuiteConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use ztlp_proto::quic_transport::{tokio_endpoint::QuicEndpoint, QuicEndpointConfig};
 
@@ -5861,6 +6047,22 @@ async fn cmd_listen(
         bind: Some(bind.parse().unwrap()),
         ..Default::default()
     };
+
+    // PQ-5: build the crypto Engine for the resolved suite so the selected
+    // suite (allowed/minimum/preferred) is available wherever the transport
+    // initializes. Classic (0x0001) keeps the existing behavior unchanged.
+    let _pq_engine = pq_engine_for(crypto_suite);
+    debug!(
+        "listen: crypto suite {} (allowed {:?}, minimum 0x{:04X})",
+        crypto_suite_label(crypto_suite),
+        _pq_engine
+            .policy()
+            .allowed
+            .iter()
+            .map(|s| s.0)
+            .collect::<Vec<_>>(),
+        _pq_engine.policy().minimum.0
+    );
 
     // Pre-bind the std UDP socket so we can send GATEWAY_REGISTER packets to
     // the relay from the SAME (ip, port) that Quinn will then listen on.
@@ -14091,8 +14293,27 @@ async fn cmd_proxy(
 async fn cmd_agent_start(
     foreground: bool,
     config_path: &Option<PathBuf>,
+    // PQ-5: resolved crypto suite for the live transport (logged + exposed
+    // to the transport initialization path).
+    crypto_suite: &CryptoSuiteConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use ztlp_proto::agent::daemon;
+
+    // PQ-5: build the crypto Engine for the resolved suite so the selected
+    // suite (allowed/minimum/preferred) is available wherever the transport
+    // initializes. Classic (0x0001) keeps the existing behavior unchanged.
+    let _pq_engine = pq_engine_for(crypto_suite);
+    debug!(
+        "agent: crypto suite {} (allowed {:?}, minimum 0x{:04X})",
+        crypto_suite_label(crypto_suite),
+        _pq_engine
+            .policy()
+            .allowed
+            .iter()
+            .map(|s| s.0)
+            .collect::<Vec<_>>(),
+        _pq_engine.policy().minimum.0
+    );
 
     // Check if already running (kept here too, in addition to the same
     // check inside run_agent_lifecycle, purely so the CLI can print its
@@ -15388,7 +15609,29 @@ async fn main() {
             relay_secret,
             relay_secret_file,
             allow_legacy_data_format,
+            crypto_suite,
+            pq,
         } => {
+            // PQ-5: resolve the operator-selected crypto suite (flag >
+            // --pq shorthand > ZTLP_CRYPTO_SUITE > classic) and log it.
+            // Invalid values abort startup with a clean error, never a panic.
+            let suite_cfg = match resolve_crypto_suite(crypto_suite.as_deref(), *pq) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    eprintln!("{} {}", c_red("error:"), e);
+                    std::process::exit(2);
+                }
+            };
+            log_crypto_suite("connect", &suite_cfg);
+
+            // PQ-5 security gate: validate that the requested suite can actually
+            // be enforced by the live transport. hybrid-pq-only fails closed
+            // (exit code 2) until the PqTransportHandshake is wired in.
+            if let Err(e) = validate_crypto_suite_enforcement("connect", &suite_cfg) {
+                eprintln!("{} {}", c_red("error:"), e);
+                std::process::exit(2);
+            }
+
             if *allow_legacy_data_format {
                 eprintln!(
                     "{}",
@@ -15488,6 +15731,7 @@ format. Use only while upgrading peers."
                     multi_candidate_active,
                     *persistent_ep,
                     relay_route_secret.as_deref(),
+                    &suite_cfg,
                 )
                 .await
             } else {
@@ -15539,6 +15783,7 @@ format. Use only while upgrading peers."
                         multi_candidate_active,
                         *persistent_ep,
                         relay_route_secret.as_deref(),
+                        &suite_cfg,
                     )
                     .await;
 
@@ -15611,7 +15856,28 @@ format. Use only while upgrading peers."
             advertise_interface,
             no_advertise_interface,
             advertise_all_interfaces,
+            crypto_suite,
+            pq,
         } => {
+            // PQ-5: resolve the operator-selected crypto suite (flag >
+            // --pq shorthand > ZTLP_CRYPTO_SUITE > classic) and log it.
+            // Invalid values abort startup with a clean error, never a panic.
+            let suite_cfg = match resolve_crypto_suite(crypto_suite.as_deref(), *pq) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    eprintln!("{} {}", c_red("error:"), e);
+                    std::process::exit(2);
+                }
+            };
+            log_crypto_suite("listen", &suite_cfg);
+
+            // PQ-5 security gate: validate that the requested suite can actually
+            // be enforced by the live transport. hybrid-pq-only fails closed
+            // (exit code 2) until the PqTransportHandshake is wired in.
+            if let Err(e) = validate_crypto_suite_enforcement("listen", &suite_cfg) {
+                eprintln!("{} {}", c_red("error:"), e);
+                std::process::exit(2);
+            }
             // H10 (v0.30.12): when --ns-server is set, --punch auto-flips
             // to ON unless --no-punch is passed. Gateways don't fail over
             // (they ARE the destination), so we only resolve the punch
@@ -15650,6 +15916,7 @@ format. Use only while upgrading peers."
                 no_advertise_interface,
                 *advertise_all_interfaces,
                 ns_key.as_deref(),
+                &suite_cfg,
             )
             .await
         }
@@ -15904,12 +16171,33 @@ format. Use only while upgrading peers."
                 foreground,
                 config,
                 parent_pid,
+                crypto_suite,
+                pq,
             } => {
+                // PQ-5: resolve the operator-selected crypto suite (flag >
+                // --pq shorthand > ZTLP_CRYPTO_SUITE > classic) and log it.
+                // Invalid values abort startup with a clean error, never a panic.
+                let suite_cfg = match resolve_crypto_suite(crypto_suite.as_deref(), *pq) {
+                    Ok(cfg) => cfg,
+                    Err(e) => {
+                        eprintln!("{} {}", c_red("error:"), e);
+                        std::process::exit(2);
+                    }
+                };
+                log_crypto_suite("agent", &suite_cfg);
+
+                // PQ-5 security gate: validate that the requested suite can actually
+                // be enforced by the live transport. hybrid-pq-only fails closed
+                // (exit code 2) until the PqTransportHandshake is wired in.
+                if let Err(e) = validate_crypto_suite_enforcement("agent", &suite_cfg) {
+                    eprintln!("{} {}", c_red("error:"), e);
+                    std::process::exit(2);
+                }
                 if let Some(pid) = parent_pid {
                     // Read by agent::run_agent_lifecycle (peruser parent watch).
                     std::env::set_var("ZTLP_PARENT_PID", pid.to_string());
                 }
-                cmd_agent_start(*foreground, config).await
+                cmd_agent_start(*foreground, config, &suite_cfg).await
             }
             AgentCommands::MachineSetup { boot } => cmd_agent_machine(true, *boot),
             AgentCommands::MachineTeardown => cmd_agent_machine(false, false),
@@ -15975,6 +16263,180 @@ format. Use only while upgrading peers."
 mod tests {
     use super::*;
     use std::fs;
+
+    // ── PQ-5: `--crypto-suite` / `--pq` CLI wiring ──────────────────────
+    mod crypto_suite {
+        use super::*;
+
+        /// Clear `ZTLP_CRYPTO_SUITE` so a leaked env var can't mask the
+        /// default/flag assertions. Returns the previous value to restore.
+        fn unset_crypto_suite_env() -> Option<String> {
+            let prev = std::env::var("ZTLP_CRYPTO_SUITE").ok();
+            std::env::remove_var("ZTLP_CRYPTO_SUITE");
+            prev
+        }
+
+        #[test]
+        fn connect_pq_shorthand_resolves_hybrid_pq() {
+            let _guard = unset_crypto_suite_env();
+            let cli = Cli::try_parse_from(["ztlp", "connect", "peer.example:23095", "--pq"])
+                .expect("parses");
+            match cli.command {
+                Commands::Connect {
+                    pq, crypto_suite, ..
+                } => {
+                    assert!(pq, "--pq must parse to true");
+                    assert!(
+                        crypto_suite.is_none(),
+                        "--crypto-suite stays None with --pq"
+                    );
+                    let cfg = resolve_crypto_suite(crypto_suite.as_deref(), pq).unwrap();
+                    assert_eq!(cfg, CryptoSuiteConfig::HybridPq);
+                    assert_eq!(
+                        cfg.preferred_suite(),
+                        ztlp_proto::pq_transport::CryptoSuiteConfig::HybridPq.preferred_suite()
+                    );
+                }
+                _ => panic!("wrong subcommand"),
+            }
+        }
+
+        #[test]
+        fn listen_crypto_suite_hybrid_pq_only() {
+            let _guard = unset_crypto_suite_env();
+            let cli = Cli::try_parse_from(["ztlp", "listen", "--crypto-suite", "hybrid-pq-only"])
+                .expect("parses");
+            match cli.command {
+                Commands::Listen {
+                    crypto_suite, pq, ..
+                } => {
+                    assert!(!pq);
+                    assert_eq!(crypto_suite.as_deref(), Some("hybrid-pq-only"));
+                    let cfg = resolve_crypto_suite(crypto_suite.as_deref(), pq).unwrap();
+                    assert_eq!(cfg, CryptoSuiteConfig::HybridPqOnly);
+                }
+                _ => panic!("wrong subcommand"),
+            }
+        }
+
+        #[test]
+        fn default_is_classic() {
+            let _guard = unset_crypto_suite_env();
+            let cli =
+                Cli::try_parse_from(["ztlp", "connect", "peer.example:23095"]).expect("parses");
+            match cli.command {
+                Commands::Connect {
+                    pq, crypto_suite, ..
+                } => {
+                    assert!(!pq);
+                    assert!(crypto_suite.is_none());
+                    let cfg = resolve_crypto_suite(crypto_suite.as_deref(), pq).unwrap();
+                    assert_eq!(cfg, CryptoSuiteConfig::Classic);
+                    assert_eq!(crypto_suite_label(&cfg), "classic (0x0001)");
+                }
+                _ => panic!("wrong subcommand"),
+            }
+        }
+
+        #[test]
+        fn agent_start_resolves_suite_and_labels() {
+            let _guard = unset_crypto_suite_env();
+            let cli =
+                Cli::try_parse_from(["ztlp", "agent", "start", "--crypto-suite", "hybrid-pq"])
+                    .expect("parses");
+            match cli.command {
+                Commands::Agent(AgentCommands::Start {
+                    crypto_suite, pq, ..
+                }) => {
+                    assert!(!pq);
+                    assert_eq!(crypto_suite.as_deref(), Some("hybrid-pq"));
+                    let cfg = resolve_crypto_suite(crypto_suite.as_deref(), pq).unwrap();
+                    assert_eq!(cfg, CryptoSuiteConfig::HybridPq);
+                    assert_eq!(crypto_suite_label(&cfg), "hybrid-pq (requested 0x0002)");
+                }
+                _ => panic!("wrong subcommand"),
+            }
+        }
+
+        #[test]
+        fn invalid_value_returns_clean_error() {
+            let _guard = unset_crypto_suite_env();
+            let err = resolve_crypto_suite(Some(&"quantum".to_string()), false)
+                .expect_err("must reject invalid suite");
+            assert!(err.contains("invalid crypto suite"), "{err}");
+        }
+
+        #[test]
+        fn flag_beats_pq_shorthand() {
+            let _guard = unset_crypto_suite_env();
+            // --crypto-suite hybrid-pq-only + --pq -> the explicit flag wins.
+            let cfg =
+                resolve_crypto_suite(Some(&"hybrid-pq-only".to_string()), true /* pq */).unwrap();
+            assert_eq!(cfg, CryptoSuiteConfig::HybridPqOnly);
+        }
+
+        // ── PQ-5 security gate: validate_crypto_suite_enforcement ────────
+
+        #[test]
+        fn enforcement_classic_ok() {
+            // Classic is already enforced by the live transport — must pass.
+            let result = validate_crypto_suite_enforcement("connect", &CryptoSuiteConfig::Classic);
+            assert!(result.is_ok(), "classic must pass validation");
+        }
+
+        #[test]
+        fn enforcement_hybrid_pq_warns_but_ok() {
+            // hybrid-pq is allowed with a warning (PQ not yet active).
+            let result = validate_crypto_suite_enforcement("connect", &CryptoSuiteConfig::HybridPq);
+            assert!(
+                result.is_ok(),
+                "hybrid-pq must pass validation (with warning)"
+            );
+        }
+
+        #[test]
+        fn enforcement_hybrid_pq_only_fails_closed() {
+            // hybrid-pq-only must FAIL CLOSED — the live transport cannot
+            // enforce 0x0002 yet, so silently negotiating 0x0001 would be
+            // a security downgrade.
+            let result =
+                validate_crypto_suite_enforcement("connect", &CryptoSuiteConfig::HybridPqOnly);
+            assert!(
+                result.is_err(),
+                "hybrid-pq-only must fail closed until PQ transport is wired in"
+            );
+            let err_msg = format!("{}", result.unwrap_err());
+            assert!(
+                err_msg.contains("not yet supported"),
+                "error must explain why: {err_msg}"
+            );
+        }
+
+        #[test]
+        fn enforcement_listen_agent_same_gate() {
+            // The same gate applies to listen and agent subcommands.
+            assert!(
+                validate_crypto_suite_enforcement("listen", &CryptoSuiteConfig::Classic).is_ok()
+            );
+            assert!(
+                validate_crypto_suite_enforcement("listen", &CryptoSuiteConfig::HybridPq).is_ok()
+            );
+            assert!(
+                validate_crypto_suite_enforcement("listen", &CryptoSuiteConfig::HybridPqOnly)
+                    .is_err()
+            );
+            assert!(
+                validate_crypto_suite_enforcement("agent", &CryptoSuiteConfig::Classic).is_ok()
+            );
+            assert!(
+                validate_crypto_suite_enforcement("agent", &CryptoSuiteConfig::HybridPq).is_ok()
+            );
+            assert!(
+                validate_crypto_suite_enforcement("agent", &CryptoSuiteConfig::HybridPqOnly)
+                    .is_err()
+            );
+        }
+    }
 
     // ── `ztlp gateway enroll` (gateway tokens, flag 0x20) ────────────────
     mod gateway_enroll {

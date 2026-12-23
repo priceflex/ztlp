@@ -33,14 +33,23 @@ enum HardwareKeyAssurance: String, CaseIterable, Codable, Equatable {
     /// A hardware module exists but its type could not be determined.
     case unknown = "unknown"
 
-    /// The ZTLP spec assurance classification for this source (A0 / A1).
+    /// The ZTLP spec assurance classification for this source. An unknown
+    /// source is unverified, so it is not asserted to be A1.
     var specLevel: String {
-        self == .software ? "A0" : "A1"
+        switch self {
+        case .software:
+            return "A0"
+        case .unknown:
+            return "—"
+        case .tpm, .secureEnclave, .yubikey, .fido2:
+            return "A1"
+        }
     }
 
-    /// Whether this assurance level is hardware-backed (A1 or better).
+    /// Whether a *named* hardware source is represented by this value.
+    /// Unverified `.unknown` is deliberately excluded.
     var isHardwareBacked: Bool {
-        self != .software
+        self != .software && self != .unknown
     }
 
     /// One-line human summary shown in the UI badge.
@@ -134,8 +143,16 @@ struct HardwareKeyStatus: Equatable {
     /// One-line summary for the badge.
     var summary: String { assurance.summary }
 
-    /// True when the identity key is hardware-backed.
-    var hardwareBacked: Bool { assurance.isHardwareBacked }
+    /// True only when the daemon explicitly reports a verified hardware
+    /// binding. `.unknown` is unverified and must never imply hardware.
+    var hardwareBacked: Bool {
+        switch assurance {
+        case .tpm, .secureEnclave, .yubikey, .fido2:
+            return true
+        case .software, .unknown:
+            return false
+        }
+    }
 
     /// Whether a user-presence prompt is currently required/pending.
     var userPresenceRequired: Bool {

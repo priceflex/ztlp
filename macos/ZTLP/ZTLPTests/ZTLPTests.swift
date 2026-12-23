@@ -388,11 +388,13 @@ final class ZTLPTests: XCTestCase {
         XCTAssertEqual(HardwareKeyAssurance.yubikey.specLevel, "A1")
         XCTAssertFalse(HardwareKeyAssurance.software.isHardwareBacked)
         XCTAssertTrue(HardwareKeyAssurance.secureEnclave.isHardwareBacked)
-        XCTAssertTrue(HardwareKeyAssurance.unknown.isHardwareBacked)
+        XCTAssertFalse(HardwareKeyAssurance.unknown.isHardwareBacked)
+        XCTAssertEqual(HardwareKeyAssurance.unknown.specLevel, "—")
     }
 
     func testHardwareKeyDeriveAssurancePreferenceOrder() {
-        // No devices => software (the honest default, never an error).
+        // This helper ranks enrollment candidates only. It must not be used
+        // to report the active identity's assurance.
         XCTAssertEqual(
             HardwareKeyDerivation.deriveAssurance(from: []),
             .software
@@ -452,6 +454,27 @@ final class ZTLPTests: XCTestCase {
             HardwareKeyDerivation.decidePresencePrompt(current: .enrollmentPending, devicePresent: true),
             .satisfied
         )
+    }
+
+    func testHardwareKeyStatusDoesNotDeriveAssuranceFromDetectedDevices() {
+        // The pure helper remains useful for ranking enrollment candidates,
+        // but the VM status path must never feed those devices into active
+        // assurance. With no daemon answer, active assurance is unknown.
+        let devices = [
+            HardwareKeyDevice(source: "secure_enclave", description: "SE", serial: nil, firmwareVersion: nil),
+            HardwareKeyDevice(source: "yubikey", description: "YubiKey", serial: "1", firmwareVersion: nil),
+        ]
+        let s = HardwareKeyStatus(
+            assurance: .unknown,
+            devices: devices,
+            enrolled: false,
+            presenceState: .idle
+        )
+
+        XCTAssertEqual(HardwareKeyDerivation.deriveAssurance(from: devices), .yubikey)
+        XCTAssertEqual(s.assurance, .unknown)
+        XCTAssertEqual(s.assuranceLevel, "—")
+        XCTAssertFalse(s.hardwareBacked)
     }
 
     func testHardwareKeyStatusComputedFields() {

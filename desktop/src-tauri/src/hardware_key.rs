@@ -312,42 +312,53 @@ impl DeviceUi {
 }
 
 /// Is this assurance level hardware-backed (spec A1 or better)?
+/// `Unknown` is an unverified value, never proof of hardware backing.
 pub fn is_hardware_backed(a: KeyAssurance) -> bool {
-    !matches!(a, KeyAssurance::Software)
+    !matches!(a, KeyAssurance::Software | KeyAssurance::Unknown)
+}
+
+/// The key-source string persisted by a COMPLETED hardware enrollment.
+/// An intent-only record (empty `enrolled_key_source`) does not bind the
+/// active identity, so it must not affect active assurance.
+fn active_bound_assurance(record: Option<&HardwareKeyRecord>) -> Option<KeyAssurance> {
+    let record = record?;
+    let source = record.enrolled_key_source.as_str();
+    if source.is_empty() || source == "software" || source == "file" {
+        return None;
+    }
+    Some(assurance_from_str(source))
 }
 
 /// Assemble the status from (a) the devices actually present, (b) the
-/// persisted enrollment record, (c) the persisted presence prompt state.
+/// persisted enrollment record, and (c) the persisted presence prompt state.
 /// Pure — every input is injected.
+///
+/// Detected devices are enrollment candidates only. Active assurance comes
+/// exclusively from a completed binding recorded by the daemon; without one,
+/// the active identity remains honestly software-backed.
 pub fn build_status(
     devices: &[HardwareKey],
     record: Option<&HardwareKeyRecord>,
     presence: PresencePromptState,
 ) -> HardwareKeyStatusUi {
-    let present = derive_assurance(devices);
-    // An enrollment record on disk describes what the identity key is
-    // ACTUALLY bound to; prefer it over mere device presence, but only for
-    // hardware sources — a stale "software" record adds nothing.
-    let assurance = match record {
-        Some(r) if !r.is_empty() && r.key_source != "software" => {
-            let a = assurance_from_str(&r.key_source);
-            if a == KeyAssurance::Unknown {
-                present
-            } else {
-                a
-            }
-        }
-        _ => present,
-    };
+    let available_devices: Vec<DeviceUi> = devices.iter().map(DeviceUi::from_key).collect();
+    let enrolled = record
+        .map(|r| !r.is_empty() && !r.enrolled_key_source.is_empty())
+        .unwrap_or(false);
+    let assurance = active_bound_assurance(record).unwrap_or(KeyAssurance::Software);
 
-    let device_names: Vec<String> = devices
-        .iter()
-        .map(|k| k.source.as_ztlp_string().to_string())
-        .collect();
-    let detail = if devices.is_empty() {
-        "No hardware security device detected — identity key is software-backed.".to_string()
-    } else {
-        format!("Hardware device(s) present: {}.", device_names.join(", "))
+    let device_names: Vec<String> = available_devices.iter().map(|k| k.source.clone()).collect();
+    let detail = match active_bound_assurance(record) {
+        Some(a) => format!("Active identity key is bound to {a:?} hardware."),
+        None if devices.is_empty() => {
+            "No hardware security device detected — identity key is software-backed.".to_string()
+        }
+        None => {
+            format!(
+                "Hardware device(s) available: {}. Active identity key is not hardware-bound.",
+                device_names.join(", ")
+            )
+        }
     };
 
     HardwareKeyStatusUi {
@@ -355,10 +366,8 @@ pub fn build_status(
         assurance_level: assurance.spec_level(),
         summary: assurance.summary().to_string(),
         hardware_backed: is_hardware_backed(assurance),
-        devices: devices.iter().map(DeviceUi::from_key).collect(),
-        enrolled: record
-            .map(|r| !r.is_empty() && !r.enrolled_key_source.is_empty())
-            .unwrap_or(false),
+        devices: available_devices,
+        enrolled,
         user_presence_required: matches!(
             presence,
             PresencePromptState::EnrollmentPending | PresencePromptState::AwaitingUser
@@ -599,10 +608,10 @@ mod tests {
     }
 
     #[test]
-    fn strongbox_is_unknown_but_still_hardware() {
+    fn strongbox_is_unknown_and_unverified() {
         let devices = vec![key(KeySource::StrongBox, None)];
         assert_eq!(derive_assurance(&devices), KeyAssurance::Unknown);
-        assert!(is_hardware_backed(KeyAssurance::Unknown));
+        assert!(!is_hardware_backed(KeyAssurance::Unknown));
     }
 
     #[test]
@@ -633,13 +642,42 @@ mod tests {
     // ── serialization (the exact JSON the frontend switches on) ──────
 
     #[test]
+    fn detected_devices_do_not_upgrade_software_assurance() {
+        let devices = vec![key(KeySource::YubiKey, Some("12345"))];
+        let status = build_status(&devices, None, PresencePromptState::Idle);
+
+        assert_eq!(status.assurance, KeyAssurance::Software);
+        assert_eq!(status.assurance_level, "A0");
+        assert!(!status.hardware_backed);
+        assert_eq!(status.devices.len(), 1);
+        assert_eq!(status.devices[0].source, "yubikey");
+    }
+
+    #[test]
+    fn enrollment_intent_does_not_upgrade_active_assurance() {
+        let devices = vec![key(KeySource::Tpm, None)];
+        let intent_only = HardwareKeyRecord {
+            key_source: "tpm".to_string(),
+            description: "TPM 2.0".to_string(),
+            enrolled_at_utc: "2026-12-22T00:00:00Z".to_string(),
+            enrolled_key_source: String::new(),
+        };
+        let status = build_status(&devices, Some(&intent_only), PresencePromptState::Idle);
+
+        assert_eq!(status.assurance, KeyAssurance::Software);
+        assert_eq!(status.assurance_level, "A0");
+        assert!(!status.hardware_backed);
+        assert!(!status.enrolled);
+    }
+
+    #[test]
     fn status_serializes_with_snake_case_assurance() {
         let devices = vec![key(KeySource::Tpm, None)];
         let status = build_status(&devices, None, PresencePromptState::Idle);
         let v = serde_json::to_value(&status).expect("status must serialize");
-        assert_eq!(v["assurance"], serde_json::json!("tpm"));
-        assert_eq!(v["assurance_level"], serde_json::json!("A1"));
-        assert_eq!(v["hardware_backed"], serde_json::json!(true));
+        assert_eq!(v["assurance"], serde_json::json!("software"));
+        assert_eq!(v["assurance_level"], serde_json::json!("A0"));
+        assert_eq!(v["hardware_backed"], serde_json::json!(false));
         assert_eq!(v["enrolled"], serde_json::json!(false));
         assert_eq!(v["presence_state"], serde_json::json!("idle"));
         assert_eq!(v["user_presence_required"], serde_json::json!(false));

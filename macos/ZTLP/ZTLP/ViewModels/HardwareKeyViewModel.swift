@@ -37,9 +37,10 @@ final class HardwareKeyViewModel: ObservableObject {
 
     // MARK: - Status probe
 
-    /// Ask the daemon for hardware-key status. Falls back to a LOCAL probe
-    /// (Secure Enclave presence via the same sysctl the Rust agent uses)
-    /// when the daemon does not answer, so the card is never blank.
+    /// Ask the daemon for hardware-key status. When it does not answer,
+    /// local hardware detection is still shown as available enrollment
+    /// candidates, but active assurance remains `.unknown` because the
+    /// daemon's bound identity could not be verified.
     func refresh() async {
         isProbing = true
         defer { isProbing = false }
@@ -48,7 +49,7 @@ final class HardwareKeyViewModel: ObservableObject {
             status = remote
             return
         }
-        status = await probeLocal()
+        status = await probeLocalUnverified()
     }
 
     /// Daemon-mediated status. The control command is `hardware_key_status`
@@ -90,10 +91,10 @@ final class HardwareKeyViewModel: ObservableObject {
         )
     }
 
-    /// Local fallback: detect what THIS Mac can offer without the daemon.
-    /// Apple Silicon always has a Secure Enclave; an attached YubiKey shows
-    /// up via `system_profiler` SPUSBDataType (cheap, no extra tooling).
-    private func probeLocal() async -> HardwareKeyStatus {
+    /// Local fallback: detect enrollment candidates without claiming that
+    /// the active identity uses one. The daemon is the only source trusted
+    /// to report a bound identity, so this path stays `.unknown`.
+    private func probeLocalUnverified() async -> HardwareKeyStatus {
         var devices: [HardwareKeyDevice] = []
 
         if await secureEnclavePresent() {
@@ -113,11 +114,10 @@ final class HardwareKeyViewModel: ObservableObject {
             ))
         }
 
-        let assurance = HardwareKeyDerivation.deriveAssurance(from: devices)
         let record = loadRecord()
         let enrolled = !(record?.enrolledKeySource.isEmpty ?? true)
         return HardwareKeyStatus(
-            assurance: assurance,
+            assurance: .unknown,
             devices: devices,
             enrolled: enrolled,
             presenceState: .idle
@@ -218,25 +218,36 @@ final class HardwareKeyViewModel: ObservableObject {
         await refresh()
     }
 
-    /// Raise a user-presence prompt for the bound hardware key.
+    /// Request a real user-presence challenge from the daemon. Do not enter
+    /// a pending state unless the daemon accepts and starts the operation.
+    /// An unreachable or unsupported daemon leaves the UI unchanged and
+    /// reports an honest unavailable/error message.
     func requestUserPresence() async {
         actionInFlight = true
         defer { actionInFlight = false }
 
-        let devicePresent = !status.devices.isEmpty
-        let next = HardwareKeyDerivation.decidePresencePrompt(
-            current: status.presenceState,
-            devicePresent: devicePresent
-        )
-        status.presenceState = next
+        do {
+            let response = try await AgentControlClient.send(
+                cmd: "request_user_presence",
+                timeout: 10
+            )
+            guard response.ok else {
+                message = response.error ?? "The agent could not start a user-presence challenge."
+                return
+            }
 
-        if !devicePresent {
-            message = "No hardware key is bound; no user-presence prompt needed."
-            return
+            guard case .object(let data)? = response.data,
+                  let stateRaw = data["state"]?.stringValue else {
+                message = "The agent returned an invalid user-presence response."
+                return
+            }
+
+            let next = HardwareKeyPresenceState(rawValue: stateRaw) ?? .idle
+            status.presenceState = next
+            message = data["message"]?.stringValue ?? "User-presence challenge updated."
+        } catch {
+            message = "User-presence challenge is unavailable: \(error.localizedDescription)"
         }
-        message = next == .awaitingUser
-            ? "Touch your hardware key (or enter its PIN) to confirm presence."
-            : "User presence was already confirmed for this session."
     }
 
     private static let isoFormatter: ISO8601DateFormatter = {

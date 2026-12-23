@@ -86,15 +86,15 @@ w.invoke = (cmd, args) => {
   invokeCalls.push({ cmd, args });
   if (cmd === 'hardware_key_status') {
     return Promise.resolve({
-      assurance: 'yubikey',
-      assurance_level: 'A1',
-      summary: 'YubiKey hardware key',
-      hardware_backed: true,
+      assurance: 'software',
+      assurance_level: 'A0',
+      summary: 'Software key (file-based)',
+      hardware_backed: false,
       devices: [{ source: 'yubikey', description: 'YubiKey 5', serial: '12345' }],
       enrolled: false,
       user_presence_required: false,
       presence_state: 'idle',
-      detail: 'Hardware device(s) present: yubikey.',
+      detail: 'Hardware device(s) available: yubikey. Active identity key is not hardware-bound.',
     });
   }
   if (cmd === 'enroll_hardware_key') {
@@ -119,16 +119,15 @@ const HKDom = w.window.HardwareKeyComponent;
   await HKDom.load('hw-target');
   const el = w.document.getElementById('hw-target');
 
-  test('loads status and renders the assurance badge', () => {
-    assert.ok(el.textContent.includes('YubiKey'), el.textContent);
-    assert.ok(el.querySelector('.badge-green'), 'hardware badge should be green');
+  test('software identity with detected YubiKey remains A0', () => {
+    assert.ok(el.textContent.includes('Software'), el.textContent);
+    assert.ok(el.querySelector('.badge-blue'), 'software badge should be blue');
     assert.ok(el.textContent.includes('YubiKey 5'), 'device list should render');
-    assert.ok(el.textContent.includes('12345'), 'serial should render');
   });
 
-  test('enroll + presence buttons appear for hardware-backed, not-enrolled', () => {
+  test('enroll button appears from detected candidates even when active key is software-backed', () => {
     assert.ok(el.querySelector('#hw-enroll-btn'), 'enroll button missing');
-    assert.ok(el.querySelector('#hw-presence-btn'), 'presence button missing');
+    assert.strictEqual(el.querySelector('#hw-presence-btn'), null, 'presence requires a verified bound key');
   });
 
   test('enroll click invokes enroll_hardware_key and shows the command', async () => {
@@ -142,15 +141,29 @@ const HKDom = w.window.HardwareKeyComponent;
     assert.ok(msg && msg.textContent.includes('ztlp setup --force --bind-user'), msg && msg.textContent);
   });
 
-  test('presence click invokes request_user_presence', async () => {
+  test('presence click invokes request_user_presence for a verified bound key', async () => {
     invokeCalls = [];
-    w.document.getElementById('hw-presence-btn')
-      .dispatchEvent(new w.Event('click'));
+    const fake = {
+      assurance: 'yubikey',
+      assurance_level: 'A1',
+      summary: 'YubiKey hardware key',
+      hardware_backed: true,
+      devices: [{ source: 'yubikey', description: 'YubiKey 5' }],
+      enrolled: true,
+      user_presence_required: false,
+      presence_state: 'idle',
+      detail: 'Active identity key is bound to Yubikey hardware.',
+    };
+    const origInvoke = w.invoke;
+    w.invoke = (cmd) => (cmd === 'hardware_key_status' ? Promise.resolve(fake) : origInvoke(cmd));
+    await HKDom.load('hw-target');
+    w.document.getElementById('hw-presence-btn').dispatchEvent(new w.Event('click'));
     await new Promise((r) => setTimeout(r, 30));
     assert.ok(
       invokeCalls.some((c) => c.cmd === 'request_user_presence'),
       'request_user_presence was not invoked'
     );
+    w.invoke = origInvoke;
   });
 
   test('presence banner renders when presence_state is awaiting_user', () => {

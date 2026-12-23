@@ -107,7 +107,7 @@ const HardwareKeyComponent = (() => {
     }
 
     const s = status;
-    const enrollBtn = s.hardware_backed && !s.enrolled
+    const enrollBtn = (s.devices?.length > 0) && !s.enrolled
       ? `<button class="btn btn-secondary btn-sm" id="hw-enroll-btn">🔑 Enroll hardware key</button>`
       : '';
     const presenceBtn = s.hardware_backed

@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod hardware_key;
 mod ipc;
 mod peruser;
 mod setup;
@@ -81,6 +82,9 @@ fn main() {
             commands::get_config,
             commands::save_config,
             commands::get_traffic_stats,
+            hardware_key::hardware_key_status,
+            hardware_key::enroll_hardware_key,
+            hardware_key::request_user_presence,
             setup::setup_status,
             setup::setup_run_ca_init,
             setup::setup_install_service,

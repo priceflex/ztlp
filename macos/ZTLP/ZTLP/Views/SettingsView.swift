@@ -15,6 +15,9 @@ struct SettingsView: View {
     @ObservedObject var configuration: ZTLPConfiguration
     @ObservedObject var tunnelVM: TunnelViewModel
 
+    // HW-2: hardware-key assurance card (Settings > Hardware Key).
+    @StateObject private var hardwareKeyVM = HardwareKeyViewModel()
+
     // Task 5.5: root LaunchDaemon control (SMAppService). Shared singleton —
     // observing it here keeps the row in sync with anything else in the app
     // (e.g. an onboarding flow) that also calls register()/refreshState().
@@ -29,6 +32,7 @@ struct SettingsView: View {
         Form {
             generalSection
             serviceSection
+            hardwareKeySection
             identitySection
             enrollmentSection
             aboutSection
@@ -41,6 +45,7 @@ struct SettingsView: View {
         }
         .onAppear {
             serviceInstaller.refreshState()
+            Task { await hardwareKeyVM.refresh() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             // Task 5.5: pick up a user's approve/revoke in System Settings >
@@ -191,6 +196,12 @@ struct SettingsView: View {
                 .foregroundStyle(.red)
                 .font(.callout)
         }
+    }
+
+    // MARK: - Hardware Key (HW-2)
+
+    private var hardwareKeySection: some View {
+        HardwareKeyView(viewModel: hardwareKeyVM)
     }
 
     // MARK: - Identity

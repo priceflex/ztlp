@@ -369,6 +369,138 @@ final class ZTLPTests: XCTestCase {
         XCTAssertNil(resp.data)
     }
 
+    // MARK: - HardwareKeyStatus (HW-2 hardware-key assurance)
+
+    func testHardwareKeyAssuranceRawValuesMatchTheWireContract() {
+        // These exact strings are what the desktop (Tauri) backend emits;
+        // both apps must agree or the daemon bridge breaks silently.
+        XCTAssertEqual(HardwareKeyAssurance.software.rawValue, "software")
+        XCTAssertEqual(HardwareKeyAssurance.tpm.rawValue, "tpm")
+        XCTAssertEqual(HardwareKeyAssurance.secureEnclave.rawValue, "secure_enclave")
+        XCTAssertEqual(HardwareKeyAssurance.yubikey.rawValue, "yubikey")
+        XCTAssertEqual(HardwareKeyAssurance.fido2.rawValue, "fido2")
+        XCTAssertEqual(HardwareKeyAssurance.unknown.rawValue, "unknown")
+    }
+
+    func testHardwareKeyAssuranceSpecLevels() {
+        XCTAssertEqual(HardwareKeyAssurance.software.specLevel, "A0")
+        XCTAssertEqual(HardwareKeyAssurance.secureEnclave.specLevel, "A1")
+        XCTAssertEqual(HardwareKeyAssurance.yubikey.specLevel, "A1")
+        XCTAssertFalse(HardwareKeyAssurance.software.isHardwareBacked)
+        XCTAssertTrue(HardwareKeyAssurance.secureEnclave.isHardwareBacked)
+        XCTAssertTrue(HardwareKeyAssurance.unknown.isHardwareBacked)
+    }
+
+    func testHardwareKeyDeriveAssurancePreferenceOrder() {
+        // No devices => software (the honest default, never an error).
+        XCTAssertEqual(
+            HardwareKeyDerivation.deriveAssurance(from: []),
+            .software
+        )
+        // YubiKey beats Secure Enclave beats TPM.
+        let tpm = HardwareKeyDevice(source: "tpm", description: "TPM", serial: nil, firmwareVersion: nil)
+        let se = HardwareKeyDevice(source: "secure_enclave", description: "SE", serial: nil, firmwareVersion: nil)
+        let yk = HardwareKeyDevice(source: "yubikey", description: "YubiKey", serial: "1", firmwareVersion: nil)
+        XCTAssertEqual(HardwareKeyDerivation.deriveAssurance(from: [tpm]), .tpm)
+        XCTAssertEqual(HardwareKeyDerivation.deriveAssurance(from: [tpm, se]), .secureEnclave)
+        XCTAssertEqual(HardwareKeyDerivation.deriveAssurance(from: [tpm, se, yk]), .yubikey)
+        // Unrecognized source => unknown, but still hardware-backed.
+        let weird = HardwareKeyDevice(source: "hsm", description: "HSM", serial: nil, firmwareVersion: nil)
+        let a = HardwareKeyDerivation.deriveAssurance(from: [weird])
+        XCTAssertEqual(a, .unknown)
+        XCTAssertTrue(a.isHardwareBacked)
+    }
+
+    func testHardwareKeyBestKeySourceString() {
+        let tpm = HardwareKeyDevice(source: "tpm", description: "TPM", serial: nil, firmwareVersion: nil)
+        let yk = HardwareKeyDevice(source: "yubikey", description: "YubiKey", serial: nil, firmwareVersion: nil)
+        XCTAssertEqual(HardwareKeyDerivation.bestKeySourceString(from: []), "software")
+        XCTAssertEqual(HardwareKeyDerivation.bestKeySourceString(from: [tpm, yk]), "yubikey")
+        XCTAssertEqual(HardwareKeyDerivation.bestKeySourceString(from: [yk, tpm]), "yubikey")
+    }
+
+    func testHardwareKeyPresenceStateMachine() {
+        // No device => never prompt.
+        XCTAssertEqual(
+            HardwareKeyDerivation.decidePresencePrompt(current: .idle, devicePresent: false),
+            .idle
+        )
+        XCTAssertEqual(
+            HardwareKeyDerivation.decidePresencePrompt(current: .enrollmentPending, devicePresent: false),
+            .idle
+        )
+        // Device present => prompt once, don't stack, re-arm after timeout.
+        XCTAssertEqual(
+            HardwareKeyDerivation.decidePresencePrompt(current: .idle, devicePresent: true),
+            .awaitingUser
+        )
+        XCTAssertEqual(
+            HardwareKeyDerivation.decidePresencePrompt(current: .awaitingUser, devicePresent: true),
+            .awaitingUser
+        )
+        XCTAssertEqual(
+            HardwareKeyDerivation.decidePresencePrompt(current: .satisfied, devicePresent: true),
+            .satisfied
+        )
+        XCTAssertEqual(
+            HardwareKeyDerivation.decidePresencePrompt(current: .timedOut, devicePresent: true),
+            .awaitingUser
+        )
+        // Enrollment-pending is treated like idle->satisfied (matches the
+        // desktop's decide_presence_prompt exactly).
+        XCTAssertEqual(
+            HardwareKeyDerivation.decidePresencePrompt(current: .enrollmentPending, devicePresent: true),
+            .satisfied
+        )
+    }
+
+    func testHardwareKeyStatusComputedFields() {
+        var s = HardwareKeyStatus(
+            assurance: .yubikey,
+            devices: [],
+            enrolled: false,
+            presenceState: .awaitingUser
+        )
+        XCTAssertEqual(s.assuranceLevel, "A1")
+        XCTAssertEqual(s.summary, "YubiKey hardware key")
+        XCTAssertTrue(s.hardwareBacked)
+        XCTAssertTrue(s.userPresenceRequired)
+
+        s.presenceState = .satisfied
+        XCTAssertFalse(s.userPresenceRequired)
+
+        // The unknown fallback must be renderable, never a crash.
+        let u = HardwareKeyStatus.unknown
+        XCTAssertEqual(u.assurance, .unknown)
+        XCTAssertNil(u.presenceState.bannerText)
+    }
+
+    func testHardwareKeyPresenceBannerTexts() {
+        XCTAssertNil(HardwareKeyPresenceState.idle.bannerText)
+        for state in [HardwareKeyPresenceState.enrollmentPending,
+                      .awaitingUser, .satisfied, .timedOut] {
+            XCTAssertNotNil(state.bannerText, "state \(state) needs banner text")
+        }
+    }
+
+    func testHardwareKeyRecordCodableRoundTrip() {
+        let record = HardwareKeyViewModel.HardwareKeyRecord(
+            keySource: "yubikey",
+            description: "YubiKey 5",
+            enrolledAtUtc: "2026-12-22T00:00:00Z",
+            enrolledKeySource: "yubikey"
+        )
+        let data = try? JSONEncoder().encode(record)
+        XCTAssertNotNil(data)
+        // Wire keys must be snake_case to match the Rust record shape.
+        let json = String(data: data!, encoding: .utf8)!
+        XCTAssertTrue(json.contains("\"key_source\""), json)
+        XCTAssertTrue(json.contains("\"enrolled_at_utc\""), json)
+        XCTAssertTrue(json.contains("\"enrolled_key_source\""), json)
+        let back = try? JSONDecoder().decode(HardwareKeyViewModel.HardwareKeyRecord.self, from: data!)
+        XCTAssertEqual(back, record)
+    }
+
     // MARK: - ZTLPIdentityInfo Tests
 
     func testIdentityShortIds() {

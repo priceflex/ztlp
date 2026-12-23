@@ -28,8 +28,10 @@ fn suite_registry_builtin_and_ids() {
 
     let supported = registry.supported();
     assert!(supported.contains(&SuiteId::DEFAULT_CLASSIC));
-    // DEFAULT_HYBRID_KEX (0x0002) is NOT supported until S2 wires Noise_XXhfs
-    assert!(!supported.contains(&SuiteId::DEFAULT_HYBRID_KEX));
+    // S2: DEFAULT_HYBRID_KEX (0x0002) is now wired into the default backend
+    // (Noise_XXhfs + ML-KEM-768). It remains Experimental by lifecycle, so it
+    // is only usable when policy explicitly allows it.
+    assert!(supported.contains(&SuiteId::DEFAULT_HYBRID_KEX));
     assert!(!supported.contains(&SuiteId::FIPS_CLASSIC));
 }
 
@@ -80,8 +82,9 @@ fn swappable_custom_backend_replaces_default_without_caller_changes() {
         fn noise_resolver(
             &self,
             static_key: Option<&dyn KeyHandle>,
+            suite: &Suite,
         ) -> Box<dyn snow::resolvers::CryptoResolver + Send + Sync> {
-            DefaultBackend.noise_resolver(static_key)
+            DefaultBackend.noise_resolver(static_key, suite)
         }
     }
 
@@ -277,6 +280,7 @@ fn full_suite_0x0001_noise_xx_handshake_and_bidirectional_aead() {
         .responder(ResponderConfig {
             static_key: &resp_key,
             node_id: resp_id,
+            suite: SuiteId::DEFAULT_CLASSIC,
             peer_known_new: true,
             channel_binding: None,
         })
@@ -349,6 +353,7 @@ fn legacy_peer_compat_and_downgrade_rejection() {
         .responder(ResponderConfig {
             static_key: &resp_key,
             node_id: [2u8; 16],
+            suite: SuiteId::DEFAULT_CLASSIC,
             peer_known_new: false,
             channel_binding: None,
         })
@@ -378,6 +383,7 @@ fn legacy_peer_compat_and_downgrade_rejection() {
         .responder(ResponderConfig {
             static_key: &resp_key,
             node_id: [2u8; 16],
+            suite: SuiteId::DEFAULT_CLASSIC,
             peer_known_new: true,
             channel_binding: None,
         })
@@ -441,6 +447,7 @@ fn channel_binding_prologue_matching_succeeds() {
         .responder(ResponderConfig {
             static_key: &resp_key,
             node_id: [2u8; 16],
+            suite: SuiteId::DEFAULT_CLASSIC,
             peer_known_new: true,
             channel_binding: Some(cb),
         })
@@ -488,6 +495,7 @@ fn channel_binding_prologue_mismatch_fails() {
         .responder(ResponderConfig {
             static_key: &resp_key,
             node_id: [2u8; 16],
+            suite: SuiteId::DEFAULT_CLASSIC,
             peer_known_new: true,
             channel_binding: Some(cb_resp),
         })
@@ -523,6 +531,7 @@ fn responder_policy_enforcement_revoked_suite() {
     let result = engine.responder(ResponderConfig {
         static_key: &resp_key,
         node_id: [1u8; 16],
+        suite: SuiteId::DEFAULT_CLASSIC,
         peer_known_new: true,
         channel_binding: None,
     });
@@ -542,6 +551,7 @@ fn responder_policy_enforcement_disallowed_suite() {
     let result = strict_engine.responder(ResponderConfig {
         static_key: &resp_key,
         node_id: [1u8; 16],
+        suite: SuiteId::DEFAULT_CLASSIC,
         peer_known_new: true,
         channel_binding: None,
     });
@@ -562,6 +572,7 @@ fn responder_policy_enforcement_minimum_above_suite() {
     let result = engine.responder(ResponderConfig {
         static_key: &resp_key,
         node_id: [1u8; 16],
+        suite: SuiteId::DEFAULT_CLASSIC,
         peer_known_new: true,
         channel_binding: None,
     });

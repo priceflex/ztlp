@@ -1,8 +1,11 @@
 //! Shared C ABI for NS/Admin Ed25519 + BLAKE2s + suite policy/negotiation.
 //!
-//! Exports clean, memory-safe `extern "C"` functions with null-pointer and
-//! length bounds checks, returning explicit integer error codes (never
-//! unwinding across FFI).
+//! Exports `extern "C"` functions with null-pointer and length bounds checks,
+//! returning explicit integer error codes (never unwinding across FFI). Every
+//! export that accepts raw pointers is declared `unsafe`: null/length guards
+//! catch misuse, but they cannot establish that a pointer is valid, aligned,
+//! or backed by a writable allocation of the claimed size, so callers must
+//! uphold the documented invariants.
 //!
 //! Error codes:
 //! - 0: Success
@@ -26,8 +29,17 @@ use crate::Engine;
 ///
 /// Writes the 32-byte BLAKE2s hash of `data` into `out`.
 /// Returns 0 on success, negative on error.
+///
+/// # Safety
+///
+/// - `out` must be non-null, properly aligned, and point to a writable
+///   allocation of at least `out_len` bytes. On success at least 32 bytes are
+///   written there.
+/// - `data` must be non-null, properly aligned, and point to a readable
+///   allocation of at least `data_len` bytes.
+/// - The two buffers must not overlap.
 #[no_mangle]
-pub extern "C" fn ztlp_crypto_blake2s_256(
+pub unsafe extern "C" fn ztlp_crypto_blake2s_256(
     out: *mut u8,
     out_len: usize,
     data: *const u8,
@@ -62,8 +74,18 @@ pub extern "C" fn ztlp_crypto_blake2s_256(
 ///
 /// Verifies an Ed25519 signature. Returns 0 on success, -4 on verification failure,
 /// negative on other errors.
+///
+/// # Safety
+///
+/// - `public_key` must be non-null, properly aligned, and point to a readable
+///   allocation of at least `pk_len` bytes.
+/// - `msg` must be non-null, properly aligned, and point to a readable
+///   allocation of at least `msg_len` bytes.
+/// - `sig` must be non-null, properly aligned, and point to a readable
+///   allocation of at least `sig_len` bytes.
+/// - The buffers must not overlap.
 #[no_mangle]
-pub extern "C" fn ztlp_crypto_ed25519_verify(
+pub unsafe extern "C" fn ztlp_crypto_ed25519_verify(
     public_key: *const u8,
     pk_len: usize,
     msg: *const u8,
@@ -131,8 +153,20 @@ pub extern "C" fn ztlp_crypto_suite_is_known(suite_id: u16) -> i32 {
 /// Performs suite negotiation given peer's supported suites and local policy.
 /// Writes the negotiated suite ID (u16, big-endian) into `out`.
 /// Returns 0 on success, negative on error (policy violation, no common suite, etc.).
+///
+/// # Safety
+///
+/// - `out` must be non-null, properly aligned, and point to a writable
+///   allocation of at least `out_len` bytes. On success 2 bytes are written.
+/// - `peer_suites` must be non-null, properly aligned, and point to a readable
+///   allocation of at least `peer_suites_len * 2` bytes (an array of
+///   `peer_suites_len` big-endian `u16` values).
+/// - `allowed` must be non-null, properly aligned, and point to a readable
+///   allocation of at least `allowed_len * 2` bytes (an array of `allowed_len`
+///   big-endian `u16` values).
+/// - The buffers must not overlap.
 #[no_mangle]
-pub extern "C" fn ztlp_crypto_negotiate_suite(
+pub unsafe extern "C" fn ztlp_crypto_negotiate_suite(
     out: *mut u8,
     out_len: usize,
     peer_suites: *const u16,
@@ -177,8 +211,18 @@ pub extern "C" fn ztlp_crypto_negotiate_suite(
 /// Computes a token MAC (HMAC-BLAKE2s for Default family, HMAC-SHA256 for FIPS).
 /// Writes the 32-byte MAC into `out`.
 /// Returns 0 on success, negative on error.
+///
+/// # Safety
+///
+/// - `out` must be non-null, properly aligned, and point to a writable
+///   allocation of at least `out_len` bytes. On success 32 bytes are written.
+/// - `key` must be non-null, properly aligned, and point to a readable
+///   allocation of at least `key_len` bytes.
+/// - `data` must be non-null, properly aligned, and point to a readable
+///   allocation of at least `data_len` bytes.
+/// - The buffers must not overlap.
 #[no_mangle]
-pub extern "C" fn ztlp_crypto_token_mac(
+pub unsafe extern "C" fn ztlp_crypto_token_mac(
     out: *mut u8,
     out_len: usize,
     family: u8,
@@ -228,8 +272,18 @@ pub extern "C" fn ztlp_crypto_token_mac(
 ///
 /// Signs a message with an Ed25519 private key. Writes the 64-byte signature into `out`.
 /// Returns 0 on success, negative on error.
+///
+/// # Safety
+///
+/// - `out` must be non-null, properly aligned, and point to a writable
+///   allocation of at least `out_len` bytes. On success 64 bytes are written.
+/// - `private_key` must be non-null, properly aligned, and point to a readable
+///   allocation of at least `pk_len` bytes (a 32-byte Ed25519 seed).
+/// - `msg` must be non-null, properly aligned, and point to a readable
+///   allocation of at least `msg_len` bytes.
+/// - The buffers must not overlap.
 #[no_mangle]
-pub extern "C" fn ztlp_crypto_ed25519_sign(
+pub unsafe extern "C" fn ztlp_crypto_ed25519_sign(
     out: *mut u8,
     out_len: usize,
     private_key: *const u8,

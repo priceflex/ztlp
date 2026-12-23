@@ -24,6 +24,12 @@ pub struct InitiatorConfig<'a> {
 pub struct ResponderConfig<'a> {
     pub static_key: &'a dyn KeyHandle,
     pub node_id: [u8; 16],
+    /// The suite this responder instance will run. The caller selects it to
+    /// match the suite it is willing to negotiate (e.g. `DEFAULT_CLASSIC` or
+    /// the hybrid `DEFAULT_HYBRID_KEX`); the engine still enforces policy
+    /// (allowed/minimum/revoked) and the registry's backend support before
+    /// building the handshake.
+    pub suite: SuiteId,
     pub peer_known_new: bool,
     pub channel_binding: Option<[u8; 32]>,
 }
@@ -103,7 +109,7 @@ impl Engine {
             .export_private_key()
             .ok_or(CryptoError::InvalidKey)?;
 
-        let builder = snow::Builder::with_resolver(params, backend.noise_resolver(None))
+        let builder = snow::Builder::with_resolver(params, backend.noise_resolver(None, suite))
             .local_private_key(&local_private)
             .map_err(|e| CryptoError::HandshakeError(format!("Failed to set local key: {}", e)))?;
 
@@ -151,7 +157,7 @@ impl Engine {
     }
 
     pub fn responder(&self, cfg: ResponderConfig<'_>) -> Result<Handshake> {
-        let suite_id = SuiteId::DEFAULT_CLASSIC;
+        let suite_id = cfg.suite;
         let suite = self
             .registry
             .get(suite_id)
@@ -185,7 +191,7 @@ impl Engine {
             .export_private_key()
             .ok_or(CryptoError::InvalidKey)?;
 
-        let builder = snow::Builder::with_resolver(params, backend.noise_resolver(None))
+        let builder = snow::Builder::with_resolver(params, backend.noise_resolver(None, suite))
             .local_private_key(&local_private)
             .map_err(|e| CryptoError::HandshakeError(format!("Failed to set local key: {}", e)))?;
 

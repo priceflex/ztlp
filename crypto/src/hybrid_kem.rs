@@ -14,7 +14,7 @@
 //! - ciphertext:                 1088 bytes
 //! - shared secret:                32 bytes
 
-use aws_lc_rs::kem::{DecapsulationKey, EncapsulationKey, ML_KEM_768};
+use aws_lc_rs::kem::{Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_768};
 use zeroize::Zeroizing;
 
 use crate::error::{CryptoError, Result};
@@ -28,15 +28,27 @@ pub const ML_KEM_768_SHARED_SECRET_LEN: usize = 32;
 
 /// A snow `Kem` implementation backed by aws-lc-rs ML-KEM-768.
 ///
-/// Used as the `e1` key carrier in the Noise-HFS state machine: snow calls
-/// `generate()` then `encapsulate()` on the KEM it resolves, mixes the shared
-/// secret into the chaining key, and hashes the public key into the
-/// transcript. Decapsulation is performed by the engine's [`HybridKemState`]
-/// (which owns the private key), because the snow `Kem` trait is `&self` and
-/// snow only retains the public key.
+/// Used as the `e1`/`ekem1` KEM carrier in the Noise-HFS state machine. In
+/// `Noise_XXhfs`, the initiator emits `e1` in message 1 (snow calls
+/// `generate()` on the resolved KEM, which here also retains the matching
+/// private key) and then decapsulates `ekem1` in message 2 (snow calls
+/// `decapsulate()` on that *same* KEM instance). Because snow retains one
+/// `Box<dyn Kem>` for the whole handshake, storing the `DecapsulationKey`
+/// alongside the public key in [`generate`] makes [`decapsulate`] work
+/// unmodified — the responder encapsulates against the initiator's public key
+/// and never needs the private half.
+///
+/// [`generate`]: snow::types::Kem::generate
+/// [`decapsulate`]: snow::types::Kem::decapsulate
 pub struct MlKem768SnowKem {
     /// Encapsulation (public) key bytes; empty before `generate()`.
     pubkey: Zeroizing<Vec<u8>>,
+    /// Matching decapsulation (private) key, retained from `generate()` so
+    /// that `decapsulate()` can recover the shared secret. `None` before
+    /// `generate()` and for a KEM built via [`from_pubkey`].
+    ///
+    /// [`from_pubkey`]: MlKem768SnowKem::from_pubkey
+    decap_key: Option<DecapsulationKey>,
 }
 
 impl MlKem768SnowKem {
@@ -44,15 +56,20 @@ impl MlKem768SnowKem {
     pub fn new() -> Self {
         Self {
             pubkey: Zeroizing::new(Vec::new()),
+            decap_key: None,
         }
     }
 
-    /// Create from existing encapsulation key bytes.
+    /// Create from existing encapsulation key bytes (public only, no private
+    /// key). Such an instance can `encapsulate` but cannot `decapsulate`.
     pub fn from_pubkey(pk: Zeroizing<Vec<u8>>) -> Result<Self> {
         if pk.len() != ML_KEM_768_PUBLIC_KEY_LEN {
             return Err(CryptoError::InvalidKey);
         }
-        Ok(Self { pubkey: pk })
+        Ok(Self {
+            pubkey: pk,
+            decap_key: None,
+        })
     }
 }
 
@@ -90,6 +107,9 @@ impl snow::types::Kem for MlKem768SnowKem {
             .key_bytes()
             .expect("ML-KEM-768 public key serialization failed");
         self.pubkey = Zeroizing::new(pk.as_ref().to_vec());
+        // Retain the matching private key so `decapsulate` works later in the
+        // handshake (snow calls it on this same instance when reading ekem1).
+        self.decap_key = Some(decap);
     }
 
     fn pubkey(&self) -> &[u8] {
@@ -122,15 +142,26 @@ impl snow::types::Kem for MlKem768SnowKem {
 
     fn decapsulate(
         &self,
-        _ciphertext: &[u8],
-        _shared_secret_out: &mut [u8],
+        ciphertext: &[u8],
+        shared_secret_out: &mut [u8],
     ) -> std::result::Result<usize, snow::Error> {
-        // Decapsulation requires the private key, which the snow `Kem` trait
-        // does not carry (snow retains only the peer public key in `kem_re`).
-        // The engine performs decapsulation via [`HybridKemState::decapsulate`]
-        // with the private key it holds; this method exists to satisfy the
-        // trait and is never reached for suite 0x0002.
-        Err(snow::Error::Kem)
+        // The private key is retained by `generate()` on this same instance,
+        // so the Noise-HFS initiator can recover the shared secret from the
+        // responder's `ekem1` ciphertext. A KEM built without `generate()`
+        // (e.g. via `from_pubkey`) has no private key and cannot decapsulate.
+        if shared_secret_out.len() < ML_KEM_768_SHARED_SECRET_LEN {
+            return Err(snow::Error::Kem);
+        }
+        let decap = self.decap_key.as_ref().ok_or(snow::Error::Kem)?;
+        if ciphertext.len() != ML_KEM_768_CIPHERTEXT_LEN {
+            return Err(snow::Error::Kem);
+        }
+
+        let ct = Ciphertext::from(ciphertext);
+        let ss = decap.decapsulate(ct).map_err(|_| snow::Error::Kem)?;
+        shared_secret_out[..ML_KEM_768_SHARED_SECRET_LEN].copy_from_slice(ss.as_ref());
+
+        Ok(ML_KEM_768_SHARED_SECRET_LEN)
     }
 }
 

@@ -5,6 +5,9 @@ pub enum CryptoError {
     #[error("Unsupported suite: {0:#06x}")]
     UnsupportedSuite(u16),
 
+    #[error("Unsupported algorithm: {0}")]
+    UnsupportedAlgorithm(String),
+
     #[error("Policy violation: {0}")]
     PolicyViolation(String),
 
@@ -19,6 +22,9 @@ pub enum CryptoError {
 
     #[error("Signature invalid")]
     SignatureInvalid,
+
+    #[error("Invalid signature format")]
+    InvalidSignature,
 
     #[error("Handshake error: {0}")]
     HandshakeError(String),

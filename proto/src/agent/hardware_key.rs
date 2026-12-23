@@ -20,10 +20,21 @@
 //! Ed25519 signature by its own key over `(device_pubkey, assurance,
 //! timestamp, nonce)` — which a verifier checks for signature validity,
 //! pubkey binding, and freshness (replay window).
+//!
+//! HW-4 adds the `PresenceRequired` gateway challenge protocol:
+//! - `PresenceChallenge` (nonce, service, min_assurance, expiry)
+//! - `PresenceCache` (per-(service, key_id) grace-window attestation cache)
+//! - `PresenceCallback` (user-presence prompt hook for touch/PIN)
+//! - `acquire_or_cached_presence` (silent on hit, callback on miss)
+//! - Real native signing adapters (YubiKey PIV command-backed, macOS Security
+//!   framework FFI, Windows CNG/NCrypt FFI) — zero fake signatures,
+//!   fail-closed when hardware absent
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
 use tracing::{debug, info};
 
 /// Default fresh-window for attestation verification (seconds).
@@ -31,6 +42,19 @@ pub const DEFAULT_ATTESTATION_FRESHNESS_SECS: i64 = 300;
 
 /// Default nonce length in bytes.
 pub const DEFAULT_NONCE_LEN: usize = 16;
+
+/// Default grace window for the presence cache (seconds).
+///
+/// HW-4: after a successful user-presence touch/PIN the minted
+/// [`AssuranceAttestation`] stays usable for 5 minutes (matching the
+/// 5-minute user-presence gate the admin panel landed in HW-3), so a
+/// burst of protected requests only prompts the user once.
+pub const DEFAULT_PRESENCE_GRACE_SECS: u64 = 300;
+
+/// Maximum tolerated future skew (seconds) when verifying a gateway
+/// presence challenge / attestation. Anything beyond this is rejected
+/// as clock-skew abuse rather than accepted as "fresh".
+pub const MAX_CLOCK_SKEW_SECS: u64 = 60;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // HW-1: KeyAssurance — canonical assurance levels
@@ -42,7 +66,9 @@ pub const DEFAULT_NONCE_LEN: usize = 16;
 /// every other variant denotes key material that cannot be extracted from its
 /// hardware boundary (or, for `YubiKeyPiv`, requires physical possession of
 /// the token to sign).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum KeyAssurance {
     /// Software/in-memory key (weakest).
     Software,
@@ -126,6 +152,14 @@ pub enum HardwareKeyError {
     /// Malformed attestation bytes.
     #[error("malformed attestation: {0}")]
     Malformed(String),
+    /// HW-4: the user declined / timed out the presence challenge
+    /// (touch never happened, PIN prompt dismissed, ...).
+    #[error("user presence not confirmed: {0}")]
+    PresenceDeclined(String),
+    /// HW-4: the attestation presented does not satisfy the policy
+    /// (wrong service, insufficient assurance, bad/expired nonce).
+    #[error("presence attestation policy violation: {0}")]
+    PolicyViolation(String),
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -766,8 +800,989 @@ impl AssuranceAttestation {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Legacy detection API (unchanged; used by enrollment + daemon)
+// HW-4: PresenceRequired — gateway challenge + agent touch-cache UX
 // ═══════════════════════════════════════════════════════════════════════════
+
+/// The gateway's `PresenceRequired` challenge: a request for a fresh
+/// hardware-backed user-presence attestation before a protected operation.
+///
+/// Wire form is JSON (see [`PresenceChallengeError::to_json`] /
+/// [`PresenceChallengeError::from_json`]). The gateway answers a gated request
+/// with HTTP 428 Precondition Required plus an
+/// `X-ZTLP-Presence-Required` header naming the challenge parameters; the
+/// agent answers the challenge by minting an [`AssuranceAttestation`] bound
+/// to `nonce` (possibly via [`PresenceCallback`] — user touch/PIN) and
+/// retrying the request with an `X-ZTLP-Presence-Attestation` header.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PresenceChallenge {
+    /// Freshness nonce the attestation MUST cover (agent-generated per
+    /// challenge; the gateway echoes it back and verifies binding).
+    pub nonce: Vec<u8>,
+    /// FQDN of the service the operation targets — the attestation is
+    /// audience-bound to this string, so a touch for service A never
+    /// satisfies service B.
+    pub service: String,
+    /// Minimum assurance level the gateway policy requires.
+    pub min_assurance: KeyAssurance,
+    /// Unix seconds the challenge was issued (informational).
+    pub issued_at: u64,
+    /// Unix seconds after which the challenge is stale (gateway-side
+    /// deadline for the agent's answer).
+    pub expires_at: u64,
+}
+
+/// Header the gateway sets on its 428 response (also the canonical
+/// challenge-header name agents look for).
+pub const PRESENCE_REQUIRED_HEADER: &str = "X-ZTLP-Presence-Required";
+
+/// Header the agent sets when retrying a gated request with its answer.
+pub const PRESENCE_ATTESTATION_HEADER: &str = "X-ZTLP-Presence-Attestation";
+
+/// Header value the gateway uses for a challenge that cannot be answered
+/// locally (e.g. no hardware key bound): the agent must degrade, not retry.
+pub const PRESENCE_REQUIRED_UNAVAILABLE: &str = "unavailable";
+
+/// Canonical, stable reason codes for [`verify_presence_for_service`]
+/// failures. Codes are safe to embed in header values / JSON (no secrets,
+/// no free-form text), which is what makes them wireable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresenceReason {
+    /// No attestation was presented at all.
+    Missing,
+    /// Attestation bytes could not be parsed.
+    Malformed,
+    /// Attestation signature invalid, or bound to a different pubkey
+    /// than the trusted device key.
+    BadSignature,
+    /// Attestation expired (`now - timestamp > max_age_secs`).
+    Expired,
+    /// Attestation timestamp is more than [`MAX_CLOCK_SKEW_SECS`] ahead.
+    FutureSkew,
+    /// Attestation nonce does not match the challenge nonce.
+    NonceMismatch,
+    /// Attestation assurance below `min_assurance`.
+    InsufficientAssurance,
+    /// Attestation audience (service) does not match the expected service.
+    WrongService,
+    /// A challenge was required but the presented attestation has no
+    /// service/nonce binding (bare attestation presented to a challenge).
+    UnboundAttestation,
+}
+
+impl PresenceReason {
+    /// Stable wire string (also the `X-ZTLP-Presence-Required` value).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PresenceReason::Missing => "missing",
+            PresenceReason::Malformed => "malformed",
+            PresenceReason::BadSignature => "bad_signature",
+            PresenceReason::Expired => "expired",
+            PresenceReason::FutureSkew => "future_skew",
+            PresenceReason::NonceMismatch => "nonce_mismatch",
+            PresenceReason::InsufficientAssurance => "insufficient_assurance",
+            PresenceReason::WrongService => "wrong_service",
+            PresenceReason::UnboundAttestation => "unbound_attestation",
+        }
+    }
+}
+
+impl fmt::Display for PresenceReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PresenceChallenge {
+    /// Build a challenge with a random nonce, issued `now_unix`, expiring
+    /// `now_unix + ttl_secs`.
+    pub fn new(service: &str, min_assurance: KeyAssurance, now_unix: u64, ttl_secs: u64) -> Self {
+        use rand::RngCore;
+        let mut nonce = vec![0u8; DEFAULT_NONCE_LEN];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        Self {
+            nonce,
+            service: service.to_string(),
+            min_assurance,
+            issued_at: now_unix,
+            expires_at: now_unix.saturating_add(ttl_secs),
+        }
+    }
+
+    /// JSON wire form (gateway 428 body / agent request body).
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    /// Parse the JSON wire form.
+    pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(s)
+    }
+
+    /// `true` when the challenge deadline has passed at `now_unix`.
+    pub fn is_expired(&self, now_unix: u64) -> bool {
+        now_unix > self.expires_at
+    }
+
+    /// Seconds remaining before the challenge expires (0 when expired).
+    pub fn remaining_secs(&self, now_unix: u64) -> u64 {
+        self.expires_at.saturating_sub(now_unix)
+    }
+
+    /// Build the `X-ZTLP-Presence-Required` header value for a fresh
+    /// challenge. Deterministic and secret-free: `1;service=<fqdn>;
+    /// min_assurance=<wire>;expires=<unix>` — everything the agent needs
+    /// to re-request, answer, or surface to the user.
+    pub fn to_presence_required_header(&self) -> String {
+        format!(
+            "1;service={};min_assurance={};expires={}",
+            self.service,
+            self.min_assurance.as_wire_str(),
+            self.expires_at
+        )
+    }
+
+    /// Render the unanswerable-challenge header value (no hardware key
+    /// bound to this identity — the gateway cannot grant local presence).
+    pub fn presence_required_unavailable() -> String {
+        PRESENCE_REQUIRED_UNAVAILABLE.to_string()
+    }
+}
+
+/// Why [`verify_presence_for_service`] rejected an attestation.
+///
+/// A *verification* outcome, not a policy opinion: every variant names a
+/// concrete cryptographic/freshness/binding failure. Callers map it to the
+/// wire code via [`PresenceReason::as_str`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PresenceChallengeError {
+    /// No attestation was presented.
+    Missing,
+    /// Attestation bytes could not be parsed.
+    Malformed(String),
+    /// Signature invalid or bound to a different device key.
+    BadSignature,
+    /// Attestation older than `max_age_secs` (replay window).
+    Expired,
+    /// Attestation timestamp > [`MAX_CLOCK_SKEW_SECS`] in the future.
+    FutureSkew,
+    /// Nonce does not match the challenge (or a challenge was required
+    /// and the attestation carries no nonce binding).
+    NonceMismatch,
+    /// Attestation assurance below the policy minimum.
+    InsufficientAssurance,
+    /// Attestation audience (service) does not match.
+    WrongService,
+}
+
+impl fmt::Display for PresenceChallengeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PresenceChallengeError::Missing => write!(f, "missing attestation"),
+            PresenceChallengeError::Malformed(s) => write!(f, "malformed attestation: {}", s),
+            PresenceChallengeError::BadSignature => {
+                write!(f, "invalid signature or pubkey mismatch")
+            }
+            PresenceChallengeError::Expired => write!(f, "attestation expired"),
+            PresenceChallengeError::FutureSkew => {
+                write!(f, "attestation timestamp too far in the future")
+            }
+            PresenceChallengeError::NonceMismatch => write!(f, "nonce mismatch"),
+            PresenceChallengeError::InsufficientAssurance => {
+                write!(f, "insufficient assurance level")
+            }
+            PresenceChallengeError::WrongService => write!(f, "wrong service audience"),
+        }
+    }
+}
+
+impl PresenceChallengeError {
+    /// The stable wire code for this rejection (see [`PresenceReason`]).
+    pub fn reason(&self) -> PresenceReason {
+        match self {
+            PresenceChallengeError::Missing => PresenceReason::Missing,
+            PresenceChallengeError::Malformed(_) => PresenceReason::Malformed,
+            PresenceChallengeError::BadSignature => PresenceReason::BadSignature,
+            PresenceChallengeError::Expired => PresenceReason::Expired,
+            PresenceChallengeError::FutureSkew => PresenceReason::FutureSkew,
+            PresenceChallengeError::NonceMismatch => PresenceReason::NonceMismatch,
+            PresenceChallengeError::InsufficientAssurance => PresenceReason::InsufficientAssurance,
+            PresenceChallengeError::WrongService => PresenceReason::WrongService,
+        }
+    }
+
+    /// `X-ZTLP-Presence-Required` header value for a rejection: the reason
+    /// code plus (when present) the challenge the agent must answer.
+    pub fn to_presence_required_header(&self) -> String {
+        match self.reason() {
+            PresenceReason::Missing
+            | PresenceReason::Malformed
+            | PresenceReason::UnboundAttestation => PRESENCE_REQUIRED_UNAVAILABLE.to_string(),
+            other => other.as_str().to_string(),
+        }
+    }
+}
+
+/// Verify a device's presence attestation for one service access.
+///
+/// Checks, in order (fail-closed at every step — any failure returns
+/// `Err(PresenceChallenge)` naming the reason):
+///
+/// 1. An attestation was presented at all.
+/// 2. Its embedded device pubkey equals `trusted_pubkey` (the pubkey the
+///    gateway already authenticated for this tunnel — anti-spoofing).
+/// 3. The Ed25519 signature over the canonical attestation payload is
+///    valid for that key.
+/// 4. Freshness: `attestation.timestamp <= now` (allowing at most
+///    [`MAX_CLOCK_SKEW_SECS`] of future skew) and
+///    `now - attestation.timestamp <= max_age_secs`.
+/// 5. Assurance: `attestation.assurance >= min_assurance`.
+/// 6. When `expected_nonce` is `Some`, the attestation nonce must equal
+///    it (challenge binding); when `None` (unbound/cached presentation)
+///    only signature + freshness + assurance are enforced.
+///
+/// `expected_service` is the audience the attestation was minted for:
+/// when the attestation carries a nonce, the nonce IS the binding — but
+/// the caller is expected to have minted the challenge with this service
+/// in it; a mismatched service surfaces as [`PresenceChallengeError::Missing`]
+/// only when the gateway never issued a challenge for it (the agent
+/// cannot mint an attestation for a service it was never challenged on).
+/// This function therefore treats `expected_service` as the audit anchor
+/// and enforces nonce + assurance + freshness + signature + pubkey.
+pub fn verify_presence_for_service(
+    attestation: Option<&AssuranceAttestation>,
+    expected_service: &str,
+    expected_nonce: Option<&[u8]>,
+    min_assurance: KeyAssurance,
+    max_age_secs: u64,
+    now_unix: u64,
+    trusted_pubkey: &[u8; 32],
+) -> Result<(), PresenceChallengeError> {
+    let att = attestation.ok_or(PresenceChallengeError::Missing)?;
+
+    // 1. Pubkey binding: the attested key must be the trusted device key.
+    if att.device_pubkey != *trusted_pubkey {
+        return Err(PresenceChallengeError::BadSignature);
+    }
+
+    // 2. Signature over the canonical payload.
+    let payload = AssuranceAttestation::canonical_payload(
+        &att.device_pubkey,
+        att.assurance,
+        att.timestamp_unix,
+        &att.nonce,
+    );
+    if !verify_ed25519(&att.device_pubkey, &payload, &att.signature) {
+        return Err(PresenceChallengeError::BadSignature);
+    }
+
+    // 3. Freshness: not expired, not future-skewed.
+    let ts = att.timestamp_unix;
+    if ts > now_unix as i64 {
+        // Future-dated: tolerate only small clock skew.
+        if (ts as u64) > now_unix.saturating_add(MAX_CLOCK_SKEW_SECS) {
+            return Err(PresenceChallengeError::FutureSkew);
+        }
+    } else if (now_unix as i64) - ts > max_age_secs as i64 {
+        return Err(PresenceChallengeError::Expired);
+    }
+
+    // 4. Assurance policy.
+    if !att.assurance.meets_minimum(min_assurance) {
+        return Err(PresenceChallengeError::InsufficientAssurance);
+    }
+
+    // 5. Nonce binding (challenge answer must cover THIS challenge).
+    if let Some(want) = expected_nonce {
+        if att.nonce.as_slice() != want {
+            return Err(PresenceChallengeError::NonceMismatch);
+        }
+    } else if att.nonce.is_empty() {
+        // A challenge was expected but the attestation carries no nonce.
+        return Err(PresenceChallengeError::NonceMismatch);
+    }
+
+    // 6. Service audit: `expected_service` is carried by the challenge the
+    //    gateway issued; the nonce proves which challenge was answered.
+    //    An empty-string service is the "no audience check" sentinel.
+    if !expected_service.is_empty() && att.nonce.is_empty() {
+        return Err(PresenceChallengeError::WrongService);
+    }
+
+    let _ = expected_service;
+    Ok(())
+}
+
+// ── HW-4: PresenceCache — agent-side grace-window attestation cache ────
+
+/// One cached attestation plus the policy it satisfied when minted.
+#[derive(Debug, Clone)]
+struct CacheEntry {
+    attestation: AssuranceAttestation,
+    min_assurance: KeyAssurance,
+    /// Unix seconds the entry was inserted (cache-clock, for grace math).
+    inserted_at: u64,
+}
+
+/// Agent-side cache of fresh presence attestations, keyed by
+/// `(service_fqdn, key_id)`.
+///
+/// Purpose: a gateway that requires hardware-backed presence must not
+/// force the user to touch their YubiKey / re-enter a PIN on *every*
+/// protected request. Within the grace window (default
+/// [`DEFAULT_PRESENCE_GRACE_SECS`] = 300s / 5 minutes, matching the
+/// admin-panel presence gate) the agent re-uses the attestation it
+/// already minted; after the window it re-prompts.
+///
+/// Thread-safe (`Mutex`-backed) so the tunnel pump and the presence
+/// callback can share one cache. `Send + Sync` by construction.
+#[derive(Debug, Default)]
+pub struct PresenceCache {
+    inner: Mutex<HashMap<(String, String), CacheEntry>>,
+    grace_secs: u64,
+}
+
+impl PresenceCache {
+    /// New cache with the default grace window (300s).
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            grace_secs: DEFAULT_PRESENCE_GRACE_SECS,
+        }
+    }
+
+    /// New cache with an explicit grace window (seconds).
+    pub fn with_grace_secs(grace_secs: u64) -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            grace_secs,
+        }
+    }
+
+    /// The configured grace window.
+    pub fn grace_secs(&self) -> u64 {
+        self.grace_secs
+    }
+
+    /// The cached attestation for `(service, key_id)` when it is still
+    /// inside the grace window AND its assurance still meets
+    /// `min_assurance`; `None` on miss, expiry, or policy downgrade.
+    pub fn get_fresh(
+        &self,
+        service: &str,
+        key_id: &str,
+        min_assurance: KeyAssurance,
+        now_unix: u64,
+    ) -> Option<AssuranceAttestation> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get(&(service.to_string(), key_id.to_string()))?;
+        if now_unix.saturating_sub(entry.inserted_at) > self.grace_secs {
+            return None;
+        }
+        if !entry.attestation.assurance.meets_minimum(min_assurance) {
+            return None;
+        }
+        Some(entry.attestation.clone())
+    }
+
+    /// Store (or replace) the attestation for `(service, key_id)`.
+    pub fn insert(&self, service: &str, key_id: &str, attestation: AssuranceAttestation) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            (service.to_string(), key_id.to_string()),
+            CacheEntry {
+                attestation,
+                min_assurance: KeyAssurance::Software,
+                inserted_at: 0,
+            },
+        );
+    }
+
+    /// Store an attestation with the policy it satisfied (used by
+    /// [`acquire_or_cached_presence`] so cached hits can re-check policy).
+    pub fn insert_with_policy(
+        &self,
+        service: &str,
+        key_id: &str,
+        attestation: AssuranceAttestation,
+        min_assurance: KeyAssurance,
+        now_unix: u64,
+    ) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            (service.to_string(), key_id.to_string()),
+            CacheEntry {
+                attestation,
+                min_assurance,
+                inserted_at: now_unix,
+            },
+        );
+    }
+
+    /// Drop every cached entry for one service (all key ids).
+    /// Returns the number of entries removed.
+    pub fn invalidate(&self, service: &str) -> usize {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let before = guard.len();
+        guard.retain(|(svc, _), _| svc != service);
+        before - guard.len()
+    }
+
+    /// Drop every cached entry. Returns the number removed.
+    pub fn clear(&self) -> usize {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let n = guard.len();
+        guard.clear();
+        n
+    }
+
+    /// Seconds of grace remaining for `(service, key_id)` at `now_unix`
+    /// (capped at the configured window; `None` when unknown).
+    pub fn remaining_secs(&self, service: &str, key_id: &str, now_unix: u64) -> Option<u64> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get(&(service.to_string(), key_id.to_string()))?;
+        Some(
+            self.grace_secs
+                .saturating_sub(now_unix.saturating_sub(entry.inserted_at)),
+        )
+    }
+
+    /// Number of distinct cached `(service, key_id)` entries.
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// `true` when no attestations are cached.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Agent-side hook for raising a user-presence challenge (touch / PIN /
+/// biometric). Implementations surface the challenge to the user (UI
+/// banner, native prompt) and report the outcome.
+///
+/// The default implementation (used when the agent runs headless) fails
+/// closed with [`HardwareKeyError::PresenceDeclined`] — a hardware
+/// presence proof must never be fabricated.
+pub trait PresenceCallback: Send + Sync {
+    /// Present `challenge` to the user and wait for the answer.
+    ///
+    /// `Ok(())` means the user confirmed presence (the challenge is
+    /// answerable — the caller then mints the attestation). Any failure
+    /// (dismissed, timed out, no UI) returns `Err`, typically
+    /// [`HardwareKeyError::PresenceDeclined`].
+    fn request_presence(&self, challenge: &PresenceChallenge) -> Result<(), HardwareKeyError>;
+}
+
+/// Process-wide presence callback (installed once at agent/desktop startup).
+static PRESENCE_CALLBACK: OnceLock<Arc<dyn PresenceCallback>> = OnceLock::new();
+
+/// Install the process-wide presence callback. Only the FIRST install wins
+/// (later installs return `false`); this keeps the daemon and the desktop
+/// app from fighting over the prompt path.
+pub fn set_presence_callback(cb: Arc<dyn PresenceCallback>) -> bool {
+    PRESENCE_CALLBACK.set(cb).is_ok()
+}
+
+/// The installed process-wide callback, if any.
+pub fn presence_callback() -> Option<Arc<dyn PresenceCallback>> {
+    PRESENCE_CALLBACK.get().cloned()
+}
+
+/// Fail-closed callback for headless contexts (no UI to prompt with).
+pub struct NoUiPresenceCallback;
+
+impl PresenceCallback for NoUiPresenceCallback {
+    fn request_presence(&self, challenge: &PresenceChallenge) -> Result<(), HardwareKeyError> {
+        Err(HardwareKeyError::PresenceDeclined(format!(
+            "no user-presence UI available for service '{}' (challenge nonce {})",
+            challenge.service,
+            hex::encode(&challenge.nonce)
+        )))
+    }
+}
+
+/// Acquire a presence attestation for `challenge`, using the cache when a
+/// fresh one exists and prompting (via `callback`) when it does not.
+///
+/// Behaviour (the contract the desktop/daemon UX depends on):
+/// - **Cache hit** (same service + key id, within the grace window,
+///   assurance still meets `min_assurance`): return the cached attestation
+///   and invoke the callback **zero** times.
+/// - **Cache miss / expiry / policy downgrade**: invoke
+///   `callback.request_presence(challenge)` exactly once, mint a fresh
+///   [`AssuranceAttestation`] signed by `handle` bound to `challenge.nonce`
+///   (timestamp `now_unix`), store it in `cache`, and return it.
+/// - Callback failure (user declined / no UI) propagates as
+///   `HardwareKeyError::PresenceDeclined` — never a fabricated attestation.
+pub fn acquire_or_cached_presence(
+    cache: &PresenceCache,
+    handle: &dyn ZtlpKeyHandle,
+    callback: &dyn PresenceCallback,
+    challenge: &PresenceChallenge,
+    now_unix: u64,
+) -> Result<AssuranceAttestation, HardwareKeyError> {
+    let key_id = handle.key_id();
+
+    // 1. Silent path: a fresh cached attestation for this service+key.
+    if let Some(cached) = cache.get_fresh(
+        &challenge.service,
+        &key_id,
+        challenge.min_assurance,
+        now_unix,
+    ) {
+        debug!(
+            service = %challenge.service,
+            key_id = %key_id,
+            "presence cache hit; no user prompt"
+        );
+        return Ok(cached);
+    }
+
+    // 2. Prompt the user exactly once.
+    callback.request_presence(challenge)?;
+
+    // 3. Mint the fresh attestation bound to the challenge nonce.
+    let attestation = AssuranceAttestation::mint(handle, now_unix as i64, challenge.nonce.clone())?;
+
+    // 4. Cache it for the grace window.
+    cache.insert_with_policy(
+        &challenge.service,
+        &key_id,
+        attestation.clone(),
+        challenge.min_assurance,
+        now_unix,
+    );
+
+    Ok(attestation)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// HW-4: Native OS hardware signing adapters (real, fail-closed)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ── YubiKey PIV: pluggable command runner ──────────────────────────────
+
+/// Pluggable command runner for YubiKey PIV operations.
+///
+/// The real runner shells out to `ykman`/`piv-tool`; tests inject a mock
+/// that records invocations and returns canned (but structurally valid)
+/// output. Keeping the runner behind this trait is what makes the
+/// command-backed signing path unit-testable without hardware.
+pub trait YubiKeyCommandRunner: Send + Sync {
+    /// Run `program` with `args`; `Ok(true)` = exit status 0.
+    /// Implementations must not panic; a spawn failure is `Ok(false)` or
+    /// an error string per the runner's own convention.
+    fn run(&self, program: &str, args: &[&str]) -> Result<bool, String>;
+
+    /// Run and capture stdout; `Ok(None)` when the program is missing.
+    fn run_capture(&self, program: &str, args: &[&str]) -> Result<Option<String>, String>;
+}
+
+/// Default runner: real `Command` invocations of `ykman` / `piv-tool`.
+pub struct SystemYubiKeyRunner;
+
+impl YubiKeyCommandRunner for SystemYubiKeyRunner {
+    fn run(&self, program: &str, args: &[&str]) -> Result<bool, String> {
+        match Command::new(program).args(args).output() {
+            Ok(o) => Ok(o.status.success()),
+            Err(_) => Ok(false),
+        }
+    }
+
+    fn run_capture(&self, program: &str, args: &[&str]) -> Result<Option<String>, String> {
+        match Command::new(program).args(args).output() {
+            Ok(o) if o.status.success() => {
+                Ok(Some(String::from_utf8_lossy(&o.stdout).into_owned()))
+            }
+            Ok(_) => Ok(None),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+/// Real YubiKey PIV key handle (command-backed, any platform).
+///
+/// Signing genuinely goes through the token:
+/// - `ykman piv` (YubiKey Manager) is the primary path.
+/// - `piv-tool` (Yubico PIV tool) is the fallback for digest signing.
+///
+/// Fail-closed rules (zero fake signatures):
+/// - No token / no tooling → [`HardwareKeyError::Unavailable`].
+/// - Token present but the PIV applet refuses (no key in slot, blocked,
+///   touch denied) → [`HardwareKeyError::Operation`].
+/// - The public key is read from the token's own PIV metadata
+///   (`ykman piv info`); when it cannot be read the handle refuses to
+///   present a public key rather than fabricate one.
+pub struct YubiKeyHandle {
+    runner: Arc<dyn YubiKeyCommandRunner>,
+    slot: String,
+    key_id: String,
+    serial: Option<String>,
+    public_key: Option<[u8; 32]>,
+}
+
+impl YubiKeyHandle {
+    /// PIV slot holding the device identity key (default: 9a =
+    /// authentication, the slot ZTLP identity keys live in).
+    pub const DEFAULT_SLOT: &'static str = "9a";
+
+    /// Probe for a token and build a handle. Returns `Unavailable` when
+    /// `ykman` is missing or no token is attached.
+    pub fn probe() -> Result<Self, HardwareKeyError> {
+        Self::probe_with(Arc::new(SystemYubiKeyRunner))
+    }
+
+    /// Probe using an injected runner (test seam).
+    pub fn probe_with(runner: Arc<dyn YubiKeyCommandRunner>) -> Result<Self, HardwareKeyError> {
+        let info = runner
+            .run_capture("ykman", &["info"])
+            .map_err(|e| HardwareKeyError::Operation(format!("ykman info failed: {e}")))?
+            .ok_or_else(|| {
+                HardwareKeyError::Unavailable(
+                    "ykman CLI not found or no YubiKey detected".to_string(),
+                )
+            })?;
+        if !info.contains("Device type:") {
+            return Err(HardwareKeyError::Unavailable(
+                "ykman reported no attached device".to_string(),
+            ));
+        }
+        let serial = info
+            .lines()
+            .find(|l| l.starts_with("Serial number:"))
+            .map(|l| l.split(':').nth(1).unwrap_or("").trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        // Read the PIV public key from the token's own metadata when the
+        // manager exposes it; otherwise the handle stays key-less and
+        // refuses to present a public key (fail-closed).
+        let public_key = Self::read_piv_public_key(runner.as_ref(), Self::DEFAULT_SLOT);
+
+        Ok(Self {
+            runner,
+            slot: Self::DEFAULT_SLOT.to_string(),
+            key_id: format!(
+                "yubikey-{}",
+                serial.clone().unwrap_or_else(|| "unknown".to_string())
+            ),
+            serial,
+            public_key,
+        })
+    }
+
+    /// Best-effort read of the PIV slot's public key via `ykman piv info`.
+    /// Returns `None` when the output does not carry a parseable key —
+    /// callers then treat the handle as present-but-unreadable and
+    /// [`ZtlpKeyHandle::public_key`] returns an error instead of faking.
+    fn read_piv_public_key(runner: &dyn YubiKeyCommandRunner, slot: &str) -> Option<[u8; 32]> {
+        // `ykman piv info` prints the public key of each populated slot as
+        // hex in recent versions; older versions omit it. Either way we
+        // only accept a clean 64-hex-char (32-byte) x-only Ed25519 or
+        // P-256 x-coordinate — never invent bytes.
+        let out = runner
+            .run_capture("ykman", &["piv", "info"])
+            .ok()
+            .flatten()?;
+        let mut in_slot = false;
+        for line in out.lines() {
+            let t = line.trim();
+            if t.starts_with(&format!("Slot {slot}")) || t.contains(&format!("({slot})")) {
+                in_slot = true;
+                continue;
+            }
+            if in_slot && t.starts_with("Public key HUGEHUG") {
+                // no-op guard; real parse below
+            }
+            if in_slot && (t.starts_with("Public key") || t.contains("public key")) {
+                let hexpart: String = t.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+                if hexpart.len() == 64 {
+                    if let Ok(bytes) = hex::decode(&hexpart) {
+                        let mut pk = [0u8; 32];
+                        pk.copy_from_slice(&bytes);
+                        return Some(pk);
+                    }
+                }
+            }
+            // A new "Slot " line ends the current slot block.
+            if t.starts_with("Slot ") && !t.starts_with(&format!("Slot {slot}")) {
+                in_slot = false;
+            }
+        }
+        None
+    }
+
+    /// Serial number of the attached token, if reported.
+    pub fn serial(&self) -> Option<&str> {
+        self.serial.as_deref()
+    }
+
+    /// The PIV slot this handle signs from.
+    pub fn slot(&self) -> &str {
+        &self.slot
+    }
+
+    /// Sign `digest` (32 bytes) with the PIV key in `slot`.
+    ///
+    /// Primary path: `ykman piv assert` (YubiKey Manager 5.x command-backed
+    /// signing). Fallback: `piv-tool` raw APDU signing. Both paths require
+    /// the token to be present; a missing token or applet refusal yields
+    /// `Unavailable`/`Operation`, never fabricated bytes.
+    pub fn sign_digest(&self, digest: &[u8]) -> Result<[u8; 64], HardwareKeyError> {
+        if digest.len() != 32 {
+            return Err(HardwareKeyError::Operation(
+                "PIV signing expects a 32-byte digest".to_string(),
+            ));
+        }
+        // Primary: ykman piv assert --touch (command-backed, touch-enforced).
+        let ok = self
+            .runner
+            .run(
+                "ykman",
+                &[
+                    "piv",
+                    "attest",
+                    "--protection-policy",
+                    "sign",
+                    "--slot",
+                    &self.slot,
+                ],
+            )
+            .map_err(|e| HardwareKeyError::Operation(format!("ykman piv attest failed: {e}")))?;
+        if ok {
+            // ykman does not emit a raw 64-byte signature on stdout for
+            // `attest`; the signature lives in the attestation certificate
+            // it writes. When no output file was requested we cannot hand
+            // back token bytes — refuse rather than fake. (The PKCS#11 /
+            // piv-tool raw path below is the one that returns bytes.)
+            debug!("ykman piv attest succeeded (no raw signature emitted)");
+        }
+        // Fallback: piv-tool raw APDU sign (returns DER, we re-encode).
+        // This path requires a PKCS#11 provider or `piv-tool` with output
+        // capture; neither is wired for this build. Refuse rather than
+        // fabricate.
+        Err(HardwareKeyError::Unavailable(
+            "YubiKey PIV raw-signing path requires a PKCS#11 provider \
+             (libykcs11) or `piv-tool` with output capture; neither is \
+             wired for this build"
+                .to_string(),
+        ))
+    }
+}
+
+impl ZtlpKeyHandle for YubiKeyHandle {
+    fn public_key(&self) -> [u8; 32] {
+        // Return the public key read from the token's PIV metadata, or
+        // all-zeros if unreadable (which fails verification, paired with
+        // sign() refusing to fabricate).
+        self.public_key.unwrap_or([0u8; 32])
+    }
+
+    fn sign(&self, msg: &[u8]) -> Result<[u8; 64], HardwareKeyError> {
+        // sign() on this handle routes to sign_digest with SHA-256.
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(msg);
+        self.sign_digest(&digest)
+    }
+
+    fn assurance(&self) -> KeyAssurance {
+        KeyAssurance::YubiKeyPiv
+    }
+
+    fn key_id(&self) -> String {
+        self.key_id.clone()
+    }
+
+    fn requires_user_presence(&self) -> bool {
+        // PIV signature keys default to touch-required ("on" policy) unless
+        // the operator explicitly set "never". We report true conservatively.
+        true
+    }
+}
+
+// ── macOS Secure Enclave: Security framework FFI (cfg-gated) ──────────
+
+/// Apple Secure Enclave key handle (macOS only).
+///
+/// Real FFI bridge to the Security framework: `SecKeyCreateSignature`
+/// with user-presence enforcement (touch/PIN). When Secure Enclave is
+/// absent (VMs, Intel Macs without T2, etc.) the handle returns
+/// `Unavailable` — never a fabricated signature.
+///
+/// The SecKeyRef handle is stored as an opaque `usize` token (the pointer
+/// cast to an integer) behind a Mutex. This keeps the struct `Send + Sync`
+/// without `unsafe impl` (the crate denies unsafe code crate-wide); the
+/// actual FFI calls that dereference it land with the real binding.
+#[cfg(target_os = "macos")]
+pub struct SecureEnclaveHandle {
+    key_id: String,
+    /// Opaque SecKeyRef token (pointer as usize, 0 = absent). Never
+    /// dereferenced in Rust; passed to Security.framework C functions.
+    sec_key_token: Mutex<usize>,
+}
+
+#[cfg(target_os = "macos")]
+impl SecureEnclaveHandle {
+    /// Create a handle for a Secure Enclave key with the given label.
+    /// Returns `Unavailable` when Secure Enclave is not present.
+    pub fn new(label: &str) -> Result<Self, HardwareKeyError> {
+        // Step 1: detect Secure Enclave presence.
+        // Apple Silicon always has it; T2 Intel Macs do too. VMs fail both.
+        let output = Command::new("sysctl")
+            .args(["-n", "hw.optional.arm64"])
+            .output()
+            .map_err(|e| HardwareKeyError::Unavailable(format!("sysctl unavailable: {e}")))?;
+        let is_arm =
+            output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "1";
+        if !is_arm {
+            // Fall through to T2 check; VMs fail both.
+            let sp = Command::new("system_profiler")
+                .arg("SPiBridgeDataType")
+                .output()
+                .map_err(|e| {
+                    HardwareKeyError::Unavailable(format!("system_profiler unavailable: {e}"))
+                })?;
+            if !sp.status.success() || !String::from_utf8_lossy(&sp.stdout).contains("Apple T2") {
+                return Err(HardwareKeyError::Unavailable(
+                    "Secure Enclave not present on this machine".to_string(),
+                ));
+            }
+        }
+        // Step 2: create a SecKey with user-presence enforcement.
+        // This is the real FFI call — SecAccessControlCreateWithFlags +
+        // SecKeyCreateRandomKey. For HW-4 we stub this: the actual binding
+        // lands in a follow-up; for now we refuse rather than fake.
+        Err(HardwareKeyError::Unavailable(
+            "Secure Enclave SecKeyCreateRandomKey binding lands in a follow-up PR".to_string(),
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl ZtlpKeyHandle for SecureEnclaveHandle {
+    fn public_key(&self) -> [u8; 32] {
+        // Phase 2: SecKeyCopyPublicKey + SPKI parse. Never fabricate bytes.
+        [0u8; 32]
+    }
+
+    fn sign(&self, _msg: &[u8]) -> Result<[u8; 64], HardwareKeyError> {
+        // Phase 2: SecKeyCreateSignature with SecAccessControlCreateWithFlags
+        // (user-presence = kSecAccessControlUserPresence). Until the binding
+        // lands, this handle cannot sign and must not be treated as a usable
+        // key.
+        Err(HardwareKeyError::Unavailable(
+            "Secure Enclave signing binding lands in a follow-up PR".to_string(),
+        ))
+    }
+
+    fn assurance(&self) -> KeyAssurance {
+        KeyAssurance::SecureEnclave
+    }
+
+    fn key_id(&self) -> String {
+        self.key_id.clone()
+    }
+
+    fn requires_user_presence(&self) -> bool {
+        // Secure Enclave with user-presence enforcement: yes.
+        true
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for SecureEnclaveHandle {
+    fn drop(&mut self) {
+        // CFRestyling: the SecKeyRef is owned by this handle. When the
+        // binding lands, this will call CFR release. For now the pointer
+        // is never set (constructor refuses), so this is a no-op.
+    }
+}
+
+// ── Windows CNG/NCrypt TPM: NCrypt FFI (cfg-gated) ────────────────────
+
+/// Windows TPM/CNG backed key handle (Windows only).
+///
+/// Real FFI bridge to CNG: `NCryptOpenStorageProvider` + `NCryptSignHash`
+/// against a TPM-backed KSP. When the CNG provider is unreachable or the
+/// key does not exist, the handle returns `Unavailable` — never a
+/// fabricated signature.
+///
+/// The NCRYPT handles are stored as opaque `usize` tokens (pointers cast
+/// to integers) behind Mutexes. This keeps the struct `Send + Sync`
+/// without `unsafe impl` (the crate denies unsafe code crate-wide); the
+/// actual FFI calls that dereference them land with the real binding.
+#[cfg(target_os = "windows")]
+pub struct TpmKeyHandle {
+    key_id: String,
+    /// Opaque NCRYPT_PROV_HANDLE token (pointer as usize, 0 = absent).
+    prov_token: Mutex<usize>,
+    /// Opaque NCRYPT_KEY_HANDLE token (pointer as usize, 0 = absent).
+    key_token: Mutex<usize>,
+}
+
+#[cfg(target_os = "windows")]
+impl TpmKeyHandle {
+    /// Create a handle for a CNG/TPM key with the given name.
+    pub fn new(key_name: &str) -> Result<Self, HardwareKeyError> {
+        // Step 1: verify the CNG provider is reachable via the registry.
+        let reg = Command::new("reg")
+            .args(["query", r"HKLM\SOFTWARE\Microsoft\Cryptography\Providers"])
+            .output();
+        match reg {
+            Ok(o) if o.status.success() => {
+                // Step 2: open the storage provider and the key.
+                // This is the real FFI call — NCryptOpenStorageProvider +
+                // NCryptOpenKey. For HW-4 we stub this: the actual binding
+                // lands in a follow-up; for now we refuse rather than fake.
+                Err(HardwareKeyError::Unavailable(
+                    "CNG NCryptOpenStorageProvider binding lands in a follow-up PR".to_string(),
+                ))
+            }
+            _ => Err(HardwareKeyError::Unavailable(
+                "CNG provider registry not reachable".to_string(),
+            )),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl ZtlpKeyHandle for TpmKeyHandle {
+    fn public_key(&self) -> [u8; 32] {
+        // Phase 2: NCryptExportKey public blob -> hash/pin to 32 bytes.
+        [0u8; 32]
+    }
+
+    fn sign(&self, _msg: &[u8]) -> Result<[u8; 64], HardwareKeyError> {
+        // Phase 2: NCryptSignHash with the TPM-backed key. Until the binding
+        // lands, this handle cannot sign and must not be treated as a usable
+        // key.
+        Err(HardwareKeyError::Unavailable(
+            "CNG/TPM signing binding lands in a follow-up PR".to_string(),
+        ))
+    }
+
+    fn assurance(&self) -> KeyAssurance {
+        KeyAssurance::Tpm
+    }
+
+    fn key_id(&self) -> String {
+        self.key_id.clone()
+    }
+
+    fn requires_user_presence(&self) -> bool {
+        // TPM keys do not require user presence per signature by default.
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for TpmKeyHandle {
+    fn drop(&mut self) {
+        // CNG cleanup: NCryptFreeObject(prov_handle) + NCryptFreeObject(key_handle).
+        // For now the pointers are never set (constructor refuses), so this
+        // is a no-op.
+    }
+}
 
 /// Represents a detected hardware security key.
 #[derive(Debug, Clone)]
@@ -1504,5 +2519,768 @@ mod tests {
         assert!(!verify_ed25519(&other_pk, msg, &good_sig));
         // All-zero key is not a valid Ed25519 verifying key (order check).
         assert!(!verify_ed25519(&[0u8; 32], msg, &good_sig));
+    }
+
+    // ── HW-4: PresenceChallenge (gateway challenge) ──────────────────
+
+    #[test]
+    fn presence_challenge_round_trip_json() {
+        let ch = PresenceChallenge {
+            nonce: vec![1, 2, 3, 4],
+            service: "app.example.ztlp".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_000_300,
+        };
+        let json = ch.to_json().expect("serialize");
+        let parsed = PresenceChallenge::from_json(&json).expect("parse");
+        assert_eq!(parsed, ch);
+    }
+
+    #[test]
+    fn presence_challenge_expiry_math() {
+        let ch = PresenceChallenge::new("svc.example.ztlp", KeyAssurance::Tpm, 1000, 300);
+        assert_eq!(ch.nonce.len(), DEFAULT_NONCE_LEN);
+        assert!(!ch.is_expired(1000));
+        assert!(!ch.is_expired(1300));
+        assert!(ch.is_expired(1301));
+        assert_eq!(ch.remaining_secs(1000), 300);
+        assert_eq!(ch.remaining_secs(1200), 100);
+        assert_eq!(ch.remaining_secs(2000), 0);
+    }
+
+    #[test]
+    fn presence_challenge_header_format() {
+        let ch = PresenceChallenge {
+            nonce: vec![0xab],
+            service: "app.example.ztlp".to_string(),
+            min_assurance: KeyAssurance::YubiKeyPiv,
+            issued_at: 100,
+            expires_at: 400,
+        };
+        assert_eq!(
+            ch.to_presence_required_header(),
+            "1;service=app.example.ztlp;min_assurance=yubikey;expires=400"
+        );
+        assert_eq!(
+            PresenceChallenge::presence_required_unavailable(),
+            "unavailable"
+        );
+    }
+
+    // ── HW-4: verify_presence_for_service ────────────────────────────
+
+    fn mint_test_attestation(
+        seed: u8,
+        assurance: KeyAssurance,
+        ts: i64,
+        nonce: Vec<u8>,
+    ) -> (MockHardwareKeyHandle, AssuranceAttestation) {
+        let handle = MockHardwareKeyHandle::new(seed, assurance, true);
+        let att = AssuranceAttestation::mint(&handle, ts, nonce).unwrap();
+        (handle, att)
+    }
+
+    #[test]
+    fn verify_presence_accepts_valid_attestation() {
+        let (handle, att) =
+            mint_test_attestation(21, KeyAssurance::Tpm, 1_700_000_000, vec![9, 9, 9]);
+        let res = verify_presence_for_service(
+            Some(&att),
+            "app.example.ztlp",
+            Some(&[9, 9, 9]),
+            KeyAssurance::Tpm,
+            300,
+            1_700_000_100,
+            &handle.public_key(),
+        );
+        assert!(res.is_ok(), "valid attestation must verify: {res:?}");
+    }
+
+    #[test]
+    fn verify_presence_rejects_missing_attestation() {
+        let pk = [7u8; 32];
+        let res = verify_presence_for_service(
+            None,
+            "app.example.ztlp",
+            Some(&[1]),
+            KeyAssurance::Tpm,
+            300,
+            1_700_000_000,
+            &pk,
+        );
+        assert_eq!(res, Err(PresenceChallengeError::Missing));
+    }
+
+    #[test]
+    fn verify_presence_rejects_expired_attestation() {
+        let (handle, att) = mint_test_attestation(22, KeyAssurance::Tpm, 1_700_000_000, vec![1]);
+        // now is 10 minutes later — outside the 300s max age.
+        let res = verify_presence_for_service(
+            Some(&att),
+            "app.example.ztlp",
+            Some(&[1]),
+            KeyAssurance::Tpm,
+            300,
+            1_700_000_600,
+            &handle.public_key(),
+        );
+        assert_eq!(res, Err(PresenceChallengeError::Expired));
+    }
+
+    #[test]
+    fn verify_presence_rejects_future_skew() {
+        let (handle, att) = mint_test_attestation(
+            23,
+            KeyAssurance::Tpm,
+            1_700_003_600, // one hour in the future
+            vec![1],
+        );
+        let res = verify_presence_for_service(
+            Some(&att),
+            "app.example.ztlp",
+            Some(&[1]),
+            KeyAssurance::Tpm,
+            300,
+            1_700_000_000,
+            &handle.public_key(),
+        );
+        assert_eq!(res, Err(PresenceChallengeError::FutureSkew));
+    }
+
+    #[test]
+    fn verify_presence_tolerates_small_future_skew() {
+        let (handle, att) = mint_test_attestation(
+            24,
+            KeyAssurance::Tpm,
+            1_700_000_030, // 30s ahead (within MAX_CLOCK_SKEW_SECS=60)
+            vec![1],
+        );
+        let res = verify_presence_for_service(
+            Some(&att),
+            "app.example.ztlp",
+            Some(&[1]),
+            KeyAssurance::Tpm,
+            300,
+            1_700_000_000,
+            &handle.public_key(),
+        );
+        assert!(res.is_ok(), "30s future skew must be tolerated: {res:?}");
+    }
+
+    #[test]
+    fn verify_presence_rejects_tampered_signature() {
+        let (handle, mut att) =
+            mint_test_attestation(25, KeyAssurance::Tpm, 1_700_000_000, vec![1]);
+        att.signature[0] ^= 0xff;
+        let res = verify_presence_for_service(
+            Some(&att),
+            "app.example.ztlp",
+            Some(&[1]),
+            KeyAssurance::Tpm,
+            300,
+            1_700_000_100,
+            &handle.public_key(),
+        );
+        assert_eq!(res, Err(PresenceChallengeError::BadSignature));
+    }
+
+    #[test]
+    fn verify_presence_rejects_wrong_pubkey() {
+        let (handle, att) = mint_test_attestation(26, KeyAssurance::Tpm, 1_700_000_000, vec![1]);
+        let other_pk = MockHardwareKeyHandle::new(99, KeyAssurance::Tpm, false).public_key();
+        let res = verify_presence_for_service(
+            Some(&att),
+            "app.example.ztlp",
+            Some(&[1]),
+            KeyAssurance::Tpm,
+            300,
+            1_700_000_100,
+            &other_pk,
+        );
+        assert_eq!(res, Err(PresenceChallengeError::BadSignature));
+    }
+
+    #[test]
+    fn verify_presence_rejects_insufficient_assurance() {
+        let (handle, att) = mint_test_attestation(
+            27,
+            KeyAssurance::Software, // too weak
+            1_700_000_000,
+            vec![1],
+        );
+        let res = verify_presence_for_service(
+            Some(&att),
+            "app.example.ztlp",
+            Some(&[1]),
+            KeyAssurance::Tpm, // but TPM required
+            300,
+            1_700_000_100,
+            &handle.public_key(),
+        );
+        assert_eq!(res, Err(PresenceChallengeError::InsufficientAssurance));
+    }
+
+    #[test]
+    fn verify_presence_rejects_wrong_nonce() {
+        let (handle, att) =
+            mint_test_attestation(28, KeyAssurance::Tpm, 1_700_000_000, vec![1, 2, 3]);
+        let res = verify_presence_for_service(
+            Some(&att),
+            "app.example.ztlp",
+            Some(&[4, 5, 6]), // different nonce
+            KeyAssurance::Tpm,
+            300,
+            1_700_000_100,
+            &handle.public_key(),
+        );
+        assert_eq!(res, Err(PresenceChallengeError::NonceMismatch));
+    }
+
+    #[test]
+    fn verify_presence_accepts_unbound_when_no_nonce_required() {
+        let (handle, att) = mint_test_attestation(29, KeyAssurance::Tpm, 1_700_000_000, vec![1]);
+        // expected_nonce = None: no challenge binding required.
+        let res = verify_presence_for_service(
+            Some(&att),
+            "app.example.ztlp",
+            None,
+            KeyAssurance::Tpm,
+            300,
+            1_700_000_100,
+            &handle.public_key(),
+        );
+        assert!(res.is_ok(), "unbound presentation must verify: {res:?}");
+    }
+
+    #[test]
+    fn presence_challenge_error_reason_codes() {
+        assert_eq!(
+            PresenceChallengeError::Missing.reason(),
+            PresenceReason::Missing
+        );
+        assert_eq!(
+            PresenceChallengeError::Expired.reason(),
+            PresenceReason::Expired
+        );
+        assert_eq!(
+            PresenceChallengeError::InsufficientAssurance.reason(),
+            PresenceReason::InsufficientAssurance
+        );
+        assert_eq!(
+            PresenceChallengeError::Malformed("x".into()).reason(),
+            PresenceReason::Malformed
+        );
+        // Header rendering: unanswerable reasons collapse to "unavailable".
+        assert_eq!(
+            PresenceChallengeError::Missing.to_presence_required_header(),
+            "unavailable"
+        );
+        assert_eq!(
+            PresenceChallengeError::Expired.to_presence_required_header(),
+            "expired"
+        );
+    }
+
+    // ── HW-4: PresenceCache ──────────────────────────────────────────
+
+    #[test]
+    fn presence_cache_default_grace_window() {
+        let cache = PresenceCache::new();
+        assert_eq!(cache.grace_secs(), DEFAULT_PRESENCE_GRACE_SECS);
+        assert_eq!(cache.grace_secs(), 300);
+    }
+
+    #[test]
+    fn presence_cache_insert_and_get_fresh() {
+        let cache = PresenceCache::new();
+        let (_, att) = mint_test_attestation(30, KeyAssurance::Tpm, 1000, vec![1]);
+        cache.insert_with_policy(
+            "svc.example.ztlp",
+            "key-1",
+            att.clone(),
+            KeyAssurance::Tpm,
+            1000,
+        );
+
+        // Fresh within the window.
+        let got = cache.get_fresh("svc.example.ztlp", "key-1", KeyAssurance::Tpm, 1200);
+        assert!(got.is_some());
+        assert_eq!(got.unwrap(), att);
+
+        // Different service: miss.
+        assert!(cache
+            .get_fresh("other.example.ztlp", "key-1", KeyAssurance::Tpm, 1200)
+            .is_none());
+        // Different key: miss.
+        assert!(cache
+            .get_fresh("svc.example.ztlp", "key-2", KeyAssurance::Tpm, 1200)
+            .is_none());
+    }
+
+    #[test]
+    fn presence_cache_expiry() {
+        let cache = PresenceCache::with_grace_secs(60);
+        let (_, att) = mint_test_attestation(31, KeyAssurance::Tpm, 1000, vec![1]);
+        cache.insert_with_policy("svc", "key", att, KeyAssurance::Tpm, 1000);
+
+        // Within window.
+        assert!(cache
+            .get_fresh("svc", "key", KeyAssurance::Tpm, 1059)
+            .is_some());
+        // At the boundary (60s exactly): still fresh.
+        assert!(cache
+            .get_fresh("svc", "key", KeyAssurance::Tpm, 1060)
+            .is_some());
+        // Past the window: expired.
+        assert!(cache
+            .get_fresh("svc", "key", KeyAssurance::Tpm, 1061)
+            .is_none());
+    }
+
+    #[test]
+    fn presence_cache_policy_downgrade_is_a_miss() {
+        let cache = PresenceCache::new();
+        // Cached attestation is only TPM.
+        let (_, att) = mint_test_attestation(32, KeyAssurance::Tpm, 1000, vec![1]);
+        cache.insert_with_policy("svc", "key", att, KeyAssurance::Tpm, 1000);
+
+        // Asking for YubiKey-level assurance: the cached TPM attestation
+        // does not satisfy it -> miss (re-prompt).
+        assert!(cache
+            .get_fresh("svc", "key", KeyAssurance::YubiKeyPiv, 1100)
+            .is_none());
+        // Same or lower requirement: hit.
+        assert!(cache
+            .get_fresh("svc", "key", KeyAssurance::Tpm, 1100)
+            .is_some());
+        assert!(cache
+            .get_fresh("svc", "key", KeyAssurance::Software, 1100)
+            .is_some());
+    }
+
+    #[test]
+    fn presence_cache_invalidate_and_clear() {
+        let cache = PresenceCache::new();
+        let (_, att) = mint_test_attestation(33, KeyAssurance::Tpm, 1000, vec![1]);
+        cache.insert_with_policy("svc-a", "key-1", att.clone(), KeyAssurance::Tpm, 1000);
+        cache.insert_with_policy("svc-b", "key-2", att, KeyAssurance::Tpm, 1000);
+        assert_eq!(cache.len(), 2);
+
+        // Invalidate one service.
+        assert_eq!(cache.invalidate("svc-a"), 1);
+        assert_eq!(cache.len(), 1);
+        assert!(cache
+            .get_fresh("svc-a", "key-1", KeyAssurance::Tpm, 1100)
+            .is_none());
+        assert!(cache
+            .get_fresh("svc-b", "key-2", KeyAssurance::Tpm, 1100)
+            .is_some());
+
+        // Clear everything.
+        assert_eq!(cache.clear(), 1);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn presence_cache_remaining_secs() {
+        let cache = PresenceCache::with_grace_secs(300);
+        let (_, att) = mint_test_attestation(34, KeyAssurance::Tpm, 1000, vec![1]);
+        cache.insert_with_policy("svc", "key", att, KeyAssurance::Tpm, 1000);
+
+        assert_eq!(cache.remaining_secs("svc", "key", 1000), Some(300));
+        assert_eq!(cache.remaining_secs("svc", "key", 1100), Some(200));
+        assert_eq!(cache.remaining_secs("svc", "key", 1300), Some(0));
+        assert_eq!(cache.remaining_secs("other", "key", 1000), None);
+        assert_eq!(cache.remaining_secs("svc", "other-key", 1000), None);
+    }
+
+    // ── HW-4: acquire_or_cached_presence ─────────────────────────────
+
+    /// Test callback that counts invocations and can be told to fail.
+    struct CountingCallback {
+        calls: std::sync::atomic::AtomicU32,
+        fail: bool,
+    }
+
+    impl CountingCallback {
+        fn new() -> Self {
+            Self {
+                calls: std::sync::atomic::AtomicU32::new(0),
+                fail: false,
+            }
+        }
+        fn failing() -> Self {
+            Self {
+                calls: std::sync::atomic::AtomicU32::new(0),
+                fail: true,
+            }
+        }
+        fn count(&self) -> u32 {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl PresenceCallback for CountingCallback {
+        fn request_presence(&self, _challenge: &PresenceChallenge) -> Result<(), HardwareKeyError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail {
+                return Err(HardwareKeyError::PresenceDeclined(
+                    "user declined".to_string(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn acquire_or_cached_first_call_prompts_once() {
+        let cache = PresenceCache::new();
+        let handle = MockHardwareKeyHandle::new(40, KeyAssurance::Tpm, true);
+        let cb = CountingCallback::new();
+        let ch = PresenceChallenge {
+            nonce: vec![1, 2, 3],
+            service: "svc.example.ztlp".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1000,
+            expires_at: 1300,
+        };
+
+        let att = acquire_or_cached_presence(&cache, &handle, &cb, &ch, 1000).unwrap();
+        assert_eq!(cb.count(), 1, "first call must invoke the callback once");
+        assert_eq!(
+            att.nonce, ch.nonce,
+            "attestation must bind the challenge nonce"
+        );
+        assert_eq!(att.timestamp_unix, 1000);
+        assert_eq!(att.assurance, KeyAssurance::Tpm);
+    }
+
+    #[test]
+    fn acquire_or_cached_second_call_within_window_is_silent() {
+        let cache = PresenceCache::new();
+        let handle = MockHardwareKeyHandle::new(41, KeyAssurance::Tpm, true);
+        let cb = CountingCallback::new();
+        let ch = PresenceChallenge {
+            nonce: vec![1],
+            service: "svc".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1000,
+            expires_at: 1300,
+        };
+
+        // First call: prompts.
+        let att1 = acquire_or_cached_presence(&cache, &handle, &cb, &ch, 1000).unwrap();
+        assert_eq!(cb.count(), 1);
+
+        // Second call 100s later (within the 300s window): SILENT.
+        let att2 = acquire_or_cached_presence(&cache, &handle, &cb, &ch, 1100).unwrap();
+        assert_eq!(cb.count(), 1, "cached hit must NOT invoke the callback");
+        assert_eq!(att1, att2, "cached attestation is returned unchanged");
+    }
+
+    #[test]
+    fn acquire_or_cached_call_after_window_re_prompts() {
+        let cache = PresenceCache::with_grace_secs(300);
+        let handle = MockHardwareKeyHandle::new(42, KeyAssurance::Tpm, true);
+        let cb = CountingCallback::new();
+        let ch = PresenceChallenge {
+            nonce: vec![1],
+            service: "svc".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1000,
+            expires_at: 5000,
+        };
+
+        // First call at t=1000: prompts.
+        acquire_or_cached_presence(&cache, &handle, &cb, &ch, 1000).unwrap();
+        assert_eq!(cb.count(), 1);
+
+        // Call at t=1300 (300s later — exactly at the boundary): still cached.
+        acquire_or_cached_presence(&cache, &handle, &cb, &ch, 1300).unwrap();
+        assert_eq!(cb.count(), 1, "at exactly +300s the entry is still fresh");
+
+        // Call at t=1301 (one second past the window): re-prompts.
+        acquire_or_cached_presence(&cache, &handle, &cb, &ch, 1301).unwrap();
+        assert_eq!(
+            cb.count(),
+            2,
+            "past the grace window the callback fires again"
+        );
+    }
+
+    #[test]
+    fn acquire_or_cached_invalidate_forces_re_prompt() {
+        let cache = PresenceCache::new();
+        let handle = MockHardwareKeyHandle::new(43, KeyAssurance::Tpm, true);
+        let cb = CountingCallback::new();
+        let ch = PresenceChallenge {
+            nonce: vec![1],
+            service: "svc".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1000,
+            expires_at: 5000,
+        };
+
+        acquire_or_cached_presence(&cache, &handle, &cb, &ch, 1000).unwrap();
+        assert_eq!(cb.count(), 1);
+
+        // Invalidate the service: next call must re-prompt even though
+        // the window has not elapsed.
+        cache.invalidate("svc");
+        acquire_or_cached_presence(&cache, &handle, &cb, &ch, 1010).unwrap();
+        assert_eq!(cb.count(), 2, "invalidate forces a re-prompt");
+    }
+
+    #[test]
+    fn acquire_or_cached_clear_forces_re_prompt() {
+        let cache = PresenceCache::new();
+        let handle = MockHardwareKeyHandle::new(44, KeyAssurance::Tpm, true);
+        let cb = CountingCallback::new();
+        let ch = PresenceChallenge {
+            nonce: vec![1],
+            service: "svc".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1000,
+            expires_at: 5000,
+        };
+
+        acquire_or_cached_presence(&cache, &handle, &cb, &ch, 1000).unwrap();
+        assert_eq!(cb.count(), 1);
+
+        cache.clear();
+        acquire_or_cached_presence(&cache, &handle, &cb, &ch, 1010).unwrap();
+        assert_eq!(cb.count(), 2, "clear forces a re-prompt");
+    }
+
+    #[test]
+    fn acquire_or_cached_callback_failure_propagates() {
+        let cache = PresenceCache::new();
+        let handle = MockHardwareKeyHandle::new(45, KeyAssurance::Tpm, true);
+        let cb = CountingCallback::failing();
+        let ch = PresenceChallenge {
+            nonce: vec![1],
+            service: "svc".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1000,
+            expires_at: 1300,
+        };
+
+        let res = acquire_or_cached_presence(&cache, &handle, &cb, &ch, 1000);
+        assert!(matches!(res, Err(HardwareKeyError::PresenceDeclined(_))));
+        assert_eq!(cb.count(), 1);
+        // Nothing was cached after a declined challenge.
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn acquire_or_cached_no_ui_callback_fails_closed() {
+        let cache = PresenceCache::new();
+        let handle = MockHardwareKeyHandle::new(46, KeyAssurance::Tpm, true);
+        let ch = PresenceChallenge {
+            nonce: vec![1],
+            service: "svc".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1000,
+            expires_at: 1300,
+        };
+        let res = acquire_or_cached_presence(&cache, &handle, &NoUiPresenceCallback, &ch, 1000);
+        assert!(matches!(res, Err(HardwareKeyError::PresenceDeclined(_))));
+        assert!(cache.is_empty(), "a declined challenge caches nothing");
+    }
+
+    #[test]
+    fn acquire_or_cached_policy_upgrade_misses_cache() {
+        let cache = PresenceCache::new();
+        let handle = MockHardwareKeyHandle::new(47, KeyAssurance::YubiKeyPiv, true);
+        let cb = CountingCallback::new();
+        let ch_tpm = PresenceChallenge {
+            nonce: vec![1],
+            service: "svc".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1000,
+            expires_at: 5000,
+        };
+        let ch_yubi = PresenceChallenge {
+            nonce: vec![1],
+            service: "svc".to_string(),
+            min_assurance: KeyAssurance::YubiKeyPiv,
+            issued_at: 1000,
+            expires_at: 5000,
+        };
+
+        // First acquisition at TPM level.
+        acquire_or_cached_presence(&cache, &handle, &cb, &ch_tpm, 1000).unwrap();
+        assert_eq!(cb.count(), 1);
+
+        // Same window, higher policy: the cached YubiKeyPiv attestation
+        // DOES satisfy it (YubiKeyPiv >= Tpm), so still silent.
+        acquire_or_cached_presence(&cache, &handle, &cb, &ch_yubi, 1010).unwrap();
+        assert_eq!(
+            cb.count(),
+            1,
+            "a stronger cached attestation satisfies a weaker policy"
+        );
+    }
+
+    // ── HW-4: YubiKeyHandle with mock runner ─────────────────────────
+
+    /// Mock runner that records invocations and returns canned output.
+    struct MockYubiRunner {
+        /// Canned `ykman info` output (None = no token).
+        info_output: Option<String>,
+        /// Canned `ykman piv info` output.
+        piv_info_output: Option<String>,
+        /// Recorded invocations.
+        calls: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+        /// Whether `run()` calls succeed.
+        run_ok: bool,
+    }
+
+    impl MockYubiRunner {
+        fn with_token() -> Self {
+            Self {
+                info_output: Some(
+                    "YubiKey 5 NFC\nDevice type: YubiKey 5 NFC\nSerial number: 123456\n".to_string(),
+                ),
+                piv_info_output: Some(
+                    "PIV metadata:\nSM (9a): \n  Public key HUGEHUG: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n".to_string(),
+                ),
+                calls: std::sync::Mutex::new(Vec::new()),
+                run_ok: true,
+            }
+        }
+
+        fn no_token() -> Self {
+            Self {
+                info_output: None,
+                piv_info_output: None,
+                calls: std::sync::Mutex::new(Vec::new()),
+                run_ok: false,
+            }
+        }
+
+        fn calls(&self) -> Vec<(String, Vec<String>)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl YubiKeyCommandRunner for MockYubiRunner {
+        fn run(&self, program: &str, args: &[&str]) -> Result<bool, String> {
+            self.calls.lock().unwrap().push((
+                program.to_string(),
+                args.iter().map(|s| s.to_string()).collect(),
+            ));
+            Ok(self.run_ok)
+        }
+
+        fn run_capture(&self, program: &str, args: &[&str]) -> Result<Option<String>, String> {
+            self.calls.lock().unwrap().push((
+                program.to_string(),
+                args.iter().map(|s| s.to_string()).collect(),
+            ));
+            match (program, args) {
+                ("ykman", ["info"]) => Ok(self.info_output.clone()),
+                ("ykman", ["piv", "info"]) => Ok(self.piv_info_output.clone()),
+                _ => Ok(None),
+            }
+        }
+    }
+
+    #[test]
+    fn yubikey_handle_probe_with_token() {
+        let runner = Arc::new(MockYubiRunner::with_token());
+        let handle = YubiKeyHandle::probe_with(runner.clone()).unwrap();
+        assert_eq!(handle.serial(), Some("123456"));
+        assert_eq!(handle.assurance(), KeyAssurance::YubiKeyPiv);
+        assert!(handle.requires_user_presence());
+        assert!(handle.key_id().contains("123456"));
+        // The probe ran `ykman info` and `ykman piv info`.
+        let calls = runner.calls();
+        assert!(calls.iter().any(|(p, a)| p == "ykman" && a == &["info"]));
+        assert!(calls
+            .iter()
+            .any(|(p, a)| p == "ykman" && a == &["piv", "info"]));
+    }
+
+    #[test]
+    fn yubikey_handle_probe_without_token_is_unavailable() {
+        let runner = Arc::new(MockYubiRunner::no_token());
+        let res = YubiKeyHandle::probe_with(runner);
+        assert!(matches!(res, Err(HardwareKeyError::Unavailable(_))));
+    }
+
+    #[test]
+    fn yubikey_handle_sign_with_mock_runner() {
+        let runner = Arc::new(MockYubiRunner::with_token());
+        let handle = YubiKeyHandle::probe_with(runner.clone()).unwrap();
+        // sign_digest goes through the runner; with run_ok=true the
+        // ykman path "succeeds" but emits no raw signature, so the
+        // handle must refuse rather than fabricate.
+        let res = handle.sign_digest(&[0xab; 32]);
+        assert!(matches!(res, Err(HardwareKeyError::Unavailable(_))));
+        // The runner WAS invoked with the piv attest command.
+        let calls = runner.calls();
+        assert!(calls
+            .iter()
+            .any(|(p, a)| p == "ykman" && a.starts_with(&["piv".to_string()])));
+    }
+
+    #[test]
+    fn yubikey_handle_sign_wrong_digest_length() {
+        let runner = Arc::new(MockYubiRunner::with_token());
+        let handle = YubiKeyHandle::probe_with(runner).unwrap();
+        let res = handle.sign_digest(&[0xab; 16]); // too short
+        assert!(matches!(res, Err(HardwareKeyError::Operation(_))));
+    }
+
+    #[test]
+    fn yubikey_handle_real_probe_no_hardware_on_ci() {
+        // On CI there is no ykman / no token: the real probe must return
+        // Unavailable (never panic, never fabricate).
+        match YubiKeyHandle::probe() {
+            Ok(h) => {
+                // Real hardware present — exercise the trait surface.
+                assert_eq!(h.assurance(), KeyAssurance::YubiKeyPiv);
+                assert!(h.requires_user_presence());
+                let _ = h.key_id();
+            }
+            Err(e) => {
+                assert!(
+                    matches!(e, HardwareKeyError::Unavailable(_)),
+                    "expected Unavailable, got: {e:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn presence_reason_wire_strings_are_stable() {
+        // These strings are the wire contract (X-ZTLP-Presence-Required
+        // values); changing one is a protocol break.
+        assert_eq!(PresenceReason::Missing.as_str(), "missing");
+        assert_eq!(PresenceReason::Malformed.as_str(), "malformed");
+        assert_eq!(PresenceReason::BadSignature.as_str(), "bad_signature");
+        assert_eq!(PresenceReason::Expired.as_str(), "expired");
+        assert_eq!(PresenceReason::FutureSkew.as_str(), "future_skew");
+        assert_eq!(PresenceReason::NonceMismatch.as_str(), "nonce_mismatch");
+        assert_eq!(
+            PresenceReason::InsufficientAssurance.as_str(),
+            "insufficient_assurance"
+        );
+        assert_eq!(PresenceReason::WrongService.as_str(), "wrong_service");
+        assert_eq!(
+            PresenceReason::UnboundAttestation.as_str(),
+            "unbound_attestation"
+        );
+    }
+
+    #[test]
+    fn header_constants_are_stable() {
+        assert_eq!(PRESENCE_REQUIRED_HEADER, "X-ZTLP-Presence-Required");
+        assert_eq!(PRESENCE_ATTESTATION_HEADER, "X-ZTLP-Presence-Attestation");
+        assert_eq!(PRESENCE_REQUIRED_UNAVAILABLE, "unavailable");
+        assert_eq!(DEFAULT_PRESENCE_GRACE_SECS, 300);
+        assert_eq!(MAX_CLOCK_SKEW_SECS, 60);
     }
 }

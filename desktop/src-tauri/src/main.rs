@@ -85,6 +85,8 @@ fn main() {
             hardware_key::hardware_key_status,
             hardware_key::enroll_hardware_key,
             hardware_key::request_user_presence,
+            hardware_key::presence_cache_status,
+            hardware_key::clear_presence_cache,
             setup::setup_status,
             setup::setup_run_ca_init,
             setup::setup_install_service,

@@ -151,6 +151,8 @@ socket2 = { version = "0.5", features = ["all"] }
 ztlp-crypto = { path = "../crypto" }
 # PQ-5: zeroize for secure key material handling in pq_transport
 zeroize = "1.8"
+# SEC-19: encrypted identity store with OS-bound sealing (HKDF-SHA256 for Unix machine-bound keys)
+hkdf = "0.12"
 
 # --- Optional: tokio runtime + CLI deps (not needed for iOS NE) ---
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "io-std", "signal", "macros", "process"], optional = true }

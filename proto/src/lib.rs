@@ -56,6 +56,9 @@ pub mod h10_defaults;
 pub mod handshake;
 pub mod http_injector;
 pub mod identity;
+// SEC-19: encrypted identity store with OS-bound sealing (Windows DPAPI, macOS Keychain, Unix machine-HKDF)
+#[cfg(not(any(target_os = "ios", feature = "ios-sync")))]
+pub mod identity_store;
 // GH-143 Part A: signed-knock admission control (Ed25519-signed UDP
 // pre-auth before QUIC). KnockGate + KnockFrame are always available;
 // KnockFilterSocket (the quinn AsyncUdpSocket wrapper) is gated on

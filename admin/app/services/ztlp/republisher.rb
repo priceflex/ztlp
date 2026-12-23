@@ -37,8 +37,12 @@ module Ztlp
       # GW-KEY-1 fix: renew every reserved gateway KEY so a name reservation (TTL 24 h on the
       # wire register path) survives offline gateways. Only gateways with a reserved
       # reservation_key_hex — a gateway that self-published its own KEY renews it at boot.
+      # Guard against clobbering an out-of-band key rotation: if the live NS already holds a
+      # different key for this gateway name, skip renewing the stale cached key.
       zone.gateways.where.not(reservation_key_hex: nil).order(:ns_name).includes(:zone).each do |gw|
         next unless gw.zone.authority_configured?
+        next if live_gateway_key_differs?(gw)
+
         writes << [ gw.ns_name, -> { publisher.publish_gateway_key!(gw, admin: admin) } ]
       end
 
@@ -64,6 +68,22 @@ module Ztlp
         zone.devices.where(status: "enrolled").count +
         zone.gateways.where.not(reservation_key_hex: nil).count # reserved gateway KEY renewals
     end
+
+    # Returns true only when the live NS holds a non-empty KEY record that differs
+    # from the gateway's cached reservation_key_hex (so republishing the cached key
+    # would clobber an out-of-band rotation). Returns false if the live key matches,
+    # if no KEY record exists yet, or if live lookup is unconfigured/unavailable.
+    def self.live_gateway_key_differs?(gw)
+      rec = ServiceRegistrar.key_lookup(gw.ns_name, gw.zone)
+      return false if rec == :not_configured || rec.nil?
+
+      live_key = (rec[:data] || {})["public_key"].to_s.strip.downcase
+      live_key.present? && live_key != gw.reservation_key_hex.to_s.strip.downcase
+    rescue StandardError => e
+      Rails.logger.warn("republisher #{gw.ns_name}: live KEY lookup failed (#{e.class})")
+      false
+    end
+    private_class_method :live_gateway_key_differs?
 
     # The default publisher: Ztlp::Publisher's own class methods, wrapped so
     # the seam contract (keyword `admin:`) matches. Kept as a small constant

@@ -209,4 +209,14 @@ class RepublisherTest < ActiveSupport::TestCase
     Ztlp::Publisher.expects(:publish_gateway_key!).with(gw, ns_client: Ztlp::NsClient, admin: @admin).returns(:ok)
     Ztlp::Republisher.run(@zone, admin: @admin)
   end
+
+  def test_skips_gateway_key_renewal_when_live_ns_holds_a_different_key
+    @zone.gateways.create!(name: "edge", kind: "rust_listen", status: "planned",
+                           reservation_key_hex: "ab" * 32)
+    Ztlp::ServiceRegistrar.stubs(:key_lookup).with("edge.test.ztlp", @zone).returns({ data: { "public_key" => "cd" * 32 } })
+    publisher = FakePublisher.new
+    Ztlp::Republisher.run(@zone, admin: @admin, publisher: publisher, sleep: ->(_s) { nil })
+
+    refute_includes publisher.calls, [ "edge.test.ztlp", "gateway_key" ]
+  end
 end

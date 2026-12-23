@@ -39,6 +39,7 @@ Rails.application.routes.draw do
       post :install_script
       post :check_gateway
       post :expected_key
+      post :reserve_key
     end
     scope module: nil do
       resource :rules, only: %i[create], controller: "service_rules", as: :rules

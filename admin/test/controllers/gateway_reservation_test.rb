@@ -89,12 +89,15 @@ class GatewayReservationTest < ActionDispatch::IntegrationTest
     assert_select "[data-name-reservation]", text: /Not checked yet - press Check now/
   end
 
-  test "a reserved name shows the key prefix and no key form" do
+  test "a reserved name shows the key prefix and the reserve form is still available for replacement" do
     @gw.update!(reservation_key_hex: KEY, reservation_checked_at: Time.current)
     as("admin")
     get service_path(@svc)
     assert_select "[data-name-reservation]", text: /Reserved for key #{KEY[0, 12]}\.\.\./
-    assert_select "form[action='#{expected_key_service_path(@svc)}']", count: 0
+    # GW-KEY-1: the reserve form stays visible (for replacement), with the confirm checkbox
+    assert_select "form[action='#{reserve_key_service_path(@svc)}'] input[name='gateway_key']"
+    # No replace checkbox until a DIFFERENT key is expected
+    assert_select "form[action='#{reserve_key_service_path(@svc)}'] input[type='checkbox'][name='replace']", count: 0
   end
 
   test "a name that is not reserved offers the key field" do
@@ -102,7 +105,7 @@ class GatewayReservationTest < ActionDispatch::IntegrationTest
     as("admin")
     get service_path(@svc)
     assert_select "[data-name-reservation]", text: /Not reserved yet/
-    assert_select "form[action='#{expected_key_service_path(@svc)}'] input[name='expected_key_hex']"
+    assert_select "form[action='#{reserve_key_service_path(@svc)}'] input[name='gateway_key']"
   end
 
   test "pasting the key shows the exact bootstrap command and audits the prefix only" do
@@ -115,7 +118,7 @@ class GatewayReservationTest < ActionDispatch::IntegrationTest
     assert_equal({ "fqdn" => @gw.ns_name, "key_prefix" => KEY[0, 12] }, log.details)
 
     follow_redirect!
-    assert_select "[data-name-reservation] pre", text: "sudo ./ztlp-bootstrap --allow-gateway #{@gw.ns_name}=#{KEY}"
+    assert_select "[data-name-reservation] [data-bootstrap-command]", text: "sudo ./ztlp-bootstrap --allow-gateway #{@gw.ns_name}=#{KEY}"
     assert_match(/Run this in the directory holding ztlp-bootstrap on the name server box \(usually \/home\/ubuntu\), then press Check now\./,
                  response.body)
   end

@@ -14,7 +14,7 @@
 # editing a service publishes NOTHING to the NS: the rendered policy is a
 # gateway-side artifact deployed by the operator at gateway restart.
 class ServicesController < ApplicationController
-  before_action :require_operator, only: %i[new create edit update enable disable install_script check_gateway expected_key]
+  before_action :require_operator, only: %i[new create edit update enable disable install_script check_gateway expected_key reserve_key]
 
   APP_FIELDS = %i[backend protocol min_assurance description].freeze
 
@@ -168,6 +168,51 @@ class ServicesController < ApplicationController
         "compare it with the key you pasted."
     else
       "Gateway key saved. Run the command under Name reservation on the name server box."
+    end
+    redirect_to service_path(@service), notice: notice
+  end
+
+  # GW-KEY-1: reserve (or replace) the gateway's name reservation directly from the panel —
+  # the `ztlp-bootstrap --allow-gateway` path without the SSH. The KEY record is published over
+  # the signed wire register with the zone authority seed (Ztlp::Publisher.publish_gateway_key!),
+  # the same NS path every other publication uses. Same 64-hex validation and audit-prefix rule
+  # as expected_key (the key is public; only its first 12 chars are audited).
+  def reserve_key
+    @service = zone_service
+    gw = @service.gateway
+    key = params[:gateway_key].to_s.strip.downcase
+    unless key.match?(/\A\h{64}\z/)
+      return redirect_to service_path(@service),
+                          alert: "The gateway key must be 64 hex characters (ed25519_public_key in its identity.json)."
+    end
+
+    replace = params[:replace] == "1"
+    existing = gw.reservation_key_hex.presence
+    if existing.present? && existing != key && !replace
+      return redirect_to service_path(@service),
+                          alert: "#{gw.ns_name} is already reserved for key #{existing[0, 12]}... " \
+                                 "Check the 'Replace existing key' box to overwrite it (the old gateway loses its name)."
+    end
+
+    # Publish first: the row only claims reserved once the NS accepted the KEY.
+    gw.assign_attributes(reservation_key_hex: key, expected_key_hex: key)
+    begin
+      Ztlp::Publisher.publish_gateway_key!(gw)
+    rescue Ztlp::NsClient::NsError => e
+      return redirect_to service_path(@service), alert: "The name server refused the reservation (#{e.reason}). " \
+                                                        "A name already reserved for another key can only be replaced by that key or on the name server."
+    end
+    gw.update!(reservation_checked_at: Time.current)
+
+    details = { fqdn: gw.ns_name, key_prefix: key[0, 12] }
+    details[:old_key_prefix] = existing[0, 12] if existing.present? && existing != key
+    audit!("service.reserve_gateway_key", target: gw, details: details)
+    notice = if existing.present? && existing != key
+      "Replaced the reservation for #{gw.ns_name}: it now belongs to key #{key[0, 12]}... " \
+        "Restart the gateway with the new identity so it re-publishes its own KEY and SVC records."
+    else
+      "Reserved #{gw.ns_name} for key #{key[0, 12]}... on the name server. " \
+        "Install the gateway with this key and it will publish its records."
     end
     redirect_to service_path(@service), notice: notice
   end

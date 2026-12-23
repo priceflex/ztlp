@@ -11,6 +11,9 @@
 		C2M6DAE120261108000000A2 /* org.ztlp.machine.plist in Bundle LaunchDaemon Plist */ = {isa = PBXBuildFile; fileRef = C1M6DAE120261108000000A1 /* org.ztlp.machine.plist */; };
 		36E4621982918E5519BE8E9E /* ZTLPConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68000CF1453518BF6B39193B /* ZTLPConfiguration.swift */; };
 		3A194533CA22CEED32C8D416 /* ZTLPIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9AD5C9716977DF801F33DA27 /* ZTLPIdentity.swift */; };
+		HW2A1B2C0000000000000001 /* HardwareKeyStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = HW2A1B2C0000000000000011 /* HardwareKeyStatus.swift */; };
+		HW2A1B2C0000000000000002 /* HardwareKeyViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = HW2A1B2C0000000000000012 /* HardwareKeyViewModel.swift */; };
+		HW2A1B2C0000000000000003 /* HardwareKeyView.swift in Sources */ = {isa = PBXBuildFile; fileRef = HW2A1B2C0000000000000013 /* HardwareKeyView.swift */; };
 		3E53F9DB00A270FDACCE5472 /* ztlp in Bundle ztlp Binary */ = {isa = PBXBuildFile; fileRef = 1101BB8FE029CD4D5E894920 /* ztlp */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 		50FC93D7B6DF71D4B4141FB7 /* KeychainService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A6088FAAE6467A12BF10B72 /* KeychainService.swift */; };
 		52C50BC59DA61F6278EB8405 /* SettingsViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 99D5B6DEC61F7610D170572A /* SettingsViewModel.swift */; };
@@ -92,6 +95,9 @@
 		95679B026D6887C171A14A2A /* MenuBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarView.swift; sourceTree = "<group>"; };
 		99D5B6DEC61F7610D170572A /* SettingsViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsViewModel.swift; sourceTree = "<group>"; };
 		9AD5C9716977DF801F33DA27 /* ZTLPIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZTLPIdentity.swift; sourceTree = "<group>"; };
+		HW2A1B2C0000000000000011 /* HardwareKeyStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HardwareKeyStatus.swift; sourceTree = "<group>"; };
+		HW2A1B2C0000000000000012 /* HardwareKeyViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HardwareKeyViewModel.swift; sourceTree = "<group>"; };
+		HW2A1B2C0000000000000013 /* HardwareKeyView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HardwareKeyView.swift; sourceTree = "<group>"; };
 		AA9B8795185D5093D8F95631 /* Color+ZTLP.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Color+ZTLP.swift"; sourceTree = "<group>"; };
 		AB8947C5959711900EDC01C5 /* ZTLP.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ZTLP.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B5496B79502CD3FFD335AC6C /* ZTLPApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZTLPApp.swift; sourceTree = "<group>"; };
@@ -154,6 +160,7 @@
 			isa = PBXGroup;
 			children = (
 				D5AF8045644C273E351706D4 /* ConnectionStatus.swift */,
+				HW2A1B2C0000000000000011 /* HardwareKeyStatus.swift */,
 				68000CF1453518BF6B39193B /* ZTLPConfiguration.swift */,
 				9AD5C9716977DF801F33DA27 /* ZTLPIdentity.swift */,
 				20C97C4B77AA52A20831FA3F /* ZTLPService.swift */,
@@ -165,6 +172,7 @@
 			isa = PBXGroup;
 			children = (
 				6DD8C98EB9C092C68D418163 /* EnrollmentView.swift */,
+				HW2A1B2C0000000000000013 /* HardwareKeyView.swift */,
 				89C24BDC82DF690F24190B2D /* HomeView.swift */,
 				2DEB2BC8C1A3B9CBC09CE7A1 /* MainWindow.swift */,
 				95679B026D6887C171A14A2A /* MenuBarView.swift */,
@@ -177,6 +185,7 @@
 			isa = PBXGroup;
 			children = (
 				EB39AED62EE8F69A116903FC /* EnrollmentViewModel.swift */,
+				HW2A1B2C0000000000000012 /* HardwareKeyViewModel.swift */,
 				01F23606D96D8A079F7E3FB9 /* ServicesViewModel.swift */,
 				99D5B6DEC61F7610D170572A /* SettingsViewModel.swift */,
 				F2999C81580662F16AC6B03E /* TunnelViewModel.swift */,
@@ -337,6 +346,9 @@
 				76B1BFA372D65AFC479EBACB /* ConnectionStatus.swift in Sources */,
 				AEE6C10C37E0E12AD8B7308E /* EnrollmentView.swift in Sources */,
 				587746EDD9CB2F24306791AB /* EnrollmentViewModel.swift in Sources */,
+				HW2A1B2C0000000000000003 /* HardwareKeyView.swift in Sources */,
+				HW2A1B2C0000000000000002 /* HardwareKeyViewModel.swift in Sources */,
+				HW2A1B2C0000000000000001 /* HardwareKeyStatus.swift in Sources */,
 				7105614BAC2BE48DC291A8B0 /* HomeView.swift in Sources */,
 				50FC93D7B6DF71D4B4141FB7 /* KeychainService.swift in Sources */,
 				FC891134E2BF86C546E246C7 /* MainWindow.swift in Sources */,

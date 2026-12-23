@@ -37,6 +37,13 @@ const SettingsComponent = (() => {
       </div>
 
       <div class="card">
+        <div class="card-title">Hardware key</div>
+        <div id="settings-hardware-key-body">
+          <p class="setup-pending">Loading…</p>
+        </div>
+      </div>
+
+      <div class="card">
         <div class="card-title">Identity &amp; zone</div>
         <div id="settings-identity-body">
           <p class="setup-pending">Loading…</p>
@@ -72,6 +79,11 @@ const SettingsComponent = (() => {
       identity = null;
     }
     renderIdentity();
+    // HW-2: hardware-key assurance card (self-contained component; a
+    // missing backend command degrades to an honest "unavailable" state).
+    if (window.HardwareKeyComponent) {
+      HardwareKeyComponent.load('settings-hardware-key-body');
+    }
   }
 
   function renderIdentity() {

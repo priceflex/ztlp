@@ -16,9 +16,14 @@ impl Backend for DefaultBackend {
     }
 
     fn supports(&self, suite: &Suite) -> bool {
-        // S1: Only DEFAULT_CLASSIC (0x0001) is supported
-        // DEFAULT_HYBRID_KEX (0x0002) will be supported in S2 when Noise_XXhfs is implemented
-        suite.id == SuiteId::DEFAULT_CLASSIC
+        // S2: DEFAULT_CLASSIC (0x0001) and the hybrid PQ suite
+        // DEFAULT_HYBRID_KEX (0x0002, X25519 + ML-KEM-768 over Noise_XXhfs)
+        // are both supported. The hybrid suite is Experimental by default
+        // (opt-in via policy); FIPS suites require a FIPS backend.
+        matches!(
+            suite.id,
+            SuiteId::DEFAULT_CLASSIC | SuiteId::DEFAULT_HYBRID_KEX
+        )
     }
 
     fn aead(&self, alg: AeadAlg, key: &[u8]) -> Result<Box<dyn Aead>> {
@@ -152,9 +157,17 @@ impl Backend for DefaultBackend {
     fn noise_resolver(
         &self,
         _static_key: Option<&dyn KeyHandle>,
+        suite: &Suite,
     ) -> Box<dyn snow::resolvers::CryptoResolver + Send + Sync> {
-        // Use snow's default resolver which implements all standard Noise primitives
-        Box::new(snow::resolvers::DefaultResolver)
+        // Hybrid PQ suites (e.g. 0x0002, X25519 + ML-KEM-768) route the hfs
+        // KEM choice to our aws-lc-rs ML-KEM-768 implementation instead of
+        // snow's pre-standard Kyber1024; all other primitives still delegate
+        // to snow's DefaultResolver. Classic suites use the stock resolver.
+        if suite.kem.is_some() {
+            Box::new(crate::hybrid_kem::MlKemResolver::new())
+        } else {
+            Box::new(snow::resolvers::DefaultResolver)
+        }
     }
 }
 

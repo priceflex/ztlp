@@ -15,6 +15,10 @@
 # gateway-side artifact deployed by the operator at gateway restart.
 class ServicesController < ApplicationController
   before_action :require_operator, only: %i[new create edit update enable disable install_script check_gateway expected_key reserve_key]
+  # HW-3: disabling a service takes it off the gateway's allow-list (access change) -> require
+  # fresh WebAuthn user presence within 5 minutes (transparent no-op when the admin has no
+  # credentials and webauthn_required is false).
+  before_action :require_fresh_user_presence, only: %i[disable]
 
   APP_FIELDS = %i[backend protocol min_assurance description].freeze
 

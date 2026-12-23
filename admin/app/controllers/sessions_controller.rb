@@ -46,6 +46,19 @@ class SessionsController < ApplicationController
       return
     end
     ch.consume!
+    # HW-3: when the account enforces WebAuthn (has credentials or webauthn_required) the
+    # Ed25519 key alone must not start a browser session: issue the one-time URL but land on the
+    # step-up page, where a real WebAuthn assertion (POST /webauthn_presence/verify) is required
+    # before any page renders (enforcement lives in require_fresh_user_presence on the pages).
+    if admin.webauthn_required? || admin.webauthn_credentials.any?
+      raw = SessionToken.issue!(admin)
+      AuditLog.record!("auth.login_stepup", admin: admin, ip: request.remote_ip)
+      url = auth_session_url(raw)
+      return respond_to do |f|
+        f.json { render json: { stepup_required: true, login_url: url } }
+        f.html { redirect_to url }
+      end
+    end
     raw = SessionToken.issue!(admin)
     AuditLog.record!("auth.login", admin: admin, ip: request.remote_ip)
     url = auth_session_url(raw)
@@ -60,7 +73,25 @@ class SessionsController < ApplicationController
     admin = SessionToken.redeem!(params[:token])
     return redirect_to(login_path, alert: "Login link expired or already used.") unless admin
 
+    # HW-3: step-up gate. An admin that enforces WebAuthn (has credentials or
+    # webauthn_required) must NOT get a full authenticated session here: store a
+    # PENDING admin id and send the browser to /security_keys, where a real
+    # WebAuthn assertion (POST /security_keys/presence_verify) promotes the
+    # pending id to a full session[:admin_id]. While pending, current_admin is
+    # nil, so every page/action that requires sign-in redirects to /login — the
+    # panel cannot render without a verified assertion. Admins WITHOUT WebAuthn
+    # take the unchanged path below (full sign-in, straight to the panel).
+    if admin.webauthn_required? || admin.webauthn_credentials.any?
+      reset_session
+      session[:pending_webauthn_admin_id] = admin.id
+      session[:started_at] = Time.current.to_i
+      AuditLog.record!("auth.login_stepup", admin: admin, ip: request.remote_ip)
+      return redirect_to(security_keys_path,
+                         alert: "Verify your security key to finish signing in (step-up required).")
+    end
+
     sign_in!(admin)
+    AuditLog.record!("auth.login", admin: admin, ip: request.remote_ip)
     redirect_to root_path, notice: "Signed in as #{admin.display_name}."
   end
 

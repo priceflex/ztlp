@@ -23,6 +23,16 @@ Rails.application.routes.draw do
   end
   resources :audit_logs, only: [ :index ]
 
+  # HW-3: WebAuthn security keys management + presence verification
+  resources :security_keys, controller: "webauthn_credentials", only: %i[index destroy] do
+    collection do
+      get :challenge
+      post :register
+      post :presence_challenge
+      post :presence_verify
+    end
+  end
+
   # Slice 9b sub-slice 2 (read) + sub-slice 3 (new/create, edit/update) +
   # sub-slice 4 (policy-rule add/remove, handled by ServiceRulesController).
   # "Applications" are "Services" since PLAN-services-wizard-and-helpdesk.md slice 2: keep old bookmarks working.

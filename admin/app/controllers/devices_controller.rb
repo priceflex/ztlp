@@ -20,6 +20,10 @@ class DevicesController < ApplicationController
   before_action :set_device, only: %i[show disable enable revoke assign_owner]
   before_action :require_write_access, only: %i[disable enable assign_owner]
   before_action :require_operator, only: %i[revoke]
+  # HW-3: device revoke is permanent in the NS (cannot be lifted) -> require fresh WebAuthn
+  # user presence within 5 minutes (transparent no-op when the admin has no credentials and
+  # webauthn_required is false).
+  before_action :require_fresh_user_presence, only: %i[revoke]
 
   FILTERS = [ %w[all All], %w[enrolled Enrolled], %w[pending Pending],
               %w[disabled Disabled], %w[revoked Revoked] ].freeze

@@ -1022,3 +1022,79 @@ html, body {
 .log-sys .log-msg {
   color: var(--blue-light);
 }
+
+/* ── Hardware Key (HW-2) ─────────────────────────────────────────── */
+
+.hw-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hw-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.hw-label {
+  font-weight: 600;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.hw-detail {
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.hw-device-list {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.hw-presence-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: var(--orange);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.hw-presence-icon {
+  flex-shrink: 0;
+}
+
+.hw-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hw-message {
+  font-size: 12.5px;
+  line-height: 1.45;
+  min-height: 0;
+}
+
+.hw-message:empty {
+  display: none;
+}
+
+.hw-message.hw-ok {
+  color: var(--green);
+}
+
+.hw-message.hw-err {
+  color: var(--red);
+}

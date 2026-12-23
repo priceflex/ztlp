@@ -329,3 +329,11 @@ tr.empty td{padding:44px 16px;text-align:center;color:var(--muted);cursor:defaul
   .modal-h,.modal-b,.modal-f{padding-left:18px;padding-right:18px}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+
+/* HW-3: WebAuthn security-keys page (enrollment + presence verification). */
+.wa-status{margin:14px 0;font-size:14px;color:var(--muted);min-height:1.2em}
+.wa-status.wa-error{color:var(--bad)}
+.panel .sub{margin:10px 18px 0}
+.panel .btn,.panel input{margin:12px 18px}
+.panel input[type=text]{display:block;font:inherit;padding:8px 10px;border-radius:8px;border:1px solid var(--line-strong);background:var(--surface);color:var(--ink);min-width:280px}
+.panel .row-actions{margin:0 18px 16px}

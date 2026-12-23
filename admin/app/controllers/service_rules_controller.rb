@@ -19,6 +19,10 @@
 # survives entity deletion.
 class ServiceRulesController < ApplicationController
   before_action :require_operator, only: %i[create destroy]
+  # HW-3: removing a policy rule changes gateway access -> require fresh WebAuthn user presence
+  # within 5 minutes (transparent no-op when the admin has no credentials and webauthn_required
+  # is false).
+  before_action :require_fresh_user_presence, only: %i[destroy]
 
   PICKED_TYPES = %w[group user device].freeze
 

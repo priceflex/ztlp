@@ -16,7 +16,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /build
 
 # Cache dependency compilation — copy manifests first
+# Note: proto/Cargo.toml depends on ../crypto via path dependency
 COPY Cargo.toml Cargo.lock* ./
+COPY ../crypto/Cargo.toml ./crypto/
 
 # Create dummy sources so cargo can resolve/compile dependencies
 RUN mkdir -p src/bin && \
@@ -42,6 +44,7 @@ RUN mkdir -p src/bin && \
 
 # Copy real source and build
 COPY . .
+COPY ../crypto/ ./crypto/
 RUN find src -name '*.rs' -exec touch {} + && \
     cargo build --release
 

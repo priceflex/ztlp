@@ -43,9 +43,9 @@
 
 use std::sync::Arc;
 
-use ztlp_crypto::backend::{Backend, DefaultBackend};
+use ztlp_crypto::backend::DefaultBackend;
 use ztlp_crypto::engine::{Engine, InitiatorConfig, ResponderConfig};
-use ztlp_crypto::error::{CryptoError, Result as CryptoResult};
+use ztlp_crypto::error::Result as CryptoResult;
 use ztlp_crypto::policy::Policy;
 use ztlp_crypto::suite::{SuiteId, SuiteRegistry};
 
@@ -284,6 +284,7 @@ impl PqTransportHandshake {
 // ─── Tests ──────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use zeroize::Zeroizing;

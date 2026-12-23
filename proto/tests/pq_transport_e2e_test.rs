@@ -12,6 +12,8 @@
 //! 5. CLI/env parsing: default (0x0001), hybrid-pq (0x0002 preferred),
 //!    hybrid-pq-only (0x0002 required), invalid values rejected.
 
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::sync::Arc;
 
 use zeroize::Zeroizing;

@@ -2048,11 +2048,15 @@ fn resolve_crypto_suite(crypto_suite: Option<&str>, pq: bool) -> Result<CryptoSu
 
 /// Human-readable label for a resolved [`CryptoSuiteConfig`], used in the
 /// startup log line and the test contract.
+///
+/// Note: labels describe the *requested* suite policy, not the negotiated
+/// suite — the live transport still negotiates classic 0x0001 until the
+/// PqTransportHandshake is wired in (PQ-5).
 fn crypto_suite_label(cfg: &CryptoSuiteConfig) -> &'static str {
     match cfg {
         CryptoSuiteConfig::Classic => "classic (0x0001)",
-        CryptoSuiteConfig::HybridPq => "hybrid-pq (0x0002)",
-        CryptoSuiteConfig::HybridPqOnly => "hybrid-pq-only (0x0002)",
+        CryptoSuiteConfig::HybridPq => "hybrid-pq (requested 0x0002)",
+        CryptoSuiteConfig::HybridPqOnly => "hybrid-pq-only (requested 0x0002)",
     }
 }
 
@@ -2087,6 +2091,67 @@ fn resolve_identity_path(key_path: &Option<PathBuf>, ztlp_dir: &Path) -> Option<
             } else {
                 None
             }
+        }
+    }
+}
+
+/// PQ-5 Security gate: validate that the requested crypto suite is actually
+/// enforced in the live transport handshake.
+///
+/// As of this commit, the live transport (both QUIC and legacy UDP paths) still
+/// uses the classic `0x0001` Noise handshake. The `PqTransportHandshake`
+/// adapter exists and is tested, but is not yet wired into the production
+/// transport initialization paths.
+///
+/// **Fail-closed policy**:
+/// - `hybrid-pq-only`: REJECT with a clear error (exit code 2). This suite
+///   explicitly requires `0x0002` and must never silently establish a classic
+///   session — that would be a security downgrade.
+/// - `hybrid-pq`: WARN that PQ is not yet active; the transport will negotiate
+///   `0x0001` (classic) and log the requested suite as "requested, not negotiated".
+/// - `classic`: proceed unchanged (default behavior).
+fn validate_crypto_suite_enforcement(
+    command: &str,
+    cfg: &CryptoSuiteConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match cfg {
+        CryptoSuiteConfig::Classic => {
+            // Default: classic 0x0001, already enforced by the live transport.
+            Ok(())
+        }
+        CryptoSuiteConfig::HybridPq => {
+            // Requested hybrid-pq (prefer 0x0002, allow fallback to 0x0001).
+            // The live transport is not yet wired to use PqTransportHandshake,
+            // so this will negotiate 0x0001 (classic). Warn the operator.
+            eprintln!(
+                "{}",
+                c_yellow(
+                    "⚠ WARNING: --crypto-suite hybrid-pq requested, but the live transport \
+does not yet enforce post-quantum suite 0x0002 (ML-KEM-768). The handshake will \
+negotiate classic suite 0x0001 (X25519) and log it as 'requested, not negotiated'."
+                )
+            );
+            Ok(())
+        }
+        CryptoSuiteConfig::HybridPqOnly => {
+            // Requested hybrid-pq-only (require 0x0002, fail closed otherwise).
+            // The live transport cannot enforce this yet — silently establishing
+            // a classic 0x0001 session would be a critical security downgrade.
+            // FAIL CLOSED with exit code 2.
+            let msg = format!(
+                "ERROR: --crypto-suite hybrid-pq-only is not yet supported in the live \
+transport for '{}'.\n\n\
+The transport currently negotiates only classic suite 0x0001 (X25519). \
+Requiring suite 0x0002 (ML-KEM-768) demands wiring the PqTransportHandshake into \
+the production QUIC/UDP handshake paths, which is not yet implemented.\n\n\
+Refusing to silently downgrade to 0x0001 — this would violate the explicit \
+hybrid-pq-only policy.\n\n\
+Workaround: use '--crypto-suite hybrid-pq' (fallback allowed) or wait for the \
+PQ-5 transport integration (see pq_transport.rs).",
+                command
+            );
+            eprintln!("{}", c_red(&msg));
+            Err(msg.into())
         }
     }
 }
@@ -15559,6 +15624,14 @@ async fn main() {
             };
             log_crypto_suite("connect", &suite_cfg);
 
+            // PQ-5 security gate: validate that the requested suite can actually
+            // be enforced by the live transport. hybrid-pq-only fails closed
+            // (exit code 2) until the PqTransportHandshake is wired in.
+            if let Err(e) = validate_crypto_suite_enforcement("connect", &suite_cfg) {
+                eprintln!("{} {}", c_red("error:"), e);
+                std::process::exit(2);
+            }
+
             if *allow_legacy_data_format {
                 eprintln!(
                     "{}",
@@ -15797,6 +15870,14 @@ format. Use only while upgrading peers."
                 }
             };
             log_crypto_suite("listen", &suite_cfg);
+
+            // PQ-5 security gate: validate that the requested suite can actually
+            // be enforced by the live transport. hybrid-pq-only fails closed
+            // (exit code 2) until the PqTransportHandshake is wired in.
+            if let Err(e) = validate_crypto_suite_enforcement("listen", &suite_cfg) {
+                eprintln!("{} {}", c_red("error:"), e);
+                std::process::exit(2);
+            }
             // H10 (v0.30.12): when --ns-server is set, --punch auto-flips
             // to ON unless --no-punch is passed. Gateways don't fail over
             // (they ARE the destination), so we only resolve the punch
@@ -16104,6 +16185,14 @@ format. Use only while upgrading peers."
                     }
                 };
                 log_crypto_suite("agent", &suite_cfg);
+
+                // PQ-5 security gate: validate that the requested suite can actually
+                // be enforced by the live transport. hybrid-pq-only fails closed
+                // (exit code 2) until the PqTransportHandshake is wired in.
+                if let Err(e) = validate_crypto_suite_enforcement("agent", &suite_cfg) {
+                    eprintln!("{} {}", c_red("error:"), e);
+                    std::process::exit(2);
+                }
                 if let Some(pid) = parent_pid {
                     // Read by agent::run_agent_lifecycle (peruser parent watch).
                     std::env::set_var("ZTLP_PARENT_PID", pid.to_string());
@@ -16263,7 +16352,7 @@ mod tests {
                     assert_eq!(crypto_suite.as_deref(), Some("hybrid-pq"));
                     let cfg = resolve_crypto_suite(crypto_suite.as_deref(), pq).unwrap();
                     assert_eq!(cfg, CryptoSuiteConfig::HybridPq);
-                    assert_eq!(crypto_suite_label(&cfg), "hybrid-pq (0x0002)");
+                    assert_eq!(crypto_suite_label(&cfg), "hybrid-pq (requested 0x0002)");
                 }
                 _ => panic!("wrong subcommand"),
             }
@@ -16284,6 +16373,68 @@ mod tests {
             let cfg =
                 resolve_crypto_suite(Some(&"hybrid-pq-only".to_string()), true /* pq */).unwrap();
             assert_eq!(cfg, CryptoSuiteConfig::HybridPqOnly);
+        }
+
+        // ── PQ-5 security gate: validate_crypto_suite_enforcement ────────
+
+        #[test]
+        fn enforcement_classic_ok() {
+            // Classic is already enforced by the live transport — must pass.
+            let result = validate_crypto_suite_enforcement("connect", &CryptoSuiteConfig::Classic);
+            assert!(result.is_ok(), "classic must pass validation");
+        }
+
+        #[test]
+        fn enforcement_hybrid_pq_warns_but_ok() {
+            // hybrid-pq is allowed with a warning (PQ not yet active).
+            let result = validate_crypto_suite_enforcement("connect", &CryptoSuiteConfig::HybridPq);
+            assert!(
+                result.is_ok(),
+                "hybrid-pq must pass validation (with warning)"
+            );
+        }
+
+        #[test]
+        fn enforcement_hybrid_pq_only_fails_closed() {
+            // hybrid-pq-only must FAIL CLOSED — the live transport cannot
+            // enforce 0x0002 yet, so silently negotiating 0x0001 would be
+            // a security downgrade.
+            let result =
+                validate_crypto_suite_enforcement("connect", &CryptoSuiteConfig::HybridPqOnly);
+            assert!(
+                result.is_err(),
+                "hybrid-pq-only must fail closed until PQ transport is wired in"
+            );
+            let err_msg = format!("{}", result.unwrap_err());
+            assert!(
+                err_msg.contains("not yet supported"),
+                "error must explain why: {err_msg}"
+            );
+        }
+
+        #[test]
+        fn enforcement_listen_agent_same_gate() {
+            // The same gate applies to listen and agent subcommands.
+            assert!(
+                validate_crypto_suite_enforcement("listen", &CryptoSuiteConfig::Classic).is_ok()
+            );
+            assert!(
+                validate_crypto_suite_enforcement("listen", &CryptoSuiteConfig::HybridPq).is_ok()
+            );
+            assert!(
+                validate_crypto_suite_enforcement("listen", &CryptoSuiteConfig::HybridPqOnly)
+                    .is_err()
+            );
+            assert!(
+                validate_crypto_suite_enforcement("agent", &CryptoSuiteConfig::Classic).is_ok()
+            );
+            assert!(
+                validate_crypto_suite_enforcement("agent", &CryptoSuiteConfig::HybridPq).is_ok()
+            );
+            assert!(
+                validate_crypto_suite_enforcement("agent", &CryptoSuiteConfig::HybridPqOnly)
+                    .is_err()
+            );
         }
     }
 

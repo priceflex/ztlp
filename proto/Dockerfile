@@ -1,9 +1,9 @@
 # ─────────────────────────────────────────────────────────────
 # ZTLP Proto — Rust client binaries (multi-stage)
 #
-# Build:   docker build -t ztlp-proto ./proto
+# Build:   docker build -f proto/Dockerfile -t ztlp-proto .
 # Run:     docker run --rm ztlp-proto --help
-# Test:    docker build --target test -t ztlp-proto-test ./proto && docker run --rm ztlp-proto-test
+# Test:    docker build -f proto/Dockerfile --target test -t ztlp-proto-test . && docker run --rm ztlp-proto-test
 # ─────────────────────────────────────────────────────────────
 
 # ── Stage 1: Build ──────────────────────────────────────────
@@ -15,13 +15,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /build
 
-# Cache dependency compilation — copy manifests first
+# Cache dependency compilation — copy manifests first (repo-root build context)
 # Note: proto/Cargo.toml depends on ../crypto via path dependency
-COPY Cargo.toml Cargo.lock* ./
-COPY ../crypto/Cargo.toml ./crypto/
+COPY proto/Cargo.toml proto/Cargo.lock* ./proto/
+COPY crypto/Cargo.toml ./crypto/
+
+WORKDIR /build/proto
 
 # Create dummy sources so cargo can resolve/compile dependencies
-RUN mkdir -p src/bin && \
+RUN mkdir -p src/bin ../crypto/src && \
+    echo "" > ../crypto/src/lib.rs && \
     echo "fn main() {}" > src/bin/ztlp-cli.rs && \
     echo "fn main() {}" > src/bin/ztlp-inspect.rs && \
     echo "fn main() {}" > src/bin/ztlp-load.rs && \
@@ -43,9 +46,11 @@ RUN mkdir -p src/bin && \
     rm -rf src
 
 # Copy real source and build
-COPY . .
-COPY ../crypto/ ./crypto/
-RUN find src -name '*.rs' -exec touch {} + && \
+WORKDIR /build
+COPY proto/ ./proto/
+COPY crypto/ ./crypto/
+WORKDIR /build/proto
+RUN find src ../crypto/src -name '*.rs' -exec touch {} + && \
     cargo build --release
 
 # ── Stage 1b: Test target (optional) ─────────────────────────
@@ -63,11 +68,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN useradd --system --create-home ztlp
 
 # Copy all release binaries
-COPY --from=builder /build/target/release/ztlp /usr/local/bin/
-COPY --from=builder /build/target/release/ztlp-inspect /usr/local/bin/
-COPY --from=builder /build/target/release/ztlp-load /usr/local/bin/
-COPY --from=builder /build/target/release/ztlp-fuzz /usr/local/bin/
-COPY --from=builder /build/target/release/ztlp-throughput /usr/local/bin/
+COPY --from=builder /build/proto/target/release/ztlp /usr/local/bin/
+COPY --from=builder /build/proto/target/release/ztlp-inspect /usr/local/bin/
+COPY --from=builder /build/proto/target/release/ztlp-load /usr/local/bin/
+COPY --from=builder /build/proto/target/release/ztlp-fuzz /usr/local/bin/
+COPY --from=builder /build/proto/target/release/ztlp-throughput /usr/local/bin/
 
 # NOTE: do NOT switch to USER ztlp here. The ztlp.net launch app's
 # bind-mounted /data/keys volume is owned by an arbitrary host UID

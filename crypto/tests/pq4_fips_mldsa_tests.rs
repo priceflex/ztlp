@@ -162,6 +162,7 @@ fn test_hybrid_signature_ed25519_with_ml_dsa() {
 
 #[test]
 fn test_hybrid_signature_tamper_detection() {
+    use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
     use ztlp_crypto::backend::{Backend, DefaultBackend};
     use ztlp_crypto::hybrid_sig::{HybridSigAlg, HybridSigVerifier};
 
@@ -172,23 +173,29 @@ fn test_hybrid_signature_tamper_detection() {
     let msg = b"tamper-test";
     let classical_sig = classical_key.sign(msg).unwrap();
 
-    // Placeholder PQ signature
-    let pq_sig = vec![0u8; 3309];
+    // Generate REAL ML-DSA-65 key and signature
+    let pq_key = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+    let mut pq_sig = vec![0u8; ML_DSA_65_SIGNING.signature_len()];
+    let pq_len = pq_key.sign(msg, &mut pq_sig).unwrap();
+    pq_sig.truncate(pq_len);
 
     let verifier = HybridSigVerifier::new(
         HybridSigAlg::Ed25519MlDsa65,
         classical_key.public_key(),
-        vec![0u8; 1952], // placeholder ML-DSA-65 public key
+        pq_key.public_key().as_ref().to_vec(),
     );
 
     let composite = HybridSigAlg::encode_composite(&classical_sig, &pq_sig);
+
+    // Untampered composite must verify successfully
+    assert!(verifier.verify(msg, &composite).is_ok());
 
     // Tampered classical signature must fail
     let mut tampered_composite = composite.clone();
     tampered_composite[2] ^= 0xff; // Flip bit in classical sig
     assert!(verifier.verify(msg, &tampered_composite).is_err());
 
-    // Tampered PQ signature must fail (placeholder PQ sig fails verification)
+    // Tampered PQ signature must fail
     let mut tampered_composite2 = composite.clone();
     let classical_len = u16::from_be_bytes([composite[0], composite[1]]) as usize;
     let pq_offset = 2 + classical_len + 2;

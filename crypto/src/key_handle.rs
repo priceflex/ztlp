@@ -181,6 +181,7 @@ impl CryptoKeyHandle for SoftwareCryptoKeyHandle {
                 // ECDSA P-256 signing using aws-lc-rs
                 ecdsa_p256_sign_key_handle(self.secret_key.as_slice(), msg)
             }
+            KeyType::MlDsa65 => crate::hybrid_sig::mldsa65_sign(self.secret_key.as_slice(), msg),
             _ => Err(CryptoError::InvalidKey),
         }
     }

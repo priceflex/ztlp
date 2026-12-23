@@ -38,11 +38,11 @@ impl Backend for DefaultBackend {
         }
     }
 
-    fn hash(&self, alg: HashAlg) -> Box<dyn Hasher> {
+    fn hash(&self, alg: HashAlg) -> Result<Box<dyn Hasher>> {
         match alg {
-            HashAlg::Blake2s => Box::new(Blake2sHasher::new()),
-            HashAlg::Sha256 => Box::new(Sha256Hasher::new()),
-            HashAlg::Sha384 => Box::new(Sha384Hasher::new()),
+            HashAlg::Blake2s => Ok(Box::new(Blake2sHasher::new())),
+            HashAlg::Sha256 => Ok(Box::new(Sha256Hasher::new())),
+            HashAlg::Sha384 => Ok(Box::new(Sha384Hasher::new())),
         }
     }
 

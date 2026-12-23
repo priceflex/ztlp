@@ -2,8 +2,7 @@ use crate::error::{CryptoError, Result};
 use crate::suite::SigAlg;
 
 // Helper function for ML-DSA-65 signing using aws-lc-rs
-#[allow(dead_code)]
-fn mldsa65_sign(private_key: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn mldsa65_sign(private_key: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
     use aws_lc_rs::signature::{PqdsaKeyPair, ML_DSA_65_SIGNING};
 
     let key_pair = PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, private_key)

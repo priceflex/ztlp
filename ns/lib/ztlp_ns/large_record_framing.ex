@@ -89,14 +89,17 @@ def decode(buffer) when is_binary(buffer) do
   @doc """
   Create a streaming decoder that processes chunks incrementally.
   
-  Returns a function that takes a chunk and returns `{:ok, records, decoder_state}`
-  or `{:error, reason}`.
+  Returns a function that takes a chunk and optional state, and returns 
+  `{:ok, records, decoder_state}` or `{:error, reason}`.
+  
+  The decoder_state should be passed to subsequent calls to preserve buffered data
+  between chunks.
   """
-  @spec streaming_decoder() :: (binary() -> 
+  @spec streaming_decoder() :: (binary(), binary() -> 
     {:ok, [binary()], binary()} | {:error, atom()})
   def streaming_decoder() do
-    fn chunk ->
-      streaming_decode_chunk(chunk, "")
+    fn chunk, state ->
+      streaming_decode_chunk(chunk, state)
     end
   end
   

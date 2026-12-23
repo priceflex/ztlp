@@ -167,23 +167,23 @@ defmodule ZtlpNs.LargeRecordFramingTest do
       {:ok, frame2} = ZtlpNs.LargeRecordFraming.encode("world")
       
       # Send first frame
-      assert {:ok, ["hello"], ""} = decoder.(frame1)
+      assert {:ok, ["hello"], ""} = decoder.(frame1, "")
       
       # Send second frame
-      assert {:ok, ["world"], ""} = decoder.(frame2)
+      assert {:ok, ["world"], ""} = decoder.(frame2, "")
     end
 
     test "handles split frames across chunks" do
       {:ok, frame} = ZtlpNs.LargeRecordFraming.encode("hello")
       <<part1::binary-size(3), part2::binary>> = frame
       
-      # First chunk - incomplete, should return empty list and buffered data
-      assert {:ok, [], _buffered} = ZtlpNs.LargeRecordFraming.decode_all(part1)
+      decoder = ZtlpNs.LargeRecordFraming.streaming_decoder()
       
-      # For streaming, we need to manually accumulate state
-      # The streaming_decoder doesn't maintain state between calls in this test
-      # So we'll test decode_all with the complete frame instead
-      assert {:ok, ["hello"], ""} = ZtlpNs.LargeRecordFraming.decode_all(frame)
+      # First chunk - incomplete, should return empty list and buffered data
+      assert {:ok, [], buffered} = decoder.(part1, "")
+      
+      # Second chunk - completes the frame
+      assert {:ok, ["hello"], ""} = decoder.(part2, buffered)
     end
   end
 

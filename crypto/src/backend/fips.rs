@@ -65,12 +65,7 @@ impl Backend for FipsBackend {
     fn supports(&self, suite: &Suite) -> bool {
         // FIPS backend only supports FIPS family suites (0x01xx)
         // when FIPS mode is enabled, it rejects non-FIPS suites
-        if self.fips_mode {
-            matches!(suite.id.0 >> 8, 0x01)
-        } else {
-            // When FIPS mode is disabled, it can support both families
-            true
-        }
+        matches!(suite.id.0 >> 8, 0x01)
     }
 
     fn aead(&self, alg: AeadAlg, key: &[u8]) -> Result<Box<dyn Aead>> {
@@ -96,19 +91,13 @@ impl Backend for FipsBackend {
         }
     }
 
-    fn hash(&self, alg: HashAlg) -> Box<dyn Hasher> {
+    fn hash(&self, alg: HashAlg) -> Result<Box<dyn Hasher>> {
         match alg {
-            HashAlg::Sha256 => Box::new(FipsSha256Hasher::new()),
-            HashAlg::Sha384 => Box::new(FipsSha384Hasher::new()),
+            HashAlg::Sha256 => Ok(Box::new(FipsSha256Hasher::new())),
+            HashAlg::Sha384 => Ok(Box::new(FipsSha384Hasher::new())),
             HashAlg::Blake2s => {
-                if self.fips_mode {
-                    // In FIPS mode, Blake2s should not be available
-                    // Return Sha256 as fallback (not ideal, but prevents crash)
-                    Box::new(FipsSha256Hasher::new())
-                } else {
-                    // Delegate to default implementation
-                    Box::new(Sha256HasherCompat::new())
-                }
+                // BLAKE2s is not supported in the FIPS backend
+                Err(CryptoError::UnsupportedAlgorithm("BLAKE2s".to_string()))
             }
         }
     }
@@ -213,7 +202,7 @@ impl Backend for FipsBackend {
         use rand::RngCore;
 
         match kt {
-            KeyType::P256 => {
+            KeyType::P256 | KeyType::EcdsaP256 => {
                 // Generate ECDSA P-256 key using aws-lc-rs
                 let key_pair =
                     EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).map_err(|_| {
@@ -228,6 +217,7 @@ impl Backend for FipsBackend {
                 let public_key = key_pair.public_key().as_ref().to_vec();
 
                 Ok(Box::new(FipsSoftwareKeyHandle::new_p256(
+                    kt,
                     private_key_bytes.as_ref().to_vec(),
                     public_key,
                 )?))
@@ -259,17 +249,42 @@ impl Backend for FipsBackend {
         &self,
         _static_key: Option<&dyn KeyHandle>,
     ) -> Box<dyn snow::resolvers::CryptoResolver + Send + Sync> {
-        // FIPS mode requires P-256 for Noise patterns, but snow doesn't support P-256 yet.
-        // Fail-closed with an explicit error - never return a placeholder resolver.
-        unimplemented!(
-            "FIPS noise_resolver requires snow P-256 support (not yet available in snow 0.10)"
-        )
+        // Return a resolver that fails all operations - this allows Snow to return
+        // a proper error rather than panicking
+        Box::new(FipsUnsupportedResolver)
     }
 }
 
-// FIPS AEAD implementation using aes-gcm crate
+// FIPS AEAD implementation using aws-lc-rs
 struct FipsAes256GcmAead {
     key: [u8; 32],
+}
+
+// Unsupported resolver that fails all operations
+struct FipsUnsupportedResolver;
+
+impl snow::resolvers::CryptoResolver for FipsUnsupportedResolver {
+    fn resolve_rng(&self) -> Option<Box<dyn snow::types::Random>> {
+        None
+    }
+
+    fn resolve_dh(&self, _choice: &snow::params::DHChoice) -> Option<Box<dyn snow::types::Dh>> {
+        None
+    }
+
+    fn resolve_hash(
+        &self,
+        _choice: &snow::params::HashChoice,
+    ) -> Option<Box<dyn snow::types::Hash>> {
+        None
+    }
+
+    fn resolve_cipher(
+        &self,
+        _choice: &snow::params::CipherChoice,
+    ) -> Option<Box<dyn snow::types::Cipher>> {
+        None
+    }
 }
 
 impl FipsAes256GcmAead {
@@ -282,33 +297,44 @@ impl FipsAes256GcmAead {
 
 impl Aead for FipsAes256GcmAead {
     fn seal(&self, nonce: &[u8; 12], aad: &[u8], pt: &[u8]) -> Vec<u8> {
-        use aes_gcm::{
-            aead::{Aead as _, KeyInit},
-            Aes256Gcm, Nonce,
-        };
+        use aws_lc_rs::aead::{LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 
-        let cipher = Aes256Gcm::new(self.key.as_ref().into());
-        let nonce_obj = Nonce::from_slice(nonce);
-        let payload = aes_gcm::aead::Payload { msg: pt, aad };
+        let unbound_key =
+            UnboundKey::new(&AES_256_GCM, &self.key).expect("AES-256-GCM key creation failed");
+        let mut key = LessSafeKey::new(unbound_key);
 
-        cipher
-            .encrypt(nonce_obj, payload)
-            .expect("Encryption failed")
+        let nonce_obj = Nonce::try_assume_unique_for_key(nonce).expect("Invalid nonce length");
+
+        let mut result = Vec::with_capacity(pt.len() + 16);
+        result.extend_from_slice(pt);
+
+        key.seal_in_place_append_tag(nonce_obj, aws_lc_rs::aead::Aad::from(aad), &mut result)
+            .expect("AES-256-GCM encryption failed");
+
+        result
     }
 
     fn open(&self, nonce: &[u8; 12], aad: &[u8], ct: &[u8]) -> Result<Vec<u8>> {
-        use aes_gcm::{
-            aead::{Aead as _, KeyInit},
-            Aes256Gcm, Nonce,
-        };
+        use aws_lc_rs::aead::{LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 
-        let cipher = Aes256Gcm::new(self.key.as_ref().into());
-        let nonce_obj = Nonce::from_slice(nonce);
-        let payload = aes_gcm::aead::Payload { msg: ct, aad };
+        if ct.len() < 16 {
+            return Err(CryptoError::DecryptionFailed);
+        }
 
-        cipher
-            .decrypt(nonce_obj, payload)
-            .map_err(|_| CryptoError::DecryptionFailed)
+        let unbound_key =
+            UnboundKey::new(&AES_256_GCM, &self.key).map_err(|_| CryptoError::DecryptionFailed)?;
+        let mut key = LessSafeKey::new(unbound_key);
+
+        let nonce_obj =
+            Nonce::try_assume_unique_for_key(nonce).map_err(|_| CryptoError::DecryptionFailed)?;
+
+        let mut buf = ct.to_vec();
+
+        let pt = key
+            .open_in_place(nonce_obj, aws_lc_rs::aead::Aad::from(aad), &mut buf)
+            .map_err(|_| CryptoError::DecryptionFailed)?;
+
+        Ok(pt.to_vec())
     }
 }
 
@@ -352,32 +378,6 @@ impl FipsSha384Hasher {
 }
 
 impl Hasher for FipsSha384Hasher {
-    fn update(&mut self, data: &[u8]) {
-        use sha2::Digest;
-        self.hasher.update(data);
-    }
-
-    fn finalize(self: Box<Self>) -> Vec<u8> {
-        use sha2::Digest;
-        self.hasher.finalize().to_vec()
-    }
-}
-
-// Compatibility hasher for non-FIPS mode
-struct Sha256HasherCompat {
-    hasher: sha2::Sha256,
-}
-
-impl Sha256HasherCompat {
-    fn new() -> Self {
-        use sha2::Digest;
-        Self {
-            hasher: <sha2::Sha256 as Digest>::new(),
-        }
-    }
-}
-
-impl Hasher for Sha256HasherCompat {
     fn update(&mut self, data: &[u8]) {
         use sha2::Digest;
         self.hasher.update(data);
@@ -534,9 +534,9 @@ struct FipsSoftwareKeyHandle {
 }
 
 impl FipsSoftwareKeyHandle {
-    fn new_p256(private_key: Vec<u8>, public_key: Vec<u8>) -> Result<Self> {
+    fn new_p256(key_type: KeyType, private_key: Vec<u8>, public_key: Vec<u8>) -> Result<Self> {
         Ok(Self {
-            key_type: KeyType::P256,
+            key_type,
             private_key,
             public_key,
         })
@@ -573,7 +573,7 @@ impl KeyHandle for FipsSoftwareKeyHandle {
 
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>> {
         match self.key_type {
-            KeyType::P256 => {
+            KeyType::P256 | KeyType::EcdsaP256 => {
                 // ECDSA P-256 signing using aws-lc-rs
                 ecdsa_p256_sign(&self.private_key, msg)
             }

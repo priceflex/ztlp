@@ -5,6 +5,9 @@ pub enum CryptoError {
     #[error("Unsupported suite: {0:#06x}")]
     UnsupportedSuite(u16),
 
+    #[error("Unsupported algorithm: {0}")]
+    UnsupportedAlgorithm(String),
+
     #[error("Policy violation: {0}")]
     PolicyViolation(String),
 

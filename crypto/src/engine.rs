@@ -1,5 +1,6 @@
 use crate::backend::{Aead, Backend};
 use crate::error::{CryptoError, Result};
+use crate::hybrid_sig::LifecyclePolicy;
 use crate::keys::KeyHandle;
 use crate::negotiation::{Ack, Offer};
 use crate::policy::Policy;
@@ -11,6 +12,7 @@ use zeroize::Zeroizing;
 pub struct Engine {
     registry: SuiteRegistry,
     policy: Policy,
+    lifecycle_policy: LifecyclePolicy,
 }
 
 pub struct InitiatorConfig<'a> {
@@ -59,7 +61,23 @@ pub struct Established {
 
 impl Engine {
     pub fn new(registry: SuiteRegistry, policy: Policy) -> Self {
-        Self { registry, policy }
+        Self {
+            registry,
+            policy,
+            lifecycle_policy: LifecyclePolicy::new(),
+        }
+    }
+
+    pub fn new_with_lifecycle(
+        registry: SuiteRegistry,
+        policy: Policy,
+        lifecycle_policy: LifecyclePolicy,
+    ) -> Self {
+        Self {
+            registry,
+            policy,
+            lifecycle_policy,
+        }
     }
 
     pub fn registry(&self) -> &SuiteRegistry {
@@ -68,6 +86,14 @@ impl Engine {
 
     pub fn policy(&self) -> &Policy {
         &self.policy
+    }
+
+    pub fn lifecycle_policy(&self) -> &LifecyclePolicy {
+        &self.lifecycle_policy
+    }
+
+    pub fn lifecycle_policy_mut(&mut self) -> &mut LifecyclePolicy {
+        &mut self.lifecycle_policy
     }
 
     pub fn initiator(&self, cfg: InitiatorConfig<'_>) -> Result<Handshake> {
@@ -89,6 +115,9 @@ impl Engine {
                 cfg.attempt.0, self.policy.minimum.0
             )));
         }
+
+        // Enforce lifecycle policy before building handshake
+        self.lifecycle_policy.validate_suite(cfg.attempt.0)?;
 
         let backend = Arc::clone(self.registry.backend_for(cfg.attempt)?);
         let aead_alg = suite.aead;
@@ -171,6 +200,9 @@ impl Engine {
                 suite_id.0, self.policy.minimum.0
             )));
         }
+
+        // Enforce lifecycle policy before building handshake
+        self.lifecycle_policy.validate_suite(suite_id.0)?;
 
         let backend = Arc::clone(self.registry.backend_for(suite_id)?);
         let aead_alg = suite.aead;

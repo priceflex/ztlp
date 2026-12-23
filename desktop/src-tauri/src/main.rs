@@ -13,6 +13,17 @@ mod tunnel;
 use state::AppState;
 use tauri::{Manager, WebviewWindowBuilder};
 
+/// HW-5: install the desktop presence-prompt bridge as the process-wide
+/// proto `PresenceCallback` so any agent-side presence challenge emits a
+/// `ztlp://presence-prompt` Tauri event the tray/UI can render. Only the
+/// FIRST install wins (later installs no-op), matching the proto contract.
+fn install_presence_callback(app: &tauri::App) {
+    use std::sync::Arc;
+    let bridge = Arc::new(hardware_key::DesktopPresenceCallback::new());
+    bridge.set_emitter(app.handle().clone());
+    let _ = ztlp_proto::agent::hardware_key::set_presence_callback(bridge);
+}
+
 fn main() {
     // Started at logon by the installer's Run entry: stay in the tray.
     let autostart = std::env::args().any(|a| a == "--autostart");
@@ -29,6 +40,9 @@ fn main() {
         .plugin(tauri_plugin_shell::init())
         .manage(AppState::default())
         .setup(move |app| {
+            // HW-5: bridge agent presence challenges into Tauri events so the
+            // tray/UI can show a native touch/PIN prompt.
+            install_presence_callback(app);
             // Windows: this app runs the per-user agent (no service).
             peruser::start_background();
             // Ensure the main window is VISIBLE on launch.

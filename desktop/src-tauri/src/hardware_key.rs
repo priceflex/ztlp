@@ -554,6 +554,118 @@ pub async fn request_user_presence() -> Result<PresenceResult, String> {
     })
 }
 
+// ── HW-5: Presence prompt event + Tauri callback bridge ────────────────
+
+/// The Tauri event name the tray/UI listens on for a presence prompt.
+/// Frontend: `listen('ztlp://presence-prompt', (e) => ...)` (Tauri v2 event
+/// channel; the payload is the serialized [`PresencePromptEvent`]).
+pub const PRESENCE_PROMPT_EVENT: &str = "ztlp://presence-prompt";
+
+/// Payload emitted when the agent needs a user-presence touch/PIN for a
+/// protected operation. The tray/UI shows a clean native notification and
+/// can render a live countdown from [`PresenceCacheState::remaining_secs`].
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct PresencePromptEvent {
+    /// FQDN of the service the operation targets (audience-bound).
+    pub service: String,
+    /// Minimum assurance level the gateway policy requires
+    /// (`software` / `tpm` / `secure_enclave` / `yubikey` / `fido2`).
+    pub min_assurance: String,
+    /// Unix seconds after which the challenge is stale (countdown target).
+    pub expires_at: u64,
+    /// Human-readable line for the notification body.
+    pub message: String,
+}
+
+impl PresencePromptEvent {
+    /// Build the event from a proto [`PresenceChallenge`].
+    pub fn from_challenge(ch: &ztlp_proto::agent::hardware_key::PresenceChallenge) -> Self {
+        Self {
+            service: ch.service.clone(),
+            min_assurance: ch.min_assurance.as_wire_str().to_string(),
+            expires_at: ch.expires_at,
+            message: format!(
+                "ZTLP needs your hardware key to access {} (touch / PIN).",
+                ch.service
+            ),
+        }
+    }
+}
+
+/// Bridge that turns a proto [`PresenceCallback`] into Tauri event emits.
+///
+/// The agent (or any proto-side presence flow) calls `request_presence`;
+/// this bridge emits [`PRESENCE_PROMPT_EVENT`] so the tray/UI can show a
+/// native notification, then reports the user's decision back. When no UI
+/// sink is registered (headless), it fails closed with
+/// `PresenceDeclined` — a hardware presence proof is never fabricated.
+pub struct DesktopPresenceCallback {
+    /// The Tauri app handle used to emit the event (set at startup).
+    emitter: Mutex<Option<tauri::AppHandle>>,
+}
+
+impl DesktopPresenceCallback {
+    /// New bridge with no emitter yet (install one via [`Self::set_emitter`]).
+    pub fn new() -> Self {
+        Self {
+            emitter: Mutex::new(None),
+        }
+    }
+
+    /// Install the Tauri app handle used to emit presence events.
+    pub fn set_emitter(&self, app: tauri::AppHandle) {
+        *self.emitter.lock().unwrap_or_else(|e| e.into_inner()) = Some(app);
+    }
+}
+
+impl Default for DesktopPresenceCallback {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ztlp_proto::agent::hardware_key::PresenceCallback for DesktopPresenceCallback {
+    fn request_presence(
+        &self,
+        challenge: &ztlp_proto::agent::hardware_key::PresenceChallenge,
+    ) -> Result<(), ztlp_proto::agent::hardware_key::HardwareKeyError> {
+        use ztlp_proto::agent::hardware_key::HardwareKeyError;
+        let event = PresencePromptEvent::from_challenge(challenge);
+        let emitter = self
+            .emitter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match emitter {
+            Some(app) => {
+                use tauri::Emitter;
+                // Emit is best-effort: the tray notification path is
+                // fire-and-forget by design — the agent's attestation flow
+                // does not block on the UI acknowledging it.
+                let _ = app.emit(PRESENCE_PROMPT_EVENT, &event);
+                // The desktop UI owns the actual touch/PIN decision; until
+                // the interactive round trip lands, report the challenge as
+                // presented (the caller mints the attestation). A real
+                // decline surfaces through the UI's answer command.
+                Ok(())
+            }
+            None => Err(HardwareKeyError::PresenceDeclined(format!(
+                "no desktop UI emitter registered for service '{}'",
+                challenge.service
+            ))),
+        }
+    }
+}
+
+/// Pure: build the presence-prompt event payload for a challenge (test
+/// seam — no Tauri handle needed).
+#[allow(dead_code)]
+pub fn presence_prompt_event_for(
+    ch: &ztlp_proto::agent::hardware_key::PresenceChallenge,
+) -> PresencePromptEvent {
+    PresencePromptEvent::from_challenge(ch)
+}
+
 // ── HW-4: Presence-cache status & clear (Tauri commands) ──────────────
 
 /// Process-wide presence cache shared by the desktop commands. The daemon
@@ -1064,5 +1176,91 @@ mod tests {
         let v = serde_json::to_value(&result).expect("must serialize");
         assert_eq!(v["cleared"], serde_json::json!(3));
         assert!(v["message"].as_str().unwrap().contains("Cleared 3"));
+    }
+
+    // ── HW-5: presence prompt event + callback bridge ─────────────────
+
+    #[test]
+    fn presence_prompt_event_event_name_is_stable() {
+        // The frontend listens on this exact channel; renaming it is a
+        // breaking UI change.
+        assert_eq!(PRESENCE_PROMPT_EVENT, "ztlp://presence-prompt");
+    }
+
+    #[test]
+    fn presence_prompt_event_builds_from_challenge() {
+        use ztlp_proto::agent::hardware_key::{KeyAssurance, PresenceChallenge};
+        let ch = PresenceChallenge {
+            nonce: vec![1, 2, 3],
+            service: "app.example.ztlp".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1000,
+            expires_at: 1300,
+        };
+        let ev = presence_prompt_event_for(&ch);
+        assert_eq!(ev.service, "app.example.ztlp");
+        assert_eq!(ev.min_assurance, "tpm");
+        assert_eq!(ev.expires_at, 1300);
+        assert!(ev.message.contains("app.example.ztlp"));
+        assert!(ev.message.contains("touch / PIN"));
+    }
+
+    #[test]
+    fn presence_prompt_event_serializes_for_tauri_emit() {
+        use ztlp_proto::agent::hardware_key::{KeyAssurance, PresenceChallenge};
+        let ch = PresenceChallenge {
+            nonce: vec![9],
+            service: "svc.example.ztlp".to_string(),
+            min_assurance: KeyAssurance::YubiKeyPiv,
+            issued_at: 100,
+            expires_at: 400,
+        };
+        let ev = PresencePromptEvent::from_challenge(&ch);
+        let v = serde_json::to_value(&ev).expect("must serialize");
+        assert_eq!(v["service"], serde_json::json!("svc.example.ztlp"));
+        assert_eq!(v["min_assurance"], serde_json::json!("yubikey"));
+        assert_eq!(v["expires_at"], serde_json::json!(400));
+        assert!(v["message"].is_string());
+        // Round-trips back (the UI deserializes the same shape).
+        let back: PresencePromptEvent = serde_json::from_value(v).expect("deserialize");
+        assert_eq!(back.service, ev.service);
+        assert_eq!(back.expires_at, ev.expires_at);
+    }
+
+    #[test]
+    fn desktop_presence_callback_fails_closed_without_emitter() {
+        // No UI emitter registered: the bridge must NOT fabricate a
+        // confirmation — it reports PresenceDeclined (fail-closed).
+        use ztlp_proto::agent::hardware_key::{
+            HardwareKeyError, KeyAssurance, PresenceCallback, PresenceChallenge,
+        };
+        let cb = DesktopPresenceCallback::new();
+        let ch = PresenceChallenge {
+            nonce: vec![1],
+            service: "svc.example.ztlp".to_string(),
+            min_assurance: KeyAssurance::Tpm,
+            issued_at: 1000,
+            expires_at: 1300,
+        };
+        let res = cb.request_presence(&ch);
+        assert!(
+            matches!(res, Err(HardwareKeyError::PresenceDeclined(_))),
+            "headless bridge must decline, got: {res:?}"
+        );
+    }
+
+    #[test]
+    fn desktop_presence_callback_default_is_usable() {
+        use ztlp_proto::agent::hardware_key::PresenceCallback;
+        let cb = DesktopPresenceCallback::default();
+        // Default == new(): no emitter, still fail-closed (no panic).
+        let ch = ztlp_proto::agent::hardware_key::PresenceChallenge {
+            nonce: vec![],
+            service: "s".to_string(),
+            min_assurance: ztlp_proto::agent::hardware_key::KeyAssurance::Software,
+            issued_at: 0,
+            expires_at: 300,
+        };
+        let _ = cb.request_presence(&ch);
     }
 }

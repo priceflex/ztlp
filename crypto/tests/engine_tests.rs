@@ -159,7 +159,7 @@ fn swappable_custom_backend_replaces_default_without_caller_changes() {
         fn aead(&self, alg: AeadAlg, key: &[u8]) -> Result<Box<dyn Aead>> {
             DefaultBackend.aead(alg, key)
         }
-        fn hash(&self, alg: HashAlg) -> Box<dyn Hasher> {
+        fn hash(&self, alg: HashAlg) -> Result<Box<dyn Hasher>> {
             DefaultBackend.hash(alg)
         }
         fn mac(&self, alg: MacAlg, key: &[u8]) -> Result<Box<dyn Mac>> {
@@ -235,7 +235,7 @@ fn hash_mac_and_hkdf_all_algorithms() {
         (HashAlg::Sha256, 32),
         (HashAlg::Sha384, 48),
     ] {
-        let mut h = backend.hash(alg);
+        let mut h = backend.hash(alg).unwrap();
         h.update(b"ztlp-crypto");
         assert_eq!(h.finalize().len(), expected_len);
 

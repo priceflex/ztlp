@@ -89,12 +89,16 @@ class GatewayReservationTest < ActionDispatch::IntegrationTest
     assert_select "[data-name-reservation]", text: /Not checked yet - press Check now/
   end
 
-  test "a reserved name shows the key prefix and no key form" do
+  test "a reserved name shows the key prefix and the reserve form is still available for replacement" do
     @gw.update!(reservation_key_hex: KEY, reservation_checked_at: Time.current)
     as("admin")
     get service_path(@svc)
     assert_select "[data-name-reservation]", text: /Reserved for key #{KEY[0, 12]}\.\.\./
-    assert_select "form[action='#{expected_key_service_path(@svc)}']", count: 0
+    # GW-KEY-1: the reserve form stays visible (for replacement), with the confirm checkbox
+    assert_select "form[action='#{reserve_key_service_path(@svc)}'] input[name='gateway_key']"
+    # Fix: the checkbox shows for ANY reservation — an operator pasting a new key over it
+    # can check replace on the very first submit (the guard consults the live NS anyway).
+    assert_select "form[action='#{reserve_key_service_path(@svc)}'] input[type='checkbox'][name='replace'][value='1']"
   end
 
   test "a name that is not reserved offers the key field" do
@@ -102,7 +106,7 @@ class GatewayReservationTest < ActionDispatch::IntegrationTest
     as("admin")
     get service_path(@svc)
     assert_select "[data-name-reservation]", text: /Not reserved yet/
-    assert_select "form[action='#{expected_key_service_path(@svc)}'] input[name='expected_key_hex']"
+    assert_select "form[action='#{reserve_key_service_path(@svc)}'] input[name='gateway_key']"
   end
 
   test "pasting the key shows the exact bootstrap command and audits the prefix only" do
@@ -115,7 +119,7 @@ class GatewayReservationTest < ActionDispatch::IntegrationTest
     assert_equal({ "fqdn" => @gw.ns_name, "key_prefix" => KEY[0, 12] }, log.details)
 
     follow_redirect!
-    assert_select "[data-name-reservation] pre", text: "sudo ./ztlp-bootstrap --allow-gateway #{@gw.ns_name}=#{KEY}"
+    assert_select "[data-name-reservation] [data-bootstrap-command]", text: "sudo ./ztlp-bootstrap --allow-gateway #{@gw.ns_name}=#{KEY}"
     assert_match(/Run this in the directory holding ztlp-bootstrap on the name server box \(usually \/home\/ubuntu\), then press Check now\./,
                  response.body)
   end
@@ -185,5 +189,34 @@ class GatewayReservationTest < ActionDispatch::IntegrationTest
     assert_no_match(/Run the command/, flash[:notice])
     assert_match(/already reserved/, flash[:notice])
     assert_match(/compare/i, flash[:notice])
+  end
+
+  # ── GW-KEY-1 fix: the fallback command gate ──────────────────────
+  # The collapsible ztlp-bootstrap command stays visible while the reservation is
+  # unproven (no KEY at the name, or the pasted key differs from the reserved one)
+  # and hides only once the row is reserved AND the pasted key matches it.
+
+  test "the fallback command shows for an unreserved name with a pasted key" do
+    @gw.update!(reservation_checked_at: Time.current)
+    as("admin")
+    post expected_key_service_path(@svc), params: { expected_key_hex: KEY }
+    follow_redirect!
+    assert_select "[data-bootstrap-fallback]"
+    assert_select "[data-bootstrap-command]", text: "sudo ./ztlp-bootstrap --allow-gateway #{@gw.ns_name}=#{KEY}"
+  end
+
+  test "the fallback command hides once the row is reserved for the pasted key" do
+    @gw.update!(reservation_key_hex: KEY, expected_key_hex: KEY, reservation_checked_at: Time.current)
+    as("admin")
+    get service_path(@svc)
+    assert_select "[data-bootstrap-fallback]", count: 0
+  end
+
+  test "the fallback command shows while the pasted key differs from the reserved one" do
+    @gw.update!(reservation_key_hex: OTHER, expected_key_hex: KEY, reservation_checked_at: Time.current)
+    as("admin")
+    get service_path(@svc)
+    assert_select "[data-bootstrap-fallback]"
+    assert_select "[data-bootstrap-command]", text: "sudo ./ztlp-bootstrap --allow-gateway #{@gw.ns_name}=#{KEY}"
   end
 end

@@ -1,4 +1,5 @@
 pub mod default;
+pub mod fips;
 
 use crate::error::Result;
 use crate::keys::KeyHandle;
@@ -6,6 +7,7 @@ use crate::suite::{AeadAlg, HashAlg, KemAlg, KeyType, MacAlg, SigAlg, Suite};
 use zeroize::Zeroizing;
 
 pub use crate::backend::default::DefaultBackend;
+pub use crate::backend::fips::FipsBackend;
 
 pub trait Backend: Send + Sync + 'static {
     fn name(&self) -> &'static str;
@@ -13,7 +15,7 @@ pub trait Backend: Send + Sync + 'static {
     fn supports(&self, suite: &Suite) -> bool;
 
     fn aead(&self, alg: AeadAlg, key: &[u8]) -> Result<Box<dyn Aead>>;
-    fn hash(&self, alg: HashAlg) -> Box<dyn Hasher>;
+    fn hash(&self, alg: HashAlg) -> Result<Box<dyn Hasher>>;
     fn mac(&self, alg: MacAlg, key: &[u8]) -> Result<Box<dyn Mac>>;
     fn hkdf(
         &self,

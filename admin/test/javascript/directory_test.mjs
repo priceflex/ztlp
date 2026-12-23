@@ -435,3 +435,53 @@ test('bytesToB64url / b64UrlToBuffer browser wrappers exist', () => {
   const u8 = new Uint8Array([ 1, 2, 3 ])
   assert.equal(Z.bytesToB64url(u8), Z.b64urlEncode([ 1, 2, 3 ]))
 })
+
+// ---------------------------------------------------------------------------
+// WebAuthn (HW-3) CodeRabbit fixes [1] + [4] — pure helpers.
+// ---------------------------------------------------------------------------
+test('webauthnUserHandleId: decimal admin id becomes UTF-8 text bytes, never empty', () => {
+  // The server sends user.id as DECIMAL TEXT ("7"). base64url-decoding "1"
+  // yields an EMPTY Uint8Array (0 bits) — the old bug. The handle must be
+  // the stable UTF-8 encoding of the decimal string.
+  const u8 = Z.webauthnUserHandleId('7')
+  assert.ok(u8 instanceof Uint8Array)
+  assert.equal(u8.length, 1)
+  assert.equal(u8[0], '7'.charCodeAt(0))
+
+  // Multi-digit ids encode every character.
+  const u123 = Z.webauthnUserHandleId('123')
+  assert.equal(u123.length, 3)
+  assert.deepEqual(Array.from(u123), [ 49, 50, 51 ])
+
+  // The old broken path, for the record: base64url-decoding "1" is empty.
+  assert.equal(Z.b64urlDecode('1').length, 0)
+
+  // Null/undefined never throw and produce an empty (but honest) encoding.
+  assert.equal(Z.webauthnUserHandleId(null).length, 0)
+  assert.equal(Z.webauthnUserHandleId(undefined).length, 0)
+})
+
+test('webauthnAssertOptions: passes the server rp_id through as rpId', () => {
+  const opt = {
+    challenge: Z.b64urlEncode([ 1, 2, 3, 4 ]),
+    rp_id: 'example.com',
+    timeout: 60000
+  }
+  const opts = Z.webauthnAssertOptions(opt, [ Z.b64urlEncode([ 9, 9 ]) ])
+
+  // The configured RP ID must ride along, or the browser defaults to the
+  // panel origin and a credential enrolled under example.com can never be
+  // used for assertion.
+  assert.equal(opts.rpId, 'example.com')
+  assert.equal(opts.userVerification, 'required')
+  assert.equal(opts.timeout, 60000)
+  assert.deepEqual(Array.from(opts.challenge), [ 1, 2, 3, 4 ])
+  assert.equal(opts.allowCredentials.length, 1)
+  assert.deepEqual(Array.from(opts.allowCredentials[0].id), [ 9, 9 ])
+
+  // rpId is undefined when the server omits it (browser default applies).
+  assert.equal(Z.webauthnAssertOptions({ challenge: 'AQID' }, []).rpId, undefined)
+
+  // Empty allowCredentials list is fine.
+  assert.deepEqual(Z.webauthnAssertOptions(opt, []).allowCredentials, [])
+})

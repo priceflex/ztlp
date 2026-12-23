@@ -14,7 +14,7 @@ class WebauthnCredentialsController < ApplicationController
   # index is the step-up landing page: a pending session must be able to reach
   # it (it is where exchange redirects). The other step-up endpoints also skip
   # require_sign_in and accept a pending session via require_sign_in_or_pending.
-  skip_before_action :require_sign_in, only: %i[index challenge presence_challenge presence_verify register]
+  skip_before_action :require_sign_in, only: %i[index challenge presence_challenge presence_verify register destroy]
   before_action :require_sign_in_or_pending
   before_action :require_operator
   before_action :load_credential, only: %i[destroy]
@@ -113,6 +113,7 @@ class WebauthnCredentialsController < ApplicationController
       format.json do
         render json: {
           challenge: session[:webauthn_challenge],
+          rp_id: ENV.fetch("WEBAUTHN_RP_ID", "localhost"),
           timeout: 60_000 # 60 seconds
         }
       end
@@ -173,11 +174,24 @@ class WebauthnCredentialsController < ApplicationController
 
   # HW-3: gate key changes behind fresh presence once >=1 credential exists.
   # Bootstrapping the first credential (no credentials yet) is allowed.
+  # CRITICAL SECURITY: a PENDING step-up session with existing credentials
+  # cannot add another key — that would let a stolen Ed25519 login bypass
+  # WebAuthn entirely by enrolling an attacker key.
   def require_fresh_presence_for_key_changes
-    admin = current_admin
+    # Resolve the admin for both full and pending sessions.
+    admin = current_admin || pending_webauthn_admin
     return unless admin
-    return if admin.webauthn_credentials.empty? # first-key bootstrap stays open
 
+    # First-key bootstrap is always allowed (no credentials yet).
+    return if admin.webauthn_credentials.empty?
+
+    # PENDING sessions must complete presence_verify before adding keys.
+    if webauthn_stepup_pending?
+      render json: { success: false, error: "stepup_required" }, status: :forbidden
+      return
+    end
+
+    # Full session: require fresh presence verification within 5 minutes.
     require_fresh_user_presence
   end
 
@@ -199,7 +213,13 @@ class WebauthnCredentialsController < ApplicationController
   end
 
   def load_credential
-    @credential = current_admin.webauthn_credentials.find(params[:id])
+    # Resolve the admin for both full and pending sessions (HW-3 CodeRabbit
+    # [5]: a pending step-up session with existing credentials must reach the
+    # gate below — which then rejects the key change — not crash on nil).
+    admin = current_admin || pending_webauthn_admin
+    return render json: { error: "not_found" }, status: :not_found unless admin
+
+    @credential = admin.webauthn_credentials.find(params[:id])
   rescue ActiveRecord::RecordNotFound
     render json: { error: "not_found" }, status: :not_found
   end

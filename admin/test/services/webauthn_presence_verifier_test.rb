@@ -379,4 +379,179 @@ class WebauthnPresenceVerifierTest < ActiveSupport::TestCase
     assert_not res[:success]
     assert_equal WebauthnPresenceVerifier::RESULT_INVALID_KEY, res[:reason]
   end
+
+  # --- HW-3 CodeRabbit [6]: BROWSER-FORMAT attestation -----------------------
+  # The browser submits att.attestationObject: a CBOR map
+  #   { fmt: "none", authData: <bytes>, attStmt: {} }
+  # whose authData carries the attested credential data (credential id + COSE
+  # key). These fixtures prove the verifier decodes that real shape — not just
+  # the JSON {id, publicKey} fixtures above.
+
+  # Minimal CBOR encoder for the fixture subset (unsigned/negative ints, byte
+  # and text strings, maps). Integer keys stay integers, exactly like a browser.
+  def cbor_uint(n)
+    return [ n ].pack("C") if n < 24
+    return [ 0x18, n ].pack("C*") if n < 256
+    return [ 0x19, n ].pack("C*") if n < 65_536
+
+    [ 0x1A, n ].pack("CN")
+  end
+
+  def cbor_negint(n) # n is the encoded value (e.g. -7 -> 6)
+    cbor_uint(n)
+  end
+
+  def cbor_bytes(b)
+    b = b.b
+    head = b.bytesize < 24 ? [ 0x40 + b.bytesize ].pack("C") : [ 0x58, b.bytesize ].pack("C*")
+    head + b
+  end
+
+  def cbor_text(s)
+    b = s.b
+    head = b.bytesize < 24 ? [ 0x60 + b.bytesize ].pack("C") : [ 0x78, b.bytesize ].pack("C*")
+    head + b
+  end
+
+  def cbor_map(pairs)
+    [ 0xA0 + pairs.length ].pack("C") + pairs.map { |(k, v)| k + v }.join
+  end
+
+  # Build a BROWSER-shaped authData: rpIdHash || flags(UP|AT) || signCount ||
+  # attested credential data:
+  #   aaguid(16) || credentialIdLength(2 BE) || credentialId || COSE key.
+  def build_browser_auth_data(rp_id: "localhost", sign_count: 3, credential_id: "browser_cred_1",
+                              cose_x: nil, cose_y: nil, attested: true)
+    data = Digest::SHA256.digest(rp_id) # rpIdHash (32)
+    flags = 0x01 # UP
+    flags |= 0x04 if attested # AT (attested credential data present)
+    data << [ flags ].pack("C")
+    data << [ sign_count ].pack("N")
+
+    return data unless attested
+
+    id_bytes = credential_id.b
+    x = cose_x || SecureRandom.bytes(32)
+    y = cose_y || SecureRandom.bytes(32)
+    # COSE key as CBOR: { 1: 2 (EC2), 3: -7 (ES256), -1: 1 (P-256), -2: X, -3: Y }
+    # Negative integers: -7 -> 0x26 (major 1, arg 6); -1 -> 0x20; -2 -> 0x21; -3 -> 0x22.
+    cose_cbor = cbor_map([
+                           [ cbor_uint(1), cbor_uint(2) ],
+                           [ cbor_uint(3), [ 0x26 ].pack("C") ], # value -7
+                           [ [ 0x20 ].pack("C"), cbor_uint(1) ], # key -1, value 1
+                           [ [ 0x21 ].pack("C"), cbor_bytes(x) ], # key -2, value X
+                           [ [ 0x22 ].pack("C"), cbor_bytes(y) ] # key -3, value Y
+                         ])
+
+    aaguid = SecureRandom.bytes(16)
+    cred_data = aaguid + [ id_bytes.bytesize ].pack("n") + id_bytes + cose_cbor
+    data << cred_data
+    [ data, x, y ]
+  end
+
+  test "verify_registration succeeds with a BROWSER-format CBOR attestationObject" do
+    private_pem, public_pem = generate_es256_keypair
+
+    challenge_bytes = WebauthnPresenceVerifier.issue_challenge!(@session)
+    client_data = build_client_data_json(challenge_bytes)
+
+    cred_id = SecureRandom.hex(8)
+    # Use a REAL ES256 public key so build_pem_from_cose gets valid curve points.
+    cose_key = build_cose_from_ec_public_key(public_pem)
+    x_hex = cose_key["-2"] # base64url of X
+    y_hex = cose_key["-3"] # base64url of Y
+    x_bytes = Base64.urlsafe_decode64(x_hex)
+    y_bytes = Base64.urlsafe_decode64(y_hex)
+
+    auth_data, = build_browser_auth_data(rp_id: "localhost", sign_count: 3, credential_id: cred_id,
+                                         cose_x: x_bytes, cose_y: y_bytes)
+
+    # attestationObject: { fmt: "none", authData: <same authData bytes>, attStmt: {} }
+    attestation_object = cbor_map([
+                                    [ cbor_text("fmt"), cbor_text("none") ],
+                                    [ cbor_text("authData"), cbor_bytes(auth_data) ],
+                                    [ cbor_text("attStmt"), cbor_map([]) ]
+                                  ])
+
+    res = WebauthnPresenceVerifier.verify_registration(@session, {
+      client_data: Base64.urlsafe_encode64(client_data, padding: false),
+      authenticator_data: Base64.urlsafe_encode64(auth_data, padding: false),
+      attestation: Base64.urlsafe_encode64(attestation_object, padding: false)
+    }, @origin)
+
+    assert res[:success], "browser CBOR attestation must verify: #{res[:reason]}"
+    assert_equal Base64.urlsafe_encode64(cred_id.b, padding: false), res[:data][:external_id]
+    assert_equal 3, res[:data][:sign_count]
+
+    # The returned PEM must be the credential's real P-256 public key.
+    pem = res[:data][:public_key_pem]
+    loaded = OpenSSL::PKey::EC.new(pem)
+    assert_equal OpenSSL::PKey::EC.new(public_pem).public_to_pem, loaded.public_to_pem,
+                 "CBOR-extracted COSE key must become the credential's real public key"
+  end
+
+  test "browser CBOR attestation with mismatched embedded authData is rejected" do
+    challenge_bytes = WebauthnPresenceVerifier.issue_challenge!(@session)
+    client_data = build_client_data_json(challenge_bytes)
+
+    auth_data, = build_browser_auth_data(rp_id: "localhost")
+    # A DIFFERENT authData embedded inside the attestationObject (mix-and-match
+    # attempt): the embedded one claims a different RP hash. It must still be
+    # a full browser-shaped authData (>= 55 bytes) so the mismatch check — not
+    # a size check — is what rejects it.
+    evil_id = "evilcred".b
+
+    def cbor_uint_t(n)
+      n < 24 ? [ n ].pack("C") : [ 0x18, n ].pack("C*")
+    end
+
+    def cbor_bytes_t(b)
+      b = b.b
+      b.bytesize < 24 ? [ 0x40 + b.bytesize ].pack("C") + b : [ 0x58, b.bytesize ].pack("C*") + b
+    end
+
+    def cbor_map_t(pairs)
+      [ 0xA0 + pairs.length ].pack("C") + pairs.map { |(k, v)| k + v }.join
+    end
+
+    evil_cose = cbor_map_t([
+                             [ cbor_uint_t(1), cbor_uint_t(2) ],
+                             [ cbor_uint_t(3), [ 0x26 ].pack("C") ],
+                             [ [ 0x20 ].pack("C"), cbor_uint_t(1) ],
+                             [ [ 0x21 ].pack("C"), cbor_bytes_t(SecureRandom.bytes(32)) ],
+                             [ [ 0x22 ].pack("C"), cbor_bytes_t(SecureRandom.bytes(32)) ]
+                           ])
+    evil_auth_data = Digest::SHA256.digest("evil.example.com") + [ 0x05 ].pack("C") + [ 0 ].pack("N") +
+                     SecureRandom.bytes(16) + [ evil_id.bytesize ].pack("n") + evil_id + evil_cose
+    attestation_object = cbor_map([
+                                    [ cbor_text("fmt"), cbor_text("none") ],
+                                    [ cbor_text("authData"), cbor_bytes(evil_auth_data) ],
+                                    [ cbor_text("attStmt"), cbor_map([]) ]
+                                  ])
+
+    res = WebauthnPresenceVerifier.verify_registration(@session, {
+      client_data: Base64.urlsafe_encode64(client_data, padding: false),
+      authenticator_data: Base64.urlsafe_encode64(auth_data, padding: false),
+      attestation: Base64.urlsafe_encode64(attestation_object, padding: false)
+    }, @origin)
+
+    assert_not res[:success]
+    assert_equal WebauthnPresenceVerifier::RESULT_INVALID_RP_ID, res[:reason]
+  end
+
+  test "CBOR decoder handles the full WebAuthn attestationObject shape" do
+    # Direct unit test of the decoder against a hand-built attestationObject
+    # (this is the exact byte layout a browser produces for fmt="none").
+    inner = cbor_map([
+                       [ cbor_text("fmt"), cbor_text("none") ],
+                       [ cbor_text("authData"), cbor_bytes("abc".b) ],
+                       [ cbor_text("attStmt"), cbor_map([]) ]
+                     ])
+    decoded, rest = WebauthnPresenceVerifier.send(:cbor_decode, inner)
+
+    assert_equal "", rest
+    assert_equal "none", decoded["fmt"]
+    assert_equal "abc".b, decoded["authData"]
+    assert_equal({}, decoded["attStmt"])
+  end
 end

@@ -93,14 +93,17 @@ class WebauthnPresenceVerifier
     flags = auth_data.byteslice(32, 1).unpack1("C")
     return { success: false, reason: RESULT_MISSING_UP_BIT } unless (flags & 0x01).positive?
 
-    # Extract COSE public key from the attestation object
-    begin
-      attestation_obj = JSON.parse(decode_b64url(attestation_b64))
-    rescue JSON::ParserError
-      return { success: false, reason: RESULT_INVALID_SIGNATURE }
-    end
-    credential_id = attestation_obj["id"]
-    public_key_cose = attestation_obj["publicKey"]
+    # Extract the credential id and COSE public key from the attestation.
+    # HW-3 CodeRabbit [6]: the browser sends att.attestationObject — a CBOR map
+    # { fmt, authData, attStmt } (authData itself carries rpIdHash, flags,
+    # signCount AND the credential id + COSE key in the attested credential
+    # data). Test fixtures may still send the JSON {id, publicKey} form, so
+    # decode both shapes.
+    att_result = parse_attestation(attestation_b64, auth_data)
+    return { success: false, reason: att_result[:reason] } unless att_result[:success]
+
+    credential_id = att_result[:data][:credential_id]
+    public_key_cose = att_result[:data][:public_key_cose]
     return { success: false, reason: RESULT_INVALID_SIGNATURE } if public_key_cose.blank? || credential_id.blank?
 
     # Build and validate the credential's real public key (reject invalid,
@@ -192,6 +195,174 @@ class WebauthnPresenceVerifier
 
   private
 
+  # --- Attestation parsing (HW-3 CodeRabbit [6]) -------------------------
+  # The browser submits attestationObject: a CBOR map
+  #   { fmt: <text>, authData: <bytes>, attStmt: <map> }
+  # where the embedded authData carries the attested credential data:
+  #   rpIdHash(32) || flags(1) || signCount(4) || [credentialIdLen(2 BE) ||
+  #   credentialId || COSE public key (CBOR map)]
+  # Test fixtures historically posted the JSON {id, publicKey} shape; both are
+  # accepted. Returns { success:, data: { credential_id:, public_key_cose: } }
+  # or { success: false, reason: }.
+  # CBOR major types (RFC 8949 §3.1): raw values 0-5, compared against
+  # (initial_byte >> 5) in cbor_value.
+  CBOR_MAJOR_UINT = 0 # 0: unsigned integer
+  CBOR_MAJOR_NEGINT = 1 # 1: negative integer
+  CBOR_MAJOR_BYTES = 2 # 2: byte string
+  CBOR_MAJOR_TEXT = 3 # 3: text string
+  CBOR_MAJOR_ARRAY = 4 # 4: array
+  CBOR_MAJOR_MAP = 5 # 5: map
+  # Mask for testing whether an initial byte is a map (top 3 bits == 5).
+  CBOR_MAP_MASK = 0xE0
+  CBOR_MAP_INITIAL = 5 << 5 # 0xA0
+
+  def self.parse_attestation(attestation_b64, auth_data)
+    return { success: false, reason: RESULT_INVALID_SIGNATURE } if attestation_b64.blank?
+
+    raw = begin
+      decode_b64url(attestation_b64)
+    rescue ArgumentError
+      return { success: false, reason: RESULT_INVALID_SIGNATURE }
+    end
+
+    # 1) Browser format: a CBOR attestationObject { fmt, authData, attStmt }.
+    #    The credential id + COSE public key ride in the EMBEDDED authData's
+    #    attested credential data (see extract_attested_credential).
+    if raw.bytesize.positive? && (raw.getbyte(0) & CBOR_MAP_MASK) == CBOR_MAP_INITIAL
+      obj = begin
+        decoded, = cbor_decode(raw)
+        decoded
+      rescue ArgumentError
+        nil
+      end
+      embedded = obj.is_a?(Hash) && obj["authData"].is_a?(String) ? obj["authData"].b : nil
+      return { success: false, reason: RESULT_INVALID_SIGNATURE } if embedded.nil? || embedded.bytesize < 55
+      # The embedded authData must bind to the same RP/hash/flags/signCount as
+      # the auth_data the browser posted alongside it (anti-mix-and-match).
+      return { success: false, reason: RESULT_INVALID_RP_ID } unless embedded[0, 37] == auth_data[0, 37]
+
+      return extract_attested_credential(embedded)
+    end
+
+    # 2) Legacy JSON fixture format: {id, publicKey} (base64url/hex/numbers).
+    begin
+      attestation_obj = JSON.parse(raw)
+    rescue JSON::ParserError
+      return { success: false, reason: RESULT_INVALID_SIGNATURE }
+    end
+    credential_id = attestation_obj["id"]
+    public_key_cose = attestation_obj["publicKey"]
+    return { success: false, reason: RESULT_INVALID_SIGNATURE } if public_key_cose.blank? || credential_id.blank?
+
+    { success: true, data: { credential_id: credential_id, public_key_cose: public_key_cose } }
+  end
+
+  # Pull credential id + COSE public key out of the attested credential data
+  # at the tail of authData: rpIdHash(32) || flags(1) || signCount(4) ||
+  # attestedCredentialData, where attestedCredentialData =
+  # aaguid(16) || credentialIdLength(2 BE) || credentialId || COSE public key.
+  # Returns credential_id as unpadded base64url (the same convention the JSON
+  # fixture uses for external_id) so presence_verify can look it up.
+  def self.extract_attested_credential(auth_data)
+    cred = auth_data.byteslice(37..)
+    return { success: false, reason: RESULT_INVALID_SIGNATURE } if cred.nil? || cred.bytesize < 18
+
+    # Skip the 16-byte AAGUID; credentialIdLength(2 BE) || credentialId ||
+    # COSE key follows. credentialIdLength counts ONLY the credential id.
+    id_len = cred.byteslice(16, 2).unpack1("n")
+    id_bytes = cred.byteslice(18, id_len)
+    return { success: false, reason: RESULT_INVALID_SIGNATURE } if id_bytes.nil? || id_bytes.bytesize != id_len || id_bytes.empty?
+
+    cose = cred.byteslice(18 + id_len..)
+    return { success: false, reason: RESULT_INVALID_SIGNATURE } if cose.nil? || cose.empty?
+
+    public_key_cose = begin
+      decoded, rest = cbor_decode(cose)
+      rest.empty? ? decoded : nil
+    rescue ArgumentError
+      nil
+    end
+    return { success: false, reason: RESULT_INVALID_SIGNATURE } unless public_key_cose.is_a?(Hash)
+
+    { success: true, data: { credential_id: Base64.urlsafe_encode64(id_bytes, padding: false),
+                             public_key_cose: public_key_cose } }
+  end
+
+  # Minimal CBOR decoder (RFC 8949 subset used by WebAuthn attestation objects:
+  # unsigned/negative ints, byte/text strings, arrays, maps). Returns
+  # [value, rest]; raises ArgumentError on malformed input. Integer map keys
+  # (COSE parameter keys like 1/-7) are normalised to strings so the existing
+  # build_pem_from_cose lookup keeps working.
+  def self.cbor_decode(bytes)
+    value, i = cbor_value(bytes, 0)
+    [ value, bytes.byteslice(i..) || "" ]
+  end
+
+  def self.cbor_value(bytes, i)
+    raise ArgumentError, "cbor: truncated head" if i >= bytes.bytesize
+
+    ib = bytes.getbyte(i)
+    i += 1
+    major = ib >> 5 # top 3 bits: the CBOR major type (0..7)
+    info = ib & 0x1F # low 5 bits: additional information
+
+    arg = if info < 24
+            info
+    elsif info == 24
+            raise ArgumentError, "cbor: truncated 1-byte arg" if i >= bytes.bytesize
+            arg = bytes.getbyte(i)
+            i += 1
+            arg
+    elsif info == 25
+            raise ArgumentError, "cbor: truncated 2-byte arg" if i + 1 >= bytes.bytesize
+            arg = bytes.byteslice(i, 2).unpack1("n")
+            i += 2
+            arg
+    elsif info == 26
+            raise ArgumentError, "cbor: truncated 4-byte arg" if i + 3 >= bytes.bytesize
+            arg = bytes.byteslice(i, 4).unpack1("N")
+            i += 4
+            arg
+    elsif info == 27
+            raise ArgumentError, "cbor: truncated 8-byte arg" if i + 7 >= bytes.bytesize
+            arg = bytes.byteslice(i, 8).unpack1("Q>")
+            i += 8
+            arg
+    else
+            raise ArgumentError, "cbor: unsupported additional info #{info}"
+    end
+
+    case major
+    when CBOR_MAJOR_UINT
+      [ arg, i ]
+    when CBOR_MAJOR_NEGINT
+      [ -1 - arg, i ]
+    when CBOR_MAJOR_BYTES
+      raise ArgumentError, "cbor: truncated byte string" if i + arg > bytes.bytesize
+      [ bytes.byteslice(i, arg), i + arg ]
+    when CBOR_MAJOR_TEXT
+      raise ArgumentError, "cbor: truncated text string" if i + arg > bytes.bytesize
+      [ bytes.byteslice(i, arg), i + arg ]
+    when CBOR_MAJOR_ARRAY
+      out = []
+      arg.times do
+        v, i = cbor_value(bytes, i)
+        out << v
+      end
+      [ out, i ]
+    when CBOR_MAJOR_MAP
+      out = {}
+      arg.times do
+        k, i = cbor_value(bytes, i)
+        v, i = cbor_value(bytes, i)
+        out[k.is_a?(Integer) ? k.to_s : k] = v
+      end
+      [ out, i ]
+    else
+      raise ArgumentError, "cbor: unsupported major type #{major}"
+    end
+  end
+
   # COSE key (EC2/ES256) from a WebAuthn attestation: kty=2, alg=-7, crv=1,
   # x/y are 32-byte big-endian coordinates (may arrive as raw JSON numbers,
   # base64url strings or hex strings). Build the credential's REAL P-256
@@ -257,8 +428,10 @@ class WebauthnPresenceVerifier
     [ tag ].pack("C") + length + content
   end
 
-  # A COSE coordinate is either an integer (JSON number) or an encoded string
-  # (base64url, optionally padded, or hex). Returns fixed-length bytes or raises.
+  # A COSE coordinate is either an integer (JSON number), an encoded string
+  # (base64url, optionally padded, or hex), or RAW bytes exactly `length` long
+  # (what a CBOR-decoded browser attestation yields for -2/-3). Returns
+  # fixed-length bytes or raises.
   def self.cose_to_bytes(value, length)
     case value
     when Integer
@@ -269,6 +442,9 @@ class WebauthnPresenceVerifier
 
       bytes.rjust(length, "\x00".b)
     when String
+      # Raw bytes of exactly the right length (CBOR byte-string form).
+      return value.b if value.b.bytesize == length && !value.match?(/\A\h+\z/)
+
       raw = if value.match?(/\A\h+\z/) && value.length.even?
               [ value ].pack("H*")
       else

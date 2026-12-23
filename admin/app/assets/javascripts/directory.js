@@ -335,6 +335,36 @@
     return bytesToB64url(new Uint8Array(buf))
   }
 
+  // webauthnUserHandleId(id) — pure (HW-3 CodeRabbit [1]): the server sends
+  // user.id as DECIMAL TEXT ("7"), never base64url. WebAuthn requires the
+  // credential user handle to be 1–64 bytes, so encode the decimal string as
+  // stable UTF-8 text bytes — NOT base64url-decode it (base64url-decoding "1"
+  // decodes to 0 bits = an EMPTY Uint8Array, which the browser then rejects).
+  // Exposed on the pure API so node:test can pin it without a DOM.
+  function webauthnUserHandleId(id) {
+    const text = String(id === null || id === undefined ? '' : id)
+    return new TextEncoder().encode(text)
+  }
+
+  // webauthnAssertOptions(opt, allowCredentials) — pure (HW-3 CodeRabbit [4]):
+  // build the navigator.credentials.get options from a presence_challenge
+  // response. The server returns the CONFIGURED rp_id; we must pass it back as
+  // `rpId`, otherwise the browser defaults to the panel's own origin — and a
+  // credential enrolled under a different RP ID (WEBAUTHN_RP_ID=example.com
+  // served from admin.example.com) can never be used.
+  function webauthnAssertOptions(opt, allowCredentials) {
+    const o = opt || {}
+    return {
+      challenge: b64UrlToBuffer(o.challenge),
+      timeout: o.timeout || 60000,
+      userVerification: 'required',
+      rpId: o.rp_id || o.rpId || undefined,
+      allowCredentials: (allowCredentials || []).map(function (c) {
+        return { type: 'public-key', id: b64UrlToBuffer(c) }
+      })
+    }
+  }
+
   const api = {
     THEME_KEY: THEME_KEY,
     confirmTextFor: confirmTextFor,
@@ -355,6 +385,8 @@
     bytesToB64url: bytesToB64url,
     b64UrlToBuffer: b64UrlToBuffer,
     bufferToB64url: bufferToB64url,
+    webauthnUserHandleId: webauthnUserHandleId,
+    webauthnAssertOptions: webauthnAssertOptions,
   }
 
   // Expose for both the browser (data-act handlers below) and node:test.
@@ -701,8 +733,10 @@
   }
 
   function waUserId(id) {
-    // The server sends the user id as a string; WebAuthn wants bytes.
-    return b64UrlToBuffer(id) || new Uint8Array([ id.charCodeAt(0) ])
+    // HW-3 CodeRabbit [1]: the server sends the user id as DECIMAL TEXT;
+    // encode it as stable UTF-8 bytes (never base64url-decode decimal text —
+    // that produced an EMPTY Uint8Array, which WebAuthn rejects).
+    return webauthnUserHandleId(id)
   }
 
   // Enroll a new security key: challenge -> navigator.credentials.create ->
@@ -716,7 +750,11 @@
     fetch('/security_keys/challenge', { headers: { Accept: 'application/json' } })
       .then(function (r) { if (!r.ok) throw new Error('challenge ' + r.status); return r.json() })
       .then(function (opt) {
-        const createOpts = window.PublicKeyCredential.parseCreationOptionsFromJSON({
+        // HW-3 CodeRabbit [2]: the binary fields arrive as base64url strings and
+        // are decoded here, so pass the ALREADY-DECODED options object directly
+        // to navigator.credentials.create. parseCreationOptionsFromJSON expects
+        // base64url-encoded binary values and would re-decode our decoded arrays.
+        return navigator.credentials.create({
           publicKey: {
             challenge: b64UrlToBuffer(opt.challenge),
             rp: { id: opt.rp_id, name: 'ZTLP Directory' },
@@ -727,7 +765,6 @@
             authenticatorSelection: { userVerification: 'preferred', residentKey: 'preferred' }
           }
         })
-        return navigator.credentials.create(createOpts)
       })
       .then(function (cred) {
         const att = cred.response
@@ -738,6 +775,8 @@
             nickname: nickname,
             client_data: bufferToB64url(att.clientDataJSON),
             authenticator_data: bufferToB64url(att.getAuthenticatorData ? att.getAuthenticatorData() : att.authenticatorData),
+            // HW-3 CodeRabbit [6]: attestationObject is the BROWSER'S CBOR format
+            // (base64url). The server verifier decodes it; we send it unchanged.
             attestation: bufferToB64url(att.attestationObject)
           })
         })
@@ -760,24 +799,21 @@
     if (!webauthnSupported()) { waSetStatus('This browser does not support WebAuthn security keys.', true); return }
     btn.disabled = true
     waSetStatus('Waiting for your security key…')
-    fetch('/security_keys/presence_challenge', { headers: { Accept: 'application/json' } })
+    // HW-3 CodeRabbit [3]: routes.rb defines POST only for presence_challenge —
+    // a GET 404s before navigator.credentials.get ever runs. Send POST with
+    // the CSRF token, exactly like the assertion submission below.
+    fetch('/security_keys/presence_challenge', {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'X-CSRF-Token': csrfToken() }
+    })
       .then(function (r) { if (!r.ok) throw new Error('challenge ' + r.status); return r.json() })
       .then(function (opt) {
-        const getIdOpts = window.PublicKeyCredential.parseGetRequestOptionsFromJSON ?
-          window.PublicKeyCredential.parseGetRequestOptionsFromJSON({
-            challenge: b64UrlToBuffer(opt.challenge),
-            timeout: 60000,
-            userVerification: 'required',
-            allowCredentials: (allowCredentials || []).map(function (c) {
-              return { type: 'public-key', id: b64UrlToBuffer(c) }
-            })
-          }) : {
-            publicKey: {
-              challenge: b64UrlToBuffer(opt.challenge), timeout: 60000, userVerification: 'required',
-              allowCredentials: (allowCredentials || []).map(function (c) { return { type: 'public-key', id: b64UrlToBuffer(c) } })
-            }
-          }
-        return navigator.credentials.get(getIdOpts)
+        // HW-3 CodeRabbit [4]: pass the server-configured rp_id back as `rpId`
+        // so assertion verification matches the RP ID used during enrollment.
+        // The options are already decoded from base64url, so hand the raw
+        // { publicKey: ... } object to navigator.credentials.get directly
+        // (no JSON parser round-trip — same reasoning as the create call).
+        return navigator.credentials.get({ publicKey: webauthnAssertOptions(opt, allowCredentials) })
       })
       .then(function (assertion) {
         const clientDataJSON = assertion.response.clientDataJSON

@@ -20,6 +20,9 @@ pub enum CryptoError {
     #[error("Signature invalid")]
     SignatureInvalid,
 
+    #[error("Invalid signature format")]
+    InvalidSignature,
+
     #[error("Handshake error: {0}")]
     HandshakeError(String),
 

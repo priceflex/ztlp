@@ -1,4 +1,5 @@
 pub mod default;
+pub mod fips;
 
 use crate::error::Result;
 use crate::keys::KeyHandle;
@@ -6,6 +7,7 @@ use crate::suite::{AeadAlg, HashAlg, KemAlg, KeyType, MacAlg, SigAlg, Suite};
 use zeroize::Zeroizing;
 
 pub use crate::backend::default::DefaultBackend;
+pub use crate::backend::fips::FipsBackend;
 
 pub trait Backend: Send + Sync + 'static {
     fn name(&self) -> &'static str;

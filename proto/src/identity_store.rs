@@ -315,7 +315,6 @@ impl Envelope {
                 }
                 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                 Sealer::UnixMachineHkdf => os_seal::derive_key(&self.salt),
-                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                 other => Err(IdentityError::InvalidKey(format!(
                     "envelope sealer {other:?} cannot be opened on this platform"
                 ))),
@@ -542,43 +541,49 @@ mod os_seal {
     // CoreFoundation / Security FFI (raw externs — zero new Cargo deps)
     // --------------------------------------------------------------------
 
-    #[repr(C)]
     #[allow(non_camel_case_types)]
-    struct CFStringRef(*const std::ffi::c_void);
-    #[repr(C)]
+    type CFStringRef = *const std::ffi::c_void;
     #[allow(non_camel_case_types)]
-    struct CFDictionaryRef(*const std::ffi::c_void);
-    #[repr(C)]
+    type CFDictionaryRef = *const std::ffi::c_void;
     #[allow(non_camel_case_types)]
-    struct CFTypeRef(*const std::ffi::c_void);
-    #[repr(C)]
+    type CFTypeRef = *const std::ffi::c_void;
     #[allow(non_camel_case_types)]
-    struct CFDataRef(*const std::ffi::c_void);
-    #[repr(C)]
+    type CFDataRef = *const std::ffi::c_void;
     #[allow(non_camel_case_types)]
-    struct CFArrayRef(*const std::ffi::c_void);
-    #[repr(C)]
+    type CFIndex = isize;
     #[allow(non_camel_case_types)]
-    #[derive(Clone, Copy)]
-    struct CFIndex(isize);
-    #[repr(C)]
-    #[allow(non_camel_case_types)]
-    struct CFOptionFlags(u32);
-    #[repr(C)]
-    #[allow(non_camel_case_types)]
-    struct OSStatus(i32);
+    type OSStatus = i32;
 
-    // Apple framework constants are DATA symbols, not functions.
-    #[link(name = "CoreFoundation", kind = "raw-dylib")]
+    // Apple framework constants are DATA symbols linked from system frameworks.
+    #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
-        static kCFAllocatorDefault: *const std::ffi::c_void;
-        static kCFBooleanTrue: *const std::ffi::c_void;
-        static kCFBooleanFalse: *const std::ffi::c_void;
-        static kCFTypeDictionaryKeyCallBacks: *const std::ffi::c_void;
-        static kCFTypeDictionaryValueCallBacks: *const std::ffi::c_void;
+        static kCFAllocatorDefault: CFTypeRef;
+        static kCFBooleanTrue: CFTypeRef;
+        static kCFTypeDictionaryKeyCallBacks: u8;
+        static kCFTypeDictionaryValueCallBacks: u8;
+
+        fn CFStringCreateWithBytes(
+            alloc: CFTypeRef,
+            bytes: *const u8,
+            numBytes: CFIndex,
+            encoding: u32,
+            isExternalRepresentation: u8,
+        ) -> CFStringRef;
+        fn CFDataCreate(alloc: CFTypeRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
+        fn CFDataGetBytePtr(data: CFDataRef) -> *const u8;
+        fn CFDataGetLength(data: CFDataRef) -> CFIndex;
+        fn CFRelease(cf: CFTypeRef);
+        fn CFDictionaryCreate(
+            alloc: CFTypeRef,
+            keys: *const CFTypeRef,
+            values: *const CFTypeRef,
+            numValues: CFIndex,
+            keyCallbacks: *const std::ffi::c_void,
+            valueCallbacks: *const std::ffi::c_void,
+        ) -> CFDictionaryRef;
     }
 
-    #[link(name = "Security", kind = "raw-dylib")]
+    #[link(name = "Security", kind = "framework")]
     extern "C" {
         static kSecClass: CFStringRef;
         static kSecClassGenericPassword: CFStringRef;
@@ -590,52 +595,22 @@ mod os_seal {
         static kSecReturnData: CFStringRef;
         static kSecMatchLimit: CFStringRef;
         static kSecMatchLimitOne: CFStringRef;
-    }
-
-    extern "C" {
-        fn CFStringCreateWithBytes(
-            alloc: *const std::ffi::c_void,
-            bytes: *const u8,
-            numBytes: CFIndex,
-            isUTF8: bool,
-            encoding: u32,
-        ) -> CFStringRef;
-        fn CFDataCreate(
-            alloc: *const std::ffi::c_void,
-            bytes: *const u8,
-            length: CFIndex,
-        ) -> CFDataRef;
-        fn CFDataGetBytePtr(data: CFDataRef) -> *const u8;
-        fn CFDataGetLength(data: CFDataRef) -> CFIndex;
-        fn CFRelease(cf: CFTypeRef);
-
-        fn CFDictionaryCreate(
-            alloc: *const std::ffi::c_void,
-            keys: *const *const std::ffi::c_void,
-            values: *const *const std::ffi::c_void,
-            numValues: CFIndex,
-            keyCallbacks: *const std::ffi::c_void,
-            valueCallbacks: *const std::ffi::c_void,
-        ) -> CFDictionaryRef;
-        fn CFDictionaryGetValue(
-            theDict: CFDictionaryRef,
-            key: *const std::ffi::c_void,
-        ) -> *const std::ffi::c_void;
 
         fn SecItemAdd(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
-        fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut std::ffi::c_void) -> OSStatus;
+        fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
     }
 
     // errSecSuccess = 0, errSecItemNotFound = -25300, errSecDuplicateItem = -25299
-    const ERR_SEC_SUCCESS: i32 = 0;
-    const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
-    const ERR_SEC_DUPLICATE_ITEM: i32 = -25299;
+    const ERR_SEC_SUCCESS: OSStatus = 0;
+    const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
+    const ERR_SEC_DUPLICATE_ITEM: OSStatus = -25299;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
     /// RAII guard: CFRelease on drop.
     struct CfGuard(CFTypeRef);
     impl Drop for CfGuard {
         fn drop(&mut self) {
-            if !self.0 .0.is_null() {
+            if !self.0.is_null() {
                 #[allow(unsafe_code)]
                 unsafe {
                     CFRelease(self.0);
@@ -654,14 +629,17 @@ mod os_seal {
     pub fn keychain_master_key() -> Result<Zeroizing<[u8; KEY_LEN]>, IdentityError> {
         #[allow(unsafe_code)]
         unsafe {
+            let key_cbs = &kCFTypeDictionaryKeyCallBacks as *const u8 as *const std::ffi::c_void;
+            let val_cbs = &kCFTypeDictionaryValueCallBacks as *const u8 as *const std::ffi::c_void;
+
             let service = CFStringCreateWithBytes(
                 kCFAllocatorDefault,
                 KEYCHAIN_SERVICE.as_ptr(),
                 KEYCHAIN_SERVICE.len() as CFIndex,
-                true,
-                0x0800_0106, // kCFStringEncodingUTF8
+                K_CF_STRING_ENCODING_UTF8,
+                0,
             );
-            if service.0.is_null() {
+            if service.is_null() {
                 return Err(IdentityError::InvalidKey(
                     "CFStringCreateWithBytes(service) failed".to_string(),
                 ));
@@ -672,10 +650,10 @@ mod os_seal {
                 kCFAllocatorDefault,
                 KEYCHAIN_ACCOUNT.as_ptr(),
                 KEYCHAIN_ACCOUNT.len() as CFIndex,
-                true,
-                0x0800_0106,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
             );
-            if account.0.is_null() {
+            if account.is_null() {
                 return Err(IdentityError::InvalidKey(
                     "CFStringCreateWithBytes(account) failed".to_string(),
                 ));
@@ -683,19 +661,19 @@ mod os_seal {
             let _account_guard = CfGuard(account);
 
             // Try to copy the existing item first.
-            let keys: [*const std::ffi::c_void; 5] = [
-                kSecClass.0 as *const std::ffi::c_void,
-                kSecAttrService.0 as *const std::ffi::c_void,
-                kSecAttrAccount.0 as *const std::ffi::c_void,
-                kSecReturnData.0 as *const std::ffi::c_void,
-                kSecMatchLimit.0 as *const std::ffi::c_void,
+            let keys: [CFTypeRef; 5] = [
+                kSecClass,
+                kSecAttrService,
+                kSecAttrAccount,
+                kSecReturnData,
+                kSecMatchLimit,
             ];
-            let values: [*const std::ffi::c_void; 5] = [
-                kSecClassGenericPassword.0 as *const std::ffi::c_void,
-                service.0 as *const std::ffi::c_void,
-                account.0 as *const std::ffi::c_void,
+            let values: [CFTypeRef; 5] = [
+                kSecClassGenericPassword,
+                service,
+                account,
                 kCFBooleanTrue,
-                kSecMatchLimitOne.0 as *const std::ffi::c_void,
+                kSecMatchLimitOne,
             ];
 
             let query = CFDictionaryCreate(
@@ -703,24 +681,23 @@ mod os_seal {
                 keys.as_ptr(),
                 values.as_ptr(),
                 5,
-                kCFTypeDictionaryKeyCallBacks,
-                kCFTypeDictionaryValueCallBacks,
+                key_cbs,
+                val_cbs,
             );
-            if query.0.is_null() {
+            if query.is_null() {
                 return Err(IdentityError::InvalidKey(
                     "CFDictionaryCreate(query) failed".to_string(),
                 ));
             }
             let _query_guard = CfGuard(query);
 
-            let mut result: *mut std::ffi::c_void = std::ptr::null_mut();
+            let mut result: CFTypeRef = std::ptr::null();
             let status = SecItemCopyMatching(query, &mut result);
 
             if status == ERR_SEC_SUCCESS && !result.is_null() {
-                let data_ref = CFDataRef(result);
-                let data_guard = CfGuard(CFTypeRef(result));
-                let len = CFDataGetLength(data_ref);
-                let ptr = CFDataGetBytePtr(data_ref);
+                let _data_guard = CfGuard(result);
+                let len = CFDataGetLength(result);
+                let ptr = CFDataGetBytePtr(result);
                 if len as usize != KEY_LEN || ptr.is_null() {
                     return Err(IdentityError::InvalidKey(format!(
                         "keychain master key has wrong length: {}",
@@ -742,28 +719,27 @@ mod os_seal {
             let mut master = Zeroizing::new([0u8; KEY_LEN]);
             rand::thread_rng().fill_bytes(master.as_mut());
 
-            let add_keys: [*const std::ffi::c_void; 5] = [
-                kSecClass.0 as *const std::ffi::c_void,
-                kSecAttrService.0 as *const std::ffi::c_void,
-                kSecAttrAccount.0 as *const std::ffi::c_void,
-                kSecAttrAccessible.0 as *const std::ffi::c_void,
-                kSecValueData.0 as *const std::ffi::c_void,
+            let add_keys: [CFTypeRef; 5] = [
+                kSecClass,
+                kSecAttrService,
+                kSecAttrAccount,
+                kSecAttrAccessible,
+                kSecValueData,
             ];
-            let accessible = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
             let value_data = CFDataCreate(kCFAllocatorDefault, master.as_ptr(), KEY_LEN as CFIndex);
-            if value_data.0.is_null() {
+            if value_data.is_null() {
                 return Err(IdentityError::InvalidKey(
                     "CFDataCreate(master key) failed".to_string(),
                 ));
             }
             let _value_guard = CfGuard(value_data);
 
-            let add_values: [*const std::ffi::c_void; 5] = [
-                kSecClassGenericPassword.0 as *const std::ffi::c_void,
-                service.0 as *const std::ffi::c_void,
-                account.0 as *const std::ffi::c_void,
-                accessible.0 as *const std::ffi::c_void,
-                value_data.0 as *const std::ffi::c_void,
+            let add_values: [CFTypeRef; 5] = [
+                kSecClassGenericPassword,
+                service,
+                account,
+                kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                value_data,
             ];
 
             let add_query = CFDictionaryCreate(
@@ -771,10 +747,10 @@ mod os_seal {
                 add_keys.as_ptr(),
                 add_values.as_ptr(),
                 5,
-                kCFTypeDictionaryKeyCallBacks,
-                kCFTypeDictionaryValueCallBacks,
+                key_cbs,
+                val_cbs,
             );
-            if add_query.0.is_null() {
+            if add_query.is_null() {
                 return Err(IdentityError::InvalidKey(
                     "CFDictionaryCreate(add query) failed".to_string(),
                 ));
@@ -784,17 +760,16 @@ mod os_seal {
             let add_status = SecItemAdd(add_query, std::ptr::null_mut());
             if add_status == ERR_SEC_DUPLICATE_ITEM {
                 // Another process stored a master first — reload it.
-                let mut result: *mut std::ffi::c_void = std::ptr::null_mut();
+                let mut result: CFTypeRef = std::ptr::null();
                 let status = SecItemCopyMatching(query, &mut result);
                 if status != ERR_SEC_SUCCESS || result.is_null() {
                     return Err(IdentityError::InvalidKey(format!(
                         "SecItemAdd duplicate but SecItemCopyMatching failed: {status}"
                     )));
                 }
-                let data_ref = CFDataRef(result);
-                let data_guard = CfGuard(CFTypeRef(result));
-                let len = CFDataGetLength(data_ref);
-                let ptr = CFDataGetBytePtr(data_ref);
+                let _data_guard = CfGuard(result);
+                let len = CFDataGetLength(result);
+                let ptr = CFDataGetBytePtr(result);
                 if len as usize != KEY_LEN || ptr.is_null() {
                     return Err(IdentityError::InvalidKey(format!(
                         "reloaded keychain master key has wrong length: {}",
@@ -820,7 +795,7 @@ mod os_seal {
         master: &Zeroizing<[u8; KEY_LEN]>,
         salt: &[u8],
     ) -> Result<Zeroizing<[u8; KEY_LEN]>, IdentityError> {
-        let hkdf = Hkdf::<Sha256>::new(Some(master.as_slice()), salt);
+        let hkdf = Hkdf::<Sha256>::new(Some(salt), master.as_slice());
         let mut key = Zeroizing::new([0u8; KEY_LEN]);
         hkdf.expand(DOMAIN_SEPARATOR, key.as_mut())
             .map_err(|e| IdentityError::InvalidKey(format!("HKDF failed: {e}")))?;

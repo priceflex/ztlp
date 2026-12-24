@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.40.0 — 2026-12-23
+
+- **Post-Quantum Cryptography — Hybrid ML-KEM-768 + ML-DSA-65 & FIPS Backend (#184, #187, #189):**
+  - Added hybrid PQ Noise suite `0x0002` (`X25519+ML-KEM-768`) and panic-safe C ABI (`ztlp-crypto`).
+  - Added FIPS backend (`0x0101` / `0x0102`), `CryptoKeyHandle`, hybrid `Ed25519+ML-DSA-65` signatures, and NS TCP/large-record framing for PQ records.
+  - Wired opt-in `--crypto-suite <classic|hybrid-pq|hybrid-pq-only>` / `--pq` / `ZTLP_CRYPTO_SUITE` into `ztlp connect`, `listen`, and `agent start` while keeping `0x0001` classic as the 100% backwards-compatible default and failing closed on `hybrid-pq-only`.
+- **Hardware-Backed Keys & User Presence (#183, #185, #186, #190, #191):**
+  - Added `ZtlpKeyHandle`, `KeyAssurance` tiers (Software / Hardware / HardwareWithPresence / AttestedHardware), signed `AssuranceAttestation`, and `X-ZTLP-Assurance` forwarding.
+  - Added native macOS `Security.framework` Secure Enclave FFI (P-256 + Touch ID `kSecAccessControlUserPresence`), native Windows CNG/NCrypt TPM 2.0 FFI (`MS_PLATFORM_CRYPTO_PROVIDER` + Windows Hello UI policy), and command-backed `YubiKeyHandle` PIV signing.
+  - Added gateway HTTP 428 `PresenceRequired` challenge (`X-ZTLP-Presence-Required`), cryptographic verification, agent 5-minute `PresenceCache`, seamless `PresenceRetryHandler`, and Desktop Tauri presence-cache status/clear/prompt commands.
+  - Added Admin Panel WebAuthn/passkey registration and a 5-minute user-presence gate on destructive admin actions.
+- **Software Identity Hardening — Encrypted & Locked Identity Files (#192):**
+  - Encrypted software-assurance identity key files at rest (`ZTLPID2\0` ChaCha20-Poly1305 AEAD) bound to OS-protected sealing: Win32 DPAPI (`CryptProtectData`/`CryptUnprotectData`) + `LockFileEx` on Windows, macOS Keychain FFI on macOS, and machine-id + per-user `0600` `.seal_key` HKDF + stable `.lock` sidecar on Unix, with transparent TOCTOU-safe legacy plaintext migration.
+- **Admin Panel — Reserve/Replace Gateway KEY Record (#188):**
+  - Operators can reserve or replace a gateway's NS `KEY` record directly from the Service page, with live NS overwrite protection and automatic renewal in `Ztlp::Republisher`.
+- **macOS app 1.5.0 (build 40000):** bundles `ztlp` 0.40.0.
+
 ## v0.39.4 — 2026-12-20
 
 - **Admin Panel — Add Service opt-in group suggestions (#168):** operators can

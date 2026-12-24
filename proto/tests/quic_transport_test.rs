@@ -307,24 +307,15 @@ fn pq_offer_discriminator_separates_classic_and_hybrid_preamble() {
     use ztlp_proto::pq_transport::{
         encode_pq_offer, CryptoSuiteConfig, PQ_WIRE_FRAME_LEN, PQ_WIRE_MAGIC_OFFER, PQ_WIRE_VERSION,
     };
-    use ztlp_proto::quic_transport::noise_stream::STREAM0_MAGIC_V1;
-
-    // The helper is private to the module; replicate the discriminator
-    // logic here (kept in sync by construction: same constants) so the test
-    // pins the DISCRIMINATOR SEMANTICS without exposing internals.
-    fn is_pq_offer(first: &[u8]) -> bool {
-        first.len() >= 5
-            && first[0] == STREAM0_MAGIC_V1
-            && u16::from_be_bytes([first[1], first[2]]) == PQ_WIRE_FRAME_LEN as u16
-            && first[3] == PQ_WIRE_MAGIC_OFFER
-            && first[4] == PQ_WIRE_VERSION
-    }
+    use ztlp_proto::quic_transport::noise_stream::{
+        peer_stream0_starts_with_pq_offer, STREAM0_MAGIC_V1,
+    };
 
     // Classic peer: raw 16-byte service_hash — never looks like a PQ offer
     // unless the caller deliberately crafts one (digest check would still
     // reject it in PqWireFrame::decode).
-    assert!(!is_pq_offer(&[0u8; 16]));
-    assert!(!is_pq_offer(&[0xFF; 16]));
+    assert!(!peer_stream0_starts_with_pq_offer(&[0u8; 16]));
+    assert!(!peer_stream0_starts_with_pq_offer(&[0xFF; 16]));
     // A service_hash that BEGINS with the magic byte but is not a full offer.
     let mut classic_like_magic = [0u8; 16];
     classic_like_magic[0] = STREAM0_MAGIC_V1;
@@ -333,7 +324,7 @@ fn pq_offer_discriminator_separates_classic_and_hybrid_preamble() {
     classic_like_magic[3] = PQ_WIRE_MAGIC_OFFER;
     classic_like_magic[4] = PQ_WIRE_VERSION;
     assert!(
-        !is_pq_offer(&classic_like_magic),
+        !peer_stream0_starts_with_pq_offer(&classic_like_magic),
         "a service_hash with the right magic but wrong length must not match"
     );
 
@@ -351,8 +342,8 @@ fn pq_offer_discriminator_separates_classic_and_hybrid_preamble() {
          responder's pre-read never hangs"
     );
     assert!(
-        is_pq_offer(&framed[..16]),
-        "the real PQ offer preamble must match the discriminator"
+        peer_stream0_starts_with_pq_offer(&framed[..16]),
+        "the real PQ offer preamble must match the production discriminator"
     );
 }
 

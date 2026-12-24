@@ -3307,7 +3307,7 @@ pub mod noise_stream {
     /// mistakes one peer type for the other:
     /// `PQ_OFFER_ZTLP_FRAME_LEN (39) >= 16` guarantees the initiator has
     /// written at least the 16 bytes we peek at.
-    fn peer_stream0_starts_with_pq_offer(first: &[u8]) -> bool {
+    pub fn peer_stream0_starts_with_pq_offer(first: &[u8]) -> bool {
         first.len() >= 5
             && first[0] == STREAM0_MAGIC_V1
             && u16::from_be_bytes([first[1], first[2]])
@@ -3650,16 +3650,19 @@ pub mod noise_stream {
         est: &ztlp_crypto::engine::Established,
         _negotiated: SuiteId,
     ) -> HandshakeResult {
-        // MAJ[8]: Use the actual directional keys from the Established struct.
-        // These are the real Noise split outputs (c1/c2) used by the Aead objects.
+        // MAJ[8]: Use the actual directional payload AND domain-separated
+        // header-authentication keys from the Established struct so hybrid
+        // sessions preserve the suite's key separation.
         let session_id = crate::packet::SessionId::generate();
-        let session = crate::session::SessionState::new(
+        let mut session = crate::session::SessionState::new(
             session_id,
             NodeId::from_bytes(est.peer_node_id),
             est.send_key,
             est.recv_key,
             false,
         );
+        session.send_header_key = est.send_header_key;
+        session.recv_header_key = est.recv_header_key;
         HandshakeResult {
             session: session.clone(),
             initiator_session: session.clone(),

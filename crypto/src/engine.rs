@@ -73,6 +73,10 @@ pub struct Established {
     /// send_key encrypts outbound, recv_key decrypts inbound.
     pub send_key: [u8; 32],
     pub recv_key: [u8; 32],
+    /// Separate directional header-authentication keys derived via labelled
+    /// HKDF (`ztlp-header-auth-v1`) for non-legacy suites.
+    pub send_header_key: [u8; 32],
+    pub recv_header_key: [u8; 32],
 }
 
 impl Engine {
@@ -672,6 +676,16 @@ impl Handshake {
                 CryptoError::HandshakeError(format!("Failed to create header auth recv: {}", e))
             })?;
 
+        let mut send_header_key = [0u8; 32];
+        let mut recv_header_key = [0u8; 32];
+        if header_auth_send_key.len() != 32 || header_auth_recv_key.len() != 32 {
+            return Err(CryptoError::HandshakeError(
+                "derived header-auth key must be 32 bytes".to_string(),
+            ));
+        }
+        send_header_key.copy_from_slice(&header_auth_send_key);
+        recv_header_key.copy_from_slice(&header_auth_recv_key);
+
         Ok(Established {
             suite: self.suite_id,
             peer_static,
@@ -685,6 +699,8 @@ impl Handshake {
             handshake_hash,
             send_key,
             recv_key,
+            send_header_key,
+            recv_header_key,
         })
     }
 }

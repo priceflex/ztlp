@@ -139,6 +139,27 @@ pub struct NodeIdentity {
         with = "opt_hex_bytes"
     )]
     pub signing_key_seed: Option<Vec<u8>>,
+
+    /// HW-6: the canonical assurance level of the key backing this identity,
+    /// recorded at enrollment time by the zero-config auto-selection
+    /// ([`select_enrollment_key`](crate::agent::hardware_key::select_enrollment_key)):
+    /// Level 2 for macOS Secure Enclave / Windows TPM 2.0, Level 1 for the
+    /// software fallback (encrypted at rest via SEC-19).
+    ///
+    /// `None` for identities written before HW-6 — they load cleanly and
+    /// report as unrecorded rather than being guessed at. Persisted as the
+    /// canonical wire string (`"software"` / `"tpm"` / `"secure_enclave"` /
+    /// `"yubikey"` / `"fido2"`); `ztlp status` and the desktop/macOS apps
+    /// read it to render e.g. `"Identity: Hardware-backed (macOS Secure
+    /// Enclave, Level 2)"`.
+    ///
+    /// Typed as a plain `Option<String>` (not `KeyAssurance`) because the
+    /// `agent` module (and therefore `KeyAssurance`) is gated behind
+    /// `tokio-runtime` while `identity` must compile for the lean iOS
+    /// tree too; the wire vocabulary is identical either way and the
+    /// parsing/refusal logic lives in [`NodeIdentityFile`]'s loader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_assurance: Option<String>,
 }
 
 /// Length of an Ed25519 seed in bytes.
@@ -175,6 +196,13 @@ struct NodeIdentityFile {
     /// `ztlp keygen` spelling of `signing_key_seed`.
     #[serde(default, with = "opt_hex_bytes")]
     ed25519_seed: Option<Vec<u8>>,
+    /// HW-6: the assurance level recorded at enrollment (canonical wire
+    /// string: `"software"` / `"tpm"` / `"secure_enclave"` / `"yubikey"` /
+    /// `"fido2"`). Absent on pre-HW-6 files — loads as `None`, never
+    /// guessed. A value outside the canonical vocabulary is refused rather
+    /// than silently dropped (same discipline as the seed-length check).
+    #[serde(default)]
+    key_assurance: Option<String>,
 }
 
 impl TryFrom<NodeIdentityFile> for NodeIdentity {
@@ -207,12 +235,40 @@ impl TryFrom<NodeIdentityFile> for NodeIdentity {
             }
         }
 
+        // HW-6: parse the recorded assurance level. Absent (pre-HW-6 files)
+        // is `None`; a value outside the canonical vocabulary is refused
+        // rather than silently dropped, same discipline as the seed check.
+        // Stored as the canonical wire string on the identity (the typed
+        // `KeyAssurance` enum lives behind `tokio-runtime`, which the lean
+        // iOS tree does not build; the string form is the same vocabulary).
+        let key_assurance = match file.key_assurance.as_deref() {
+            None => None,
+            Some(s) => {
+                #[cfg(feature = "tokio-runtime")]
+                let valid = crate::agent::hardware_key::KeyAssurance::from_wire_str(s).is_some();
+                #[cfg(not(feature = "tokio-runtime"))]
+                let valid = matches!(
+                    s,
+                    "software" | "tpm" | "secure_enclave" | "secure-enclave" | "yubikey" | "fido2"
+                );
+                if !valid {
+                    return Err(format!(
+                        "identity file has unknown `key_assurance` value '{s}' \
+                         (expected software/tpm/secure_enclave/yubikey/fido2)"
+                    )
+                    .into());
+                }
+                Some(s.to_string())
+            }
+        };
+
         Ok(Self {
             node_id: file.node_id,
             static_private_key: file.static_private_key,
             static_public_key: file.static_public_key,
             bound_user_sid: file.bound_user_sid,
             signing_key_seed,
+            key_assurance,
         })
     }
 }
@@ -242,6 +298,9 @@ impl NodeIdentity {
             static_public_key: keypair.public.to_vec(),
             bound_user_sid: None,
             signing_key_seed: Some(seed.to_vec()),
+            // HW-6: a freshly generated identity has no hardware binding yet;
+            // `ztlp setup` records the auto-selected level after probing.
+            key_assurance: None,
         })
     }
 
@@ -745,6 +804,92 @@ mod tests {
         assert_eq!(loaded.signing_key_seed, ident.signing_key_seed);
         assert_eq!(loaded.static_private_key, ident.static_private_key);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ── HW-6: key_assurance persistence ────────────────────────────────
+
+    /// HW-6: the assurance level recorded at enrollment survives a
+    /// save/load round trip (Level 2 hardware or Level 1 software). The
+    /// field is the canonical wire string (the typed `KeyAssurance` enum
+    /// lives behind `tokio-runtime`; identity must compile for the lean
+    /// iOS tree too).
+    #[test]
+    fn hw6_key_assurance_persists_across_save_load() {
+        for wire in ["secure_enclave", "tpm", "software", "yubikey"] {
+            let mut ident = NodeIdentity::generate().expect("generate");
+            ident.key_assurance = Some(wire.to_string());
+            let (dir, path) = write_temp_identity("hw6_assurance", "{}");
+            ident.save(&path).expect("save");
+
+            let loaded = NodeIdentity::load(&path).expect("load");
+            assert_eq!(
+                loaded.key_assurance,
+                Some(wire.to_string()),
+                "assurance '{wire}' must survive the round trip"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// HW-6: an identity written before HW-6 (no `key_assurance` field)
+    /// loads cleanly with `None` — never guessed, never an error.
+    #[test]
+    fn hw6_pre_hw6_identity_loads_with_no_assurance() {
+        let seed = seed_hex(0x77);
+        let json = serde_json::json!({
+            "node_id": TEST_NODE_ID,
+            "static_private_key": TEST_X25519_PRIV,
+            "static_public_key": TEST_X25519_PUB,
+            "ed25519_seed": seed,
+        })
+        .to_string();
+        let (dir, path) = write_temp_identity("hw6_legacy", &json);
+        let ident = NodeIdentity::load(&path).expect("legacy identity must load");
+        assert_eq!(ident.key_assurance, None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// HW-6: an identity file with a garbage `key_assurance` value is
+    /// refused (same discipline as the seed-length check) — never silently
+    /// dropped, never guessed.
+    #[test]
+    fn hw6_unknown_key_assurance_value_is_refused() {
+        let json = serde_json::json!({
+            "node_id": TEST_NODE_ID,
+            "static_private_key": TEST_X25519_PRIV,
+            "static_public_key": TEST_X25519_PUB,
+            "key_assurance": "quantum_enclave",
+        })
+        .to_string();
+        let (dir, path) = write_temp_identity("hw6_garbage", &json);
+        let Err(err) = NodeIdentity::load(&path) else {
+            panic!("a garbage key_assurance must be refused");
+        };
+        assert!(
+            err.to_string().contains("key_assurance"),
+            "error must name the field, got: {err}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// HW-6: the persisted form is the canonical wire string, so older
+    /// readers (and the NS/device records) see the same vocabulary as
+    /// `X-ZTLP-Assurance`.
+    #[test]
+    fn hw6_key_assurance_serializes_as_canonical_wire_string() {
+        let mut ident = NodeIdentity::generate().expect("generate");
+        ident.key_assurance = Some("secure_enclave".to_string());
+        let json = serde_json::to_value(&ident).expect("serialize");
+        assert_eq!(json["key_assurance"], serde_json::json!("secure_enclave"));
+
+        ident.key_assurance = Some("tpm".to_string());
+        let json = serde_json::to_value(&ident).expect("serialize");
+        assert_eq!(json["key_assurance"], serde_json::json!("tpm"));
+
+        // None is omitted entirely (pre-HW-6 files stay byte-identical).
+        ident.key_assurance = None;
+        let json = serde_json::to_value(&ident).expect("serialize");
+        assert!(json.get("key_assurance").is_none());
     }
 
     // ── SEC-19: encrypted identity file tests ──────────────────────────

@@ -795,6 +795,24 @@ enum Commands {
         /// NS carry none. Normally not needed: the token sets it.
         #[arg(long)]
         relay: Option<String>,
+
+        /// Force a Level 1 software key instead of the platform's hardware
+        /// security chip (HW-6).
+        ///
+        /// By default `ztlp setup` auto-selects the best available hardware
+        /// key with zero configuration: macOS Secure Enclave or Windows
+        /// TPM 2.0 (Level 2, silent — no Touch ID / Windows Hello prompt).
+        /// When no hardware security device is present (Linux, a VM without
+        /// a TPM, an Intel Mac without T2, or headless CI) it falls back
+        /// transparently to a Level 1 software key encrypted at rest (SEC-19)
+        /// — enrollment never fails because hardware is missing.
+        ///
+        /// Set this flag (or the environment variable
+        /// `ZTLP_FORCE_SOFTWARE_KEY=1`) to always use the Level 1 software
+        /// key even when hardware is available — useful for side-by-side
+        /// Level 1 vs Level 2 testing.
+        #[arg(long)]
+        software_key: bool,
     },
 
     /// Admin operations — manage zones and enrollment tokens
@@ -10760,6 +10778,15 @@ async fn setup_join(
     eprintln!();
     eprintln!("  {}", c_bold("── You're in! ─────────────────────────"));
     eprintln!();
+    // HW-6: show exactly how strongly this device's identity is protected,
+    // e.g. "Identity: Hardware-backed (macOS Secure Enclave, Level 2)".
+    eprintln!(
+        "  {}",
+        c_green(&ztlp_proto::agent::hardware_key::identity_label(
+            &outcome.key_selection
+        ))
+    );
+    eprintln!();
     eprintln!(
         "  Connect to a peer:  {} connect peer.{}",
         c_cyan("ztlp"),
@@ -16039,6 +16066,7 @@ format. Use only while upgrading peers."
             relay_secret,
             relay_secret_file,
             relay,
+            software_key,
         } => match resolve_setup_relay_secret(relay_secret, relay_secret_file) {
             Err(e) => Err(e),
             Ok(relay_secret) => {
@@ -16046,6 +16074,8 @@ format. Use only while upgrading peers."
                     force: *force,
                     relay_secret,
                     relay: relay.clone(),
+                    // HW-6: default false = zero-config hardware auto-select.
+                    force_software_key: *software_key,
                 };
                 cmd_setup(token, name, *r#type, owner, *bind_user, *yes, &opts).await
             }
@@ -16299,6 +16329,49 @@ format. Use only while upgrading peers."
 mod tests {
     use super::*;
     use std::fs;
+
+    // ── HW-6: `--software-key` CLI wiring ────────────────────────────────
+    mod hw6_software_key_flag {
+        use super::*;
+
+        /// `ztlp setup --software-key` parses to `software_key = true`.
+        #[test]
+        fn setup_software_key_flag_parses_true() {
+            let cli = Cli::try_parse_from(["ztlp", "setup", "--token", "x", "--software-key"])
+                .expect("parses");
+            match cli.command {
+                Commands::Setup { software_key, .. } => {
+                    assert!(software_key, "--software-key must parse to true");
+                }
+                _ => panic!("wrong subcommand"),
+            }
+        }
+
+        /// Default (no flag) is `false` = zero-config hardware auto-select.
+        #[test]
+        fn setup_software_key_defaults_to_false() {
+            let cli = Cli::try_parse_from(["ztlp", "setup", "--token", "x"]).expect("parses");
+            match cli.command {
+                Commands::Setup { software_key, .. } => {
+                    assert!(
+                        !software_key,
+                        "default must be false (hardware auto-select)"
+                    );
+                }
+                _ => panic!("wrong subcommand"),
+            }
+        }
+
+        /// `--software-key false` is NOT a value flag — it is rejected
+        /// (bool flags take no value), so a mistaken `--software-key false`
+        /// fails loudly instead of silently enabling/disabling the wrong
+        /// thing.
+        #[test]
+        fn setup_software_key_takes_no_value() {
+            let res = Cli::try_parse_from(["ztlp", "setup", "--software-key", "false"]);
+            assert!(res.is_err(), "--software-key must not accept a value");
+        }
+    }
 
     // ── PQ-5: `--crypto-suite` / `--pq` CLI wiring ──────────────────────
     mod crypto_suite {
@@ -16865,6 +16938,7 @@ mod tests {
                 force: false,
                 relay_secret: None,
                 relay: None,
+                force_software_key: false,
             };
             let err = setup_join(
                 &gw_token("whoami.trs.ztlp").to_uri(),

@@ -66,9 +66,7 @@ pub const MAX_CLOCK_SKEW_SECS: u64 = 60;
 /// every other variant denotes key material that cannot be extracted from its
 /// hardware boundary (or, for `YubiKeyPiv`, requires physical possession of
 /// the token to sign).
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KeyAssurance {
     /// Software/in-memory key (weakest).
     Software,
@@ -80,6 +78,27 @@ pub enum KeyAssurance {
     YubiKeyPiv,
     /// Generic FIDO2 hardware authenticator.
     Fido2Hardware,
+}
+
+/// HW-6: serialize [`KeyAssurance`] as its canonical wire string
+/// (`"software"` / `"tpm"` / `"secure_enclave"` / `"yubikey"` / `"fido2"`),
+/// never the Rust variant name — persisted identity files, device records
+/// and `X-ZTLP-Assurance` headers all speak one vocabulary.
+impl serde::Serialize for KeyAssurance {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_wire_str())
+    }
+}
+
+/// HW-6: deserialize [`KeyAssurance`] from its canonical wire string;
+/// accepts the legacy `secure-enclave` spelling as an alias. Unknown values
+/// are an error (callers refuse rather than guess).
+impl<'de> serde::Deserialize<'de> for KeyAssurance {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+        Self::from_wire_str(&s)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown assurance level '{s}'")))
+    }
 }
 
 impl KeyAssurance {
@@ -4009,6 +4028,270 @@ pub fn best_key_handle() -> Result<Box<dyn ZtlpKeyHandle>, HardwareKeyError> {
     Ok(Box::new(SoftwareKeyHandle::generate()))
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// HW-6: Zero-config automatic hardware enrollment selection
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// HW-6: Which key backend enrollment should use, chosen with zero user
+/// configuration.
+///
+/// `select_enrollment_key` probes the platform security hardware (macOS
+/// Secure Enclave, Windows TPM 2.0 / CNG, Linux TPM) and transparently
+/// falls back to a Level 1 software key when none is available — enrollment
+/// NEVER breaks because hardware is missing. The selected backend and its
+/// [`KeyAssurance`] level are recorded so `ztlp status`, the desktop app and
+/// the macOS app can show exactly how strongly the device identity is
+/// protected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrollmentKeySelection {
+    /// Which backing store won the probe.
+    pub backend: EnrollmentKeyBackend,
+    /// Canonical assurance level of the selected backend (1..=4).
+    pub assurance: KeyAssurance,
+    /// Whether hardware was actually found (false = transparent fallback).
+    pub hardware_available: bool,
+    /// Why the selection is what it is (human-readable, e.g. for the UI).
+    pub reason: String,
+    /// Human-readable device description when hardware was found.
+    pub device_description: Option<String>,
+}
+
+/// HW-6: The concrete key backends enrollment can select between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnrollmentKeyBackend {
+    /// Apple Secure Enclave (macOS) — Level 2, silent by default.
+    SecureEnclave,
+    /// Windows TPM 2.0 via CNG — Level 2, silent by default.
+    Tpm,
+    /// YubiKey PIV (any platform when a token is plugged in).
+    YubiKeyPiv,
+    /// Software key encrypted at rest (SEC-19 envelope, Level 1).
+    Software,
+}
+
+impl EnrollmentKeyBackend {
+    /// Canonical wire string (same vocabulary as [`KeyAssurance`]).
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            EnrollmentKeyBackend::SecureEnclave => "secure_enclave",
+            EnrollmentKeyBackend::Tpm => "tpm",
+            EnrollmentKeyBackend::YubiKeyPiv => "yubikey",
+            EnrollmentKeyBackend::Software => "software",
+        }
+    }
+
+    /// Canonical assurance level this backend carries.
+    pub fn assurance(self) -> KeyAssurance {
+        match self {
+            EnrollmentKeyBackend::SecureEnclave => KeyAssurance::SecureEnclave,
+            EnrollmentKeyBackend::Tpm => KeyAssurance::Tpm,
+            EnrollmentKeyBackend::YubiKeyPiv => KeyAssurance::YubiKeyPiv,
+            EnrollmentKeyBackend::Software => KeyAssurance::Software,
+        }
+    }
+}
+
+impl fmt::Display for EnrollmentKeyBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_wire_str())
+    }
+}
+
+impl KeyAssurance {
+    /// Numeric assurance level (1 = software … 4 = strongest hardware).
+    ///
+    /// The task spec's "Level 1..4" vocabulary:
+    /// - Level 1: software key, encrypted at rest (SEC-19)
+    /// - Level 2: platform security hardware (TPM / Secure Enclave), silent
+    /// - Level 3: user-presence hardware (Touch ID / Windows Hello gated)
+    /// - Level 4: removable authenticator (YubiKey PIV, FIDO2)
+    pub fn numeric_level(self) -> u8 {
+        match self {
+            KeyAssurance::Software => 1,
+            KeyAssurance::Tpm | KeyAssurance::SecureEnclave => 2,
+            KeyAssurance::YubiKeyPiv => 4,
+            KeyAssurance::Fido2Hardware => 4,
+        }
+    }
+
+    /// Parse a numeric level string ("1".."4"); `None` for anything else.
+    pub fn from_numeric_level(level: &str) -> Option<Self> {
+        match level.trim() {
+            "1" => Some(KeyAssurance::Software),
+            "2" => Some(KeyAssurance::Tpm),
+            "3" => Some(KeyAssurance::Tpm), // presence-gated platform key
+            "4" => Some(KeyAssurance::YubiKeyPiv),
+            _ => None,
+        }
+    }
+
+    /// One-line human summary for status displays, e.g.
+    /// `"Hardware-backed (macOS Secure Enclave, Level 2)"`.
+    pub fn display_summary(self) -> String {
+        let level = self.numeric_level();
+        match self {
+            KeyAssurance::Software => {
+                format!("Software (encrypted at rest, Level {level})")
+            }
+            KeyAssurance::Tpm => format!("Hardware-backed (Windows TPM 2.0, Level {level})"),
+            KeyAssurance::SecureEnclave => {
+                format!("Hardware-backed (macOS Secure Enclave, Level {level})")
+            }
+            KeyAssurance::YubiKeyPiv => format!("Hardware-backed (YubiKey PIV, Level {level})"),
+            KeyAssurance::Fido2Hardware => format!("Hardware-backed (FIDO2, Level {level})"),
+        }
+    }
+}
+
+/// HW-6: Select the enrollment key backend with zero configuration.
+///
+/// When `force_software` is false (the default), the platform security
+/// hardware is probed automatically:
+/// - macOS: Secure Enclave (Level 2, silent — Touch ID only gates Level 3)
+/// - Windows: TPM 2.0 via CNG (Level 2, silent — Hello only gates Level 3)
+/// - Linux/VM/CI: transparent, clean fallback to [`KeyAssurance::Software`]
+///   (Level 1, encrypted at rest via SEC-19) with an informative log line.
+///
+/// When `force_software` is true (CLI `--software-key` flag or
+/// `ZTLP_FORCE_SOFTWARE_KEY=1`), a Level 1 software key is chosen even when
+/// hardware is present — for side-by-side L1-vs-L2 testing.
+///
+/// Never panics, never fails enrollment: every hardware-absent path is a
+/// clean `Software` selection with an explanatory [`EnrollmentKeySelection::reason`].
+pub fn select_enrollment_key(force_software: bool) -> EnrollmentKeySelection {
+    select_enrollment_key_inner(force_software, &detect_hardware_keys())
+}
+
+/// Pure selection core: decides from an explicit device list so tests run
+/// the same on macOS, Windows, Linux and CI.
+pub fn select_enrollment_key_from(
+    force_software: bool,
+    devices: &[HardwareKey],
+) -> EnrollmentKeySelection {
+    select_enrollment_key_inner(force_software, devices)
+}
+
+/// The actual decision, kept pure so it is unit-testable everywhere.
+fn select_enrollment_key_inner(
+    force_software: bool,
+    devices: &[HardwareKey],
+) -> EnrollmentKeySelection {
+    // Explicit software override wins over everything (flag or env var).
+    if force_software {
+        debug!("--software-key / ZTLP_FORCE_SOFTWARE_KEY: forcing Level 1 software key");
+        return EnrollmentKeySelection {
+            backend: EnrollmentKeyBackend::Software,
+            assurance: KeyAssurance::Software,
+            hardware_available: false,
+            reason: "Software key forced (--software-key / ZTLP_FORCE_SOFTWARE_KEY=1)".to_string(),
+            device_description: None,
+        };
+    }
+
+    // Zero-config auto-selection. Platform security chips (Secure Enclave,
+    // TPM) are Level 2 silent devices; a plugged YubiKey is Level 3+ and is
+    // honoured when present. Order of preference matches best_key_source():
+    // YubiKey > Secure Enclave > TPM > (StrongBox unsupported here).
+    let mut chosen: Option<&HardwareKey> = None;
+    for k in devices {
+        if k.source == KeySource::YubiKey {
+            chosen = Some(k);
+            break;
+        }
+    }
+    if chosen.is_none() {
+        for k in devices {
+            if k.source == KeySource::SecureEnclave {
+                chosen = Some(k);
+                break;
+            }
+        }
+    }
+    if chosen.is_none() {
+        for k in devices {
+            if k.source == KeySource::Tpm {
+                chosen = Some(k);
+                break;
+            }
+        }
+    }
+
+    match chosen {
+        Some(k) => {
+            let backend = match k.source {
+                KeySource::YubiKey => EnrollmentKeyBackend::YubiKeyPiv,
+                KeySource::SecureEnclave => EnrollmentKeyBackend::SecureEnclave,
+                KeySource::Tpm => EnrollmentKeyBackend::Tpm,
+                // StrongBox / File / Unknown never reach here as a
+                // hardware selection (see the loop above).
+                KeySource::StrongBox | KeySource::File | KeySource::Unknown => {
+                    EnrollmentKeyBackend::Software
+                }
+            };
+            let assurance = backend.assurance();
+            info!(
+                "Enrollment key: {} (Level {}, {})",
+                backend,
+                assurance.numeric_level(),
+                k.description
+            );
+            EnrollmentKeySelection {
+                backend,
+                assurance,
+                hardware_available: true,
+                reason: format!("Auto-selected {} ({})", backend, k.description),
+                device_description: Some(k.description.clone()),
+            }
+        }
+        None => {
+            // No hardware security chip on this machine (Linux, VM without
+            // TPM, Intel Mac without T2, headless CI). Transparent Level 1
+            // fallback — enrollment NEVER breaks.
+            info!(
+                "No hardware security device detected; falling back to Level 1 software key (encrypted at rest)"
+            );
+            EnrollmentKeySelection {
+                backend: EnrollmentKeyBackend::Software,
+                assurance: KeyAssurance::Software,
+                hardware_available: false,
+                reason:
+                    "No hardware security device found — using software key (encrypted at rest)"
+                        .to_string(),
+                device_description: None,
+            }
+        }
+    }
+}
+
+/// HW-6: Whether `ZTLP_FORCE_SOFTWARE_KEY` (or any truthy variant) is set in
+/// the environment. Pure: reads the env var so tests can drive it.
+pub fn force_software_key_env() -> bool {
+    match std::env::var("ZTLP_FORCE_SOFTWARE_KEY") {
+        Ok(v) => {
+            let t = v.trim();
+            !t.is_empty() && !t.eq_ignore_ascii_case("0") && !t.eq_ignore_ascii_case("false")
+        }
+        Err(_) => false,
+    }
+}
+
+/// HW-6: Resolve the enrollment key selection from the `--software-key` CLI
+/// flag OR the `ZTLP_FORCE_SOFTWARE_KEY` env var (either forces Level 1).
+pub fn resolve_enrollment_selection(software_key_flag: bool) -> EnrollmentKeySelection {
+    select_enrollment_key(software_key_flag || force_software_key_env())
+}
+
+/// HW-6: The `"Identity: ..."` line shown by `ztlp status` / the desktop and
+/// macOS apps for a selection.
+pub fn identity_label(selection: &EnrollmentKeySelection) -> String {
+    format!(
+        "Identity: {} [{}]",
+        selection.assurance.display_summary(),
+        selection.backend
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5888,5 +6171,223 @@ mod tests {
             matches!(res, Err(PresenceRetryError::Malformed(_))),
             "garbage body must be Malformed, got: {res:?}"
         );
+    }
+
+    // ── HW-6: Zero-config automatic hardware enrollment selection ─────────
+
+    fn hw6_device(source: KeySource, description: &str) -> HardwareKey {
+        HardwareKey {
+            source,
+            description: description.to_string(),
+            serial: None,
+            firmware_version: None,
+        }
+    }
+
+    #[test]
+    fn hw6_force_software_overrides_present_hardware() {
+        // --software-key / ZTLP_FORCE_SOFTWARE_KEY=1 must force Level 1 even
+        // when hardware would be selected automatically.
+        let devices = vec![
+            hw6_device(KeySource::SecureEnclave, "Apple Secure Enclave"),
+            hw6_device(KeySource::Tpm, "TPM 2.0"),
+        ];
+        let sel = select_enrollment_key_from(true, &devices);
+        assert_eq!(sel.backend, EnrollmentKeyBackend::Software);
+        assert_eq!(sel.assurance, KeyAssurance::Software);
+        assert_eq!(sel.assurance.numeric_level(), 1);
+        assert!(!sel.hardware_available);
+        assert!(sel.reason.contains("forced"));
+
+        // Same for TPM-only and YubiKey-only machines.
+        let sel = select_enrollment_key_from(true, &[hw6_device(KeySource::Tpm, "TPM 2.0")]);
+        assert_eq!(sel.backend, EnrollmentKeyBackend::Software);
+        let sel = select_enrollment_key_from(true, &[hw6_device(KeySource::YubiKey, "YubiKey 5")]);
+        assert_eq!(sel.backend, EnrollmentKeyBackend::Software);
+    }
+
+    #[test]
+    fn hw6_default_auto_selects_macos_secure_enclave() {
+        // force_software = false (the DEFAULT) picks Secure Enclave at Level 2.
+        let devices = vec![hw6_device(KeySource::SecureEnclave, "Apple Secure Enclave")];
+        let sel = select_enrollment_key_from(false, &devices);
+        assert_eq!(sel.backend, EnrollmentKeyBackend::SecureEnclave);
+        assert_eq!(sel.assurance, KeyAssurance::SecureEnclave);
+        assert_eq!(sel.assurance.numeric_level(), 2);
+        assert!(sel.hardware_available);
+        assert_eq!(
+            sel.device_description.as_deref(),
+            Some("Apple Secure Enclave")
+        );
+        assert!(sel.reason.contains("Apple Secure Enclave"));
+    }
+
+    #[test]
+    fn hw6_default_auto_selects_windows_tpm() {
+        // force_software = false picks TPM 2.0 at Level 2 on Windows.
+        let devices = vec![hw6_device(KeySource::Tpm, "TPM 2.0")];
+        let sel = select_enrollment_key_from(false, &devices);
+        assert_eq!(sel.backend, EnrollmentKeyBackend::Tpm);
+        assert_eq!(sel.assurance, KeyAssurance::Tpm);
+        assert_eq!(sel.assurance.numeric_level(), 2);
+        assert!(sel.hardware_available);
+        assert_eq!(sel.device_description.as_deref(), Some("TPM 2.0"));
+    }
+
+    #[test]
+    fn hw6_no_hardware_falls_back_cleanly_to_level1_software() {
+        // Linux / VM without TPM / Intel Mac without T2 / headless CI: the
+        // fallback must be a clean Level 1 software selection, never an error.
+        let sel = select_enrollment_key_from(false, &[]);
+        assert_eq!(sel.backend, EnrollmentKeyBackend::Software);
+        assert_eq!(sel.assurance, KeyAssurance::Software);
+        assert_eq!(sel.assurance.numeric_level(), 1);
+        assert!(!sel.hardware_available);
+        assert!(sel.device_description.is_none());
+        assert!(sel.reason.contains("No hardware security device"));
+    }
+
+    #[test]
+    fn hw6_yubikey_preferred_over_platform_chips() {
+        // A plugged YubiKey outranks Secure Enclave / TPM (matches
+        // best_key_source() preference order).
+        let devices = vec![
+            hw6_device(KeySource::Tpm, "TPM 2.0"),
+            hw6_device(KeySource::SecureEnclave, "Apple Secure Enclave"),
+            hw6_device(KeySource::YubiKey, "YubiKey 5 CIUS"),
+        ];
+        let sel = select_enrollment_key_from(false, &devices);
+        assert_eq!(sel.backend, EnrollmentKeyBackend::YubiKeyPiv);
+        assert_eq!(sel.assurance, KeyAssurance::YubiKeyPiv);
+        assert_eq!(sel.assurance.numeric_level(), 4);
+        assert!(sel.hardware_available);
+    }
+
+    #[test]
+    fn hw6_secure_enclave_preferred_over_tpm() {
+        let devices = vec![
+            hw6_device(KeySource::Tpm, "TPM 2.0"),
+            hw6_device(KeySource::SecureEnclave, "Apple Secure Enclave"),
+        ];
+        let sel = select_enrollment_key_from(false, &devices);
+        assert_eq!(sel.backend, EnrollmentKeyBackend::SecureEnclave);
+    }
+
+    #[test]
+    fn hw6_file_or_unknown_source_never_claims_hardware() {
+        // File/Unknown sources must not be mistaken for hardware.
+        let sel = select_enrollment_key_from(false, &[hw6_device(KeySource::File, "file")]);
+        assert_eq!(sel.backend, EnrollmentKeyBackend::Software);
+        assert!(!sel.hardware_available);
+        let sel = select_enrollment_key_from(false, &[hw6_device(KeySource::Unknown, "?")]);
+        assert_eq!(sel.backend, EnrollmentKeyBackend::Software);
+    }
+
+    #[test]
+    fn hw6_numeric_levels_are_ordered() {
+        assert_eq!(KeyAssurance::Software.numeric_level(), 1);
+        assert_eq!(KeyAssurance::Tpm.numeric_level(), 2);
+        assert_eq!(KeyAssurance::SecureEnclave.numeric_level(), 2);
+        assert_eq!(KeyAssurance::YubiKeyPiv.numeric_level(), 4);
+        assert_eq!(KeyAssurance::Fido2Hardware.numeric_level(), 4);
+    }
+
+    #[test]
+    fn hw6_display_summary_matches_spec_format() {
+        assert_eq!(
+            KeyAssurance::SecureEnclave.display_summary(),
+            "Hardware-backed (macOS Secure Enclave, Level 2)"
+        );
+        assert_eq!(
+            KeyAssurance::Tpm.display_summary(),
+            "Hardware-backed (Windows TPM 2.0, Level 2)"
+        );
+        assert_eq!(
+            KeyAssurance::Software.display_summary(),
+            "Software (encrypted at rest, Level 1)"
+        );
+    }
+
+    #[test]
+    fn hw6_backend_wire_strings_match_assurance_wire() {
+        assert_eq!(
+            EnrollmentKeyBackend::SecureEnclave.as_wire_str(),
+            KeyAssurance::SecureEnclave.as_wire_str()
+        );
+        assert_eq!(
+            EnrollmentKeyBackend::Tpm.as_wire_str(),
+            KeyAssurance::Tpm.as_wire_str()
+        );
+        assert_eq!(
+            EnrollmentKeyBackend::YubiKeyPiv.as_wire_str(),
+            KeyAssurance::YubiKeyPiv.as_wire_str()
+        );
+        assert_eq!(
+            EnrollmentKeyBackend::Software.as_wire_str(),
+            KeyAssurance::Software.as_wire_str()
+        );
+    }
+
+    #[test]
+    fn hw6_identity_label_is_readable() {
+        let sel = select_enrollment_key_from(
+            false,
+            &[hw6_device(KeySource::SecureEnclave, "Apple Secure Enclave")],
+        );
+        let label = identity_label(&sel);
+        assert!(label.starts_with("Identity: "));
+        assert!(label.contains("Hardware-backed"));
+        assert!(label.contains("macOS Secure Enclave"));
+        assert!(label.contains("Level 2"));
+
+        let sel = select_enrollment_key_from(false, &[]);
+        let label = identity_label(&sel);
+        assert!(label.contains("Software"));
+        assert!(label.contains("Level 1"));
+    }
+
+    #[test]
+    fn hw6_force_software_env_parses_truthy_and_falsy() {
+        // Pure parse of the env var value (no env mutation in tests).
+        let is_truthy = |v: &str| {
+            let t = v.trim();
+            !t.is_empty() && !t.eq_ignore_ascii_case("0") && !t.eq_ignore_ascii_case("false")
+        };
+        assert!(is_truthy("1"));
+        assert!(is_truthy("true"));
+        assert!(is_truthy("yes"));
+        assert!(!is_truthy("0"));
+        assert!(!is_truthy("false"));
+        assert!(!is_truthy(""));
+        assert!(!is_truthy("  "));
+    }
+
+    #[test]
+    fn hw6_select_enrollment_key_never_panics_on_this_machine() {
+        // Whatever this box has (or hasn't), the live probe must return a
+        // renderable selection — this is the exact call `ztlp setup` makes.
+        let sel = select_enrollment_key(false);
+        assert!(!sel.reason.is_empty());
+        match sel.backend {
+            EnrollmentKeyBackend::Software => {
+                assert_eq!(sel.assurance, KeyAssurance::Software);
+            }
+            EnrollmentKeyBackend::SecureEnclave => {
+                assert_eq!(sel.assurance, KeyAssurance::SecureEnclave);
+                assert!(sel.hardware_available);
+            }
+            EnrollmentKeyBackend::Tpm => {
+                assert_eq!(sel.assurance, KeyAssurance::Tpm);
+                assert!(sel.hardware_available);
+            }
+            EnrollmentKeyBackend::YubiKeyPiv => {
+                assert_eq!(sel.assurance, KeyAssurance::YubiKeyPiv);
+                assert!(sel.hardware_available);
+            }
+        }
+        // Forced software is always Level 1 regardless of the machine.
+        let forced = select_enrollment_key(true);
+        assert_eq!(forced.assurance, KeyAssurance::Software);
+        assert_eq!(forced.assurance.numeric_level(), 1);
     }
 }

@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.40.1 — 2026-12-24
+
+- **Post-Quantum Cryptography — Live On-the-Wire Hybrid ML-KEM-768 Negotiation (#193):**
+  - Wired suite `0x0002` (`X25519+ML-KEM-768`) negotiation directly into the live QUIC stream 0 handshake, CLI (`ztlp connect` / `listen` / `agent start`), and daemon (`--pq`, `--crypto-suite hybrid-pq`, `--crypto-suite hybrid-pq-only`, `ZTLP_CRYPTO_SUITE`).
+  - Preserves established directional payload keys and domain-separated header-authentication keys (`ztlp-header-auth-v1`) plus authenticated peer static identity on hybrid sessions.
+  - Keeps `0x0001` classic 100% byte-identical by default; `HybridPq` responders interoperate cleanly with classic `0x0001` clients via 16-byte pre-read + 5-byte PQ preamble discriminator; `HybridPqOnly` fails closed (never silently downgrades).
+- **macOS Build Fix (`89d118c6`):**
+  - Fixed macOS `Security.framework` / `CoreFoundation` Keychain FFI declarations in `proto/src/identity_store.rs` (`kind = "framework"` + raw CF pointer type aliases) so `aarch64-apple-darwin` and `x86_64-apple-darwin` release builds compile cleanly.
+- **macOS app 1.5.1 (build 40001):** bundles `ztlp` 0.40.1.
+
 ## v0.40.0 — 2026-12-23
 
 - **Post-Quantum Cryptography — Hybrid ML-KEM-768 + ML-DSA-65 & FIPS Backend (#184, #187, #189):**

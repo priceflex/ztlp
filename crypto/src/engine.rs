@@ -65,6 +65,10 @@ pub struct Established {
     pub header_auth_recv: Box<dyn Aead>,
     pub rekey_chain: Zeroizing<[u8; 32]>,
     pub peer_was_legacy: bool,
+    /// Full Noise handshake transcript hash (PQ-6: PQ-6 transcript binding —
+    /// the negotiated-suite Offer/Ack and the whole handshake transcript are
+    /// committed to this value; both peers derive the identical bytes).
+    pub handshake_hash: Vec<u8>,
 }
 
 impl Engine {
@@ -557,6 +561,15 @@ impl Handshake {
         )))
     }
 
+    /// PQ-6: the negotiated suite + the full Noise handshake transcript hash
+    /// of this (possibly still in-progress) handshake. Both peers derive the
+    /// identical transcript bytes for an untampered handshake; comparing them
+    /// after `finish()` proves the Offer/Ack negotiation was not modified in
+    /// transit (transcript binding).
+    pub fn negotiated(&self) -> Result<(SuiteId, Vec<u8>)> {
+        Ok((self.suite_id, self.noise_hs.get_handshake_hash().to_vec()))
+    }
+
     pub fn finish(mut self) -> Result<Established> {
         if !self.noise_hs.is_handshake_finished() {
             return Err(CryptoError::HandshakeError(
@@ -576,6 +589,7 @@ impl Handshake {
         let mut rekey_chain = Zeroizing::new([0u8; 32]);
         let copy_len = hs_hash.len().min(32);
         rekey_chain[..copy_len].copy_from_slice(&hs_hash[..copy_len]);
+        let handshake_hash = hs_hash.to_vec();
 
         // Extract directional transport keys: c1 = Initiator->Responder, c2 = Responder->Initiator
         let (c1, c2) = self.noise_hs.dangerously_get_raw_split();
@@ -664,6 +678,7 @@ impl Handshake {
             header_auth_recv,
             rekey_chain,
             peer_was_legacy: self.peer_was_legacy,
+            handshake_hash,
         })
     }
 }

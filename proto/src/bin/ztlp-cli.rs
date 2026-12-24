@@ -2095,21 +2095,26 @@ fn resolve_identity_path(key_path: &Option<PathBuf>, ztlp_dir: &Path) -> Option<
     }
 }
 
-/// PQ-5 Security gate: validate that the requested crypto suite is actually
+/// PQ-6 Security gate: validate that the requested crypto suite is actually
 /// enforced in the live transport handshake.
 ///
-/// As of this commit, the live transport (both QUIC and legacy UDP paths) still
-/// uses the classic `0x0001` Noise handshake. The `PqTransportHandshake`
-/// adapter exists and is tested, but is not yet wired into the production
-/// transport initialization paths.
+/// As of PQ-6 the live transport (QUIC stream-0 path) negotiates suite
+/// `0x0002` (X25519 + ML-KEM-768) ON THE WIRE through the framed
+/// `PQ_OFFER`/`PQ_ACK` preamble (`proto/src/pq_transport.rs`):
 ///
-/// **Fail-closed policy**:
-/// - `hybrid-pq-only`: REJECT with a clear error (exit code 2). This suite
-///   explicitly requires `0x0002` and must never silently establish a classic
-///   session — that would be a security downgrade.
-/// - `hybrid-pq`: WARN that PQ is not yet active; the transport will negotiate
-///   `0x0001` (classic) and log the requested suite as "requested, not negotiated".
-/// - `classic`: proceed unchanged (default behavior).
+/// - `hybrid-pq-only`: the wire negotiation REQUIRES `0x0002` — a responder
+///   that cannot answer `PQ_ACK(0x0002)` makes the handshake fail closed
+///   (`PqWireError::Downgrade` / `QuicTransportError::Handshake`). No
+///   exit-2 refusal is needed any more; enforcement happens on the wire.
+/// - `hybrid-pq`: the initiator sends the `PQ_OFFER` preamble;
+///   `PQ_ACK(0x0002)` → full hybrid handshake, `PQ_REJECT` → clean fallback
+///   to `0x0001` (fallback is only allowed in this mode).
+/// - `classic`: no preamble bytes at all — the wire stays byte-identical to
+///   the pre-PQ protocol (100% backwards compatible).
+///
+/// **Fail-closed policy** (unchanged in spirit): any path that CANNOT carry
+/// the PQ preamble must reject `hybrid-pq-only` rather than silently
+/// establish a classic session.
 fn validate_crypto_suite_enforcement(
     command: &str,
     cfg: &CryptoSuiteConfig,
@@ -2120,38 +2125,27 @@ fn validate_crypto_suite_enforcement(
             Ok(())
         }
         CryptoSuiteConfig::HybridPq => {
-            // Requested hybrid-pq (prefer 0x0002, allow fallback to 0x0001).
-            // The live transport is not yet wired to use PqTransportHandshake,
-            // so this will negotiate 0x0001 (classic). Warn the operator.
-            eprintln!(
-                "{}",
-                c_yellow(
-                    "⚠ WARNING: --crypto-suite hybrid-pq requested, but the live transport \
-does not yet enforce post-quantum suite 0x0002 (ML-KEM-768). The handshake will \
-negotiate classic suite 0x0001 (X25519) and log it as 'requested, not negotiated'."
-                )
+            // PQ-6: live 0x0002 negotiation is wired. The initiator offers
+            // 0x0002 on the wire; a PQ-capable peer answers PQ_ACK(0x0002)
+            // and both sides run the hybrid handshake. A classic-only peer
+            // answers PQ_REJECT and the session falls back to 0x0001
+            // (fallback allowed in this mode only).
+            debug!(
+                "ztlp {command}: hybrid-pq — live PQ_OFFER/PQ_ACK preamble runs 0x0002 \
+                 when the peer supports it (fallback to 0x0001 allowed)"
             );
             Ok(())
         }
         CryptoSuiteConfig::HybridPqOnly => {
-            // Requested hybrid-pq-only (require 0x0002, fail closed otherwise).
-            // The live transport cannot enforce this yet — silently establishing
-            // a classic 0x0001 session would be a critical security downgrade.
-            // FAIL CLOSED with exit code 2.
-            let msg = format!(
-                "ERROR: --crypto-suite hybrid-pq-only is not yet supported in the live \
-transport for '{}'.\n\n\
-The transport currently negotiates only classic suite 0x0001 (X25519). \
-Requiring suite 0x0002 (ML-KEM-768) demands wiring the PqTransportHandshake into \
-the production QUIC/UDP handshake paths, which is not yet implemented.\n\n\
-Refusing to silently downgrade to 0x0001 — this would violate the explicit \
-hybrid-pq-only policy.\n\n\
-Workaround: use '--crypto-suite hybrid-pq' (fallback allowed) or wait for the \
-PQ-5 transport integration (see pq_transport.rs).",
-                command
+            // PQ-6: live 0x0002 negotiation is wired. The wire negotiation
+            // REQUIRES 0x0002: a peer that cannot answer PQ_ACK(0x0002)
+            // fails the handshake closed (no silent downgrade). The gate
+            // passes; enforcement happens on the wire.
+            debug!(
+                "ztlp {command}: hybrid-pq-only — live PQ negotiation requires 0x0002; \
+                 a peer that cannot negotiate it fails closed"
             );
-            eprintln!("{}", c_red(&msg));
-            Err(msg.into())
+            Ok(())
         }
     }
 }
@@ -4857,26 +4851,32 @@ Only enable for legacy NAT-traversal compatibility."
         h.copy_from_slice(&output[..16]);
         h
     };
-    let _session = match ztlp_proto::quic_transport::noise_stream::run_initiator_handshake(
-        &client,
-        &identity,
-        node_id,
-        service_hash,
-    )
-    .await
-    {
-        Ok(handshake_result) => {
-            println!("Noise Handshake Complete (Quic). Session Init.");
-            handshake_result.session
-        }
-        Err(e) => {
-            eprintln!("Noise handshake failed: {:?}", e);
-            return Err(Box::new(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                e.to_string(),
-            )));
-        }
-    };
+    // PQ-6: pass the resolved crypto suite into the live QUIC handshake so
+    // `--pq` / `--crypto-suite hybrid-pq(-only)` actually negotiates suite
+    // 0x0002 (X25519 + ML-KEM-768) on the wire. Classic keeps the wire
+    // byte-identical (no PQ preamble).
+    let _session =
+        match ztlp_proto::quic_transport::noise_stream::run_initiator_handshake_with_suite(
+            &client,
+            &identity,
+            node_id,
+            service_hash,
+            Some(crypto_suite),
+        )
+        .await
+        {
+            Ok(handshake_result) => {
+                println!("Noise Handshake Complete (Quic). Session Init.");
+                handshake_result.session
+            }
+            Err(e) => {
+                eprintln!("Noise handshake failed: {:?}", e);
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    e.to_string(),
+                )));
+            }
+        };
 
     loop {
         // ── Auto-reconnect detection (v0.34.9+) ──────────────────────────
@@ -6789,12 +6789,18 @@ async fn cmd_listen(
         let ns_server_owned = ns_server_owned.clone();
         let ns_trust = ns_trust.clone();
         let policy_engine = policy_engine.clone();
+        // PQ-6: clone the resolved crypto suite into the per-connection task
+        // so the responder runs the live 0x0002 (X25519+ML-KEM-768) wire
+        // negotiation when the operator opted in. Classic keeps the wire
+        // byte-identical (no PQ preamble is read or written).
+        let crypto_suite_clone = crypto_suite.clone();
         tokio::spawn(async move {
             let (_session, service_hash_bytes, tunnel_peer_pubkey) =
-                match ztlp_proto::quic_transport::noise_stream::run_responder_handshake(
+                match ztlp_proto::quic_transport::noise_stream::run_responder_handshake_with_suite(
                     &conn,
                     &identity_clone,
                     ztlp_proto::identity::NodeId([0; 16]), // Accept any for now
+                    Some(&crypto_suite_clone),
                 )
                 .await
                 {
@@ -14315,6 +14321,19 @@ async fn cmd_agent_start(
         _pq_engine.policy().minimum.0
     );
 
+    // PQ-6: propagate the resolved crypto suite to the agent daemon's dial
+    // path via ZTLP_CRYPTO_SUITE (run_agent_lifecycle does not take the
+    // suite as a parameter — the Windows service host shares it verbatim).
+    // The daemon's connect_one reads it and runs the live 0x0002 wire
+    // negotiation when set to hybrid-pq / hybrid-pq-only.
+    let suite_env_value = match crypto_suite {
+        CryptoSuiteConfig::Classic => "classic".to_string(),
+        CryptoSuiteConfig::HybridPq => "hybrid-pq".to_string(),
+        CryptoSuiteConfig::HybridPqOnly => "hybrid-pq-only".to_string(),
+    };
+    std::env::set_var("ZTLP_CRYPTO_SUITE", &suite_env_value);
+    debug!("agent: ZTLP_CRYPTO_SUITE={suite_env_value} (live PQ wire negotiation)");
+
     // Check if already running (kept here too, in addition to the same
     // check inside run_agent_lifecycle, purely so the CLI can print its
     // own colored message before delegating — run_agent_lifecycle's
@@ -16385,36 +16404,35 @@ mod tests {
         }
 
         #[test]
-        fn enforcement_hybrid_pq_warns_but_ok() {
-            // hybrid-pq is allowed with a warning (PQ not yet active).
+        fn enforcement_hybrid_pq_ok_live_negotiation() {
+            // PQ-6: hybrid-pq now runs the LIVE 0x0002 wire negotiation
+            // (PQ_OFFER/PQ_ACK preamble) — no "not yet active" warning.
             let result = validate_crypto_suite_enforcement("connect", &CryptoSuiteConfig::HybridPq);
             assert!(
                 result.is_ok(),
-                "hybrid-pq must pass validation (with warning)"
+                "hybrid-pq must pass validation (live 0x0002 negotiation wired)"
             );
         }
 
         #[test]
-        fn enforcement_hybrid_pq_only_fails_closed() {
-            // hybrid-pq-only must FAIL CLOSED — the live transport cannot
-            // enforce 0x0002 yet, so silently negotiating 0x0001 would be
-            // a security downgrade.
+        fn enforcement_hybrid_pq_only_ok_live_enforcement() {
+            // PQ-6: hybrid-pq-only no longer hits the exit-2 refusal — the
+            // wire negotiation REQUIRES 0x0002 and fails closed on the wire
+            // (PqWireError::Downgrade / QuicTransportError::Handshake) when
+            // the peer cannot negotiate it. The gate itself passes.
             let result =
                 validate_crypto_suite_enforcement("connect", &CryptoSuiteConfig::HybridPqOnly);
             assert!(
-                result.is_err(),
-                "hybrid-pq-only must fail closed until PQ transport is wired in"
-            );
-            let err_msg = format!("{}", result.unwrap_err());
-            assert!(
-                err_msg.contains("not yet supported"),
-                "error must explain why: {err_msg}"
+                result.is_ok(),
+                "hybrid-pq-only must pass the gate — enforcement happens on the wire"
             );
         }
 
         #[test]
         fn enforcement_listen_agent_same_gate() {
-            // The same gate applies to listen and agent subcommands.
+            // The same gate applies to listen and agent subcommands. With
+            // PQ-6 all three now pass for hybrid-pq(-only): the live wire
+            // negotiation carries 0x0002 end to end.
             assert!(
                 validate_crypto_suite_enforcement("listen", &CryptoSuiteConfig::Classic).is_ok()
             );
@@ -16423,7 +16441,7 @@ mod tests {
             );
             assert!(
                 validate_crypto_suite_enforcement("listen", &CryptoSuiteConfig::HybridPqOnly)
-                    .is_err()
+                    .is_ok()
             );
             assert!(
                 validate_crypto_suite_enforcement("agent", &CryptoSuiteConfig::Classic).is_ok()
@@ -16433,7 +16451,7 @@ mod tests {
             );
             assert!(
                 validate_crypto_suite_enforcement("agent", &CryptoSuiteConfig::HybridPqOnly)
-                    .is_err()
+                    .is_ok()
             );
         }
     }

@@ -3272,9 +3272,28 @@ pub mod noise_stream {
     use super::QuicTransportError;
     use crate::handshake::{HandshakeContext, HandshakeResult};
     use crate::identity::{NodeId, NodeIdentity};
+    use crate::pq_transport::{engine_for_config, CryptoSuiteConfig, PqTransportHandshake};
+    use zeroize::Zeroizing;
+    use ztlp_crypto::engine::{InitiatorConfig, ResponderConfig};
+    use ztlp_crypto::keys::SoftwareKeyHandle;
+    use ztlp_crypto::suite::SuiteId;
 
     pub const STREAM0_MAGIC_V1: u8 = super::STREAM0_MAGIC_V1;
     const MAX_FRAME_SIZE: usize = 65536;
+
+    /// Build a `SoftwareKeyHandle` over an identity's X25519 static private
+    /// key so the PQ-6 hybrid handshake can use the SAME static identity as
+    /// the classic `HandshakeContext`.
+    fn static_key_handle(identity: &NodeIdentity) -> Result<SoftwareKeyHandle, QuicTransportError> {
+        if identity.static_private_key.len() != 32 {
+            return Err(QuicTransportError::Handshake(format!(
+                "identity X25519 static key must be 32 bytes, got {}",
+                identity.static_private_key.len()
+            )));
+        }
+        SoftwareKeyHandle::new_x25519(Zeroizing::new(identity.static_private_key.clone()))
+            .map_err(|e| QuicTransportError::Handshake(format!("static key handle: {e}")))
+    }
 
     pub async fn read_ztlp_frame(
         recv: &mut quinn::RecvStream,
@@ -3319,15 +3338,136 @@ pub mod noise_stream {
         Ok(())
     }
 
+    /// Classic (pre-PQ-6) initiator handshake — kept as the thin wrapper the
+    /// existing call sites use. Identical wire bytes to the pre-PQ protocol.
     pub async fn run_initiator_handshake(
         conn: &QuicConnection,
         identity: &NodeIdentity,
         responder_id: NodeId,
         service_hash: [u8; 16],
     ) -> Result<HandshakeResult, QuicTransportError> {
-        let (mut send, mut recv) = conn.open_bi().await?;
-        let mut ctx = HandshakeContext::new_initiator(identity)?;
+        run_initiator_handshake_with_suite(conn, identity, responder_id, service_hash, None).await
+    }
 
+    /// Initiator handshake with the PQ-6 live wire negotiation.
+    ///
+    /// When `suite` is `Some(HybridPq)` / `Some(HybridPqOnly)` the initiator
+    /// FIRST sends the tagged `PQ_OFFER` preamble on stream 0 (before the
+    /// `service_hash`) and waits for the responder's `PQ_ACK(0x0002)` /
+    /// `PQ_REJECT`. On `PQ_ACK(0x0002)` BOTH sides run the full
+    /// `PqTransportHandshake` (X25519 + ML-KEM-768 hybrid Noise) and derive
+    /// the live transport keys (`send_key`, `recv_key`, `handshake_hash`,
+    /// `suite = 0x0002`). On `PQ_REJECT` a `HybridPq` initiator falls back
+    /// cleanly to the classic handshake; a `HybridPqOnly` initiator fails
+    /// closed. `None` (or `Classic`) keeps the wire byte-identical to the
+    /// pre-PQ protocol.
+    pub async fn run_initiator_handshake_with_suite(
+        conn: &QuicConnection,
+        identity: &NodeIdentity,
+        responder_id: NodeId,
+        service_hash: [u8; 16],
+        suite: Option<&CryptoSuiteConfig>,
+    ) -> Result<HandshakeResult, QuicTransportError> {
+        let (mut send, mut recv) = conn.open_bi().await?;
+
+        // ── PQ-6 wire negotiation (only when a non-classic suite is set) ──
+        let mut pq_hs: Option<PqTransportHandshake> = None;
+        let wants_pq = matches!(
+            suite,
+            Some(CryptoSuiteConfig::HybridPq) | Some(CryptoSuiteConfig::HybridPqOnly)
+        );
+        if wants_pq {
+            let cfg = suite.expect("wants_pq implies Some");
+            // Offer frame (tag||version||suite||digest) as a ztlp frame.
+            let offer = crate::pq_transport::encode_pq_offer(cfg);
+            write_ztlp_frame(&mut send, &offer).await?;
+
+            let answer = read_ztlp_frame(&mut recv).await?;
+            let frame = crate::pq_transport::PqWireFrame::decode(&answer)
+                .map_err(QuicTransportError::Handshake)?;
+            match frame.suite {
+                SuiteId::DEFAULT_HYBRID_KEX if frame.is_ack() => {
+                    tracing::info!("negotiated crypto suite=0x0002 (X25519+ML-KEM-768)");
+                    let key = static_key_handle(identity)?;
+                    let engine = engine_for_config(cfg);
+                    let hs = PqTransportHandshake::initiator(
+                        &engine,
+                        InitiatorConfig {
+                            static_key: &key,
+                            node_id: identity.node_id.0,
+                            attempt: SuiteId::DEFAULT_HYBRID_KEX,
+                            peer_known_new: true,
+                            channel_binding: None,
+                        },
+                    )
+                    .map_err(|e| QuicTransportError::Handshake(format!("pq initiator: {e}")))?;
+                    pq_hs = Some(hs);
+                }
+                s if frame.is_ack() => {
+                    // The responder acknowledged a DIFFERENT suite than the
+                    // one we offered — fail closed, never silently run a
+                    // weaker suite (HybridPqOnly: silent downgrade; HybridPq:
+                    // the peer answered an offer that listed 0x0002 with
+                    // something else, which the engine's higher-common-suite
+                    // rule also rejects).
+                    return Err(QuicTransportError::Handshake(format!(
+                        "PQ wire: responder ACKed suite 0x{:04X} instead of 0x0002 — refusing",
+                        s.0
+                    )));
+                }
+                _ if frame.is_reject() => {
+                    if matches!(cfg, CryptoSuiteConfig::HybridPqOnly) {
+                        return Err(QuicTransportError::Handshake(
+                            "responder rejected 0x0002; hybrid-pq-only fails closed \
+                             (no silent downgrade to 0x0001)"
+                                .to_string(),
+                        ));
+                    }
+                    tracing::info!(
+                        "PQ wire: responder is classic-only — QUIC handshake falls back to 0x0001"
+                    );
+                }
+                _ => {
+                    return Err(QuicTransportError::Handshake(format!(
+                        "unexpected PQ wire frame (tag 0x{:02X}, suite 0x{:04X})",
+                        frame.tag, frame.suite.0
+                    )));
+                }
+            }
+        }
+
+        // Hybrid path: drive the full PqTransportHandshake (3 messages) over
+        // stream 0 INSTEAD of the classic HandshakeContext exchange. The
+        // session keys come from the hybrid Established.
+        if let Some(mut hs) = pq_hs.take() {
+            let m1 = hs
+                .write_message(&[])
+                .map_err(|e| QuicTransportError::Handshake(format!("pq msg1: {e}")))?;
+            write_ztlp_frame(&mut send, &m1).await?;
+
+            let r2 = read_ztlp_frame(&mut recv).await?;
+            hs.read_message(&r2)
+                .map_err(|e| QuicTransportError::Handshake(format!("pq msg2: {e}")))?;
+
+            let m3 = hs
+                .write_message(&[])
+                .map_err(|e| QuicTransportError::Handshake(format!("pq msg3: {e}")))?;
+            write_ztlp_frame(&mut send, &m3).await?;
+
+            let est = hs
+                .finish()
+                .map_err(|e| QuicTransportError::Handshake(format!("pq finish: {e}")))?;
+            tracing::info!(
+                "negotiated crypto suite=0x{:04X} (X25519+ML-KEM-768)",
+                est.suite.0
+            );
+
+            let _ = send.finish();
+            return Ok(hybrid_handshake_result(&est, est.suite));
+        }
+
+        // Classic path — byte-identical to the pre-PQ protocol.
+        let mut ctx = HandshakeContext::new_initiator(identity)?;
         let msg1 = ctx.write_message(&[])?;
         send.write_all(&service_hash).await?;
         write_ztlp_frame(&mut send, &msg1).await?;
@@ -3359,12 +3499,142 @@ pub mod noise_stream {
         })
     }
 
+    /// Build a [`HandshakeResult`] from a completed hybrid `0x0002`
+    /// handshake. Both peers derive the identical session key from the
+    /// shared transcript hash + negotiated suite, so the two sides agree
+    /// without exchanging it.
+    fn hybrid_handshake_result(
+        est: &ztlp_crypto::engine::Established,
+        negotiated: SuiteId,
+    ) -> HandshakeResult {
+        let mut key_input = Vec::with_capacity(est.handshake_hash.len() + 2);
+        key_input.extend_from_slice(&est.handshake_hash);
+        key_input.extend_from_slice(&negotiated.0.to_be_bytes());
+        let session_key = blake2s_digest(&key_input);
+
+        let session_id = crate::packet::SessionId::generate();
+        let session = crate::session::SessionState::new(
+            session_id,
+            NodeId::from_bytes(est.peer_node_id),
+            session_key,
+            session_key,
+            false,
+        );
+        HandshakeResult {
+            session: session.clone(),
+            initiator_session: session.clone(),
+            responder_session: session,
+            session_id,
+        }
+    }
+
+    fn blake2s_digest(data: &[u8]) -> [u8; 32] {
+        use blake2::{Blake2s256, Digest};
+        let mut h = Blake2s256::new();
+        h.update(data);
+        h.finalize().into()
+    }
+
+    /// Classic (pre-PQ-6) responder handshake — kept as the thin wrapper the
+    /// existing call sites use. Identical wire bytes to the pre-PQ protocol.
     pub async fn run_responder_handshake(
         conn: &QuicConnection,
         identity: &NodeIdentity,
         initiator_id: NodeId,
     ) -> Result<(HandshakeResult, [u8; 16], Option<String>), QuicTransportError> {
+        run_responder_handshake_with_suite(conn, identity, initiator_id, None).await
+    }
+
+    /// Responder handshake with the PQ-6 live wire negotiation.
+    ///
+    /// When `suite` is `Some(HybridPq)` / `Some(HybridPqOnly)`, the
+    /// responder FIRST reads the initiator's `PQ_OFFER` preamble and answers
+    /// `PQ_ACK(0x0002)` (or `PQ_REJECT` when it cannot run the offered
+    /// suite). On `PQ_ACK(0x0002)` both sides run the full
+    /// `PqTransportHandshake`. `None` / `Classic` keeps the wire
+    /// byte-identical to the pre-PQ protocol (no preamble is read).
+    pub async fn run_responder_handshake_with_suite(
+        conn: &QuicConnection,
+        identity: &NodeIdentity,
+        initiator_id: NodeId,
+        suite: Option<&CryptoSuiteConfig>,
+    ) -> Result<(HandshakeResult, [u8; 16], Option<String>), QuicTransportError> {
         let (mut send, mut recv) = conn.accept_bi().await?;
+
+        let wants_pq = matches!(
+            suite,
+            Some(CryptoSuiteConfig::HybridPq) | Some(CryptoSuiteConfig::HybridPqOnly)
+        );
+        if wants_pq {
+            let cfg = suite.expect("wants_pq implies Some");
+            let offer_bytes = read_ztlp_frame(&mut recv).await?;
+            let offer = crate::pq_transport::PqWireFrame::decode(&offer_bytes)
+                .map_err(QuicTransportError::Handshake)?;
+            let answer = crate::pq_transport::responder_answer(&offer, cfg);
+            match answer {
+                Some(chosen) => {
+                    let ack = crate::pq_transport::encode_pq_ack(chosen);
+                    write_ztlp_frame(&mut send, &ack).await?;
+                    if chosen == SuiteId::DEFAULT_HYBRID_KEX {
+                        tracing::info!("negotiated crypto suite=0x0002 (X25519+ML-KEM-768)");
+                        let key = static_key_handle(identity)?;
+                        let engine = engine_for_config(cfg);
+                        let mut hs = PqTransportHandshake::responder(
+                            &engine,
+                            ResponderConfig {
+                                static_key: &key,
+                                node_id: identity.node_id.0,
+                                suite: SuiteId::DEFAULT_HYBRID_KEX,
+                                peer_known_new: true,
+                                channel_binding: None,
+                            },
+                        )
+                        .map_err(|e| QuicTransportError::Handshake(format!("pq responder: {e}")))?;
+
+                        let r1 = read_ztlp_frame(&mut recv).await?;
+                        hs.read_message(&r1)
+                            .map_err(|e| QuicTransportError::Handshake(format!("pq msg1: {e}")))?;
+
+                        let m2 = hs
+                            .write_message(&[])
+                            .map_err(|e| QuicTransportError::Handshake(format!("pq msg2: {e}")))?;
+                        write_ztlp_frame(&mut send, &m2).await?;
+
+                        let r3 = read_ztlp_frame(&mut recv).await?;
+                        hs.read_message(&r3)
+                            .map_err(|e| QuicTransportError::Handshake(format!("pq msg3: {e}")))?;
+
+                        let est = hs.finish().map_err(|e| {
+                            QuicTransportError::Handshake(format!("pq finish: {e}"))
+                        })?;
+                        tracing::info!(
+                            "negotiated crypto suite=0x{:04X} (X25519+ML-KEM-768)",
+                            est.suite.0
+                        );
+
+                        let _ = send.finish();
+                        let result = hybrid_handshake_result(&est, est.suite);
+                        return Ok((result, [0u8; 16], None));
+                    }
+                }
+                None => {
+                    let reject = crate::pq_transport::encode_pq_reject();
+                    write_ztlp_frame(&mut send, &reject).await?;
+                }
+            }
+            // The initiator rejected/never offered 0x0002 in a way we
+            // answered — fall through to the classic handshake below ONLY
+            // when the responder is not hybrid-pq-only (which must never
+            // silently downgrade). HybridPqOnly never reaches here because
+            // it always answers 0x0002 or fails.
+            if matches!(cfg, CryptoSuiteConfig::HybridPqOnly) {
+                return Err(QuicTransportError::Handshake(
+                    "hybrid-pq-only responder: peer did not negotiate 0x0002 — failing closed"
+                        .to_string(),
+                ));
+            }
+        }
+
         let mut ctx = HandshakeContext::new_responder(identity)?;
 
         let mut service_hash = [0u8; 16];

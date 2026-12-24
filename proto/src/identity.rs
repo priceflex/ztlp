@@ -2,7 +2,18 @@
 //!
 //! A ZTLP NodeID is a stable 128-bit random identifier assigned at enrollment.
 //! Keys are X25519 (for Noise handshake) and optionally Ed25519 (for signing).
-//! For this prototype, identities are stored as simple JSON files.
+//!
+//! # Storage (SEC-19)
+//!
+//! On desktop/server platforms the file is stored as an OS-bound encrypted
+//! `ZTLPID2\0` envelope (see [`crate::identity_store`]): the X25519 private
+//! key and Ed25519 signing seed never sit on disk in plaintext, the file is
+//! mode `0600`, written atomically under an exclusive lock, and bound to this
+//! machine (Unix machine-id HKDF / Windows DPAPI / macOS Keychain). Legacy
+//! plaintext JSON files are migrated transparently on first load.
+//!
+//! On iOS (`feature = "ios-sync"` / `target_os = "ios"`) the secure enclave
+//! path is used instead and the plain-JSON format is retained.
 
 #![deny(unsafe_code)]
 #![deny(clippy::unwrap_used)]
@@ -234,7 +245,13 @@ impl NodeIdentity {
         })
     }
 
-    /// Load an identity from a JSON file.
+    /// Load an identity from a file.
+    ///
+    /// On desktop/server platforms the file is an OS-bound encrypted
+    /// `ZTLPID2\0` envelope (SEC-19); legacy plaintext JSON files are
+    /// transparently decrypted and migrated in place on first load
+    /// (see [`crate::identity_store::IdentityStore::load_or_migrate`]).
+    /// On iOS the plain-JSON format is used directly.
     ///
     /// Identities persisted before the irt-rwzo fix have no
     /// `signing_key_seed`. Rather than silently leaving such nodes
@@ -246,8 +263,55 @@ impl NodeIdentity {
     /// that is a provisioned key, not a legacy file, so it is loaded as-is
     /// and the file is left untouched (see [`NodeIdentityFile`]).
     pub fn load(path: &Path) -> Result<Self, IdentityError> {
+        // Read raw bytes first to detect envelope vs legacy plaintext.
+        #[cfg(not(any(target_os = "ios", feature = "ios-sync")))]
+        let raw = std::fs::read(path)?;
+        #[cfg(not(any(target_os = "ios", feature = "ios-sync")))]
+        let is_envelope = raw.starts_with(b"ZTLPID2\0");
+
+        #[cfg(not(any(target_os = "ios", feature = "ios-sync")))]
+        let data = if is_envelope {
+            // Decrypt the envelope.
+            let (envelope, aad) = crate::identity_store::Envelope::parse(&raw)
+                .map_err(|e| IdentityError::InvalidKey(e.to_string()))?;
+            let plaintext = envelope.open(&aad)?;
+            String::from_utf8(plaintext)
+                .map_err(|_| IdentityError::InvalidKey("decrypted identity is not UTF-8".into()))?
+        } else {
+            // Legacy plaintext: validate UTF-8, then migrate after parse.
+            String::from_utf8(raw.clone())
+                .map_err(|_| IdentityError::InvalidKey("identity file is not UTF-8".into()))?
+        };
+
+        #[cfg(any(target_os = "ios", feature = "ios-sync"))]
         let data = std::fs::read_to_string(path)?;
+
         let mut identity: Self = serde_json::from_str(&data)?;
+
+        // Migrate legacy plaintext to encrypted envelope (best-effort).
+        // MAJ[7] fix: hold the stable `.lock` sidecar around the migration
+        // decision AND re-read the file under that lock, verifying it is
+        // still the exact same legacy snapshot read above before overwriting
+        // it. A concurrent save() that replaced the file between the initial
+        // read and the migration is never clobbered. Migration failure
+        // (e.g. read-only directory) is non-fatal: the plaintext identity
+        // still loads.
+        #[cfg(not(any(target_os = "ios", feature = "ios-sync")))]
+        if !is_envelope {
+            let lock_path = crate::identity_store::lock_sidecar_path(path);
+            if let Ok(_lock) = crate::identity_store::IdentityFileLock::acquire(&lock_path) {
+                if let Ok(current_raw) = std::fs::read(path) {
+                    if current_raw == raw {
+                        // Still the same legacy snapshot — safe to migrate.
+                        // Use the unlocked variant since we already hold the lock.
+                        let _ = crate::identity_store::IdentityStore::save_encrypted_unlocked(
+                            path, &data,
+                        );
+                    }
+                    // else: another process replaced the file; do NOT migrate.
+                }
+            }
+        }
 
         if identity.signing_key_seed.is_none() {
             let mut seed = [0u8; 32];
@@ -259,31 +323,36 @@ impl NodeIdentity {
         Ok(identity)
     }
 
-    /// Save this identity to a JSON file.
+    /// Save this identity to a file.
     ///
     /// [CWE-522 ubf-gfyh] This file contains `static_private_key`, the
     /// long-term Noise authentication key -- sufficient on its own to
-    /// clone this node's identity. `std::fs::write` alone creates the
-    /// file with default permissions subject to the process umask
-    /// (commonly 022, i.e. world-readable), so any other local user on
-    /// a multi-user host could read it. On Unix, explicitly set 0o600
-    /// (owner read/write only) immediately after writing, matching this
-    /// project's existing Go implementation's behavior for the same
-    /// file. This is set AFTER the write (rather than relying on a
-    /// pre-set umask, which is process-global state we shouldn't
-    /// mutate) so it applies deterministically regardless of the
-    /// caller's umask.
+    /// clone this node's identity. SEC-19 stores it as an OS-bound
+    /// encrypted `ZTLPID2\0` envelope on desktop/server platforms:
+    /// the private key never appears in raw file bytes, the file is
+    /// written atomically (temp + fsync + rename) under an exclusive
+    /// lock, and on Unix the result is mode `0600` (owner read/write
+    /// only) regardless of the process umask. On iOS the plain-JSON
+    /// format is retained (secure-enclave path).
     pub fn save(&self, path: &Path) -> Result<(), IdentityError> {
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
-        #[cfg(unix)]
+
+        #[cfg(not(any(target_os = "ios", feature = "ios-sync")))]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(path)?.permissions();
-            perms.set_mode(0o600);
-            std::fs::set_permissions(path, perms)?;
+            crate::identity_store::IdentityStore::save_encrypted(path, &json)
         }
-        Ok(())
+        #[cfg(any(target_os = "ios", feature = "ios-sync"))]
+        {
+            std::fs::write(path, json)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(path)?.permissions();
+                perms.set_mode(0o600);
+                std::fs::set_permissions(path, perms)?;
+            }
+            Ok(())
+        }
     }
 
     /// Return the Ed25519 signing key, generating an ephemeral one if
@@ -547,10 +616,13 @@ mod tests {
 
         assert_eq!(first.signing_key_seed, second.signing_key_seed);
         assert_eq!(first.signing_key_seed, Some(vec![0x42; 32]));
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            json,
-            "a file that already has a seed must not be rewritten by load()"
+        // SEC-19: the file is migrated to an encrypted envelope on first
+        // load; the provisioned seed must survive the migration unchanged.
+        // MAJ[9] fix: gate the envelope assertion to desktop/server builds only.
+        #[cfg(not(any(target_os = "ios", feature = "ios-sync")))]
+        assert!(
+            std::fs::read(&path).unwrap().starts_with(b"ZTLPID2\0"),
+            "loaded keygen file must be migrated to the encrypted envelope"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -571,7 +643,10 @@ mod tests {
 
         assert_eq!(ident.signing_key_seed, Some(vec![0x07; 32]));
         assert_eq!(ident.signing_public_key_hex(), public_key_hex_for(&seed));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), json);
+        // SEC-19: migrated to the encrypted envelope, same key material.
+        // MAJ[9] fix: gate the envelope assertion to desktop/server builds only.
+        #[cfg(not(any(target_os = "ios", feature = "ios-sync")))]
+        assert!(std::fs::read(&path).unwrap().starts_with(b"ZTLPID2\0"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -589,13 +664,13 @@ mod tests {
         let seed = first.signing_key_seed.clone().expect("a key is generated");
         assert_eq!(seed.len(), 32);
 
-        // The generated key is persisted (as `signing_key_seed`), so the
-        // next load returns the same key instead of generating another.
+        // The generated key is persisted (inside the encrypted envelope),
+        // so the next load returns the same key instead of generating
+        // another.
         let second = NodeIdentity::load(&path).expect("reload");
         assert_eq!(second.signing_key_seed, Some(seed));
-        let on_disk: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(on_disk.get("signing_key_seed").is_some());
+        #[cfg(not(any(target_os = "ios", feature = "ios-sync")))]
+        assert!(std::fs::read(&path).unwrap().starts_with(b"ZTLPID2\0"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -669,6 +744,104 @@ mod tests {
         assert_eq!(loaded.node_id, ident.node_id);
         assert_eq!(loaded.signing_key_seed, ident.signing_key_seed);
         assert_eq!(loaded.static_private_key, ident.static_private_key);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ── SEC-19: encrypted identity file tests ──────────────────────────
+
+    /// NodeIdentity::save must write a ZTLPID2\0 encrypted envelope whose
+    /// raw bytes do NOT contain the plaintext private key, and load must
+    /// return the identical keypair.
+    #[cfg(not(any(target_os = "ios", feature = "ios-sync")))]
+    #[test]
+    fn save_writes_encrypted_envelope_without_plaintext_key() {
+        let ident = NodeIdentity::generate().expect("generate");
+        let (dir, path) = write_temp_identity("sec19_encrypted", "{}");
+        ident.save(&path).expect("save");
+
+        let raw = std::fs::read(&path).expect("read raw bytes");
+        assert!(
+            raw.starts_with(b"ZTLPID2\0"),
+            "saved identity must be a ZTLPID2 envelope"
+        );
+
+        // The plaintext private key hex must NOT appear in raw file bytes.
+        let priv_hex = hex::encode(&ident.static_private_key);
+        let as_lossy = String::from_utf8_lossy(&raw);
+        assert!(
+            !as_lossy.contains(&priv_hex),
+            "raw file bytes must not contain the plaintext private key"
+        );
+        // Also check raw bytes directly for the key material.
+        assert!(
+            !raw.windows(32)
+                .any(|w| w == ident.static_private_key.as_slice()),
+            "raw file bytes must not contain the private key bytes"
+        );
+
+        // Load back and verify identical.
+        let loaded = NodeIdentity::load(&path).expect("load");
+        assert_eq!(loaded.node_id, ident.node_id);
+        assert_eq!(loaded.static_private_key, ident.static_private_key);
+        assert_eq!(loaded.signing_key_seed, ident.signing_key_seed);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Legacy plaintext JSON must auto-migrate to ZTLPID2\0 (0600) on load
+    /// and return the identical keypair.
+    #[cfg(not(any(target_os = "ios", feature = "ios-sync")))]
+    #[test]
+    fn legacy_plaintext_auto_migrates_to_encrypted_on_load() {
+        let seed = seed_hex(0xAA);
+        let json = serde_json::json!({
+            "node_id": TEST_NODE_ID,
+            "static_private_key": TEST_X25519_PRIV,
+            "static_public_key": TEST_X25519_PUB,
+            "signing_key_seed": seed,
+        })
+        .to_string();
+        let (dir, path) = write_temp_identity("sec19_migration", &json);
+
+        // File starts as plaintext JSON.
+        assert!(!std::fs::read(&path).unwrap().starts_with(b"ZTLPID2\0"));
+
+        let ident = NodeIdentity::load(&path).expect("legacy load");
+        assert_eq!(ident.node_id.to_string(), TEST_NODE_ID);
+        assert_eq!(ident.signing_key_seed, Some(vec![0xAA; 32]));
+
+        // File is now migrated to encrypted envelope with 0600 perms.
+        let raw = std::fs::read(&path).unwrap();
+        assert!(raw.starts_with(b"ZTLPID2\0"), "must migrate to envelope");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "migrated file must be 0600");
+        }
+
+        // Second load reads the envelope directly, same keypair.
+        let again = NodeIdentity::load(&path).expect("reload");
+        assert_eq!(again.node_id, ident.node_id);
+        assert_eq!(again.static_private_key, ident.static_private_key);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Tampered envelope must fail closed (decryption error, not panic).
+    #[cfg(not(any(target_os = "ios", feature = "ios-sync")))]
+    #[test]
+    fn tampered_envelope_fails_closed() {
+        let ident = NodeIdentity::generate().expect("generate");
+        let (dir, path) = write_temp_identity("sec19_tamper", "{}");
+        ident.save(&path).expect("save");
+
+        // Flip a byte in the ciphertext region (after the 58-byte header).
+        let mut raw = std::fs::read(&path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        std::fs::write(&path, &raw).unwrap();
+
+        let result = NodeIdentity::load(&path);
+        assert!(result.is_err(), "tampered envelope must fail closed");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

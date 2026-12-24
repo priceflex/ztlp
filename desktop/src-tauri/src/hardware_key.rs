@@ -430,14 +430,49 @@ pub fn current_status() -> HardwareKeyStatusUi {
     build_status(&devices, record.as_ref(), PresencePromptState::Idle)
 }
 
-/// HW-6: Probe the real machine and report the AUTO-SELECTED enrollment key
-/// backend (zero-config: macOS Secure Enclave / Windows TPM 2.0 when
-/// present, transparent Level 1 software fallback when not). Never panics;
-/// the `ZTLP_FORCE_SOFTWARE_KEY` env var and the `--software-key` decision
-/// are resolved inside `resolve_enrollment_selection`.
+/// HW-6: Build the enrollment status, preferring the ACTUAL persisted
+/// identity's `key_assurance` when enrolled (so `--software-key` accurately
+/// reports Level 1 Software even on a machine with Secure Enclave / TPM)
+/// and falling back to the fresh hardware probe before enrollment.
+pub fn build_enrollment_status_for_identity(
+    enrolled_assurance: Option<&str>,
+    probed: &hardware_key::EnrollmentKeySelection,
+) -> EnrollmentKeyStatusUi {
+    if let Some(wire) = enrolled_assurance {
+        if let Some(assurance) = hardware_key::KeyAssurance::from_wire_str(wire) {
+            let level = assurance.numeric_level();
+            let hardware_backed = level >= 2;
+            let summary = assurance.display_summary();
+            let detail = if hardware_backed {
+                format!("Enrolled identity uses {summary}.")
+            } else {
+                "Enrolled identity uses software key (encrypted at rest, Level 1).".to_string()
+            };
+            return EnrollmentKeyStatusUi {
+                backend: assurance.as_wire_str().to_string(),
+                level,
+                hardware_backed,
+                identity_line: format!("Identity: {summary}"),
+                summary,
+                detail,
+            };
+        }
+    }
+    build_enrollment_status(probed)
+}
+
+/// HW-6: Report the active enrolled identity's assurance level if an
+/// identity is already on disk, or the auto-selected hardware probe
+/// recommendation before enrollment. Never panics.
 pub fn current_enrollment_status() -> EnrollmentKeyStatusUi {
-    let selection = hardware_key::resolve_enrollment_selection(false);
-    build_enrollment_status(&selection)
+    let probed = hardware_key::resolve_enrollment_selection(false);
+    let id_path = ztlp_proto::agent::config::ztlp_state_dir()
+        .join(".ztlp")
+        .join("identity.json");
+    let enrolled_assurance = ztlp_proto::identity::NodeIdentity::load(&id_path)
+        .ok()
+        .and_then(|id| id.key_assurance);
+    build_enrollment_status_for_identity(enrolled_assurance.as_deref(), &probed)
 }
 
 // ── Enrollment ─────────────────────────────────────────────────────────
@@ -1185,6 +1220,10 @@ mod tests {
             hardware_available,
             reason: reason.to_string(),
             device_description: None,
+            // PR #195 review fix [1]: these pure-status tests model the
+            // PROBE result (pre-provisioning); the provisioned flag stays
+            // false and build_enrollment_status reports honestly from it.
+            hardware_key_provisioned: false,
         }
     }
 
@@ -1199,7 +1238,10 @@ mod tests {
         assert_eq!(ui.backend, "secure_enclave");
         assert_eq!(ui.level, 2);
         assert!(ui.hardware_backed);
-        assert_eq!(ui.summary, "Hardware-backed (macOS Secure Enclave, Level 2)");
+        assert_eq!(
+            ui.summary,
+            "Hardware-backed (macOS Secure Enclave, Level 2)"
+        );
         assert!(ui.identity_line.starts_with("Identity: "));
         assert!(ui.identity_line.contains("Level 2"));
     }

@@ -139,8 +139,19 @@ pub async fn enroll_with_token(
     // CI) it falls back transparently to a Level 1 software key — the
     // identity file is encrypted at rest (SEC-19). Enrollment NEVER fails
     // because hardware is missing.
-    let key_selection =
+    let probed_selection =
         crate::agent::hardware_key::resolve_enrollment_selection(opts.force_software_key);
+    // Actually provision/verify the hardware key before claiming hardware
+    // assurance. If provisioning fails at runtime (e.g. headless keychain or
+    // locked TPM), degrade honestly to Level 1 encrypted software identity.
+    let provision = crate::agent::hardware_key::provision_enrollment_hardware_key(
+        &probed_selection,
+        &crate::agent::hardware_key::SystemHardwareKeyProvisioner,
+    );
+    if let Some(ref why) = provision.failure_reason {
+        ui.say(&format!("  {} {}", ui.dim("!"), ui.dim(why)));
+    }
+    let key_selection = provision.selection;
     ui.say(&format!(
         "  {} {}",
         ui.dim("→"),

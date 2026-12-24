@@ -6465,13 +6465,33 @@ async fn connect_one(
         )
         .await?;
 
-    let handshake_result = crate::quic_transport::noise_stream::run_initiator_handshake(
-        &quic_conn,
-        identity,
-        responder_id,
-        service_hash,
-    )
-    .await
+    // PQ-6: when the operator opted into the hybrid PQ suite (via
+    // ZTLP_CRYPTO_SUITE, set by `ztlp agent start --pq` /
+    // `--crypto-suite hybrid-pq(-only)`), run the live 0x0002 wire
+    // negotiation on this dial. Classic leaves the wire byte-identical.
+    let pq_suite = crate::pq_transport::crypto_suite_config_from_env(None)
+        .map_err(|e| format!("invalid ZTLP_CRYPTO_SUITE: {}", e))?;
+    let handshake_result = match Some(pq_suite) {
+        Some(cfg) => {
+            crate::quic_transport::noise_stream::run_initiator_handshake_with_suite(
+                &quic_conn,
+                identity,
+                responder_id,
+                service_hash,
+                Some(&cfg),
+            )
+            .await
+        }
+        None => {
+            crate::quic_transport::noise_stream::run_initiator_handshake(
+                &quic_conn,
+                identity,
+                responder_id,
+                service_hash,
+            )
+            .await
+        }
+    }
     .map_err(|e| format!("QUIC Noise handshake failed: {}", e))?;
 
     Ok((quic_conn, handshake_result.session_id))

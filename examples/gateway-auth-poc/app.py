@@ -68,9 +68,10 @@ Replay protections (both enforced here, not just by the gateway):
 
 JSON support:
     All of `/` and `/level/{1,2,3,4}` answer with JSON (instead of HTML) when
-    the request carries `Accept: application/json` (first matching) or
+    the request explicitly carries `Accept: application/json` or
     `?format=json`, so automated tests and CLI tools can inspect responses
-    cleanly.
+    cleanly. HTML stays the default for `Accept: */*` and browser Accept
+    headers.
 
 Run:  python3 app.py        (listens on 0.0.0.0:$PORT, default 8080)
 Env:  PORT (default 8080), ZTLP_HEADER_HMAC_SECRET (shared HMAC secret),
@@ -80,6 +81,7 @@ Env:  PORT (default 8080), ZTLP_HEADER_HMAC_SECRET (shared HMAC secret),
 """
 import hashlib
 import hmac
+import html
 import json
 import os
 import time
@@ -146,6 +148,9 @@ _ASSURANCE_ALIASES = {
     # Level 2 — non-exportable hardware key
     "2": 2,
     "hardware": 2,
+    "hardware_key": 2,  # KeyAssurance::as_wire_str canonical spelling
+    "yubikey": 2,       # KeyAssurance::as_wire_str canonical spelling
+    "fido2": 2,         # KeyAssurance::as_wire_str canonical spelling
     "tpm": 2,
     "secure-enclave": 2,
     "secure_enclave": 2,  # gateway's canonical spelling (KeyAssurance wire)
@@ -221,26 +226,39 @@ def _parse_iso8601_utc(ts):
     ).timestamp()
 
 
+def _get_header(headers, name, default=""):
+    """Single case-insensitive header lookup helper.
+
+    EVERY consumer (verification, authorization, rendering) must read header
+    values through this helper so that e.g. `x-ztlp-assurance` (lowercase,
+    as some HTTP/1.1 clients send) resolves identically to `X-ZTLP-Assurance`.
+    Returns the first matching value, or `default` when absent.
+    """
+    name_l = name.lower()
+    for k, v in headers.items():
+        if k.lower() == name_l:
+            return v
+    return default
+
+
 def verify_signature(headers):
     """Recompute the HMAC-SHA256 the way the gateway does + compare, with
     audience-binding and timestamp-freshness checks on top of the raw HMAC.
 
     Returns (ok: bool, detail: str). `detail` always explains WHY, so a
-    failed check is debuggable without extra tooling.
+    failed check is debuggable without extra tooling. SECURITY: the computed
+    `expected` MAC is NEVER included in `detail` — returning it would hand
+    callers a signature oracle for arbitrary header sets.
     """
     if not HMAC_SECRET:
         return False, "no HMAC secret configured (set ZTLP_HEADER_HMAC_SECRET)"
-    provided = headers.get("X-ZTLP-Signature", "")
+    provided = _get_header(headers, "X-ZTLP-Signature")
     if not provided:
         return False, "missing X-ZTLP-Signature header"
 
     pairs = []
     for name in SIGNED_FIELDS:
-        val = ""
-        for k, v in headers.items():
-            if k.lower() == name:
-                val = v
-                break
+        val = _get_header(headers, name)
         pairs.append(f"{name}:{val}")
     pairs.sort()
     canonical = "\n".join(pairs)
@@ -248,14 +266,15 @@ def verify_signature(headers):
     hmac_ok = hmac.compare_digest(expected.lower(), provided.lower())
 
     if not hmac_ok:
-        return False, f"HMAC mismatch — signature does not match canonical headers\nexpected={expected}\nprovided={provided}"
+        # Generic message only — never leak the computed digest.
+        return False, "HMAC mismatch — signature does not match canonical headers"
 
     # Audience binding: even with a valid HMAC, reject if this request's
     # signed audience doesn't match what THIS deployment expects. This is
     # what stops a signature minted for a different service (sharing the
     # same --header-hmac-secret) from being replayed here.
     if EXPECTED_AUDIENCE:
-        audience = headers.get("X-ZTLP-Audience", "")
+        audience = _get_header(headers, "X-ZTLP-Audience")
         if audience != EXPECTED_AUDIENCE:
             return False, (
                 f"audience mismatch — signed for '{audience}', "
@@ -266,7 +285,7 @@ def verify_signature(headers):
     # Timestamp freshness: reject a signature (even a valid one) if it's
     # older than the allowed window. Bounds how long a captured header set
     # is replayable, independent of the gateway's own tunnel lifetime.
-    ts_raw = headers.get("X-ZTLP-Timestamp", "")
+    ts_raw = _get_header(headers, "X-ZTLP-Timestamp")
     try:
         ts_epoch = _parse_iso8601_utc(ts_raw)
     except (ValueError, TypeError):
@@ -282,16 +301,12 @@ def verify_signature(headers):
         # anything further in the future is suspicious.
         return False, f"timestamp is {(-age):.1f}s in the future — clock skew or forged"
 
-    return True, f"expected={expected}\nprovided={provided}\nage={age:.2f}s (max {MAX_TIMESTAMP_AGE_SECONDS}s)"
+    return True, f"signature valid (age={age:.2f}s, max {MAX_TIMESTAMP_AGE_SECONDS}s)"
 
 
 def _header(headers, name):
-    """Case-insensitive header lookup, '(absent)' when missing."""
-    name_l = name.lower()
-    for k, v in headers.items():
-        if k.lower() == name_l:
-            return v
-    return "(absent)"
+    """Case-insensitive header lookup for display, '(absent)' when missing."""
+    return _get_header(headers, name, "(absent)")
 
 
 # ── HTML rendering ─────────────────────────────────────────────────────────
@@ -390,15 +405,15 @@ def render(headers):
     status_color = "#0f0" if sig_ok else "#f44"
     status_text = "GATEWAY-AUTHENTICATED" if sig_ok else "NOT VERIFIED"
 
-    raw_assurance = headers.get("X-ZTLP-Assurance", "")
+    raw_assurance = _get_header(headers, "X-ZTLP-Assurance")
     level, level_label, level_desc = parse_assurance_level(raw_assurance)
-    raw_suite = headers.get("X-ZTLP-Crypto-Suite", "")
+    raw_suite = _get_header(headers, "X-ZTLP-Crypto-Suite")
     suite_raw, suite_badge = parse_crypto_suite(raw_suite)
 
     def h(name):
         return _header(headers, name)
 
-    # Build the human-readable header table
+    # Build the human-readable header table (HTML-escape all values)
     rows = []
     interesting = [
         "X-ZTLP-Authenticated",
@@ -416,24 +431,25 @@ def render(headers):
         "X-Forwarded-For",
     ]
     for name in interesting:
-        rows.append(f"<tr><td class='k'>{name}</td><td class='v'>{h(name)}</td></tr>")
+        rows.append(f"<tr><td class='k'>{html.escape(name)}</td>"
+                    f"<td class='v'>{html.escape(h(name))}</td></tr>")
 
-    detail_escaped = sig_detail.replace("\n", "<br>")
+    detail_escaped = html.escape(sig_detail).replace("\n", "<br>")
 
     if level == 0:
-        badge_level = f'<span class="badge l0"><span class="dot"></span>{level_label}</span>'
+        badge_level = f'<span class="badge l0"><span class="dot"></span>{html.escape(level_label)}</span>'
     else:
         badge_level = (f'<span class="badge l{level}"><span class="dot"></span>'
-                       f'{level_label} &mdash; {level_desc}</span>')
+                       f'{html.escape(level_label)} &mdash; {html.escape(level_desc)}</span>')
     if not suite_raw:
         badge_suite = ('<span class="badge unrep"><span class="dot"></span>'
                        'Post-Quantum Crypto Suite: Not reported by gateway</span>')
     elif "Hybrid PQ" in suite_badge:
         badge_suite = ('<span class="badge pq"><span class="dot"></span>'
-                       f'Post-Quantum Crypto Suite: {suite_badge}</span>')
+                       f'Post-Quantum Crypto Suite: {html.escape(suite_badge)}</span>')
     else:
         badge_suite = ('<span class="badge classic"><span class="dot"></span>'
-                       f'Post-Quantum Crypto Suite: {suite_badge}</span>')
+                       f'Post-Quantum Crypto Suite: {html.escape(suite_badge)}</span>')
 
     gate_rows = _gate_rows_html(headers, level, sig_ok)
 
@@ -458,11 +474,11 @@ def render(headers):
 
   <div class="banner">
     <div class="status">{status_text}</div>
-    <div class="who">Authenticated as <b>{h('X-ZTLP-Admin-Email')}</b>
-      &middot; device: <b>{h('X-ZTLP-Device-Name')}</b>
-      &middot; zone: <b>{h('X-ZTLP-Zone')}</b>
-      &middot; group: <b>{h('X-ZTLP-Group')}</b>
-      &middot; assurance: <b>{h('X-ZTLP-Assurance')}</b></div>
+    <div class="who">Authenticated as <b>{html.escape(h('X-ZTLP-Admin-Email'))}</b>
+      &middot; device: <b>{html.escape(h('X-ZTLP-Device-Name'))}</b>
+      &middot; zone: <b>{html.escape(h('X-ZTLP-Zone'))}</b>
+      &middot; group: <b>{html.escape(h('X-ZTLP-Group'))}</b>
+      &middot; assurance: <b>{html.escape(h('X-ZTLP-Assurance'))}</b></div>
   </div>
 
   <div class="badges">
@@ -513,9 +529,9 @@ def render(headers):
 def render_json(headers):
     """JSON mirror of the HTML dashboard — for automated tests and CLI tools."""
     sig_ok, sig_detail = verify_signature(headers)
-    raw_assurance = headers.get("X-ZTLP-Assurance", "")
+    raw_assurance = _get_header(headers, "X-ZTLP-Assurance")
     level, level_label, level_desc = parse_assurance_level(raw_assurance)
-    raw_suite = headers.get("X-ZTLP-Crypto-Suite", "")
+    raw_suite = _get_header(headers, "X-ZTLP-Crypto-Suite")
     suite_raw, suite_badge = parse_crypto_suite(raw_suite)
 
     gates = []
@@ -542,13 +558,13 @@ def render_json(headers):
         "authenticated": sig_ok,
         "status_text": "GATEWAY-AUTHENTICATED" if sig_ok else "NOT VERIFIED",
         "identity": {
-            "authenticated": headers.get("X-ZTLP-Authenticated", ""),
-            "admin_email": headers.get("X-ZTLP-Admin-Email", ""),
-            "device_name": headers.get("X-ZTLP-Device-Name", ""),
-            "zone": headers.get("X-ZTLP-Zone", ""),
-            "group": headers.get("X-ZTLP-Group", ""),
-            "audience": headers.get("X-ZTLP-Audience", ""),
-            "timestamp": headers.get("X-ZTLP-Timestamp", ""),
+            "authenticated": _get_header(headers, "X-ZTLP-Authenticated"),
+            "admin_email": _get_header(headers, "X-ZTLP-Admin-Email"),
+            "device_name": _get_header(headers, "X-ZTLP-Device-Name"),
+            "zone": _get_header(headers, "X-ZTLP-Zone"),
+            "group": _get_header(headers, "X-ZTLP-Group"),
+            "audience": _get_header(headers, "X-ZTLP-Audience"),
+            "timestamp": _get_header(headers, "X-ZTLP-Timestamp"),
         },
         "assurance": {
             "raw": raw_assurance,
@@ -564,31 +580,40 @@ def render_json(headers):
         "signature": {
             "valid": sig_ok,
             "detail": sig_detail,
-            "provided": headers.get("X-ZTLP-Signature", ""),
+            "provided": _get_header(headers, "X-ZTLP-Signature"),
         },
         "gates": gates,
     }
 
 
 def render_level_html(gate_num, min_level, gate_name, gate_req, level, level_label,
-                      level_desc, sig_ok, sig_detail):
-    """HTML body for a /level/{1..4} gate response."""
+                      level_desc, sig_ok, sig_detail, gate_status=""):
+    """HTML body for a /level/{1..4} gate response.
+
+    `gate_status` is the single gate decision computed by the handler
+    (granted / granted_unverified_sig / denied / presence_required); the
+    verdict text mirrors it so the body can never contradict the HTTP status.
+    """
     color = _LEVEL_COLORS[level]
-    if not sig_ok:
-        verdict = "DENIED — request signature not verified (spoofed headers never grant access)"
-        vclass = "bad"
-    elif level >= min_level:
+    if gate_status == "granted":
         verdict = "GRANTED"
         vclass = "ok"
-    elif min_level == 3:
+    elif gate_status == "granted_unverified_sig":
+        verdict = ("GRANTED (assurance level met) — WARNING: signature was "
+                   "NOT verified (no HMAC secret configured)")
+        vclass = "ok"
+    elif gate_status == "presence_required":
         verdict = "PRECONDITION REQUIRED — user-presence attestation needed (HTTP 428)"
+        vclass = "bad"
+    elif not sig_ok:
+        verdict = "DENIED — request signature not verified (spoofed headers never grant access)"
         vclass = "bad"
     else:
         verdict = "DENIED — assurance level below required minimum"
         vclass = "bad"
 
     extra = ""
-    if sig_ok and level < min_level and min_level == 3:
+    if gate_status == "presence_required":
         extra = """
   <div class="card">
     <h2>What to do</h2>
@@ -596,36 +621,36 @@ def render_level_html(gate_num, min_level, gate_name, gate_req, level, level_lab
     Touch ID, Windows Hello, or a YubiKey tap. Re-authenticate with a
     presence-attested key (Level 3+) and retry.</div>
   </div>"""
-    elif sig_ok and level < min_level:
+    elif gate_status == "denied" and sig_ok and level < min_level:
         extra = f"""
   <div class="card">
     <h2>What to do</h2>
-    <div>This gate requires <b>{gate_req}</b>. Your request presents
-    {level_label.lower()}. Re-authenticate with a qualifying key and retry.</div>
+    <div>This gate requires <b>{html.escape(gate_req)}</b>. Your request presents
+    {html.escape(level_label.lower())}. Re-authenticate with a qualifying key and retry.</div>
   </div>"""
 
-    css = _CSS.replace("__STATUS_COLOR__", "#0f0" if sig_ok else "#f44")
+    css = _CSS.replace("__STATUS_COLOR__", "#0f0" if sig_ok or gate_status == "granted_unverified_sig" else "#f44")
     return f"""<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{gate_name} — Level {min_level}+ Gate</title>
+<title>{html.escape(gate_name)} — Level {min_level}+ Gate</title>
 <style>{css}</style>
 </head>
 <body>
 <div class="wrap">
-  <h1>{gate_name} &mdash; <span class="mono">/level/{gate_num}</span> (Level {min_level}+)</h1>
-  <div class="sub">{gate_req}</div>
+  <h1>{html.escape(gate_name)} &mdash; <span class="mono">/level/{gate_num}</span> (Level {min_level}+)</h1>
+  <div class="sub">{html.escape(gate_req)}</div>
   <div class="banner">
-    <div class="status {vclass}">{verdict}</div>
-    <div class="who">Presented assurance: <b style="color:{color}">{level_label}</b> &mdash; {level_desc}</div>
+    <div class="status {vclass}">{html.escape(verdict)}</div>
+    <div class="who">Presented assurance: <b style="color:{color}">{html.escape(level_label)}</b> &mdash; {html.escape(level_desc)}</div>
   </div>
 {extra}
   <div class="card">
     <h2>Signature verification</h2>
     <div class="{'ok' if sig_ok else 'bad'}">{'&check; signature VALID' if sig_ok else '&times; signature INVALID'}</div>
-    <pre class="mono" style="margin-top:10px">{sig_detail.replace(chr(10), '<br>')}</pre>
+    <pre class="mono" style="margin-top:10px">{html.escape(sig_detail).replace(chr(10), '<br>')}</pre>
   </div>
   <div class="foot"><a href="/">&larr; Back to dashboard</a></div>
 </div>
@@ -635,24 +660,30 @@ def render_level_html(gate_num, min_level, gate_name, gate_req, level, level_lab
 
 
 def render_level_json(gate_num, min_level, gate_name, gate_req, headers,
-                      level, level_label, level_desc, sig_ok, sig_detail):
-    """JSON body for a /level/{1..4} gate response."""
-    if not sig_ok:
-        status, http_status = "denied_signature_unverified", 403
-    elif level >= min_level:
-        status, http_status = "granted", 200
-    elif min_level == 3:
-        status, http_status = "presence_required", 428
-    else:
-        status, http_status = "denied", 403
+                      level, level_label, level_desc, sig_ok, sig_detail,
+                      gate_status=""):
+    """JSON body for a /level/{1..4} gate response.
+
+    `gate_status` is the single gate decision computed by the handler; the
+    body's `status` field mirrors it exactly so body and HTTP status agree.
+    """
+    if not gate_status:
+        if not sig_ok:
+            gate_status, http_status = "denied_signature_unverified", 403
+        elif level >= min_level:
+            gate_status, http_status = "granted", 200
+        elif min_level == 3:
+            gate_status, http_status = "presence_required", 428
+        else:
+            gate_status, http_status = "denied", 403
     body = {
         "gate": f"/level/{gate_num}",
         "name": gate_name,
         "min_level": min_level,
         "requirement": gate_req,
-        "status": status,
+        "status": gate_status,
         "assurance": {
-            "raw": headers.get("X-ZTLP-Assurance", ""),
+            "raw": _get_header(headers, "X-ZTLP-Assurance"),
             "level": level,
             "label": level_label,
             "description": level_desc,
@@ -660,7 +691,7 @@ def render_level_json(gate_num, min_level, gate_name, gate_req, headers,
         "signature_valid": sig_ok,
         "signature_detail": sig_detail,
     }
-    if status == "presence_required":
+    if gate_status == "presence_required":
         body["presence_required"] = {
             "reason": "presence_required",
             "min_level": min_level,
@@ -695,10 +726,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _wants_json(self, query):
-        """JSON mode: `?format=json` query param, or an Accept header whose
-        FIRST media type is application/json (or */* when nothing more
-        specific is offered). A browser's default
-        `text/html,application/xhtml+xml,...` Accept does NOT trigger JSON."""
+        """JSON mode: `?format=json` query param, or an explicit
+        `Accept: application/json` header. HTML stays the default for
+        `Accept: */*` and browser Accept headers — only callers that ask
+        for JSON specifically get the JSON mirror."""
         if parse_qs(query).get("format", [""])[0].lower() == "json":
             return True
         accept = self.headers.get("Accept", "")
@@ -706,7 +737,7 @@ class Handler(BaseHTTPRequestHandler):
             media = part.split(";")[0].strip().lower()
             if not media:
                 continue
-            return media in ("application/json", "*/*")
+            return media == "application/json"
         return False
 
     def do_GET(self):
@@ -737,10 +768,19 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_level(self, gnum, headers, want_json):
         """4-Level Assurance Gate (HW-7).
 
-        Security rule: when HMAC_SECRET is configured, a VALID signature is
-        required BEFORE the assurance level is consulted — a request that
-        spoofs X-ZTLP-Assurance: 4 without a valid signature is rejected 403.
-        Never trust unverified headers!
+        One gate decision, used consistently for BOTH the HTTP status and the
+        body (HTML and JSON):
+          - With ZTLP_HEADER_HMAC_SECRET configured: a VALID signature is
+            required FIRST — a request that spoofs X-ZTLP-Assurance: 4
+            without one is 403. Never trust unverified headers!
+          - Without the secret (verification disabled): the gate still
+            requires the assurance level, but the response honestly reports
+            that the signature was not verified ("granted_unverified_sig",
+            signature_valid: false). Status and body always agree.
+
+        Header values are read through _get_header (case-insensitive) so a
+        lowercase `x-ztlp-assurance` resolves exactly like the Title-Case
+        form that verification used.
         """
         gnum = gnum.strip("/")
         if gnum not in GATES:
@@ -765,21 +805,36 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._respond(403, render_level_html(
                     gnum, min_level, gate_name, gate_req,
-                    parse_assurance_level(headers.get("X-ZTLP-Assurance", ""))[0],
-                    *parse_assurance_level(headers.get("X-ZTLP-Assurance", ""))[1:],
+                    parse_assurance_level(
+                        _get_header(headers, "X-ZTLP-Assurance"))[0],
+                    *parse_assurance_level(
+                        _get_header(headers, "X-ZTLP-Assurance"))[1:],
                     sig_ok=False, sig_detail=sig_detail))
             return
 
-        raw_assurance = headers.get("X-ZTLP-Assurance", "")
+        # Same header value verification used, through the same helper.
+        raw_assurance = _get_header(headers, "X-ZTLP-Assurance")
         level, level_label, level_desc = parse_assurance_level(raw_assurance)
 
-        if level >= min_level:
-            status = 200
-        elif min_level == 3:
-            # HW-7: presence challenge — HTTP 428 with the required header.
-            status = 428
+        # Single gate decision: status code AND body are derived from this.
+        if sig_ok:
+            if level >= min_level:
+                status, g_status = 200, "granted"
+            elif min_level == 3:
+                # HW-7: presence challenge — HTTP 428 with the required header.
+                status, g_status = 428, "presence_required"
+            else:
+                status, g_status = 403, "denied"
         else:
-            status = 403
+            # No secret configured (or verification disabled): pass through
+            # on the assurance level, but the body says so — the signature
+            # was NOT verified. Status and body always agree.
+            if level >= min_level:
+                status, g_status = 200, "granted_unverified_sig"
+            elif min_level == 3:
+                status, g_status = 428, "presence_required"
+            else:
+                status, g_status = 403, "denied"
 
         extra = {}
         if status == 428:
@@ -788,12 +843,13 @@ class Handler(BaseHTTPRequestHandler):
         if want_json:
             body = render_level_json(gnum, min_level, gate_name, gate_req, headers,
                                      level, level_label, level_desc,
-                                     sig_ok, sig_detail)
+                                     sig_ok, sig_detail, gate_status=g_status)
             self._respond(status, body, extra_headers=extra)
         else:
             self._respond(status, render_level_html(
                 gnum, min_level, gate_name, gate_req,
-                level, level_label, level_desc, sig_ok, sig_detail),
+                level, level_label, level_desc, sig_ok, sig_detail,
+                gate_status=g_status),
                 extra_headers=extra)
 
     do_HEAD = do_GET  # keep it simple

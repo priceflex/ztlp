@@ -23,6 +23,12 @@ Scenario groups:
      grant access, no matter what level they claim.
   D. PQC badge: X-ZTLP-Crypto-Suite: 0x0002 renders the Hybrid PQ ML-KEM-768
      badge on / (HTML + JSON); absence renders "Not reported by gateway".
+  F. PR #194 review regressions: lowercase x-ztlp-assurance / lowercase
+     x-ztlp-crypto-suite headers resolve like Title-Case; canonical
+     KeyAssurance wire values (yubikey / fido2) map to the hardware tier;
+     Accept: */* keeps the HTML default; an XSS probe in
+     X-ZTLP-Crypto-Suite is HTML-escaped; and HMAC-mismatch responses never
+     leak the computed expected digest (no signature oracle).
 
 The 8-field HMAC canonical form is identical to the gateway's
 (proto/src/http_injector.rs): sorted lowercased "name:value" pairs joined by
@@ -244,7 +250,7 @@ def scenario_b_levels():
                 pr = hdrs.get("x-ztlp-presence-required", "")
                 ok = ok and pr == "level=3; reason=presence_required"
                 detail += f" X-ZTLP-Presence-Required={pr!r}"
-                ok = ok and "Touch ID" in body or "presence" in body.lower()
+                ok = ok and ("Touch ID" in body or "presence" in body.lower())
             elif want == 403 and i in (1, 3):
                 # Clear denial messaging for the hardware/vault gates.
                 ok = ok and ("DENIED" in body or "denied" in body.lower()
@@ -406,6 +412,90 @@ def scenario_e_presence_challenge():
     check("E2 /level/3 JSON 428 presence_required block", ok, f"HTTP {status}")
 
 
+def scenario_f_regressions():
+    """Regression tests for the PR #194 review fixes (case-insensitive
+    header handling, canonical KeyAssurance wire values, Accept: */* -> HTML,
+    HTML-escaped crypto-suite header, no signature-oracle leak)."""
+    print("\n── F. PR #194 review regressions ──")
+    ts = iso(time.time())
+
+    # F1: lowercase x-ztlp-assurance resolves exactly like Title-Case
+    # (both in the /level gate AND on the dashboard badge).
+    fields = base_fields(ts=ts, assurance="hardware")
+    lines = [f"GET /level/2 HTTP/1.1", "Host: 127.0.0.1"]
+    for k, v in fields.items():
+        lines.append(f"{k}: {v}")
+    lines.append(f"X-ZTLP-Signature: {sign(fields, SECRET)}")
+    lines.append("x-ztlp-assurance: hardware")  # duplicate, lowercase
+    lines.append("x-ztlp-crypto-suite: 0x0002")
+    lines.append("Connection: close")
+    lines.append("")
+    lines.append("")
+    status, hdrs, body = raw_request("\r\n".join(lines))
+    check("F1 lowercase x-ztlp-assurance /level/2 -> 200", status == 200,
+          f"HTTP {status}")
+
+    # F2: canonical KeyAssurance::as_wire_str values yubikey / fido2 map to
+    # the hardware tier (level 2): /level/1 and /level/2 pass.
+    for assurance, label in (("yubikey", "yubikey"), ("fido2", "fido2")):
+        fields = base_fields(ts=ts, assurance=assurance)
+        status, _, _ = hit("/level/2", fields)
+        check(f"F2 canonical {label} maps to hardware tier -> /level/2 = 200",
+              status == 200, f"HTTP {status}")
+        status, _, _ = hit("/level/3", fields)
+        check(f"F2 canonical {label} is NOT presence-attested -> /level/3 = 428",
+              status == 428, f"HTTP {status}")
+
+    # F3: Accept: */* keeps the HTML default (only explicit
+    # application/json or ?format=json flips to JSON).
+    fields = base_fields(ts=ts, assurance="hardware")
+    status, hdrs, body = hit("/", fields,
+                             extra_headers=[("Accept", "*/*")])
+    check("F3 Accept: */* -> HTML (not JSON)",
+          status == 200 and hdrs.get("content-type", "").startswith("text/html")
+          and "<!doctype html>" in body.lower(),
+          f"HTTP {status} ct={hdrs.get('content-type', '')!r}")
+
+    # F4: an XSS probe in X-ZTLP-Crypto-Suite is HTML-escaped everywhere —
+    # raw <script> never appears; the escaped entity does.
+    xss = "<script>alert(1)</script>"
+    fields = base_fields(ts=ts, assurance="hardware")
+    status, _, body = hit("/", fields,
+                          extra_headers=[("X-ZTLP-Crypto-Suite", xss)])
+    check("F4 <script> in X-ZTLP-Crypto-Suite is HTML-escaped (dashboard)",
+          status == 200 and "<script>alert(1)</script>" not in body
+          and "&lt;script&gt;" in body,
+          f"HTTP {status}")
+    # ... and an XSS probe in X-ZTLP-Assurance is escaped in the dashboard
+    # header table + banner too.
+    xss_assurance = "<img src=x onerror=alert(1)>"
+    status, _, body = hit("/", base_fields(ts=ts, assurance=xss_assurance))
+    check("F4 <img onerror> in X-ZTLP-Assurance is HTML-escaped (dashboard)",
+          status == 200 and xss_assurance not in body
+          and "&lt;img" in body,
+          f"HTTP {status}")
+
+    # F5: an HMAC mismatch must NOT leak the computed expected digest —
+    # no signature-oracle in either the HTML or the JSON failure response.
+    fields = base_fields(ts=ts, assurance="4")
+    status, _, body = hit("/level/1", fields, secret="0" * 64)
+    check("F5 HMAC mismatch HTML -> no expected=<hex> leak",
+          status == 403 and "HMAC mismatch" in body
+          and "expected=" not in body,
+          f"HTTP {status}")
+    status, _, body = hit("/level/1", fields, secret="0" * 64,
+                          accept_json=True)
+    check("F5 HMAC mismatch JSON -> no expected=<hex> leak",
+          status == 403 and "expected=" not in body,
+          f"HTTP {status}")
+    # Dashboard path: same rule (detail is generic, no computed MAC).
+    status, _, body = hit("/", fields, secret="0" * 64)
+    check("F5 HMAC mismatch dashboard -> no expected=<hex> leak",
+          status == 200 and "expected=" not in body
+          and "HMAC mismatch" in body,
+          f"HTTP {status}")
+
+
 def main():
     proc = start_server()
     try:
@@ -416,6 +506,7 @@ def main():
         scenario_c_spoof_rejected()
         scenario_d_crypto_badge()
         scenario_e_presence_challenge()
+        scenario_f_regressions()
     finally:
         proc.terminate()
         try:

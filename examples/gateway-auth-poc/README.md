@@ -52,9 +52,14 @@ forms and numeric level forms to a level:
 |---|---|---|
 | 4 | Level 4 — Attested Hardware | `4`, `hardware-attested`, `attested`, `level4`, `l4` |
 | 3 | Level 3 — Hardware + User Presence | `3`, `hardware-presence`, `presence`, `level3`, `l3` |
-| 2 | Level 2 — Hardware Key | `2`, `hardware`, `tpm`, `secure-enclave` (and `secure_enclave`), `level2`, `l2` |
+| 2 | Level 2 — Hardware Key | `2`, `hardware`, `hardware_key`, `yubikey`, `fido2`, `tpm`, `secure-enclave` (and `secure_enclave`), `level2`, `l2` |
 | 1 | Level 1 — Software Key | `1`, `software`, `level1`, `l1` |
 | 0 | Level 0 — Unknown / Unverified | anything else, `unknown`, `""` |
+
+`hardware_key`, `yubikey`, and `fido2` are the canonical `KeyAssurance::as_wire_str`
+values emitted by the gateway (see `proto/src/agent/hardware_key.rs`). They map to
+the hardware tier (Level 2) — device type alone does not imply verified presence or
+manufacturer attestation.
 
 ## The 4-Level Gates
 
@@ -111,8 +116,7 @@ curl.exe -s -m 20 -o body.html -w "HTTP %{http_code} t=%{time_total}s" \
 
 Expect `HTTP 200`, and in `body.html`:
 - `GATEWAY-AUTHENTICATED` (not `NOT VERIFIED`)
-- `✓ signature VALID` with `expected=` == `provided=`
-- `age=` well under the 30s max
+- `✓ signature VALID` with `age=` well under the 30s max
 - an **Assurance Level** badge (e.g. `Level 2 — Hardware Key`) and a
   **Post-Quantum Crypto Suite** badge (`0x0002 (X25519+ML-KEM-768 Hybrid PQ)`
   when the tunnel negotiated the hybrid suite, `0x0001 (Classic X25519)` for
@@ -163,14 +167,40 @@ with the level you want to test (the HMAC secret must match the server's):
 ```bash
 SECRET=<your 64-hex secret>
 TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-# canonical = sorted lowercased "name:value" lines joined by \n
-CANON=$(printf 'x-ztlp-assurance:hardware\nx-ztlp-audience:web\n...' | sort)
-SIG=$(printf '%s' "$CANON" | openssl dgst -sha256 -hmac "$SECRET" -hex)
+
+# Canonical form = the eight signed fields, sorted lowercased "name:value"
+# lines joined by \n (no trailing newline). Every field the server signs must
+# appear here with the SAME value you send in the request headers; an omitted
+# header contributes its empty value. Keep this in sync with the curl below.
+CANON=$(printf '%s\n' \
+  'x-ztlp-admin-email:demo-user@example.ztlp' \
+  'x-ztlp-assurance:hardware' \
+  'x-ztlp-audience:web' \
+  'x-ztlp-authenticated:1' \
+  'x-ztlp-device-name:poc-test-device' \
+  'x-ztlp-group:poc-group' \
+  "x-ztlp-timestamp:$TS" \
+  'x-ztlp-zone:poc-zone' | sort)
+
+# SIG = only the hexadecimal digest (openssl's -hex prints "<stdin>= HMAC...";
+# cut it down to the bare digest).
+SIG=$(printf '%s' "$CANON" | openssl dgst -sha256 -hmac "$SECRET" -hex | awk '{print $NF}')
 
 curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:18080/level/2 \
-  -H "X-ZTLP-Assurance: hardware" -H "X-ZTLP-Audience: web" \
-  -H "X-ZTLP-Timestamp: $TS" -H "X-ZTLP-Signature: $SIG"
+  -H "X-ZTLP-Authenticated: 1" \
+  -H "X-ZTLP-Admin-Email: demo-user@example.ztlp" \
+  -H "X-ZTLP-Device-Name: poc-test-device" \
+  -H "X-ZTLP-Zone: poc-zone" \
+  -H "X-ZTLP-Group: poc-group" \
+  -H "X-ZTLP-Assurance: hardware" \
+  -H "X-ZTLP-Audience: web" \
+  -H "X-ZTLP-Timestamp: $TS" \
+  -H "X-ZTLP-Signature: $SIG"
 ```
+
+All eight header values above must match the canonical `CANON` block exactly
+(case-insensitively; the server lowercases the names). Change a value in one
+place and change it in the other, or the HMAC will not match.
 
 …or simply use `verify_direct.py`, which does all of this for you and prints
 a PASS/FAIL line per check. To see the PQC badge, add

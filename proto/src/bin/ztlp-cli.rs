@@ -2115,9 +2115,14 @@ fn resolve_identity_path(key_path: &Option<PathBuf>, ztlp_dir: &Path) -> Option<
 /// **Fail-closed policy** (unchanged in spirit): any path that CANNOT carry
 /// the PQ preamble must reject `hybrid-pq-only` rather than silently
 /// establish a classic session.
+///
+/// The `transport` parameter indicates which transport will be used:
+/// - `"quic"` (default): PQ preamble is wired, all suites work
+/// - `"udp"` (legacy raw-UDP): PQ preamble is NOT wired; hybrid-pq-only must fail
 fn validate_crypto_suite_enforcement(
     command: &str,
     cfg: &CryptoSuiteConfig,
+    transport: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match cfg {
         CryptoSuiteConfig::Classic => {
@@ -2130,6 +2135,9 @@ fn validate_crypto_suite_enforcement(
             // and both sides run the hybrid handshake. A classic-only peer
             // answers PQ_REJECT and the session falls back to 0x0001
             // (fallback allowed in this mode only).
+            //
+            // Raw-UDP paths do NOT wire the PQ preamble; hybrid-pq on UDP
+            // will silently use classic 0x0001 (acceptable: fallback allowed).
             debug!(
                 "ztlp {command}: hybrid-pq — live PQ_OFFER/PQ_ACK preamble runs 0x0002 \
                  when the peer supports it (fallback to 0x0001 allowed)"
@@ -2137,10 +2145,19 @@ fn validate_crypto_suite_enforcement(
             Ok(())
         }
         CryptoSuiteConfig::HybridPqOnly => {
-            // PQ-6: live 0x0002 negotiation is wired. The wire negotiation
-            // REQUIRES 0x0002: a peer that cannot answer PQ_ACK(0x0002)
-            // fails the handshake closed (no silent downgrade). The gate
-            // passes; enforcement happens on the wire.
+            // PQ-6: live 0x0002 negotiation is wired on QUIC. The wire
+            // negotiation REQUIRES 0x0002: a peer that cannot answer
+            // PQ_ACK(0x0002) fails the handshake closed (no silent downgrade).
+            //
+            // Raw-UDP paths do NOT wire the PQ preamble. hybrid-pq-only on
+            // UDP would silently establish a classic session (unacceptable).
+            // Fail closed: reject this combination before starting the UDP path.
+            if transport.eq_ignore_ascii_case("udp") {
+                return Err(format!(
+                    "hybrid-pq-only requires QUIC transport; raw-UDP does not wire the PQ preamble"
+                )
+                .into());
+            }
             debug!(
                 "ztlp {command}: hybrid-pq-only — live PQ negotiation requires 0x0002; \
                  a peer that cannot negotiate it fails closed"
@@ -15646,7 +15663,7 @@ async fn main() {
             // PQ-5 security gate: validate that the requested suite can actually
             // be enforced by the live transport. hybrid-pq-only fails closed
             // (exit code 2) until the PqTransportHandshake is wired in.
-            if let Err(e) = validate_crypto_suite_enforcement("connect", &suite_cfg) {
+            if let Err(e) = validate_crypto_suite_enforcement("connect", &suite_cfg, transport) {
                 eprintln!("{} {}", c_red("error:"), e);
                 std::process::exit(2);
             }
@@ -15893,7 +15910,7 @@ format. Use only while upgrading peers."
             // PQ-5 security gate: validate that the requested suite can actually
             // be enforced by the live transport. hybrid-pq-only fails closed
             // (exit code 2) until the PqTransportHandshake is wired in.
-            if let Err(e) = validate_crypto_suite_enforcement("listen", &suite_cfg) {
+            if let Err(e) = validate_crypto_suite_enforcement("listen", &suite_cfg, "quic") {
                 eprintln!("{} {}", c_red("error:"), e);
                 std::process::exit(2);
             }
@@ -16208,7 +16225,7 @@ format. Use only while upgrading peers."
                 // PQ-5 security gate: validate that the requested suite can actually
                 // be enforced by the live transport. hybrid-pq-only fails closed
                 // (exit code 2) until the PqTransportHandshake is wired in.
-                if let Err(e) = validate_crypto_suite_enforcement("agent", &suite_cfg) {
+                if let Err(e) = validate_crypto_suite_enforcement("agent", &suite_cfg, "quic") {
                     eprintln!("{} {}", c_red("error:"), e);
                     std::process::exit(2);
                 }
@@ -16399,7 +16416,8 @@ mod tests {
         #[test]
         fn enforcement_classic_ok() {
             // Classic is already enforced by the live transport — must pass.
-            let result = validate_crypto_suite_enforcement("connect", &CryptoSuiteConfig::Classic);
+            let result =
+                validate_crypto_suite_enforcement("connect", &CryptoSuiteConfig::Classic, "quic");
             assert!(result.is_ok(), "classic must pass validation");
         }
 
@@ -16407,7 +16425,8 @@ mod tests {
         fn enforcement_hybrid_pq_ok_live_negotiation() {
             // PQ-6: hybrid-pq now runs the LIVE 0x0002 wire negotiation
             // (PQ_OFFER/PQ_ACK preamble) — no "not yet active" warning.
-            let result = validate_crypto_suite_enforcement("connect", &CryptoSuiteConfig::HybridPq);
+            let result =
+                validate_crypto_suite_enforcement("connect", &CryptoSuiteConfig::HybridPq, "quic");
             assert!(
                 result.is_ok(),
                 "hybrid-pq must pass validation (live 0x0002 negotiation wired)"
@@ -16420,8 +16439,11 @@ mod tests {
             // wire negotiation REQUIRES 0x0002 and fails closed on the wire
             // (PqWireError::Downgrade / QuicTransportError::Handshake) when
             // the peer cannot negotiate it. The gate itself passes.
-            let result =
-                validate_crypto_suite_enforcement("connect", &CryptoSuiteConfig::HybridPqOnly);
+            let result = validate_crypto_suite_enforcement(
+                "connect",
+                &CryptoSuiteConfig::HybridPqOnly,
+                "quic",
+            );
             assert!(
                 result.is_ok(),
                 "hybrid-pq-only must pass the gate — enforcement happens on the wire"
@@ -16433,26 +16455,42 @@ mod tests {
             // The same gate applies to listen and agent subcommands. With
             // PQ-6 all three now pass for hybrid-pq(-only): the live wire
             // negotiation carries 0x0002 end to end.
-            assert!(
-                validate_crypto_suite_enforcement("listen", &CryptoSuiteConfig::Classic).is_ok()
-            );
-            assert!(
-                validate_crypto_suite_enforcement("listen", &CryptoSuiteConfig::HybridPq).is_ok()
-            );
-            assert!(
-                validate_crypto_suite_enforcement("listen", &CryptoSuiteConfig::HybridPqOnly)
-                    .is_ok()
-            );
-            assert!(
-                validate_crypto_suite_enforcement("agent", &CryptoSuiteConfig::Classic).is_ok()
-            );
-            assert!(
-                validate_crypto_suite_enforcement("agent", &CryptoSuiteConfig::HybridPq).is_ok()
-            );
-            assert!(
-                validate_crypto_suite_enforcement("agent", &CryptoSuiteConfig::HybridPqOnly)
-                    .is_ok()
-            );
+            assert!(validate_crypto_suite_enforcement(
+                "listen",
+                &CryptoSuiteConfig::Classic,
+                "quic"
+            )
+            .is_ok());
+            assert!(validate_crypto_suite_enforcement(
+                "listen",
+                &CryptoSuiteConfig::HybridPq,
+                "quic"
+            )
+            .is_ok());
+            assert!(validate_crypto_suite_enforcement(
+                "listen",
+                &CryptoSuiteConfig::HybridPqOnly,
+                "quic"
+            )
+            .is_ok());
+            assert!(validate_crypto_suite_enforcement(
+                "agent",
+                &CryptoSuiteConfig::Classic,
+                "quic"
+            )
+            .is_ok());
+            assert!(validate_crypto_suite_enforcement(
+                "agent",
+                &CryptoSuiteConfig::HybridPq,
+                "quic"
+            )
+            .is_ok());
+            assert!(validate_crypto_suite_enforcement(
+                "agent",
+                &CryptoSuiteConfig::HybridPqOnly,
+                "quic"
+            )
+            .is_ok());
         }
     }
 

@@ -270,8 +270,10 @@ async fn hybrid_pq_client_falls_back_to_classic_against_classic_server() {
     let server_outcome = server_outcome.expect("responder negotiation");
     assert_eq!(server_outcome, PqWireOutcome::NoPreamble);
     let client_outcome = client_outcome.expect("initiator negotiation");
-    // The HybridPq initiator fell back cleanly to 0x0001.
-    assert_eq!(client_outcome, PqWireOutcome::FellBackToClassic);
+    // MAJ[5]: The HybridPq initiator's PQ_OFFER timed out (peer was silent).
+    // The stream is now dirty (offer bytes written, no answer consumed), so
+    // we return PeerSilentReconnectClassic to signal the caller must reconnect.
+    assert_eq!(client_outcome, PqWireOutcome::PeerSilentReconnectClassic);
     assert_eq!(client_outcome.negotiated_suite(), SuiteId::DEFAULT_CLASSIC);
 }
 

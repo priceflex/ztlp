@@ -68,6 +68,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "tokio-runtime")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{info, warn};
 use ztlp_crypto::backend::DefaultBackend;
@@ -91,9 +92,6 @@ pub const PQ_WIRE_VERSION: u8 = 1;
 /// tag/version/suite bytes so a bit-flip (e.g. 0x0002 → 0x0001) is detected
 /// even before the encrypted Offer/Ack TLVs are read.
 pub const PQ_WIRE_FRAME_LEN: usize = 36;
-/// Largest suite id we accept on the wire (guards the length check below).
-const PQ_WIRE_MAX_SUITE: u16 = 0xFFFF;
-
 /// How long the initiator waits for the responder's answer to its
 /// `PQ_OFFER` preamble before treating the peer as a pure pre-PQ peer
 /// (which never reads the preamble and never answers). `HybridPq` falls
@@ -116,13 +114,20 @@ pub enum PqWireOutcome {
     /// the initiator falls back cleanly to classic `0x0001`; in
     /// `HybridPqOnly` mode this is an error (no silent downgrade).
     FellBackToClassic,
+    /// The initiator's `PQ_OFFER` was sent but the peer did not answer
+    /// (timeout). The stream is now dirty (offer bytes written, no answer
+    /// consumed) — the caller MUST reconnect on a fresh connection to run
+    /// the classic handshake. This is NOT a clean fallback.
+    PeerSilentReconnectClassic,
 }
 
 impl PqWireOutcome {
     /// The suite the session will actually run.
     pub fn negotiated_suite(&self) -> SuiteId {
         match self {
-            Self::NoPreamble | Self::FellBackToClassic => SuiteId::DEFAULT_CLASSIC,
+            Self::NoPreamble | Self::FellBackToClassic | Self::PeerSilentReconnectClassic => {
+                SuiteId::DEFAULT_CLASSIC
+            }
             Self::HybridNegotiated => SuiteId::DEFAULT_HYBRID_KEX,
         }
     }
@@ -133,6 +138,9 @@ impl PqWireOutcome {
             Self::NoPreamble => "classic (0x0001, no PQ preamble)",
             Self::HybridNegotiated => "0x0002 (X25519+ML-KEM-768, PQ_ACK)",
             Self::FellBackToClassic => "0x0001 (PQ rejected — fallback allowed)",
+            Self::PeerSilentReconnectClassic => {
+                "0x0001 (peer silent — stream dirty, reconnect required)"
+            }
         }
     }
 }
@@ -192,9 +200,6 @@ impl PqWireFrame {
             return Err(format!("unsupported PQ wire version {version}"));
         }
         let suite = SuiteId(u16::from_be_bytes([buf[2], buf[3]]));
-        if suite.0 > PQ_WIRE_MAX_SUITE {
-            return Err(format!("suite id {} out of range", suite.0));
-        }
         let expected = Self::digest(tag, version, suite);
         if buf[4..PQ_WIRE_FRAME_LEN] != expected {
             return Err(
@@ -324,6 +329,7 @@ pub fn encode_pq_reject() -> Vec<u8> {
 ///     that does not read the preamble) → `HybridPqOnly` fails closed;
 ///     `HybridPq` falls back to classic (the spec's "responder doesn't
 ///     support 0x0002" case).
+#[cfg(feature = "tokio-runtime")]
 pub async fn negotiate_initiator_stream<S>(
     stream: &mut S,
     config: &CryptoSuiteConfig,
@@ -356,9 +362,10 @@ where
                         _ => {
                             info!(
                                 "PQ wire: peer did not answer the PQ_OFFER (pre-PQ peer) — \
-                                 falling back to 0x0001 (hybrid-pq allows fallback)"
+                                 stream is dirty (offer bytes written, no answer consumed); \
+                                 caller MUST reconnect on a fresh connection for classic 0x0001"
                             );
-                            Ok(PqWireOutcome::FellBackToClassic)
+                            Ok(PqWireOutcome::PeerSilentReconnectClassic)
                         }
                     };
                 }
@@ -425,6 +432,7 @@ where
 /// A pure pre-PQ peer that never reads the preamble simply never answers
 /// (the initiator's read fails / times out and the session fails closed —
 /// no silent downgrade).
+#[cfg(feature = "tokio-runtime")]
 pub async fn negotiate_responder_stream<S>(
     stream: &mut S,
     config: &CryptoSuiteConfig,
@@ -457,6 +465,15 @@ where
             let reject = encode_pq_reject();
             stream.write_all(&reject).await?;
             stream.flush().await?;
+            // HybridPqOnly must fail closed after sending PQ_REJECT —
+            // no silent downgrade to classic.
+            if matches!(config, CryptoSuiteConfig::HybridPqOnly) {
+                return Err(PqWireError::Downgrade(
+                    "responder rejected 0x0002; hybrid-pq-only fails closed \
+                     (no silent downgrade to 0x0001)"
+                        .to_string(),
+                ));
+            }
             Ok(PqWireOutcome::FellBackToClassic)
         }
     }
@@ -467,6 +484,7 @@ where
 /// The offer is one datagram; the answer is awaited as one datagram from
 /// the same socket. Returns [`PqWireOutcome::NoPreamble`] for `Classic`
 /// without touching the socket.
+#[cfg(feature = "tokio-runtime")]
 pub async fn negotiate_initiator_datagram(
     socket: &tokio::net::UdpSocket,
     peer: std::net::SocketAddr,
@@ -620,6 +638,7 @@ pub struct PqWireSession {
 
 impl PqWireSession {
     /// Run the initiator side of the wire negotiation over `stream`.
+    #[cfg(feature = "tokio-runtime")]
     pub async fn initiator<S>(
         stream: &mut S,
         config: &CryptoSuiteConfig,
@@ -637,6 +656,7 @@ impl PqWireSession {
     }
 
     /// Run the responder side of the wire negotiation over `stream`.
+    #[cfg(feature = "tokio-runtime")]
     pub async fn responder<S>(
         stream: &mut S,
         config: &CryptoSuiteConfig,
@@ -652,9 +672,11 @@ impl PqWireSession {
             PqWireOutcome::HybridNegotiated => Some(SuiteOffer {
                 suites: vec![SuiteId::DEFAULT_HYBRID_KEX],
             }),
-            PqWireOutcome::FellBackToClassic => Some(SuiteOffer {
-                suites: vec![SuiteId::DEFAULT_CLASSIC],
-            }),
+            PqWireOutcome::FellBackToClassic | PqWireOutcome::PeerSilentReconnectClassic => {
+                Some(SuiteOffer {
+                    suites: vec![SuiteId::DEFAULT_CLASSIC],
+                })
+            }
             PqWireOutcome::NoPreamble => None,
         };
         Ok(Self { outcome, offer })
@@ -691,7 +713,9 @@ impl PqWireSession {
     pub fn ack_frame(&self) -> Option<Vec<u8>> {
         match self.outcome {
             PqWireOutcome::HybridNegotiated => Some(encode_pq_ack(SuiteId::DEFAULT_HYBRID_KEX)),
-            PqWireOutcome::FellBackToClassic => Some(encode_pq_reject()),
+            PqWireOutcome::FellBackToClassic | PqWireOutcome::PeerSilentReconnectClassic => {
+                Some(encode_pq_reject())
+            }
             PqWireOutcome::NoPreamble => None,
         }
     }

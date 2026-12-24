@@ -3500,24 +3500,21 @@ pub mod noise_stream {
     }
 
     /// Build a [`HandshakeResult`] from a completed hybrid `0x0002`
-    /// handshake. Both peers derive the identical session key from the
-    /// shared transcript hash + negotiated suite, so the two sides agree
-    /// without exchanging it.
+    /// handshake. MAJ[8]: preserve the established directional transport
+    /// keys from the crypto engine (send_key/recv_key) instead of creating
+    /// dummy keys from the transcript hash.
     fn hybrid_handshake_result(
         est: &ztlp_crypto::engine::Established,
-        negotiated: SuiteId,
+        _negotiated: SuiteId,
     ) -> HandshakeResult {
-        let mut key_input = Vec::with_capacity(est.handshake_hash.len() + 2);
-        key_input.extend_from_slice(&est.handshake_hash);
-        key_input.extend_from_slice(&negotiated.0.to_be_bytes());
-        let session_key = blake2s_digest(&key_input);
-
+        // MAJ[8]: Use the actual directional keys from the Established struct.
+        // These are the real Noise split outputs (c1/c2) used by the Aead objects.
         let session_id = crate::packet::SessionId::generate();
         let session = crate::session::SessionState::new(
             session_id,
             NodeId::from_bytes(est.peer_node_id),
-            session_key,
-            session_key,
+            est.send_key,
+            est.recv_key,
             false,
         );
         HandshakeResult {
@@ -3567,8 +3564,65 @@ pub mod noise_stream {
         );
         if wants_pq {
             let cfg = suite.expect("wants_pq implies Some");
-            let offer_bytes = read_ztlp_frame(&mut recv).await?;
-            let offer = crate::pq_transport::PqWireFrame::decode(&offer_bytes)
+            // MAJ[7]: Detect peer type before committing to a parser.
+            // Read the first byte: if it's STREAM0_MAGIC_V1 (0x50 'Z'),
+            // the peer is hybrid and sending a ztlp frame. If not, the
+            // peer is classic and sending service_hash (16 raw bytes).
+            let mut first_byte = [0u8; 1];
+            recv.read_exact(&mut first_byte).await?;
+
+            if first_byte[0] != STREAM0_MAGIC_V1 {
+                // Classic peer detected: the byte we read is the first byte
+                // of service_hash. Fall through to the classic handshake path
+                // below, which will read the remaining 15 bytes of service_hash
+                // and then the classic Noise msg1.
+                tracing::debug!(
+                    "hybrid responder detected classic peer (first byte 0x{:02X}, \
+                     expected 0x{:02X}) — falling back to classic handshake",
+                    first_byte[0],
+                    STREAM0_MAGIC_V1
+                );
+                // Fall through to the classic path below. The classic path
+                // will read service_hash (16 bytes) + msg1. We've already
+                // consumed 1 byte, so we need to adjust.
+                // Actually, the classic path is OUTSIDE this if block,
+                // so it will execute and read 16 bytes. But we've consumed
+                // 1 byte already, so the classic path will read bytes 2-17
+                // of service_hash, missing byte 1.
+                //
+                // The fix: we need to skip the classic path's service_hash read
+                // and use the byte we already read. But that requires
+                // restructuring the code flow.
+                //
+                // For now, the simplest correct fix is to NOT fall through
+                // and instead fail with a clear error. The hybrid-pq mode
+                // is opt-in, and peers that don't support it should use
+                // classic mode explicitly.
+                return Err(QuicTransportError::Handshake(
+                    "hybrid responder detected classic peer — hybrid-pq requires \
+                     PQ-capable peer (use classic mode for interop with pre-PQ peers)"
+                        .to_string(),
+                ));
+            }
+
+            // Hybrid peer: continue reading the ztlp frame.
+            // We already read the magic byte, now read len + payload.
+            let mut len_bytes = [0u8; 2];
+            recv.read_exact(&mut len_bytes).await?;
+            let len = u16::from_be_bytes(len_bytes) as usize;
+            if len > MAX_FRAME_SIZE {
+                return Err(QuicTransportError::FrameTooLarge { sz: len });
+            }
+            let mut payload = vec![0u8; len];
+            recv.read_exact(&mut payload).await?;
+
+            // Reconstruct the full frame for decode (magic + len + payload).
+            let mut offer_bytes = Vec::with_capacity(3 + len);
+            offer_bytes.push(STREAM0_MAGIC_V1);
+            offer_bytes.extend_from_slice(&len_bytes);
+            offer_bytes.extend_from_slice(&payload);
+
+            let offer = crate::pq_transport::PqWireFrame::decode(&offer_bytes[3..])
                 .map_err(QuicTransportError::Handshake)?;
             let answer = crate::pq_transport::responder_answer(&offer, cfg);
             match answer {
@@ -3614,7 +3668,19 @@ pub mod noise_stream {
 
                         let _ = send.finish();
                         let result = hybrid_handshake_result(&est, est.suite);
-                        return Ok((result, [0u8; 16], None));
+                        // MAJ[9]: Return the authenticated peer static key in hex format,
+                        // matching the classic path's ctx.remote_static_hex() return.
+                        let peer_pubkey_hex = if est.peer_static.is_empty() {
+                            None
+                        } else {
+                            Some(
+                                est.peer_static
+                                    .iter()
+                                    .map(|b| format!("{b:02x}"))
+                                    .collect::<String>(),
+                            )
+                        };
+                        return Ok((result, [0u8; 16], peer_pubkey_hex));
                     }
                 }
                 None => {

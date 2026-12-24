@@ -69,6 +69,10 @@ pub struct Established {
     /// the negotiated-suite Offer/Ack and the whole handshake transcript are
     /// committed to this value; both peers derive the identical bytes).
     pub handshake_hash: Vec<u8>,
+    /// Directional transport keys (MAJ[8]: preserved for session state).
+    /// send_key encrypts outbound, recv_key decrypts inbound.
+    pub send_key: [u8; 32],
+    pub recv_key: [u8; 32],
 }
 
 impl Engine {
@@ -679,6 +683,8 @@ impl Handshake {
             rekey_chain,
             peer_was_legacy: self.peer_was_legacy,
             handshake_hash,
+            send_key,
+            recv_key,
         })
     }
 }

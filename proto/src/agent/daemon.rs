@@ -6469,8 +6469,9 @@ async fn connect_one(
     // ZTLP_CRYPTO_SUITE, set by `ztlp agent start --pq` /
     // `--crypto-suite hybrid-pq(-only)`), run the live 0x0002 wire
     // negotiation on this dial. Classic leaves the wire byte-identical.
-    let pq_suite = crate::pq_transport::crypto_suite_config_from_env(None).ok();
-    let handshake_result = match pq_suite {
+    let pq_suite = crate::pq_transport::crypto_suite_config_from_env(None)
+        .map_err(|e| format!("invalid ZTLP_CRYPTO_SUITE: {}", e))?;
+    let handshake_result = match Some(pq_suite) {
         Some(cfg) => {
             crate::quic_transport::noise_stream::run_initiator_handshake_with_suite(
                 &quic_conn,

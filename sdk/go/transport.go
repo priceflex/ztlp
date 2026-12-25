@@ -81,6 +81,12 @@ type TransportNode struct {
 	// notification; capacity 1, non-blocking send from readLoop.
 	deadlineMu       sync.Mutex
 	deadlineNotified chan struct{}
+
+	// currentReadDeadline mirrors the deadline passed to SetReadDeadline
+	// (the only public path that changes it) so waitHandshake can detect
+	// stale deadline notifications from a previous deadline generation
+	// (PR #202 Greptile P1). Guarded by deadlineMu.
+	currentReadDeadline time.Time
 }
 
 // NewTransportNode binds a new UDP transport node.
@@ -362,6 +368,18 @@ func (t *TransportNode) waitHandshake(ctx context.Context) (*routedPacket, error
 			t.deadlineMu.Lock()
 			t.deadlineNotified = make(chan struct{}, 1)
 			t.deadlineMu.Unlock()
+			// PR #202 Greptile P1: verify the CURRENT read deadline is
+			// still expired before surfacing the timeout. If
+			// SetReadDeadline cleared/extended/changed the deadline
+			// between the notification and this wakeup, the
+			// notification is stale (from the previous deadline
+			// generation) — loop and keep waiting instead of
+			// returning a spurious os.ErrDeadlineExceeded.
+			if dl, ok := t.readDeadlineExceededNow(); ok && !dl {
+				// Deadline changed but no longer expired: stale
+				// notification. Continue waiting.
+				continue
+			}
 			return nil, os.ErrDeadlineExceeded
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -778,11 +796,56 @@ func (t *TransportNode) RecvDataForSession(ctx context.Context, sessionID Sessio
 	}
 }
 
+// readDeadlineExceededNow reports whether the socket's CURRENT read
+// deadline has expired (PR #202 Greptile P1: guard against stale
+// deadline notifications from a previous deadline generation).
+// Returns (true, true)  → deadline is set AND has expired.
+// Returns (false, true) → deadline is set but NOT expired (stale notification).
+// Returns (false, false) → deadline is zero (cleared) or query failed
+//                           (treat as "still expired" to avoid false negatives).
+func (t *TransportNode) readDeadlineExceededNow() (expired, ok bool) {
+	if t.conn == nil {
+		return false, false
+	}
+	// Track the deadline set via SetReadDeadline (the only public path
+	// that changes it) and compare against the monotonic clock.
+	t.deadlineMu.Lock()
+	dl := t.currentReadDeadline
+	t.deadlineMu.Unlock()
+	if dl.IsZero() {
+		// No deadline: any notification is stale.
+		return false, true
+	}
+	return !time.Now().Before(dl), true
+}
+
 // SetReadDeadline sets the read deadline on the underlying connection.
 // Kept for API compatibility (the Client handshake path uses it as a coarse
 // bound). The shared reader does not depend on it: cancellation is handled
 // per-waiter through context, so a cancel-only RecvContext never blocks in
 // a shared socket read (PR #202 review).
+//
+// PR #202 Greptile P1: when the deadline changes (cleared, extended, or
+// shortened), any queued deadline-timeout notification from a PREVIOUS
+// deadline generation is stale — the next RecvRaw / waitHandshake would
+// otherwise fail immediately with os.ErrDeadlineExceeded even though the
+// new deadline has not expired. Drop any pending notification under
+// deadlineMu so only notifications produced after this call can wake
+// waiters. Safe against the reader: readLoop sends under the same mutex
+// after its blocking ReadFromUDP returns, so a notification queued before
+// the lock is taken is from the previous generation and is correctly
+// discarded; a notification sent after is from the current deadline.
 func (t *TransportNode) SetReadDeadline(deadline time.Time) error {
-	return t.conn.SetReadDeadline(deadline)
+	err := t.conn.SetReadDeadline(deadline)
+	if err == nil {
+		t.deadlineMu.Lock()
+		t.currentReadDeadline = deadline
+		select {
+		case <-t.deadlineNotified:
+			// Discard stale notification from a previous deadline.
+		default:
+		}
+		t.deadlineMu.Unlock()
+	}
+	return err
 }

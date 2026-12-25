@@ -1377,7 +1377,7 @@ class LaunchApp:
                 # so the gateway accepts the tenant-routed HELLO and bridges
                 # to Bootstrap. Verified end-to-end with `ztlp connect` +
                 # passwordless autologin on 2026-05-21.
-                f"    command: [\"sh\", \"-c\", \"[ -s /data/keys/identity.json ] && ! grep -Eq '\\\"node_id\\\"[[:space:]]*:[[:space:]]*\\\"\\\"' /data/keys/identity.json || ztlp keygen --output /data/keys/identity.json && exec ztlp listen --bind 0.0.0.0:{gw_port} --forward 127.0.0.1:{port} --key /data/keys/identity.json --gateway --ns-server {LAUNCH_NS_SERVER} --relay {BOOTSTRAP_LISTENER_ADDR} --service-name gw-{slug[:11]} --zone {zone} --ns-register-name {service} --http-inject-headers --quic --header-hmac-secret \\\"$$ZTLP_GATEWAY_HEADER_SECRET\\\" {pubkey_arg_fragment}\"]\n"
+                f"    command: [\"sh\", \"-c\", \"[ -s /data/keys/identity.json ] && ! grep -Eq '\\\"node_id\\\"[[:space:]]*:[[:space:]]*\\\"\\\"' /data/keys/identity.json || ztlp keygen --output /data/keys/identity.json; set -- ztlp listen --bind 0.0.0.0:{gw_port} --forward 127.0.0.1:{port} --key /data/keys/identity.json --gateway --ns-server {LAUNCH_NS_SERVER} --relay {BOOTSTRAP_LISTENER_ADDR} --service-name gw-{slug[:11]} --zone {zone} --ns-register-name {service} --http-inject-headers --quic --header-hmac-secret \\\"$$ZTLP_GATEWAY_HEADER_SECRET\\\"; if [ -n \\\"$$ZTLP_ADMIN_PUBKEY_HEX\\\" ]; then set -- \\\"$$@\\\" --admin-pubkey-email \\\"$$ZTLP_ADMIN_PUBKEY_HEX=$$ZTLP_ADMIN_EMAIL\\\"; fi; exec \\\"$$@\\\"\"]\n"
                 "    restart: unless-stopped\n"
                 "\n"
                 # NOTE: the legacy `register_ns` sidecar (which ran

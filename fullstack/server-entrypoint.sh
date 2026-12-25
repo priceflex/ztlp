@@ -57,8 +57,16 @@ else
 fi
 
 # Show identity info
-dbg "Identity file contents:"
-cat "${KEY_FILE}" 2>&1 | head -5
+# SEC-153: Only log public identity fields, never dump the entire private identity file.
+# The identity JSON contains private key material that must not enter container output
+# or retained artifacts. Log only the public key or a hash for verification.
+dbg "Identity file generated: ${KEY_FILE}"
+if command -v jq &>/dev/null; then
+    PUB_KEY=$(jq -r '.public_key // empty' "${KEY_FILE}" 2>/dev/null || echo "")
+    if [[ -n "$PUB_KEY" ]]; then
+        dbg "  Public key: ${PUB_KEY:0:32}..."
+    fi
+fi
 
 # ── Step 2: Wait for NS to be ready ────────────────────────
 log "→ Waiting for NS server at ${NS_SERVER}..."

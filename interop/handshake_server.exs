@@ -148,7 +148,12 @@ defmodule HandshakeInteropServer do
           IO.puts("[hs] Decryption FAILED")
           :gen_udp.send(state.socket, ip, port, "DECRYPT_FAILED")
         plaintext ->
-          IO.puts("[hs] Decrypted: '#{plaintext}'")
+          # SEC-163: Escape peer plaintext to prevent log injection. The peer
+          # can include line breaks or control characters that would make the
+          # data appear as additional server-generated records. Use inspect/1
+          # to produce a bounded escaped representation.
+          safe_text = inspect(plaintext, limit: 200)
+          IO.puts("[hs] Decrypted: #{safe_text}")
           :gen_udp.send(state.socket, ip, port, "DECRYPT_OK")
       end
     else

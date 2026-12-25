@@ -154,7 +154,12 @@ step "Remote: chmod 644, load, $( ((WIPE)) && echo 'clean-slate' || echo 'restar
 "${SSH[@]}" "set -e
 cd $REMOTE_DIR
 chmod 644 ${SHIP_FILES[*]}
-sudo mkdir -p /var/lib/ztlp/ca /var/lib/ztlp/gateway && sudo chmod 777 /var/lib/ztlp/ca /var/lib/ztlp/gateway
+# SEC-145: Credential directories must be owned and restricted. Use 750 so
+# the gateway runtime (uid 999) can write, but other local users cannot read
+# or replace TLS credentials. The sticky bit is not needed because only the
+# gateway runtime writes here, and we avoid 777 which would allow any local
+# user to replace credential files before gateway startup reads them.
+sudo mkdir -p /var/lib/ztlp/ca /var/lib/ztlp/gateway && sudo chmod 750 /var/lib/ztlp/ca /var/lib/ztlp/gateway && sudo chown 999:999 /var/lib/ztlp/ca /var/lib/ztlp/gateway
 sudo docker load -i /tmp/ztlp-demo-images.tar >/dev/null && rm -f /tmp/ztlp-demo-images.tar
 sudo docker compose -f defcon-cloud-compose.yml down -v --remove-orphans >/dev/null 2>&1 || true
 if [ $WIPE = 1 ]; then sudo rm -rf /var/lib/ztlp/ca/* /var/lib/ztlp/gateway/*; fi

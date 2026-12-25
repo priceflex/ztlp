@@ -126,7 +126,12 @@ defmodule GatewayE2EServer do
           IO.puts("[gw] Decryption failed")
           :gen_udp.send(state.socket, ip, port, "DECRYPT_FAILED")
         plaintext ->
-          IO.puts("[gw] Decrypted: '#{plaintext}'")
+          # SEC-163: Escape peer plaintext to prevent log injection. The peer
+          # can include line breaks or control characters that would make the
+          # data appear as additional server-generated records. Use inspect/1
+          # to produce a bounded escaped representation.
+          safe_text = inspect(plaintext, limit: 200)
+          IO.puts("[gw] Decrypted: #{safe_text}")
           # Forward to TCP backend
           backend_response = forward_to_backend(state.tcp_port, plaintext)
           # Encrypt response with r2i key

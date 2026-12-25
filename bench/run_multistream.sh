@@ -12,9 +12,19 @@ set -euo pipefail
 
 BIN="/home/trs/ztlp/proto/target/release/ztlp-throughput"
 SIZE="${SIZE:-10485760}"  # 10 MB each
-LOG_DIR="/tmp/ztlp-multistream"
-mkdir -p "$LOG_DIR"
-rm -f "$LOG_DIR"/*.log
+# SEC-131: Allocate a private per-run directory instead of using a predictable
+# shared /tmp path that another local user could pre-create or replace counter
+# files inside. All stream logs are written here; the directory is cleaned up
+# on exit unless ZTL_PRESERVE_LOGS=1 is set.
+LOG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ztlp-multistream.XXXXXX")
+chmod 700 "$LOG_DIR"
+
+cleanup() {
+    if [[ "${ZTL_PRESERVE_LOGS:-0}" != "1" ]]; then
+        rm -rf "$LOG_DIR" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
 
 if [[ ! -x "$BIN" ]]; then
     echo "Building ztlp-throughput..." >&2

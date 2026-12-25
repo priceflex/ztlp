@@ -17,8 +17,8 @@ Environment=RELEASE_DISTRIBUTION=sname
 Environment=RELEASE_COOKIE_FILE=/var/lib/ztlp/relay/.cookie
 
 # Start/Stop
-ExecStart=/usr/lib/ztlp/relay/bin/ztlp_relay start
-ExecStop=/usr/lib/ztlp/relay/bin/ztlp_relay stop
+ExecStart=/usr/lib/ztlp/relay/bin/ztlp-start.sh start
+ExecStop=/usr/lib/ztlp/relay/bin/ztlp-start.sh stop
 
 # Drain mode on reload (SIGUSR1)
 ExecReload=/bin/kill -USR1 $MAINPID

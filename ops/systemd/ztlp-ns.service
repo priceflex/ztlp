@@ -19,8 +19,8 @@ Environment=RELEASE_NODE=ztlp_ns@127.0.0.1
 Environment=RELEASE_DISTRIBUTION=sname
 Environment=RELEASE_COOKIE_FILE=/var/lib/ztlp/ns/.cookie
 
-ExecStart=/usr/lib/ztlp/ns/bin/ztlp_ns start
-ExecStop=/usr/lib/ztlp/ns/bin/ztlp_ns stop
+ExecStart=/usr/lib/ztlp/ns/bin/ztlp-start.sh start
+ExecStop=/usr/lib/ztlp/ns/bin/ztlp-start.sh stop
 
 Restart=on-failure
 RestartSec=5

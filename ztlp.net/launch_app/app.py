@@ -1197,10 +1197,10 @@ class LaunchApp:
                     )
 
             env_lines = [
-                f"ZTLP_INSTANCE_SLUG={_quote_dotenv_literal(slug)}",
+                f"ZTLP_INSTANCE_SLUG={slug}",
                 f"ZTLP_ORG_NAME={_quote_dotenv_literal(org_name)}",
                 f"ZTLP_ADMIN_EMAIL={_quote_dotenv_literal(admin_email)}",
-                f"ZTLP_ZONE={_quote_dotenv_literal(zone)}",
+                f"ZTLP_ZONE={zone}",
                 f"ZTLP_PRIVATE_PORT={port}",
                 f"ZTLP_CREATED_AT={created_at}",
                 # ZTLP_ADMIN_PUBKEY_HEX: the admin's Noise static public key
@@ -1899,7 +1899,9 @@ class LaunchApp:
                     # Someone else already claimed the first-bind.
                     # This is the race-refused path — attacker lost, or
                     # the legit admin retried with the same pubkey.
-                    if bound_before and bound_before == pubkey_short:
+                    if (full_before and full_before == pubkey_hex) or (
+                        not full_before and bound_before and bound_before == pubkey_short
+                    ):
                         autobind_status = "applied"
                         autobind_detail = "already bound (idempotent retry)"
                     else:

@@ -225,6 +225,7 @@ defmodule ZtlpRelay.UdpListenerSecurityTest do
       # Test that CID prefix ownership is properly isolated when clients claim it
       # via real packets (SEC-102 security property validation)
       # This test verifies that client B cannot hijack client A's prefix route
+      # and that neither exact CID nor prefix is stored when prefix is owned by another.
 
       if :ets.info(:ztlp_forwarded_quic_tuples, :name) == :undefined do
         :ets.new(:ztlp_forwarded_quic_tuples, [
@@ -323,6 +324,11 @@ defmodule ZtlpRelay.UdpListenerSecurityTest do
       assert length(final_owner) > 0, "Prefix ownership should still exist"
       [{_, {final_owner_client, _}}] = final_owner
       assert final_owner_client == client_a, "CID prefix ownership should not be overwritten by client B"
+
+      # Verify that client B's exact CID was NOT stored (CodeRabbit fix validation)
+      cid_key_b = {:cid, {{127, 0, 0, 1}, gw_port}, scid_b}
+      cid_b_entry = :ets.lookup(:ztlp_forwarded_quic_tuples, cid_key_b)
+      assert cid_b_entry == [], "Client B's exact CID should not be stored when prefix is owned by another client"
 
       # Cleanup
       :gen_udp.close(gw_sock)

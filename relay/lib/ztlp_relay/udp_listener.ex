@@ -1380,37 +1380,76 @@ defmodule ZtlpRelay.UdpListener do
     # If so, reject the claim to prevent one client from overwriting another's route.
     cid_key = {:cid, gateway, scid}
 
-    case :ets.lookup(:ztlp_forwarded_quic_tuples, cid_key) do
-      [] ->
-        # No existing owner — safe to claim
-        insert_cid_claim(cid_key, client, now_ms, scid, scid_len, gateway)
+    # Also check if the prefix is owned by another active client before storing the CID
+    if prefix_owned_by_other_active_client?(gateway, scid, scid_len, client, now_ms) do
+      Logger.warning(
+        "[UdpListener] SEC-102: Rejected CID claim from #{inspect(client)} " <>
+          "— prefix owned by another active client"
+      )
 
-      [{^cid_key, {existing_client, last_seen}}] ->
-        # CID already exists. Check if the existing owner is still active.
-        # If the entry is stale (older than TTL), allow the takeover.
-        # Otherwise, reject the claim to prevent route hijacking.
-        age_ms = now_ms - last_seen
-
-        if age_ms > @client_route_ttl_ms do
-          # Entry is stale — allow takeover
-          Logger.debug(
-            "[UdpListener] SEC-102: Allowing CID takeover (stale entry, age=#{age_ms}ms)"
-          )
+      {:error, :cid_hijack}
+    else
+      case :ets.lookup(:ztlp_forwarded_quic_tuples, cid_key) do
+        [] ->
+          # No existing owner — safe to claim
           insert_cid_claim(cid_key, client, now_ms, scid, scid_len, gateway)
-        else
-          # Entry is active and owned by another client — reject the claim
-          if existing_client != client do
-            Logger.warning(
-              "[UdpListener] SEC-102: Rejected CID claim from #{inspect(client)} " <>
-                "for CID owned by #{inspect(existing_client)} (age=#{age_ms}ms)"
+
+        [{^cid_key, {existing_client, last_seen}}] ->
+          # CID already exists. Check if the existing owner is still active.
+          # If the entry is stale (older than TTL), allow the takeover.
+          # Otherwise, reject the claim to prevent route hijacking.
+          age_ms = now_ms - last_seen
+
+          if age_ms > @client_route_ttl_ms do
+            # Entry is stale — allow takeover
+            Logger.debug(
+              "[UdpListener] SEC-102: Allowing CID takeover (stale entry, age=#{age_ms}ms)"
             )
+
+            insert_cid_claim(cid_key, client, now_ms, scid, scid_len, gateway)
+          else
+            # Entry is active and owned by another client — reject the claim
+            if existing_client != client do
+              Logger.warning(
+                "[UdpListener] SEC-102: Rejected CID claim from #{inspect(client)} " <>
+                  "for CID owned by #{inspect(existing_client)} (age=#{age_ms}ms)"
+              )
+            end
+
+            :ok
           end
-          :ok
-        end
+      end
     end
   end
 
   defp learn_quic_cid(_data, _client, _gateway, _now_ms), do: :ok
+
+  # SEC-102: Check if a CID prefix is owned by another active client.
+  # Returns true if another client owns the prefix (active), false otherwise.
+  defp prefix_owned_by_other_active_client?(gateway, scid, scid_len, client, now_ms) do
+    if scid_len == @routable_cid_len do
+      <<prefix::binary-size(@cid_prefix_len), _::binary>> = scid
+      prefix_key = {:cidp, gateway, prefix}
+
+      case :ets.lookup(:ztlp_forwarded_quic_tuples, prefix_key) do
+        [] ->
+          false
+
+        [{^prefix_key, {existing_client, last_seen}}] ->
+          age_ms = now_ms - last_seen
+
+          if age_ms > @client_route_ttl_ms do
+            # Entry is stale — allow takeover
+            false
+          else
+            # Entry is active. Same client refreshes its own prefix; different client is rejected.
+            existing_client != client
+          end
+      end
+    else
+      false
+    end
+  end
 
   # SEC-102: Helper to insert CID claim and prefix if applicable
   defp insert_cid_claim(cid_key, client, now_ms, scid, scid_len, gateway) do

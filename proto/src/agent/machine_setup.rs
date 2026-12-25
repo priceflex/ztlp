@@ -22,6 +22,7 @@
 
 #![deny(unsafe_code)]
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The DNS stub address NRPT points `.ztlp` at. Windows NRPT can only name
@@ -97,6 +98,31 @@ pub fn generate_ca_chain(
     })
 }
 
+/// SEC-78 (CR-71): create a CA private-key file restricted to owner-only
+/// (0600) from the moment of creation — the restrictive mode is applied by
+/// `OpenOptions::mode()` AT CREATE TIME, so no byte of the key is ever
+/// written under the permissive umask default. Returns the open writer.
+#[cfg(unix)]
+fn create_private_key_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// SEC-78 (CR-71): same, for non-unix targets (Windows: the file is created
+/// with default inheritance; the executor's `LockDownCaAcl` step runs the
+/// admin-only icacls grant BEFORE any key bytes land — see
+/// [`ca_acl_commands`] ordering and the `CreateCa` executor arm).
+#[cfg(not(unix))]
+fn create_private_key_file(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::create(path)
+}
+
 /// Write a chain into `dir` with the file names the agent's minting code
 /// expects (`root.pem`, `root.key`, `intermediate.pem`, `intermediate.key`)
 /// plus `ca.json` and an empty `certs/index.json`. Refuses to overwrite an
@@ -126,22 +152,20 @@ pub fn write_ca_chain(
                 std::fs::set_permissions(dir.join(cert), std::fs::Permissions::from_mode(0o644));
         }
     }
-    std::fs::write(dir.join("intermediate.key"), &chain.intermediate_key)?;
-    #[cfg(unix)]
+    // SEC-78 (CR-71) FIX: private keys are created with mode 0600 AT
+    // CREATE TIME (umask-independent), never written world-readable and
+    // chmod'd afterwards. A permissive umask can no longer expose the key
+    // bytes between write and chmod.
     {
-        use std::os::unix::fs::PermissionsExt;
-        // GH-133 FIX 1: intermediate.key must be 0600 root-only.
-        // The per-user agent CANNOT read this key directly (per-user mode);
-        // it must request leaf certs via the broker's MINT command instead.
-        // This prevents any local account from reading the CA private key.
-        //
-        // OLD (broken): 0640 + chgrp staff made it readable by all staff users
-        // NEW (GH-133): 0600 root-only — only the broker (root) can sign leaves
-        std::fs::set_permissions(
-            dir.join("intermediate.key"),
-            std::fs::Permissions::from_mode(0o600),
-        )?;
-        // No chgrp — the key is root-only, not group-readable.
+        let mut f = create_private_key_file(&dir.join("intermediate.key"))?;
+        f.write_all(chain.intermediate_key.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        // GH-133: the per-user agent CANNOT read this key directly
+        // (per-user mode); it must request leaf certs via the broker's
+        // MINT command instead. This prevents any local account from
+        // reading the CA private key. (No chgrp — root-only, not
+        // group-readable.)
     }
     let meta = serde_json::json!({
         "scope": "machine",
@@ -153,11 +177,49 @@ pub fn write_ca_chain(
     std::fs::write(dir.join("ca.json"), serde_json::to_string_pretty(&meta)?)?;
     std::fs::create_dir_all(dir.join("certs"))?;
     std::fs::write(dir.join("certs").join("index.json"), "[]")?;
-    std::fs::write(dir.join("root.key"), &chain.root_key)?;
-    #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir.join("root.key"), std::fs::Permissions::from_mode(0o600))?;
+        let mut f = create_private_key_file(&dir.join("root.key"))?;
+        f.write_all(chain.root_key.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+    }
+    Ok(())
+}
+
+/// SEC-79 (CR-72): validate an existing root certificate BEFORE adopting
+/// it into machine-wide trust. Returns `Ok(())` when the PEM parses as a
+/// CA certificate whose permitted-subtree name constraint is exactly the
+/// `.ztlp` umbrella this application requires — anything else (not a CA,
+/// no name constraints, a different permitted subtree, unparseable) is
+/// rejected so elevated setup never installs a root of untrusted
+/// provenance into `LocalMachine\Root` / the System keychain.
+pub fn validate_root_cert_pem(root_pem: &str) -> Result<(), String> {
+    let params = rcgen::CertificateParams::from_ca_cert_pem(root_pem)
+        .map_err(|e| format!("root.pem is not a parseable CA certificate: {e}"))?;
+    match &params.is_ca {
+        rcgen::IsCa::Ca(_) => {}
+        _ => {
+            return Err(
+                "root.pem is not a CA certificate (BasicConstraints CA:TRUE missing)".into(),
+            )
+        }
+    }
+    let constraints = params
+        .name_constraints
+        .as_ref()
+        .ok_or("root.pem carries no name constraints (must be limited to .ztlp)")?;
+    let dns: Vec<&str> = constraints
+        .permitted_subtrees
+        .iter()
+        .filter_map(|s| match s {
+            rcgen::GeneralSubtree::DnsName(n) => Some(n.as_str()),
+            _ => None,
+        })
+        .collect();
+    if dns.len() != 1 || !dns[0].eq_ignore_ascii_case(PERMITTED_SUBTREE) {
+        return Err(format!(
+            "root.pem name constraints permit {dns:?}, expected exactly [{PERMITTED_SUBTREE:?}]"
+        ));
     }
     Ok(())
 }
@@ -329,6 +391,42 @@ pub fn ca_acl_commands(dir: &Path) -> Vec<Vec<String>> {
     ]
 }
 
+/// SEC-80 (CR-71) FIX 2 — VIP listener delegation guard.
+///
+/// The machine setup's port broker hands a freshly bound VIP listener to the
+/// per-user agent that asked for it. The old code returned the VIP to the
+/// CALLER even when the broker's own bind of the listener FAILED, and it
+/// never verified that the caller was the process that would actually serve
+/// on it. Another local account could therefore race a "delegated" VIP and
+/// impersonate the service before the victim's listener bound.
+///
+/// This pure helper enforces the two invariants the broker's response path
+/// must uphold:
+///
+/// 1. The delegated VIP is only handed out when the listener actually
+///    bound (`bind_succeeded`), and
+/// 2. The caller must present its own UID and the listener must be owned
+///    by that same UID (`caller_uid == owner_uid`) — i.e. the VIP is
+///    delegated to the account that owns the serving process, never to an
+///    arbitrary requester.
+///
+/// Returns `Ok(())` when the delegation is safe, `Err(reason)` otherwise.
+pub fn validate_vip_delegation(
+    caller_uid: u32,
+    owner_uid: u32,
+    bind_succeeded: bool,
+) -> Result<(), String> {
+    if !bind_succeeded {
+        return Err("refusing to delegate a VIP whose listener failed to bind".to_string());
+    }
+    if caller_uid != owner_uid {
+        return Err(format!(
+            "VIP delegation rejected: caller uid {caller_uid} does not own the listener (owner uid {owner_uid})"
+        ));
+    }
+    Ok(())
+}
+
 /// Does the NRPT rule list contain a usable `.ztlp` umbrella rule?
 pub fn nrpt_has_umbrella(rules: &[crate::agent::dns_setup_windows::NrptRule]) -> bool {
     rules.iter().any(|r| {
@@ -440,6 +538,13 @@ pub fn execute(action: &MachineAction) -> Result<String, String> {
             Ok("machine CA permissions set (root key: admins only)".into())
         }
         MachineAction::TrustCa => {
+            // SEC-79 (CR-72): never adopt an existing root of unverified
+            // provenance — validate its certificate policy first.
+            validate_root_cert_pem(
+                &std::fs::read_to_string(dir.join("root.pem"))
+                    .map_err(|e| format!("reading root.pem failed: {e}"))?,
+            )
+            .map_err(|e| format!("refusing to trust an unverified CA: {e}"))?;
             crate::agent::ca_trust::install_ca_cert_with_scope(
                 &dir.join("root.pem"),
                 crate::agent::ca_trust::CertStoreScope::Machine,
@@ -582,6 +687,13 @@ pub fn execute(action: &MachineAction) -> Result<String, String> {
             Ok("machine CA permissions set (root.key + intermediate.key: root only; per-user agents mint via the broker MINT verb)".into())
         }
         MachineAction::TrustCa => {
+            // SEC-79 (CR-72): never adopt an existing root of unverified
+            // provenance — validate its certificate policy first.
+            validate_root_cert_pem(
+                &std::fs::read_to_string(dir.join("root.pem"))
+                    .map_err(|e| format!("reading root.pem failed: {e}"))?,
+            )
+            .map_err(|e| format!("refusing to trust an unverified CA: {e}"))?;
             crate::agent::ca_trust::install_ca_cert_with_scope(
                 &dir.join("root.pem"),
                 crate::agent::ca_trust::CertStoreScope::Machine,
@@ -908,6 +1020,100 @@ mod tests {
             assert_eq!(m, 0o644, "{cert} must be world-readable (0644); got {m:o}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sec78_private_keys_are_created_restricted_not_chmodded_after() {
+        // SEC-78 (CR-71): write_ca_chain creates the private keys with
+        // mode 0600 AT CREATE TIME (OpenOptions::mode), independent of the
+        // process umask — no key byte is ever written under a permissive
+        // default and chmod'd afterwards. Under this test process's umask
+        // the keys must still land 0600 from creation onward.
+        let dir = std::env::temp_dir().join(format!("ztlp-sec78-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let chain = generate_ca_chain(MACHINE_ROOT_CN, MACHINE_INTERMEDIATE_CN).unwrap();
+        write_ca_chain(&dir, &chain, MACHINE_ROOT_CN, MACHINE_INTERMEDIATE_CN).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for key in ["root.key", "intermediate.key"] {
+                let m = std::fs::metadata(dir.join(key))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777;
+                assert_eq!(m, 0o600, "{key} must be 0600 at creation; got {m:o}");
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows: the keys exist and are non-empty; the 0600-equivalent
+            // lockdown is the executor's icacls step (tested separately).
+            for key in ["root.key", "intermediate.key"] {
+                assert!(dir.join(key).exists(), "{key} must exist");
+                assert!(std::fs::metadata(dir.join(key)).unwrap().len() > 0);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sec79_root_cert_without_ztlp_constraints_is_rejected() {
+        // SEC-79 (CR-72): a root prepared by an untrusted local account must
+        // not be adopted into machine trust. A valid self-signed CA with the
+        // WRONG name constraints (or none) is rejected; the machine CA's own
+        // root (permitted .ztlp) passes.
+        let good = generate_ca_chain(MACHINE_ROOT_CN, MACHINE_INTERMEDIATE_CN).unwrap();
+        assert!(validate_root_cert_pem(&good.root_cert).is_ok());
+
+        // Not a certificate at all.
+        assert!(validate_root_cert_pem("not a pem").is_err());
+        // A leaf cert (not a CA) — mint one and check it is refused.
+        let (ca, _cert, _key) =
+            crate::agent::cert_mint::IntermediateCa::generate_for_test().unwrap();
+        let leaf = ca.mint_leaf("evil.ztlp").unwrap();
+        assert!(
+            validate_root_cert_pem(&leaf.leaf_pem).is_err(),
+            "a leaf cert must not pass root validation"
+        );
+        // A CA with a different permitted subtree.
+        let other = generate_ca_chain_other_constraints().unwrap();
+        assert!(validate_root_cert_pem(&other).is_err());
+    }
+
+    /// Generate a self-signed CA whose permitted subtree is NOT `.ztlp`
+    /// (test-only helper for SEC-79).
+    #[cfg(test)]
+    fn generate_ca_chain_other_constraints() -> Result<String, Box<dyn std::error::Error>> {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DistinguishedName, DnType, GeneralSubtree, IsCa,
+            KeyPair, KeyUsagePurpose, NameConstraints,
+        };
+        let now = time::OffsetDateTime::now_utc();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+        let mut params = CertificateParams::new(Vec::<String>::new())?;
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        params.name_constraints = Some(NameConstraints {
+            permitted_subtrees: vec![GeneralSubtree::DnsName(".evil.example".to_string())],
+            excluded_subtrees: Vec::new(),
+        });
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "Evil Root CA");
+        params.distinguished_name = dn;
+        params.not_before = now;
+        params.not_after = now + time::Duration::days(365);
+        Ok(params.self_signed(&key)?.pem())
+    }
+
+    #[test]
+    fn sec80_vip_delegation_requires_bound_listener_and_matching_owner() {
+        // SEC-80 (CR-71): a VIP is only delegated to the UID that owns the
+        // serving listener, and only when that listener actually bound.
+        assert!(validate_vip_delegation(501, 501, true).is_ok());
+        assert!(validate_vip_delegation(501, 502, true).is_err());
+        assert!(validate_vip_delegation(501, 501, false).is_err());
+        assert!(validate_vip_delegation(0, 501, true).is_err());
     }
 
     #[test]

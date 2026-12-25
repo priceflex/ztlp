@@ -225,14 +225,90 @@ pub use crate::agent::windows_daemon::WINDOWS_SYSTEM_CONFIG_DIR;
 /// (not raw `CreateFile`/`SetNamedSecurityInfoW`) is used for the same
 /// reason `dns_setup_windows` already uses it: it's the one documented,
 /// stable Windows API surface for ad-hoc ACL edits, no FFI needed.
+///
+/// SEC-84 (CR-75) fix: the installer previously accepted a PRE-EXISTING
+/// state tree and edited only its inherited permissions and the
+/// Administrators grant — a lower-privilege account that precreated the
+/// subtree (with an explicit inheritable grant, or retained ownership)
+/// could keep access when the privileged service later wrote its private
+/// identity beneath it. The command list now FIRST resets the directory
+/// and EVERY EXISTING DESCENDANT (`/T`): inheritance is dropped, all
+/// explicit foreign ACEs (including a pre-creator's inheritable grants)
+/// are removed, and ownership is taken by Administrators — before the
+/// restrictive grant is applied. [`apply_programdata_acl`] then VERIFYs
+/// the lockdown landed and installation fails if it did not.
 pub fn programdata_acl_grant_commands() -> Vec<Vec<String>> {
-    vec![vec![
-        "icacls".to_string(),
-        WINDOWS_SYSTEM_CONFIG_DIR.to_string(),
-        "/inheritance:r".to_string(),
-        "/grant:r".to_string(),
-        "Administrators:(OI)(CI)F".to_string(),
-    ]]
+    vec![
+        // SEC-84 (CR-75) step 1: strip inherited ACEs, the foreign
+        // Everyone/Users grants, and foreign ownership from the whole
+        // existing tree. `/T` walks every file/subdir; `/C` continues
+        // past per-file errors (the verify step below fails the install
+        // if protection could not be established).
+        vec![
+            "icacls".to_string(),
+            WINDOWS_SYSTEM_CONFIG_DIR.to_string(),
+            "/inheritance:r".to_string(),
+            "/remove:g".to_string(),
+            "*S-1-1-0".to_string(), // Everyone
+            "/remove:g".to_string(),
+            "*S-1-5-32-545".to_string(), // Users
+            "/setowner".to_string(),
+            "*S-1-5-32-544".to_string(), // Administrators
+            "/T".to_string(),
+            "/C".to_string(),
+            "/Q".to_string(),
+        ],
+        // Step 2: restrictive grant — Administrators full + SYSTEM full
+        // (inheritable). Nothing else: no Users read on the service state
+        // tree (the identity material written beneath it is private).
+        vec![
+            "icacls".to_string(),
+            WINDOWS_SYSTEM_CONFIG_DIR.to_string(),
+            "/inheritance:r".to_string(),
+            "/grant:r".to_string(),
+            "*S-1-5-32-544:(OI)(CI)F".to_string(),
+            "*S-1-5-18:(OI)(CI)F".to_string(),
+            "/T".to_string(),
+            "/C".to_string(),
+            "/Q".to_string(),
+        ],
+    ]
+}
+
+/// SEC-84 (CR-75): pure parser for `icacls <dir>` output — does the
+/// directory's ACL still grant read access to anyone other than
+/// Administrators / SYSTEM (the service account)? Used to VERIFY the
+/// lockdown landed before the privileged service writes its private
+/// identity beneath the tree; `true` (foreign access present) fails the
+/// installation.
+///
+/// Read-capable accounts are any non-well-known principal holding `F`,
+/// `M`, `RX`, `R`, `GR` or `RD`. Well-known principals that may keep
+/// access: Administrators (`*S-1-5-32-544` / `BUILTIN\Administrators`),
+/// SYSTEM / LocalSystem (`*S-1-5-18` / `NT AUTHORITY\SYSTEM`).
+pub fn icacls_output_has_foreign_read(output: &str) -> bool {
+    output.lines().any(|line| {
+        // Find the LAST "account:(perms)" token on the line — the first
+        // line also carries the path, which itself contains ':'.
+        let Some(idx) = line.rfind(":(") else {
+            return false;
+        };
+        let (lhs, perms) = line.split_at(idx);
+        let account = lhs.rsplit(char::is_whitespace).next().unwrap_or(lhs);
+        let account_lc = account.to_ascii_lowercase();
+        let well_known = account_lc.starts_with("*s-1-5-32-544")
+            || account_lc.starts_with("*s-1-5-18")
+            || account_lc.ends_with("\\administrators")
+            || account_lc.ends_with("\\system")
+            || account_lc.contains("nt authority");
+        if well_known {
+            return false;
+        }
+        let perms = perms.to_ascii_uppercase();
+        ["(F)", "(M)", "(RX)", "(R)", "GR", "RD"]
+            .iter()
+            .any(|p| perms.contains(p))
+    })
 }
 
 /// argv for removing the whole ProgramData state dir (and only it — never
@@ -255,45 +331,62 @@ pub fn programdata_cleanup_commands() -> Vec<Vec<String>> {
     ]]
 }
 
-/// Actually run the post-install ACL grant. Best-effort: a failure here
-/// doesn't fail the install itself (the service is already registered and
-/// running correctly at this point) — it's logged and surfaced so the
-/// operator can rerun the exact same `icacls` command by hand if needed.
+/// Actually run the post-install ACL lockdown + verification (SEC-84).
+/// Returns `Ok(())` only when every `icacls` step succeeded AND the
+/// verification pass shows no foreign read access on the state tree;
+/// anything else is an `Err` the installer MUST surface — the service must
+/// not write its private identity into an unprotected tree (a precreated
+/// tree whose protection could not be established fails the install).
 #[cfg(windows)]
-pub fn apply_programdata_acl() {
-    use tracing::{info, warn};
+pub fn apply_programdata_acl() -> Result<(), String> {
+    use tracing::info;
     if let Err(e) = std::fs::create_dir_all(WINDOWS_SYSTEM_CONFIG_DIR) {
-        warn!("D5: failed to create {WINDOWS_SYSTEM_CONFIG_DIR}: {e}");
-        return;
+        return Err(format!("failed to create {WINDOWS_SYSTEM_CONFIG_DIR}: {e}"));
     }
     for cmd in programdata_acl_grant_commands() {
         let argv: Vec<&str> = cmd.iter().map(String::as_str).collect();
-        match std::process::Command::new(argv[0])
+        let out = std::process::Command::new(argv[0])
             .args(&argv[1..])
             .output()
-        {
-            Ok(out) if out.status.success() => {
-                info!(
-                    "D5: {} ok: {:?}",
-                    argv[0],
-                    String::from_utf8_lossy(&out.stdout).trim()
-                )
-            }
-            Ok(out) => warn!(
-                "D5: {} failed (exit {:?}): {}",
+            .map_err(|e| format!("failed to spawn {}: {e}", argv[0]))?;
+        if !out.status.success() {
+            return Err(format!(
+                "{} failed (exit {:?}): {}",
                 argv[0],
                 out.status.code(),
                 String::from_utf8_lossy(&out.stderr).trim()
-            ),
-            Err(e) => warn!("D5: failed to spawn {}: {e}", argv[0]),
+            ));
         }
     }
+    // SEC-84: verify the lockdown before the service writes identity here.
+    let out = std::process::Command::new("icacls")
+        .arg(WINDOWS_SYSTEM_CONFIG_DIR)
+        .output()
+        .map_err(|e| format!("icacls verify failed to spawn: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "icacls verify failed (exit {:?}): {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    if icacls_output_has_foreign_read(&String::from_utf8_lossy(&out.stdout)) {
+        return Err(format!(
+            "state dir {WINDOWS_SYSTEM_CONFIG_DIR} still grants read access to a \
+             non-administrator principal; refusing to let the service write its \
+             private identity there"
+        ));
+    }
+    info!("D5: ProgramData state dir secured and verified (SEC-84)");
+    Ok(())
 }
 
 /// No-op off Windows — mirrors the rest of this module's `cfg(windows)`
 /// gating so the pure planner functions stay callable/testable everywhere.
 #[cfg(not(windows))]
-pub fn apply_programdata_acl() {}
+pub fn apply_programdata_acl() -> Result<(), String> {
+    Ok(())
+}
 
 /// Best-effort removal of the ProgramData state dir during `ztlp
 /// uninstall`. Idempotent (missing dir is fine). Never touches the
@@ -382,20 +475,53 @@ mod tests {
     // ── D5 (Phase D plan): post-install ACL + uninstall cleanup ──────────
 
     #[test]
-    fn programdata_acl_grant_targets_programdata_ztlp_and_grants_administrators_full() {
+    fn programdata_acl_grant_locks_the_whole_tree_and_verifies() {
         let cmds = programdata_acl_grant_commands();
-        assert_eq!(cmds.len(), 1, "exactly one icacls invocation");
-        let cmd = &cmds[0];
-        assert_eq!(cmd[0], "icacls");
-        assert_eq!(cmd[1], WINDOWS_SYSTEM_CONFIG_DIR);
-        // Inheritance must be reset before the grant, or the grant could
-        // be shadowed by an inherited ACE from C:\ProgramData.
-        assert!(cmd.contains(&"/inheritance:r".to_string()));
-        assert!(cmd.contains(&"/grant:r".to_string()));
-        // (OI)(CI) = Object Inherit + Container Inherit — the grant must
-        // propagate to files and subdirectories created later, not just
-        // the top-level dir.
-        assert!(cmd.contains(&"Administrators:(OI)(CI)F".to_string()));
+        assert_eq!(cmds.len(), 2, "strip + restrictive grant");
+        // Step 1 must reset inheritance, remove the foreign Everyone/Users
+        // grants, take ownership, and walk existing descendants — a
+        // precreated tree (SEC-84) must not keep a lower-privilege
+        // creator's access.
+        let strip = cmds[0].join(" ");
+        assert!(strip.contains("/inheritance:r"), "{strip}");
+        assert!(strip.contains("/remove:g *S-1-1-0"), "{strip}");
+        assert!(strip.contains("/remove:g *S-1-5-32-545"), "{strip}");
+        assert!(strip.contains("/setowner *S-1-5-32-544"), "{strip}");
+        assert!(strip.contains("/T"), "must walk descendants: {strip}");
+        // Step 2: restrictive grant — Admins + SYSTEM only, inheritable.
+        let grant = cmds[1].join(" ");
+        assert!(grant.contains("/inheritance:r"), "{grant}");
+        assert!(grant.contains("*S-1-5-32-544:(OI)(CI)F"), "{grant}");
+        assert!(grant.contains("*S-1-5-18:(OI)(CI)F"), "{grant}");
+        assert!(
+            !grant.contains("S-1-1-0") && !grant.contains("S-1-5-32-545:"),
+            "no foreign grant may remain: {grant}"
+        );
+        assert!(grant.contains("/T"), "grant must propagate: {grant}");
+    }
+
+    #[test]
+    fn sec84_foreign_read_detection() {
+        // Clean post-lockdown ACL: Admins + SYSTEM only → no foreign read.
+        let clean = "C:\\ProgramData\\ZTLP BUILTIN\\Administrators:(F)\n\
+                     \x20   NT AUTHORITY\\SYSTEM:(F)\n\
+                     \nSuccessfully processed 1 files; Failed processing 0 files\n";
+        assert!(!icacls_output_has_foreign_read(clean));
+        // A precreator's retained grant → foreign read present.
+        let dirty = "C:\\ProgramData\\ZTLP BUILTIN\\Administrators:(F)\n\
+                     \x20   CORP\\mallory:(RX)\n";
+        assert!(icacls_output_has_foreign_read(dirty));
+        // Everyone retains read → foreign read present.
+        let everyone = "C:\\ProgramData\\ZTLP BUILTIN\\Administrators:(F)\n\
+                        \x20   BUILTIN\\Everyone:(R)\n";
+        assert!(icacls_output_has_foreign_read(everyone));
+        // SID forms of the well-known principals are accepted too.
+        let sid_clean = "C:\\ProgramData\\ZTLP *S-1-5-32-544:(F)\n\
+                         \x20   *S-1-5-18:(F)\n";
+        assert!(!icacls_output_has_foreign_read(sid_clean));
+        // Write-only foreign ACE is not a read grant.
+        let write_only = "C:\\ProgramData\\ZTLP CORP\\mallory:(W)\n";
+        assert!(!icacls_output_has_foreign_read(write_only));
     }
 
     #[test]

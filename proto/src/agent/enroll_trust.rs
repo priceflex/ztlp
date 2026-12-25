@@ -75,6 +75,9 @@ pub fn initial_trust_store(
             key: ns_key,
             zones: vec![zone],
             home: true,
+            // SEC-82: home provenance is the enrollment token; it never
+            // carries an NSSET expiration.
+            grant_expires_at: None,
         }],
     };
     let Some(raw) = nsset_raw else {

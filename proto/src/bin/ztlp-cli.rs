@@ -14890,14 +14890,18 @@ async fn cmd_agent_install_windows(
                         return Err(format!("service did not start: {e}").into());
                     }
                 }
-                // D5 (Phase D plan): grant Administrators access to the
-                // fixed ProgramData state dir the service will write to —
-                // LocalSystem owns it by default, but the interactive
-                // admin who installed this also needs to inspect/remove
-                // it. Best-effort: a failure here is logged by
-                // apply_programdata_acl itself and doesn't fail the
-                // install (the service is already registered correctly).
-                ztlp_proto::agent::windows_service_install::apply_programdata_acl();
+                // D5 (Phase D plan): lock down the fixed ProgramData state
+                // dir the service will write to (SEC-84): reset inherited
+                // + foreign ACEs and ownership on any preexisting tree,
+                // apply the restrictive Administrators/SYSTEM grant, and
+                // VERIFY the protection landed. A failure here FAILS the
+                // install — the service must not write its private identity
+                // into a tree a lower-privilege account can still read.
+                if let Err(e) = ztlp_proto::agent::windows_service_install::apply_programdata_acl()
+                {
+                    eprintln!("{} State dir could not be secured: {e}", c_red("✗"));
+                    return Err(format!("ProgramData state dir not secured: {e}").into());
+                }
             }
             Err(e) => {
                 eprintln!("{} Installation failed: {}", c_red("✗"), e);

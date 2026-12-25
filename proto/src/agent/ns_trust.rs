@@ -7,7 +7,7 @@
 //! [[server]]
 //! addr  = "44.227.148.151:23096"
 //! key   = "<64 hex Ed25519 public key>"
-//! zones = ["trs.ztlp", "chooseforce.ztlp"]
+//! zones = ["example.ztlp", "example-app.ztlp"]
 //! home  = true
 //! ```
 //!
@@ -33,6 +33,38 @@ pub struct NsServerTrust {
     /// The device's home server (key from the enrollment token). Only the
     /// home key may vouch for other servers (NSSET, Phase 3).
     pub home: bool,
+    /// SEC-82 (CR-73): unix time (seconds) after which the home-issued
+    /// NSSET authorization for this delegate expires — i.e. the
+    /// authorizing NSSET record's `created_at + ttl`. `None` for the home
+    /// server (authorized out of band by the enrollment token, never
+    /// expiring) and for legacy entries written before this field existed
+    /// (which [`NsTrustStore::anchors_for`] then REQUIRES renewed
+    /// authorization for: a delegate whose expiration was never stored is
+    /// excluded from anchor selection until the next refresh stores it).
+    ///
+    /// Not a serde field: persistence goes through `ServerRepr`/TOML
+    /// (below), which carries `grant_expires_at` explicitly.
+    pub grant_expires_at: Option<u64>,
+}
+
+impl NsServerTrust {
+    /// SEC-82: is this server's delegation still valid at unix time `now`?
+    ///
+    /// - home server: never expires (enrollment-token provenance);
+    /// - `grant_expires_at = Some(t)`: valid while `now < t`;
+    /// - `grant_expires_at = None` (non-home): UNKNOWN provenance — a
+    ///   delegate whose expiration was never stored must be renewed by a
+    ///   fresh home-signed NSSET before it may anchor answers again, so it
+    ///   counts as expired.
+    pub fn grant_valid_at(&self, now: u64) -> bool {
+        if self.home {
+            return true;
+        }
+        match self.grant_expires_at {
+            Some(exp) => now < exp,
+            None => false,
+        }
+    }
 }
 
 /// All trusted name servers of this device.
@@ -127,6 +159,11 @@ impl NsTrustStore {
                 key,
                 zones,
                 home: r.home,
+                // SEC-82: the home server's authorization comes from the
+                // enrollment token (out of band) and never expires;
+                // delegates always carry the authorizing NSSET's expiry
+                // (merge_nsset sets it from the verified record).
+                grant_expires_at: if r.home { None } else { r.grant_expires_at },
             });
         }
         if servers.iter().filter(|s| s.home).count() > 1 {
@@ -146,6 +183,7 @@ impl NsTrustStore {
                     key: hex::encode(s.key),
                     zones: s.zones.clone(),
                     home: s.home,
+                    grant_expires_at: s.grant_expires_at,
                 })
                 .collect(),
         };
@@ -170,23 +208,57 @@ impl NsTrustStore {
         self.servers.iter().find(|s| s.home)
     }
 
-    /// True iff some trusted server lists a zone covering `name`.
+    /// True iff some trusted server lists a zone covering `name` AND its
+    /// home-issued delegation has not expired at this instant (SEC-82:
+    /// an expired delegate must not keep the device in strict mode for
+    /// its zones either — strictness is derived from LIVE grants only).
     pub fn strict_for(&self, name: &str) -> bool {
-        self.servers
-            .iter()
-            .any(|s| s.zones.iter().any(|z| zone_covers(z, name)))
+        self.strict_for_at(name, now_unix())
     }
 
-    /// Keys trusted for `name` (every server whose zones cover it).
+    /// [`strict_for`] with an explicit unix-time `now` (tests).
+    pub fn strict_for_at(&self, name: &str, now: u64) -> bool {
+        self.servers
+            .iter()
+            .any(|s| s.grant_valid_at(now) && s.zones.iter().any(|z| zone_covers(z, name)))
+    }
+
+    /// Keys trusted for `name` (every server whose zones cover it AND
+    /// whose home-issued delegation is still valid at this instant).
+    ///
+    /// SEC-82 (CR-73): expired delegates — including delegates whose
+    /// authorizing NSSET expiration was never stored (`grant_expires_at`
+    /// absent, e.g. a store written by an older build or a failed refresh)
+    /// — are EXCLUDED, so a former delegate cannot keep authorizing
+    /// namespace answers after its home-issued authorization lapsed, even
+    /// after a restart or a failed refresh. The home anchor is never
+    /// affected (enrollment-token provenance).
     pub fn anchors_for(&self, name: &str) -> Vec<[u8; 32]> {
+        self.anchors_for_at(name, now_unix())
+    }
+
+    /// [`anchors_for`] with an explicit unix-time `now` (tests).
+    pub fn anchors_for_at(&self, name: &str, now: u64) -> Vec<[u8; 32]> {
         let mut keys: Vec<[u8; 32]> = Vec::new();
         for s in &self.servers {
-            if s.zones.iter().any(|z| zone_covers(z, name)) && !keys.contains(&s.key) {
+            if s.grant_valid_at(now)
+                && s.zones.iter().any(|z| zone_covers(z, name))
+                && !keys.contains(&s.key)
+            {
                 keys.push(s.key);
             }
         }
         keys
     }
+}
+
+/// Current unix time in seconds (SEC-82 grant-expiry clock). Saturates to
+/// 0 on a system clock before the epoch rather than failing.
+pub(super) fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// `ns_trust.toml` at the default path, re-read only when its mtime
@@ -279,6 +351,13 @@ struct ServerRepr {
     zones: Vec<String>,
     #[serde(default)]
     home: bool,
+    /// SEC-82 (CR-73): unix seconds after which this delegate's
+    /// home-issued NSSET authorization expires. Optional: absent on the
+    /// home server and on files written by older builds (such delegates
+    /// are excluded from anchor selection until renewed — see
+    /// [`NsServerTrust::grant_valid_at`]).
+    #[serde(default)]
+    grant_expires_at: Option<u64>,
 }
 
 #[cfg(test)]
@@ -298,7 +377,7 @@ mod tests {
 [[server]]
 addr  = "44.227.148.151:23096"
 key   = "{K1}"
-zones = ["trs.ztlp", "ChooseForce.ztlp."]
+zones = ["example.ztlp", "ChooseForce.ztlp."]
 home  = true
 
 [[server]]
@@ -314,7 +393,7 @@ zones = ["customers.ztlp"]
         let s = NsTrustStore::from_toml(&sample()).unwrap();
         assert_eq!(s.servers.len(), 2);
         assert_eq!(s.servers[0].key, key(K1));
-        assert_eq!(s.servers[0].zones, vec!["trs.ztlp", "chooseforce.ztlp"]);
+        assert_eq!(s.servers[0].zones, vec!["example.ztlp", "example-app.ztlp"]);
         assert!(s.servers[0].home);
         assert!(!s.servers[1].home, "home defaults to false");
         assert_eq!(s.home().unwrap().addr, "44.227.148.151:23096");
@@ -347,7 +426,7 @@ zones = ["customers.ztlp"]
         let d = tempfile::tempdir().unwrap();
         let s = NsTrustStore::load(&d.path().join(FILE_NAME)).unwrap();
         assert!(s.servers.is_empty());
-        assert!(!s.strict_for("www.chooseforce.ztlp"));
+        assert!(!s.strict_for("www.example-app.ztlp"));
         assert!(s.home().is_none());
     }
 
@@ -400,26 +479,100 @@ zones = ["customers.ztlp"]
     #[test]
     fn strict_and_anchors_follow_zone_suffixes() {
         let s = NsTrustStore::from_toml(&sample()).unwrap();
-        assert!(s.strict_for("www.chooseforce.ztlp"));
-        assert!(s.strict_for("WWW.ChooseForce.ztlp."));
-        assert!(s.strict_for("chooseforce.ztlp"), "the zone apex itself");
-        assert!(s.strict_for("_ns.trs.ztlp"));
+        // SEC-82: the sample's delegate has no stored expiration, so it is
+        // excluded until renewed; only the home anchor is live.
+        let now = now_unix();
+        assert!(s.strict_for_at("www.example-app.ztlp", now));
+        assert!(s.strict_for_at("WWW.ChooseForce.ztlp.", now));
         assert!(
-            !s.strict_for("evilchooseforce.ztlp"),
+            s.strict_for_at("example-app.ztlp", now),
+            "the zone apex itself"
+        );
+        assert!(s.strict_for_at("_ns.example.ztlp", now));
+        assert!(
+            !s.strict_for_at("evilexample-app.ztlp", now),
             "suffix must be label-aligned"
         );
-        assert!(!s.strict_for("www.other.ztlp"));
-        assert_eq!(s.anchors_for("www.chooseforce.ztlp"), vec![key(K1)]);
-        assert_eq!(s.anchors_for("x.customers.ztlp"), vec![key(K2)]);
-        assert!(s.anchors_for("www.other.ztlp").is_empty());
+        assert!(!s.strict_for_at("www.other.ztlp", now));
+        assert_eq!(s.anchors_for_at("www.example-app.ztlp", now), vec![key(K1)]);
+        assert_eq!(
+            s.anchors_for_at("x.customers.ztlp", now),
+            Vec::<[u8; 32]>::new()
+        );
+        assert!(s.anchors_for_at("www.other.ztlp", now).is_empty());
+    }
+
+    // ── SEC-82 (CR-73): expired delegates lose gateway authority ──────
+
+    fn delegate_with_expiry(exp: Option<u64>) -> NsTrustStore {
+        let mut s = NsTrustStore::from_toml(&sample()).unwrap();
+        s.servers[1].grant_expires_at = exp;
+        s
+    }
+
+    #[test]
+    fn sec82_a_live_delegate_still_anchors() {
+        let s = delegate_with_expiry(Some(now_unix() + 3600));
+        assert_eq!(
+            s.anchors_for_at("x.customers.ztlp", now_unix()),
+            vec![key(K2)]
+        );
+        assert!(s.strict_for_at("x.customers.ztlp", now_unix()));
+    }
+
+    #[test]
+    fn sec82_an_expired_delegate_is_excluded_from_anchors_and_strictness() {
+        let s = delegate_with_expiry(Some(now_unix() - 1));
+        // The expired delegate may not authorize answers ...
+        assert_eq!(
+            s.anchors_for_at("x.customers.ztlp", now_unix()),
+            Vec::<[u8; 32]>::new(),
+            "an expired delegate must never be returned as a trusted anchor"
+        );
+        // ... and its zone must not keep the device strict on its own.
+        assert!(!s.strict_for_at("x.customers.ztlp", now_unix()));
+        // The home server is unaffected (enrollment-token provenance).
+        assert_eq!(s.anchors_for_at("www.example.ztlp", now_unix()), vec![key(K1)]);
+        assert!(s.strict_for_at("www.example.ztlp", now_unix()));
+    }
+
+    #[test]
+    fn sec82_a_delegate_with_never_stored_expiration_requires_renewal() {
+        // grant_expires_at absent (legacy file / failed refresh): the
+        // delegate counts as expired until a fresh NSSET stores one.
+        let s = delegate_with_expiry(None);
+        assert!(s.anchors_for_at("x.customers.ztlp", now_unix()).is_empty());
+        assert!(!s.strict_for_at("x.customers.ztlp", now_unix()));
+        // A renewed NSSET (expiration stored in the future) restores it.
+        let renewed = delegate_with_expiry(Some(now_unix() + 86_400));
+        assert_eq!(
+            renewed.anchors_for_at("x.customers.ztlp", now_unix()),
+            vec![key(K2)]
+        );
+    }
+
+    #[test]
+    fn sec82_expiry_survives_the_toml_round_trip() {
+        let s = delegate_with_expiry(Some(1_900_000_000));
+        let text = s.to_toml();
+        assert!(text.contains("grant_expires_at"), "{text}");
+        let back = NsTrustStore::from_toml(&text).unwrap();
+        assert_eq!(back.servers[1].grant_expires_at, Some(1_900_000_000));
+        // And an OLD file without the field still parses (as None →
+        // renewal required), never as "trust forever".
+        let old = sample();
+        assert!(!old.contains("grant_expires_at"));
+        let parsed_old = NsTrustStore::from_toml(&old).unwrap();
+        assert_eq!(parsed_old.servers[1].grant_expires_at, None);
+        assert!(!parsed_old.servers[1].grant_valid_at(now_unix()));
     }
 
     #[test]
     fn a_zone_listed_by_two_servers_trusts_both_keys_once_each() {
         let t = format!(
             "[[server]]\naddr = \"a:1\"\nkey = \"{K1}\"\nzones = [\"a.ztlp\"]\nhome = true\n\
-             [[server]]\naddr = \"b:1\"\nkey = \"{K2}\"\nzones = [\"a.ztlp\"]\n\
-             [[server]]\naddr = \"c:1\"\nkey = \"{K2}\"\nzones = [\"a.ztlp\"]\n"
+             [[server]]\naddr = \"b:1\"\nkey = \"{K2}\"\nzones = [\"a.ztlp\"]\ngrant_expires_at = 9999999999\n\
+             [[server]]\naddr = \"c:1\"\nkey = \"{K2}\"\nzones = [\"a.ztlp\"]\ngrant_expires_at = 9999999999\n"
         );
         let s = NsTrustStore::from_toml(&t).unwrap();
         assert_eq!(s.anchors_for("w.a.ztlp"), vec![key(K1), key(K2)]);

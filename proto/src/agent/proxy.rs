@@ -2136,6 +2136,7 @@ mod tests {
                 key: ns_key().verifying_key().to_bytes(),
                 zones: vec![zone.into()],
                 home: true,
+                grant_expires_at: None,
             }],
         }
     }

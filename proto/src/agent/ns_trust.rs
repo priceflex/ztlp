@@ -377,7 +377,7 @@ mod tests {
 [[server]]
 addr  = "44.227.148.151:23096"
 key   = "{K1}"
-zones = ["example.ztlp", "ChooseForce.ztlp."]
+zones = ["example.ztlp", "example-app.ztlp."]
 home  = true
 
 [[server]]
@@ -483,7 +483,7 @@ zones = ["customers.ztlp"]
         // excluded until renewed; only the home anchor is live.
         let now = now_unix();
         assert!(s.strict_for_at("www.example-app.ztlp", now));
-        assert!(s.strict_for_at("WWW.ChooseForce.ztlp.", now));
+        assert!(s.strict_for_at("WWW.example-app.ztlp.", now));
         assert!(
             s.strict_for_at("example-app.ztlp", now),
             "the zone apex itself"

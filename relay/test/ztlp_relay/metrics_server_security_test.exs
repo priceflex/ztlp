@@ -118,24 +118,23 @@ defmodule ZtlpRelay.MetricsServerSecurityTest do
           end
         end
 
-        # Wait for rate window to expire
-        :timer.sleep(2500)
+        # Wait beyond the whole-second window boundary to ensure expiry
+        # Window is 2 seconds, so wait 3 seconds to guarantee we're in a new window
+        :timer.sleep(3000)
 
-        # Now a new connection should succeed
+        # Now a new connection should succeed with 200 OK (recovery after window expiry)
         case :gen_tcp.connect('127.0.0.1', port, [:binary, active: false], 1000) do
           {:ok, sock} ->
             :gen_tcp.send(sock, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
             result = :gen_tcp.recv(sock, 0, 1000)
             :gen_tcp.close(sock)
 
-            # After the rate window expires, we should get 200 OK
-            # But we might still get 429 if the window hasn't fully expired
+            # After the rate window expires, we must get 200 OK
             assert match?({:ok, _}, result), "Connection should succeed after rate window expires"
             {:ok, data} = result
 
-            # Accept either 200 (success) or 429 (still rate limited)
-            # The key is that the connection itself succeeds
-            assert data =~ "200" or data =~ "429", "Expected 200 or 429, got: #{inspect(data)}"
+            # Require 200 to prove recovery (not just that connection succeeded)
+            assert data =~ "200", "Expected 200 after rate window expiry, got: #{inspect(data)}"
 
           {:error, reason} ->
             flunk("Connection failed after rate window: #{inspect(reason)}")
@@ -154,39 +153,35 @@ defmodule ZtlpRelay.MetricsServerSecurityTest do
       {:ok, pid} = start_isolated(port)
       :timer.sleep(100)
 
-      # Connect and send headers very slowly (one byte every 500ms)
+      # Connect and send valid headers slowly (less than 2 seconds apart)
+      # to test that the 10-second deadline is enforced
       {:ok, sock} = :gen_tcp.connect('127.0.0.1', port, [:binary, active: false], 1000)
 
-      # Send partial request line
-      :gen_tcp.send(sock, "GET /")
-      :timer.sleep(100)
+      # Send valid request line
+      :gen_tcp.send(sock, "GET /health HTTP/1.1\r\n")
+      :timer.sleep(500)
 
-      # Send more slowly
-      for _ <- 1..10 do
-        :gen_tcp.send(sock, "metrics HTTP/1.1\r\n")
-        :timer.sleep(500)
-      end
-
-      # Send a bunch of headers to test header count limit
-      for i <- 1..100 do
+      # Send valid header lines, each less than 2 seconds apart
+      # Total time will exceed the 10-second deadline
+      for i <- 1..8 do
         :gen_tcp.send(sock, "X-Test-#{i}: value\r\n")
-        :timer.sleep(10)
+        :timer.sleep(1500)  # 1.5 seconds between each header
       end
 
-      # Eventually finish with EOH
+      # Send EOH
       :gen_tcp.send(sock, "\r\n")
 
-      # The connection should be closed by the server due to deadline/limits
-      # Wait a bit for server to process
-      :timer.sleep(3000)
+      # The server should close the connection after the 10-second deadline
+      # Wait for the deadline to be exceeded (10 seconds total)
+      :timer.sleep(11_000)
 
-      # Try to receive - should get closed or timeout
-      result = :gen_tcp.recv(sock, 0, 1000)
+      # Try to receive - should be closed by server due to deadline
+      result = :gen_tcp.recv(sock, 0, 2000)
       :gen_tcp.close(sock)
 
-      # Connection should be closed (either by server or timeout)
-      assert match?({:error, :closed}, result) or match?({:error, :timeout}, result),
-             "Expected connection to be closed, got: #{inspect(result)}"
+      # Connection should be closed by the server (not timeout)
+      assert match?({:error, :closed}, result),
+             "Expected connection to be closed by deadline, got: #{inspect(result)}"
 
       cleanup(pid)
     end

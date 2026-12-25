@@ -336,12 +336,15 @@ defmodule ZtlpRelay.MetricsServer do
         {:ok, :http_eoh} ->
           :ok
 
-        {:ok, {:http_header, _, _, _, value}} ->
+        {:ok, {:http_header, _, name, _, value}} ->
           # Increment counters
           new_count = header_count + 1
-          # Estimate header size (name + value + overhead)
+          # Count actual header size: name + value + separators (: and \r\n)
+          name_bytes = if is_binary(name), do: byte_size(name), else: 0
           value_bytes = if is_binary(value), do: byte_size(value), else: 0
-          new_bytes = total_bytes + value_bytes + 20  # +20 for overhead estimate
+          # HTTP header format: "Name: Value\r\n" = name + 2 (": ") + value + 2 ("\r\n")
+          header_bytes = name_bytes + value_bytes + 4
+          new_bytes = total_bytes + header_bytes
 
           # Check limits
           cond do

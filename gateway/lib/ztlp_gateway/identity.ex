@@ -65,12 +65,26 @@ defmodule ZtlpGateway.Identity do
   Use this when a binding is revoked or removed. The next resolve/1 call
   will treat it as a cache miss and query NS again.
 
+  Also invalidates the corresponding NsClient cache entry so that the next
+  resolution checks the current NS binding (SEC-50 revocation fix).
+
   ## Parameters
   - `pubkey` — X25519 static public key (32 bytes)
   """
   @spec invalidate(binary()) :: :ok
   def invalidate(pubkey) when byte_size(pubkey) == 32 do
     :ets.delete(@table, pubkey)
+    # SEC-50 fix: also invalidate the NsClient cache entry for this key.
+    # Without this, the NsClient's separate cache (lifetime = record TTL,
+    # up to 86400s) would restore the revoked identity immediately after
+    # invalidate/1 removes it from the identity cache.
+    if Process.whereis(ZtlpGateway.NsClient) != nil do
+      try do
+        ZtlpGateway.NsClient.invalidate_key_cache(Base.encode16(pubkey, case: :lower))
+      catch
+        _, _ -> :ok
+      end
+    end
     :ok
   end
 
@@ -139,9 +153,14 @@ defmodule ZtlpGateway.Identity do
           case ZtlpGateway.NsClient.query_key(pubkey, 2_000) do
             {:ok, record_map} ->
               identity = record_map.name
-              # Cache with default TTL (1 hour) — NS records have their own TTL
-              # but we use a bounded lifetime here to limit revocation window
-              register(pubkey, identity, @default_ttl)
+              # SEC-50 fix: cache with min(record_ttl, identity_ttl) so the
+              # identity cache never outlives the NS record's own TTL.  This
+              # prevents a revoked identity from being cached for an hour
+              # after invalidation if the NS record has a long TTL (e.g. 86400s).
+              identity_ttl = @default_ttl
+              record_ttl = Map.get(record_map, :ttl, @default_ttl)
+              effective_ttl = min(identity_ttl, record_ttl)
+              register(pubkey, identity, effective_ttl)
               {:ok, identity}
 
             {:error, _reason} ->

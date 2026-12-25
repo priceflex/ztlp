@@ -239,23 +239,42 @@ defmodule ZtlpGateway.MetricsServer do
 
   defp maybe_bump_conn_count do
     max = max_connections()
-    current = :persistent_term.get({__MODULE__, :conns}, 0)
+    # Use :counters for atomic increment (avoids persistent_term read-modify-write race).
+    # Slot 0, index 0 stores the global connection count.
+    ref = conn_counter_ref()
+    current = :counters.get(ref, 1)
 
     if current >= max do
       false
     else
-      :persistent_term.put({__MODULE__, :conns}, current + 1)
+      :counters.add(ref, 1, 1)
       true
     end
   end
 
   defp untrack_conn do
-    # :persistent_term has no update/2 — use read-modify-write.
-    # Non-atomic by design: this counter is an approximation for DoS
-    # protection, not a hard correctness invariant.  The Task.Supervisor's
-    # max_children provides the hard cap.  [CWE-770 eia-oazy]
-    current = :persistent_term.get({__MODULE__, :conns}, 0)
-    :persistent_term.put({__MODULE__, :conns}, max(0, current - 1))
+    # Atomic decrement using :counters (atomic operation, no race).
+    ref = conn_counter_ref()
+    current = :counters.get(ref, 1)
+
+    if current > 0 do
+      :counters.add(ref, 1, -1)
+    end
+
+    :ok
+  end
+
+  # Lazily create the global connection counter (atomic, process-safe).
+  defp conn_counter_ref do
+    case :persistent_term.get({__MODULE__, :conn_counter}, nil) do
+      nil ->
+        ref = :counters.new(2, [:atomics])
+        :persistent_term.put({__MODULE__, :conn_counter}, ref)
+        ref
+
+      ref ->
+        ref
+    end
   end
 
   # Fixed-window burst limiter keyed by IP tuple.

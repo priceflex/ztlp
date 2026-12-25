@@ -46,6 +46,45 @@ defmodule ZtlpGateway.SecGwSecurityFixesTest do
       assert Identity.invalidate(pubkey) == :ok
       assert :unknown = Identity.resolve(pubkey)
     end
+
+    test "invalidate/1 also evicts the NsClient cache entry (both caches populated)" do
+      # Regression test (CodeRabbit SEC-50 finding): invalidation must evict
+      # BOTH cache layers. Previously only the identity cache row was deleted,
+      # while NsClient's cache (lifetime = record TTL, up to 86400s) kept
+      # returning the stale record, so the revoked identity was resurrected
+      # for another hour without contacting NS.
+      pubkey = :binary.copy(<<0xC3>>, 32)
+      pubkey_hex = Base.encode16(pubkey, case: :lower)
+
+      # Seed BOTH caches directly (no live NS needed): the identity cache via
+      # register/3, the NS cache via the NsClient ETS table in the exact
+      # {pubkey_hex, {record_map, expires_at}} shape handle_call writes.
+      Identity.init_cache()
+      Identity.register(pubkey, "node3.example.ztlp", 86400)
+
+      case :ets.whereis(:ztlp_gateway_ns_cache) do
+        :undefined ->
+          # Table normally created by NsClient init; create it for this test.
+          :ets.new(:ztlp_gateway_ns_cache, [:named_table, :set, :public, read_concurrency: true])
+
+        _ ->
+          :ok
+      end
+
+      record = %{name: "node3.example.ztlp", type: :key, ttl: 86400}
+      far_future = System.system_time(:second) + 86400
+      :ets.insert(:ztlp_gateway_ns_cache, {pubkey_hex, {record, far_future}})
+
+      # Sanity: the NS cache is populated before invalidation.
+      assert [{^pubkey_hex, {^record, _}}] =
+               :ets.lookup(:ztlp_gateway_ns_cache, pubkey_hex)
+
+      assert Identity.invalidate(pubkey) == :ok
+
+      # The NS cache row must be gone even though its record TTL (86400s)
+      # has not expired — otherwise the revoked identity would be restored.
+      assert [] = :ets.lookup(:ztlp_gateway_ns_cache, pubkey_hex)
+    end
   end
 
   # ═════════════════════════════════════════════════════════════════════
@@ -56,6 +95,28 @@ defmodule ZtlpGateway.SecGwSecurityFixesTest do
     setup do
       :persistent_term.erase({ZtlpGateway.MetricsServer, :conns})
       :persistent_term.erase({ZtlpGateway.MetricsServer, :burst_counters})
+      :persistent_term.erase({ZtlpGateway.MetricsServer, :conn_counter})
+
+      # Save previous settings to restore on exit
+      prev_port = Application.get_env(:ztlp_gateway, :metrics_port)
+      prev_enabled = Application.get_env(:ztlp_gateway, :metrics_enabled)
+      prev_max_conn = Application.get_env(:ztlp_gateway, :metrics_max_connections)
+      prev_max_ip = Application.get_env(:ztlp_gateway, :metrics_max_requests_per_ip)
+      prev_window = Application.get_env(:ztlp_gateway, :metrics_rate_window_seconds)
+
+      on_exit(fn ->
+        # Restore previous settings (or delete if they were nil)
+        restore_env(:metrics_port, prev_port)
+        restore_env(:metrics_enabled, prev_enabled)
+        restore_env(:metrics_max_connections, prev_max_conn)
+        restore_env(:metrics_max_requests_per_ip, prev_max_ip)
+        restore_env(:metrics_rate_window_seconds, prev_window)
+
+        :persistent_term.erase({ZtlpGateway.MetricsServer, :conns})
+        :persistent_term.erase({ZtlpGateway.MetricsServer, :burst_counters})
+        :persistent_term.erase({ZtlpGateway.MetricsServer, :conn_counter})
+      end)
+
       :ok
     end
 
@@ -72,19 +133,23 @@ defmodule ZtlpGateway.SecGwSecurityFixesTest do
 
     defp stop_metrics(pid) do
       if Process.alive?(pid), do: GenServer.stop(pid)
-      Application.delete_env(:ztlp_gateway, :metrics_port)
-      Application.put_env(:ztlp_gateway, :metrics_enabled, false)
-      Application.delete_env(:ztlp_gateway, :metrics_max_connections)
-      Application.delete_env(:ztlp_gateway, :metrics_max_requests_per_ip)
-      Application.delete_env(:ztlp_gateway, :metrics_rate_window_seconds)
-      :persistent_term.erase({ZtlpGateway.MetricsServer, :conns})
-      :persistent_term.erase({ZtlpGateway.MetricsServer, :burst_counters})
+    end
+
+    defp restore_env(key, value) do
+      if value != nil do
+        Application.put_env(:ztlp_gateway, key, value)
+      else
+        Application.delete_env(:ztlp_gateway, key)
+      end
     end
 
     defp conn_count do
-      case :persistent_term.get({ZtlpGateway.MetricsServer, :conns}, nil) do
-        nil -> 0
-        n -> n
+      # Read from the :counters-based global connection counter
+      ref = :persistent_term.get({ZtlpGateway.MetricsServer, :conn_counter}, nil)
+      if ref do
+        :counters.get(ref, 1)
+      else
+        0
       end
     end
 
@@ -93,15 +158,35 @@ defmodule ZtlpGateway.SecGwSecurityFixesTest do
       # max_per_ip=2, window=30s: connections 1-2 pass, 3+ get 429
       pid = start_metrics(port, 2, 30)
 
-      # Send 6 connections; 4 will be rejected (3,4,5,6)
-      Enum.each(1..6, fn _ ->
+      # SEC-51 fix: assert that connections succeed and we observe 429s
+      results = Enum.map(1..6, fn _ ->
         case :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false], 1000) do
           {:ok, sock} ->
             Process.sleep(60)
+            # Try to read the response (should be 429 for excess connections)
+            response =
+              try do
+                case :gen_tcp.recv(sock, 0, 100) do
+                  {:ok, data} -> data
+                  _ -> :no_response
+                end
+              catch
+                _, _ -> :error
+              end
             :gen_tcp.close(sock)
-          {:error, _} -> :ok
+            response
+          {:error, reason} ->
+            {:connect_error, reason}
         end
       end)
+
+      # At least some connections should have succeeded (not all connection errors)
+      connect_errors = Enum.count(results, fn r -> match?({:connect_error, _}, r) end)
+      assert connect_errors < 6, "All connections failed to connect — port #{port} may be occupied"
+
+      # At least one connection should have received a 429 response
+      got_429 = Enum.any?(results, fn r -> is_binary(r) and String.contains?(r, "429") end)
+      assert got_429, "No 429 responses observed — burst rejection may not have triggered"
 
       # Give the accept loop time to process all 6 connections.
       Process.sleep(600)
@@ -112,9 +197,6 @@ defmodule ZtlpGateway.SecGwSecurityFixesTest do
              "global conns counter leaked #{conn_count()} reservation(s) after burst rejections"
 
       # And the listener must still admit a fresh connection.
-      # (Wait for the 30s window to expire, but the test doesn't actually wait —
-      # we're testing that the leak is fixed, not that the rate limiter resets.)
-      # Instead, we just check that the counter is 0 and the server is alive.
       assert Process.alive?(pid)
 
       stop_metrics(pid)

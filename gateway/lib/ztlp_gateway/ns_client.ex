@@ -107,6 +107,18 @@ defmodule ZtlpGateway.NsClient do
     GenServer.call(__MODULE__, :clear_cache)
   end
 
+  @doc """
+  Invalidate a single pubkey cache entry in the NS cache.
+
+  SEC-50 fix: called by Identity.invalidate/1 when a binding is revoked,
+  so the next resolution checks the current NS binding instead of returning
+  a stale cached record.
+  """
+  @spec invalidate_key_cache(String.t()) :: :ok
+  def invalidate_key_cache(pubkey_hex) when is_binary(pubkey_hex) do
+    GenServer.call(__MODULE__, {:invalidate_key_cache, pubkey_hex})
+  end
+
   @doc "Clear all trust anchors."
   @spec clear_trust_anchors() :: :ok
   def clear_trust_anchors do
@@ -402,6 +414,16 @@ defmodule ZtlpGateway.NsClient do
     {:reply, :ok, state}
   end
 
+  def handle_call({:invalidate_key_cache, pubkey_hex}, _from, state) do
+    # SEC-50 fix: invalidate a single pubkey entry so Identity.invalidate/1
+    # can evict the NS cache entry alongside the identity cache entry.
+    if :ets.whereis(@ns_cache) != :undefined do
+      :ets.delete(@ns_cache, pubkey_hex)
+    end
+
+    {:reply, :ok, state}
+  end
+
   def handle_call(:clear_trust_anchors, _from, state) do
     {:reply, :ok, %{state | trust_anchors: %{}}}
   end
@@ -535,15 +557,38 @@ defmodule ZtlpGateway.NsClient do
     # Send and wait for response
     :gen_udp.send(socket, host, port, query)
 
-    case :gen_udp.recv(socket, 0, timeout) do
-      {:ok, {_ip, _port, response}} ->
-        parse_response(response, trust_anchors, requested_pubkey)
+    # SEC-52 fix: validate that the response comes from the configured NS server.
+    # Without this, an attacker on the same UDP port could send a spoofed reply
+    # with error codes (0x03, 0x04, 0xFF) to make a valid identity appear missing
+    # or revoked. We keep waiting for the expected server when another sender replies.
+    deadline = System.monotonic_time(:millisecond) + timeout
+    recv_from_expected_server(socket, host, port, trust_anchors, requested_pubkey, deadline)
+  end
 
-      {:error, :timeout} ->
-        {:error, :timeout}
+  # Helper to keep reading until we get a response from the expected NS server
+  defp recv_from_expected_server(socket, expected_host, expected_port, trust_anchors, requested_pubkey, deadline) do
+    now = System.monotonic_time(:millisecond)
+    remaining_ms = deadline - now
 
-      {:error, reason} ->
-        {:error, reason}
+    if remaining_ms <= 0 do
+      {:error, :timeout}
+    else
+      case :gen_udp.recv(socket, 0, remaining_ms) do
+        {:ok, {ip, port, response}} ->
+          # Check if this is from the expected NS server
+          if ip == expected_host and port == expected_port do
+            parse_response(response, trust_anchors, requested_pubkey)
+          else
+            # Response from wrong sender — keep waiting for the real NS
+            recv_from_expected_server(socket, expected_host, expected_port, trust_anchors, requested_pubkey, deadline)
+          end
+
+        {:error, :timeout} ->
+          {:error, :timeout}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
     end
   end
 

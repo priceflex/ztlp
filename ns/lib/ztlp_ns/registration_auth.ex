@@ -199,6 +199,51 @@ defmodule ZtlpNs.RegistrationAuth do
     end
   end
 
+  @doc """
+  SEC-59: Authorize a REVOKE registration against the signer's zone scope.
+
+  A revocation may only retire identities the signer is authoritative for —
+  otherwise any validly-signed registration could revoke another zone's
+  names. Each target id is checked in turn:
+
+  - **Name targets** (containing a dot, possibly `user@host` form): the
+    target must fall inside a zone the signer is authoritative for, either
+    a pinned authority (`ZTLP_NS_ZONE_AUTHORITY=zone=hex,...`) or a
+    registered delegation anchor (a KEY record with `delegation: true` in
+    the target's zone hierarchy).
+  - **NodeID targets** (no dot): resolved through the node_id index to the
+    registered record, and the signer must be authoritative for that
+    record's name. Unresolvable NodeIDs are rejected — they cannot be
+    proven in-scope.
+  """
+  @spec check_revocation_targets(String.t(), [String.t()]) ::
+          :ok | {:error, :revocation_target_outside_zone_scope}
+  def check_revocation_targets(pubkey_hex, revoked_ids)
+      when is_binary(pubkey_hex) and is_list(revoked_ids) do
+    Enum.reduce_while(revoked_ids, :ok, fn id, :ok ->
+      case revoke_target_in_scope?(pubkey_hex, id) do
+        true -> {:cont, :ok}
+        false -> {:halt, {:error, :revocation_target_outside_zone_scope}}
+      end
+    end)
+  end
+
+  @doc """
+  SEC-60: May `pubkey_hex` (re)publish the relay record at `name`?
+
+  Replacing an existing relay record requires owning the KEY record at that
+  name (or being a zone authority for it); a fresh relay registration is
+  allowed once the caller's signature has been verified.
+  """
+  @spec relay_registration_allowed?(String.t(), String.t()) :: boolean()
+  def relay_registration_allowed?(pubkey_hex, name)
+      when is_binary(pubkey_hex) and is_binary(name) do
+    case check_self_registration(pubkey_hex, name, :relay, %{}) do
+      :ok -> true
+      {:error, _} -> false
+    end
+  end
+
   # Closed registration (opt-in). Owners refreshing their own records pass
   # through to the normal self-registration checks; creating a name in a
   # governed zone, or any delegation, needs an authority (path 1).
@@ -419,6 +464,39 @@ defmodule ZtlpNs.RegistrationAuth do
   end
 
   # ── Private Helpers ────────────────────────────────────────────────
+
+  # SEC-59: Is `target_id` inside a zone the signer of a REVOKE record is
+  # authoritative for? Name targets (contain a dot) must fall under a zone
+  # the signer owns; NodeID targets (no dot) must resolve to a record whose
+  # name is in the signer's zone scope.
+  defp revoke_target_in_scope?(pubkey_hex, target_id) when is_binary(target_id) do
+    target = canonical(target_id)
+
+    cond do
+      String.contains?(target, ".") ->
+        signer_zone_scope?(pubkey_hex, target)
+
+      true ->
+        # NodeID target: resolve via the node_id index to the registered
+        # record, then require the signer to be authoritative for that name.
+        case Store.lookup_by_node_id(target) do
+          {:ok, _type, record} -> signer_zone_scope?(pubkey_hex, record.name)
+          _ -> false
+        end
+    end
+  end
+
+  defp revoke_target_in_scope?(_pubkey_hex, _target_id), do: false
+
+  # Does the signer hold authority over `name`'s zone — either a pinned
+  # authority (ZTLP_NS_ZONE_AUTHORITY) or a registered delegation anchor
+  # (KEY record with delegation: true) in the name's zone hierarchy?
+  defp signer_zone_scope?(pubkey_hex, name) do
+    case check_zone_authority(pubkey_hex, name) do
+      :ok -> true
+      {:error, _} -> false
+    end
+  end
 
   # Check if pubkey_hex is a zone authority for the name's zone.
   # Walk up the zone hierarchy checking for delegation records.

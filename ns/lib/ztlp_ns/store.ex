@@ -707,6 +707,15 @@ defmodule ZtlpNs.Store do
     # pre-existing records. Only at real startup (not from clear/0, which
     # wipes tables immediately after).
     backfill_node_id_index()
+
+    # SEC-63: Backfill the pubkey index from any persisted KEY records. Same
+    # rationale as the node_id backfill: the records table survives restarts
+    # but a newly-added index table starts empty. The pubkey query path
+    # (0x05) is served entirely from this index — there is no full-table
+    # fallback scan anymore — so the index must be complete before the first
+    # query is served.
+    backfill_pubkey_index()
+
     Process.send_after(self(), :prune_enrollment_tokens, @enrollment_prune_interval_ms)
 
     {:ok, %{}}
@@ -818,6 +827,33 @@ defmodule ZtlpNs.Store do
         :exit, _ -> :ok
       end
     end
+  end
+
+  # SEC-63: Rebuild the pubkey → name index from every persisted KEY record.
+  # Called once at Store startup (after wait_for_tables) so the index is
+  # complete before any pubkey query (0x05) is served. The query path has no
+  # full-table fallback scan anymore, so a missing index entry would be a
+  # false :not_found.
+  defp backfill_pubkey_index do
+    records =
+      :mnesia.dirty_match_object({@records_table, :_, :_})
+      |> Enum.map(fn {@records_table, {_name, _type}, rec} -> rec end)
+      # Only KEY records carry a public_key to index.
+      |> Enum.filter(fn %Record{type: t} -> t == :key end)
+
+    Enum.each(records, fn %Record{name: name, data: data} ->
+      pubkey = Map.get(data, :public_key) || Map.get(data, "public_key")
+
+      if is_binary(pubkey) and pubkey != "" do
+        try do
+          :mnesia.dirty_write({@pubkey_index_table, String.downcase(pubkey), name})
+        rescue
+          _ -> :ok
+        catch
+          :exit, _ -> :ok
+        end
+      end
+    end)
   end
 
   defp create_table(name, opts) do

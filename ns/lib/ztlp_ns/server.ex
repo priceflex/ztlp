@@ -222,12 +222,14 @@ defmodule ZtlpNs.Server do
     end
   end
 
-  # Query by public key (0x05) — uses pubkey index for O(1) lookup
+  # Query by public key (0x05) — uses the maintained pubkey index for O(1)
+  # lookup. A miss returns not-found immediately; there is deliberately no
+  # full-table fallback scan (SEC-63) — the index is backfilled at Store
+  # startup so every persisted KEY record is indexed before queries are served.
   # Trailing bytes after the query are ignored (client padding).
   defp process_query(<<0x05, pk_hex_len::16, pk_hex::binary-size(pk_hex_len), _rest::binary>>, _source) do
     pk_hex_lower = String.downcase(pk_hex)
 
-    # Use the pubkey index for O(1) lookup instead of O(n) scan
     case Store.lookup_by_pubkey(pk_hex_lower) do
       {:ok, record} ->
         if Record.verify(record) do
@@ -238,11 +240,10 @@ defmodule ZtlpNs.Server do
         end
 
       :not_found ->
-        # Fallback: scan the store (handles records inserted before index existed)
-        fallback_pubkey_scan(pk_hex_lower, pk_hex_len, pk_hex)
+        <<0x03, pk_hex_len::16, pk_hex::binary, 0x00::8>>
 
       {:error, :revoked} ->
-        # Look up the name from the index to include in response
+        # Look up the name from the index to include in the response
         case :mnesia.dirty_read(:ztlp_ns_pubkey_index, pk_hex_lower) do
           [{_, _, name}] ->
             name_len = byte_size(name)
@@ -542,6 +543,9 @@ defmodule ZtlpNs.Server do
          :ok <- RegistrationAuth.verify_signature(canonical, sig, pubkey),
          # 4. Check zone authorization
          :ok <- RegistrationAuth.authorize(pubkey, name, type, data),
+         # 4b. SEC-59: REVOKE registrations may only target identities inside
+         # the signer's zone scope (pinned authority or delegation anchor)
+         :ok <- authorize_revocation_targets(pubkey, name, type, data),
          # 5. Check key overwrite protection (DEVICE/USER records)
          :ok <- RegistrationAuth.check_key_overwrite(pubkey, name, type, data),
          # 6. Check NodeID revocation
@@ -857,82 +861,37 @@ defmodule ZtlpNs.Server do
     end
   end
 
-  # SEC-63: Fallback pubkey scan with NodeID revocation check
-  # When a record is found via fallback scan, check both name and NodeID revocation
-  defp fallback_pubkey_scan(pk_hex_lower, pk_hex_len, pk_hex) do
-    result =
-      Store.list()
-      |> Enum.find(fn {_name, type, record} ->
-        type == :key and
-          (Map.get(record.data, :public_key) == pk_hex_lower or
-             Map.get(record.data, "public_key") == pk_hex_lower)
-      end)
-
-    case result do
-      {name, _type, record} ->
-        # SEC-64: Check name revocation
-        if Store.revoked?(name) do
-          name_len = byte_size(name)
-          <<0x04, name_len::16, name::binary>>
-        else
-          # SEC-64: Also check NodeID revocation for KEY records
-          node_id = Map.get(record.data, :node_id) || Map.get(record.data, "node_id")
-          if node_id && Store.revoked?(node_id) do
-            name_len = byte_size(name)
-            <<0x04, name_len::16, name::binary>>
-          else
-            if Record.verify(record) do
-              record_bin = Record.encode(record)
-              <<0x02, record_bin::binary>>
-            else
-              <<0x03, pk_hex_len::16, pk_hex::binary, 0x00::8>>
-            end
-          end
-        end
-
-      nil ->
-        <<0x03, pk_hex_len::16, pk_hex::binary, 0x00::8>>
-    end
-  end
+  # SEC-63: pubkey lookup is served entirely by the maintained pubkey
+  # index (Store.lookup_by_pubkey/1) — a miss returns not-found in O(1).
+  # The former full-table fallback scan was removed: it turned every
+  # missing-key query into an O(n) walk of the whole record table.
+  # Records that predate the index are covered by the startup backfill
+  # in Store (backfill_pubkey_index/0), so the index is complete before
+  # any query is served.
 
   # ── Revocation Side Effects ──────────────────────────────────────────
 
-  # SEC-59: Validate that revocation targets are within the zone authority scope
-  # When a revocation is registered, validate each target before processing
-  defp handle_revocation_side_effects(data, revoke_record_name, pubkey_hex \\ nil) do
+  # SEC-59: Process the audit/index side effects of an accepted REVOKE.
+  # Zone-scope enforcement happens BEFORE the record is stored, in
+  # RegistrationAuth.check_revocation_targets/3 (called from
+  # handle_authenticated_registration); by the time we get here every
+  # target has already been validated, so this only logs and cleans up.
+  defp handle_revocation_side_effects(data, revoke_record_name) do
     revoked_ids = Map.get(data, "revoked_ids") || Map.get(data, :revoked_ids) || []
     reason = Map.get(data, "reason") || Map.get(data, :reason) || "unspecified"
 
     Enum.each(revoked_ids, fn id ->
-      # SEC-59: Check that the target is within the zone authority scope
-      if validate_revocation_target_zone(id, revoke_record_name) do
-        Audit.log(:revoked, id, :revoke, %{
-          reason: reason,
-          revocation_record: revoke_record_name
-        })
+      Audit.log(:revoked, id, :revoke, %{
+        reason: reason,
+        revocation_record: revoke_record_name
+      })
 
-        # Clean up device-owner index for revoked devices
-        cleanup_device_index(id)
+      # Clean up device-owner index for revoked devices
+      cleanup_device_index(id)
 
-        # Clean up group membership index for revoked users
-        cleanup_group_index(id)
-      else
-        # Log unauthorized revocation attempt
-        StructuredLog.warn(:revocation_rejected,
-          target: id,
-          revocation_record: revoke_record_name,
-          reason: :target_outside_zone_scope
-        )
-      end
+      # Clean up group membership index for revoked users
+      cleanup_group_index(id)
     end)
-  end
-  
-  # SEC-59: Validate that a revocation target is within the zone scope
-  # The target should be in the same zone as the revocation record or a subzone
-  defp validate_revocation_target_zone(target_id, revocation_record_name) do
-    # If no pubkey is available (unsigned registration), allow for backwards compatibility
-    # In production, this should be enforced
-    true
   end
 
   # Remove a revoked device from the device-owner index
@@ -965,6 +924,23 @@ defmodule ZtlpNs.Server do
   # one, or a zone admin could get the NS to sign a forged server list.
   defp reject_reserved_type(:operator), do: {:error, :reserved_type}
   defp reject_reserved_type(_type), do: :ok
+
+  # SEC-59: gate REVOKE registrations on the signer's zone scope. Only
+  # :revoke records are affected; every other type passes through. Targets
+  # outside the signer's authority (pinned ZTLP_NS_ZONE_AUTHORITY entry or
+  # registered delegation anchor) reject the whole registration with
+  # :unauthorized (<<0xFF, 0x05>> on the wire).
+  defp authorize_revocation_targets(pubkey, _name, :revoke, data) do
+    revoked_ids = Map.get(data, "revoked_ids") || Map.get(data, :revoked_ids) || []
+    pubkey_hex = Base.encode16(pubkey, case: :lower)
+
+    case RegistrationAuth.check_revocation_targets(pubkey_hex, revoked_ids) do
+      :ok -> :ok
+      {:error, _} -> {:error, :unauthorized}
+    end
+  end
+
+  defp authorize_revocation_targets(_pubkey, _name, _type, _data), do: :ok
 
   defp validate_record_data(:device, data), do: Record.validate_device(data)
   defp validate_record_data(:user, data), do: Record.validate_user(data)

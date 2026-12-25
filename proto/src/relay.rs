@@ -295,19 +295,33 @@ impl SimulatedRelay {
                     table.retain(|_, entry| !entry.is_expired());
                 }
 
-                // SEC-97 fix: Enforce hard cap on pending registrations.
-                // Without a cap, an attacker can fill the table with distinct
-                // 32-byte identifiers, making every insert + purge O(n).
-                if table.len() >= MAX_RENDEZVOUS_ENTRIES {
-                    debug!(
-                        "relay: rendezvous table at capacity ({}), rejecting registration from {}",
-                        table.len(),
-                        from
-                    );
-                    return Ok(false);
-                }
+                // PR #204 review #5 + #6: look the existing entry up FIRST,
+                // then apply the capacity cap ONLY when inserting a NEW id.
+                //
+                // Pre-fix order (cap first, lookup second) meant a full table
+                // rejected even the second peer of an already-pending pair —
+                // although completing that pair removes the entry and frees a
+                // slot, unauthenticated registrations could fill the table and
+                // block pending pairs until cleanup ran.
+                //
+                // Expiry is also checked on the existing-entry branch now:
+                // purges run at most every RENDEZVOUS_PURGE_INTERVAL_SECS, so
+                // a stale registration (older than the 60 s TTL) could still
+                // be paired between scans and send the new peer to a stale
+                // address. An expired entry is treated as absent (dropped).
+                let existing = table.remove(&rendezvous_id).filter(|entry| {
+                    if entry.is_expired() {
+                        debug!(
+                            "relay: rendezvous {} — existing entry expired, treating as absent",
+                            hex::encode(&rendezvous_id[..8])
+                        );
+                        false
+                    } else {
+                        true
+                    }
+                });
 
-                if let Some(existing) = table.remove(&rendezvous_id) {
+                if let Some(existing) = existing {
                     // Second peer arrived — exchange endpoint info
                     if existing.addr == from {
                         // Same peer re-registering — put it back
@@ -341,7 +355,22 @@ impl SimulatedRelay {
                     );
                     Ok(true)
                 } else {
-                    // First peer — store and wait
+                    // First peer — store and wait.
+                    //
+                    // SEC-97 fix: Enforce hard cap on pending registrations.
+                    // Without a cap, an attacker can fill the table with
+                    // distinct 32-byte identifiers, making every insert +
+                    // purge O(n). The cap applies ONLY to new-id inserts:
+                    // completing an existing pair (handled above) frees a
+                    // slot and must never be blocked by the cap.
+                    if table.len() >= MAX_RENDEZVOUS_ENTRIES {
+                        debug!(
+                            "relay: rendezvous table at capacity ({}), rejecting new registration from {}",
+                            table.len(),
+                            from
+                        );
+                        return Ok(false);
+                    }
                     debug!(
                         "relay: rendezvous {} — first peer {} (mapped: {})",
                         hex::encode(&rendezvous_id[..8]),

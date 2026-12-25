@@ -26,8 +26,14 @@
 //!   vouches for nothing.
 //!
 //! Any failure is "not found", so an unverifiable answer can only DENY.
-//! Without a pinned key (legacy mode) signatures are not checked, but the
-//! name / type / key-binding / expiry checks still apply.
+//!
+//! IMPORTANT (SEC-93 / PR #204 review #13): a pinned NS key is REQUIRED.
+//! Without `--ns-key` the listener rejects EVERY record — the legacy
+//! "accept unverified records, skip only the signature check" mode was
+//! removed because an attacker on the network path could bind their tunnel
+//! key to a victim's device name and pass policy rules. Configuring a
+//! listener without `--ns-key` therefore produces a listener whose NS-based
+//! allow rules can never match; operators must pin the zone's NS key.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -193,7 +199,9 @@ impl VerifiedNsData {
 /// Cheap to clone (`Arc`-backed cache is shared across all connections).
 #[derive(Debug, Clone)]
 pub struct VerifiedNsLookup {
-    /// `Some` = the operator pinned the NS key; `None` = legacy mode.
+    /// `Some` = the operator pinned the NS key; `None` = no key pinned, in
+    /// which case every record is REJECTED (SEC-93: unverified records are
+    /// never accepted — see the module docs).
     key: Option<[u8; 32]>,
     cache_ttl: Duration,
     attempt_timeout: Duration,
@@ -221,7 +229,9 @@ pub fn parse_ns_key_hex(hex_key: &str) -> Result<[u8; 32], String> {
 }
 
 impl VerifiedNsLookup {
-    /// `None` = legacy mode (no signature check).
+    /// `None` = no key pinned; every record is then rejected (SEC-93 —
+    /// unverified records are never accepted). A pinned key is REQUIRED for
+    /// a listener whose NS-based rules should ever match.
     pub fn from_key(key: Option<[u8; 32]>) -> Self {
         Self {
             key,

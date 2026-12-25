@@ -3,7 +3,7 @@
 //! Groups N data packets, produces 1 parity packet.
 //! Can recover any single lost packet per group.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Frame type for FEC-wrapped data
@@ -153,11 +153,22 @@ pub struct FecEncodeResult {
 pub struct FecDecoder {
     /// Active FEC groups being reassembled
     groups: HashMap<u16, FecGroup>,
+    /// PR #204 review #7/#8: eviction order (least-recently-touched group
+    /// ids first). Kept separate from `groups` so the packet path never
+    /// scans the whole map to find the oldest group.
+    eviction_order: VecDeque<u16>,
     /// Max groups to track (prevent memory leak)
     max_groups: usize,
     /// Whether FEC is enabled
     enabled: bool,
+    /// PR #204 review #8: last time the TTL sweep ran. Expiry scans are
+    /// time-based, not per-packet: the packet path only does the O(1)
+    /// capacity eviction below.
+    last_gc: Instant,
 }
+
+/// How often the TTL sweep runs (PR #204 review #8).
+const FEC_GC_INTERVAL: Duration = Duration::from_secs(1);
 
 struct FecGroup {
     size: u8,
@@ -171,9 +182,44 @@ impl FecDecoder {
     pub fn new() -> Self {
         Self {
             groups: HashMap::new(),
+            eviction_order: VecDeque::new(),
             max_groups: 64,
             enabled: true,
+            last_gc: Instant::now(),
         }
+    }
+
+    /// PR #204 review #7/#8: record a group as freshly touched and make sure
+    /// there is room for it, evicting least-recently-touched groups when the
+    /// hard limit would be exceeded.
+    ///
+    /// Returns `true` when the group already existed (the caller must NOT
+    /// evict it — review #7: evicting on parity for an already-stored group
+    /// deleted its data immediately before recovery). Capacity eviction only
+    /// happens when a NEW group needs a slot, and only groups that are not
+    /// the one being inserted are candidates.
+    fn ensure_capacity_for(&mut self, group_id: u16) -> bool {
+        let is_new = !self.groups.contains_key(&group_id);
+        if !is_new {
+            // Existing group: refresh its eviction position, O(1) amortized.
+            self.eviction_order.retain(|id| *id != group_id);
+            self.eviction_order.push_back(group_id);
+            return false;
+        }
+
+        // New group: evict oldest-touched groups until there is room. The
+        // group being inserted is never a candidate (it is not in the map
+        // yet, so it cannot appear in eviction_order).
+        while self.groups.len() >= self.max_groups {
+            match self.eviction_order.pop_front() {
+                Some(oldest) => {
+                    self.groups.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+        self.eviction_order.push_back(group_id);
+        true
     }
 
     /// Process an incoming FEC data packet.
@@ -203,7 +249,13 @@ impl FecDecoder {
             };
         }
 
-        self.gc_old_groups();
+        // PR #204 review #7/#8: capacity is enforced at insert time (O(1)
+        // amortized via eviction_order); the TTL sweep runs on a timer, not
+        // on every packet. An existing group is never evicted here (review
+        // #7: evicting the group a packet belongs to destroyed data needed
+        // for recovery).
+        self.ensure_capacity_for(group_id);
+        self.maybe_ttl_sweep();
 
         let group = self.groups.entry(group_id).or_insert_with(|| FecGroup {
             size: group_size,
@@ -246,7 +298,14 @@ impl FecDecoder {
             return None;
         }
 
-        self.gc_old_groups();
+        // PR #204 review #7: parity for an ALREADY-STORED group must never
+        // evict that group — the pre-fix `gc_old_groups` ran before the
+        // lookup and could delete the oldest pending group (the very group
+        // the parity was meant to recover) immediately before recovery.
+        // Capacity eviction only happens for NEW groups; the TTL sweep is
+        // time-based (review #8).
+        self.ensure_capacity_for(group_id);
+        self.maybe_ttl_sweep();
 
         let group = self.groups.entry(group_id).or_insert_with(|| FecGroup {
             size: group_size,
@@ -285,6 +344,7 @@ impl FecDecoder {
 
         // Clean up complete group
         self.groups.remove(&group_id);
+        self.eviction_order.retain(|id| *id != group_id);
 
         Some(RecoveredPacket {
             group_id,
@@ -293,34 +353,24 @@ impl FecDecoder {
         })
     }
 
-    /// Garbage-collect old groups.
+    /// PR #204 review #8: TTL sweep, time-based instead of per-packet.
     ///
-    /// SEC-90 fix: Enforce hard group-count limit BEFORE allocation. When the
-    /// limit is exceeded, evict the oldest groups immediately rather than
-    /// scanning the entire map on every packet. This prevents unbounded memory
-    /// growth from malicious senders creating new groups faster than the TTL can
-    /// reclaim them.
-    fn gc_old_groups(&mut self) {
-        // SEC-90: Hard limit — never exceed max_groups. If at capacity, evict
-        // the oldest group(s) to make room. This is O(1) amortized per insert
-        // rather than O(n) scan per packet.
-        while self.groups.len() >= self.max_groups {
-            // Find and remove the oldest group
-            if let Some(oldest_id) = self
-                .groups
-                .iter()
-                .min_by_key(|(_, g)| g.created_at)
-                .map(|(id, _)| *id)
-            {
-                self.groups.remove(&oldest_id);
-            } else {
-                break;
-            }
+    /// The pre-fix `gc_old_groups` scanned the whole map twice per packet
+    /// (`min_by_key` + `retain`), so the "constant-time" cleanup claim was
+    /// false and every packet below capacity paid for a full scan. Now the
+    /// packet path only does the O(1) capacity eviction in
+    /// `ensure_capacity_for`; this sweep runs at most once per
+    /// [`FEC_GC_INTERVAL`] and reclaims groups older than 5 seconds.
+    fn maybe_ttl_sweep(&mut self) {
+        if self.last_gc.elapsed() < FEC_GC_INTERVAL {
+            return;
         }
+        self.last_gc = Instant::now();
 
-        // Also remove groups older than 5 seconds (secondary cleanup)
         let cutoff = Instant::now() - Duration::from_secs(5);
         self.groups.retain(|_, g| g.created_at > cutoff);
+        self.eviction_order
+            .retain(|id| self.groups.contains_key(id));
     }
 
     /// Enable/disable FEC decoding
@@ -328,6 +378,7 @@ impl FecDecoder {
         self.enabled = enabled;
         if !enabled {
             self.groups.clear();
+            self.eviction_order.clear();
         }
     }
 

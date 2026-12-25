@@ -1146,7 +1146,20 @@ impl IdentityStore {
         let envelope_bytes = Envelope::seal(identity_json.as_bytes())?;
 
         // Atomic write: temp file in the same dir -> fsync -> rename.
+        //
+        // PR #204 review #10: temp-file guard removes the temp file on every
+        // failure path (seal is above; write/sync/rename below) so a failed
+        // save never leaves encrypted key material behind under the temp
+        // name. On success the guard's remove is a no-op (renamed away).
         let tmp_path = sibling_tmp_path(path);
+        struct TmpGuard<'a>(&'a Path);
+        impl Drop for TmpGuard<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+        let _tmp_guard = TmpGuard(&tmp_path);
+
         let mut file = new_private_file(&tmp_path)?;
         file.write_all(&envelope_bytes)?;
         file.sync_all()?;

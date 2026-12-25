@@ -552,15 +552,39 @@ pub async fn execute_punch(
     let cancel = Arc::new(Notify::new());
     let cancel_send = cancel.clone();
 
-    // Spawn sender task
-    let send_addrs = target_addrs.clone();
+    // SEC-96 + PR #204 review #4: the set of addresses a punch response is
+    // allowed to come from. It starts at the NS-queried `target_addrs` and
+    // GROWS as checked PUNCH_NOTIFY messages for this peer introduce new
+    // endpoints. The pre-fix check only consulted the initial `target_addrs`,
+    // so replies from endpoints learned via PUNCH_NOTIFY were always dropped
+    // (and the documented empty-initial-list path could never succeed).
+    // Endpoints are only ever added from notifications the NS sent to THIS
+    // socket (source-address checked by the NS's own delivery path), and the
+    // peer_node_id in each notification is verified against the requested
+    // peer before its endpoints join the allowed set.
+    let allowed_addrs: Arc<std::sync::Mutex<std::collections::HashSet<SocketAddr>>> =
+        Arc::new(std::sync::Mutex::new(
+            target_addrs
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>(),
+        ));
+
+    // Spawn sender task — punches every address currently in the allowed set
+    // (a snapshot is taken per tick so PUNCH_NOTIFY additions are picked up
+    // without blocking the sender).
+    let send_addrs_allowed = allowed_addrs.clone();
     let send_interval = config.punch_interval;
     let send_task = tokio::spawn(async move {
         let mut ticker = interval(send_interval);
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    for addr in &send_addrs {
+                    let snapshot: Vec<SocketAddr> = send_addrs_allowed
+                        .lock()
+                        .map(|s| s.iter().copied().collect())
+                        .unwrap_or_default();
+                    for addr in &snapshot {
                         if let Err(e) = send_punch_packet(&punch_socket, *addr).await {
                             debug!("punch: send to {} failed: {}", addr, e);
                         } else {
@@ -580,6 +604,7 @@ pub async fn execute_punch(
     let result = {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let mut buf = [0u8; 1024];
+        let allowed = allowed_addrs.clone();
 
         match timeout(remaining, async {
             loop {
@@ -592,7 +617,8 @@ pub async fn execute_punch(
                     // Without this check, an attacker on the network can send
                     // a single punch byte from any address and redirect the
                     // tunnel to their own endpoint.
-                    if !target_addrs.contains(&from) {
+                    let allowed_now = allowed.lock().map(|s| s.contains(&from)).unwrap_or(false);
+                    if !allowed_now {
                         debug!("punch: ignoring punch from {} (not in target set)", from);
                         continue;
                     }
@@ -601,10 +627,22 @@ pub async fn execute_punch(
                 }
 
                 if is_punch_notify(data) {
-                    // We received a PUNCH_NOTIFY — parse and start punching those addrs too
-                    if let Ok((_node_id, new_endpoints)) = decode_punch_notify(data) {
+                    // We received a PUNCH_NOTIFY — parse it and start punching
+                    // those addrs too. Only endpoints belonging to the peer we
+                    // are punching are allowed to join the response set.
+                    if let Ok((notify_node_id, new_endpoints)) = decode_punch_notify(data) {
+                        if &notify_node_id != peer_node_id {
+                            debug!(
+                                "punch: ignoring PUNCH_NOTIFY for {} (punching {})",
+                                notify_node_id, peer_node_id
+                            );
+                            continue;
+                        }
                         for ep in &new_endpoints {
                             debug!("punch: PUNCH_NOTIFY added target: {}", ep.addr);
+                            if let Ok(mut set) = allowed.lock() {
+                                set.insert(ep.addr);
+                            }
                             // Send punch immediately to the new addresses
                             let _ = send_punch_packet(&socket, ep.addr).await;
                         }

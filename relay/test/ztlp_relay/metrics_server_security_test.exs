@@ -83,7 +83,9 @@ defmodule ZtlpRelay.MetricsServerSecurityTest do
 
         # Verify that the global connection count is balanced (should be 0)
         # after all rejected connections have been closed
-        conns = :persistent_term.get({ZtlpRelay.MetricsServer, :conns}, 0)
+        # SEC-102 fix: Use :conn_counter (not :conns) to verify no connection slot leaks
+        conn_ref = :persistent_term.get({ZtlpRelay.MetricsServer, :conn_counter})
+        conn_count = if conn_ref, do: :counters.get(conn_ref, 1), else: 0
 
         # At least some should have been rate-limited
         rate_limited_count = Enum.count(results, &(&1 == :rate_limited))
@@ -91,8 +93,8 @@ defmodule ZtlpRelay.MetricsServerSecurityTest do
 
         # After all connections close, global count should return to 0
         # This is the SEC-99 fix: burst-rejected connections must release their slot
-        assert conns == 0,
-               "Expected global connection count to be 0 after all connections closed, got #{conns}"
+        assert conn_count == 0,
+               "Expected global connection count to be 0 after all connections closed, got #{conn_count}"
 
         cleanup(pid)
       end

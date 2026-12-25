@@ -1443,8 +1443,10 @@ defmodule ZtlpRelay.UdpListener do
             )
             :ets.insert(:ztlp_forwarded_quic_tuples, {prefix_key, {client, now_ms}})
           else
-            # Entry is active and owned by another client — reject the prefix claim
-            if existing_client != client do
+            # Entry is active. Same client refreshes its own prefix; different client is rejected.
+            if existing_client == client do
+              :ets.insert(:ztlp_forwarded_quic_tuples, {prefix_key, {client, now_ms}})
+            else
               Logger.warning(
                 "[UdpListener] SEC-102: Rejected prefix claim from #{inspect(client)} " <>
                   "for prefix owned by #{inspect(existing_client)} (age=#{age_ms}ms)"

@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.40.2 — 2026-12-24
+
+- **Zero-Config Hardware Identity Auto-Enrollment (#195):**
+  - `ztlp setup` and desktop onboarding now automatically detect and provision macOS Secure Enclave (non-presence-gated Level 2 key for silent everyday browsing) and Windows TPM 2.0 (native CNG `Microsoft Platform Crypto Provider`) with zero flags required, cascading across detected hardware chips (`YubiKey > Secure Enclave > TPM`) and falling back honestly to encrypted Level 1 software identity (`SEC-19`) only if hardware is unavailable or provisioning fails.
+  - Added `--software-key` / `ZTLP_FORCE_SOFTWARE_KEY=1` escape hatch for testing Level 1 vs Level 2 side-by-side.
+  - Persists `hardware_key_id` + canonical `key_assurance` on `NodeIdentity`, wires `normalize_assurance_wire` into production gateway header injection, and exposes `enrollment_key_status` in Desktop reporting the active enrolled identity's assurance level.
+- **4-Level Assurance & Live PQC `whoami` Test App (#194):**
+  - Upgraded `examples/gateway-auth-poc/app.py` with live Level 1–4 assurance & PQC crypto suite badges plus interactive `/level/1`, `/level/2` (admin gate), `/level/3` (HTTP 428 `X-ZTLP-Presence-Required` presence challenge), and `/level/4` (attested hardware) test routes and `64/64` automated verification checks.
+- **macOS app 1.5.2 (build 40002):** bundles `ztlp` 0.40.2.
+
 ## v0.40.1 — 2026-12-24
 
 - **Post-Quantum Cryptography — Live On-the-Wire Hybrid ML-KEM-768 Negotiation (#193):**

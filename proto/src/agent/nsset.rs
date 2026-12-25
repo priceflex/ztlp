@@ -12,7 +12,7 @@
 //!   from it lose trust for that zone (fleet-wide within an hour);
 //! - replays (lower serial) are refused by the signed-record cache.
 
-use super::ns_trust::{NsServerTrust, NsTrustStore};
+use super::ns_trust::{NsServerTrust, NsTrustStore, ZoneGrant};
 use crate::ns_verify::VerifiedRecord;
 
 /// Record type of the NSSET (OPERATOR).
@@ -115,19 +115,21 @@ pub fn merge_nsset(
         return Err(NssetError::NotHomeSigned);
     }
     let (zone, entries) = parse_entries(nsset)?;
-    if !home.zones.iter().any(|z| *z == zone) {
+    if !home.zones().iter().any(|z| *z == zone) {
         return Err(NssetError::ZoneOutOfScope(zone));
     }
 
-    // Start from the current peers with this zone removed: the NSSET is the
-    // complete list for its zone.
+    // Start from the current peers with this zone's grant REMOVED: the
+    // NSSET is the complete list for its zone. PR #205 review fix #4:
+    // grants are per (key, zone), so removing "this zone" no longer
+    // disturbs the server's authorizations for OTHER zones.
     let mut peers: Vec<NsServerTrust> = store
         .servers
         .iter()
         .filter(|s| !s.home)
         .cloned()
         .map(|mut s| {
-            s.zones.retain(|z| *z != zone);
+            s.grants.retain(|g| g.zone != zone);
             s
         })
         .collect();
@@ -136,28 +138,35 @@ pub fn merge_nsset(
         if e.key == home.key {
             continue; // the home server lists itself first
         }
-        // SEC-82 (CR-73): the authorizing NSSET's expiration is stored
-        // per delegate grant — anchor selection excludes the grant once
-        // it lapses (even after a restart or a failed refresh).
+        // SEC-82 (CR-73) + PR #205 review fix #4: the authorizing
+        // NSSET's expiration is stored PER ZONE on the delegate grant —
+        // anchor selection excludes the grant for THAT zone once it
+        // lapses (even after a restart or a failed refresh), and merging
+        // another zone's NSSET can neither extend nor cut short this
+        // zone's authorization.
         let expires = nsset.expires_at();
         match peers.iter_mut().find(|p| p.key == e.key) {
             Some(p) => {
                 p.addr = e.addr;
-                p.grant_expires_at = Some(expires);
-                if !p.zones.contains(&zone) {
-                    p.zones.push(zone.clone());
+                if !p.grants.iter().any(|g| g.zone == zone) {
+                    p.grants.push(ZoneGrant {
+                        zone: zone.clone(),
+                        expires_at: Some(expires),
+                    });
                 }
             }
             None => peers.push(NsServerTrust {
                 addr: e.addr,
                 key: e.key,
-                zones: vec![zone.clone()],
                 home: false,
-                grant_expires_at: Some(expires),
+                grants: vec![ZoneGrant {
+                    zone: zone.clone(),
+                    expires_at: Some(expires),
+                }],
             }),
         }
     }
-    peers.retain(|p| !p.zones.is_empty());
+    peers.retain(|p| !p.grants.is_empty());
 
     let mut servers = vec![home];
     servers.extend(peers);
@@ -195,7 +204,8 @@ pub async fn refresh_nsset(
     };
 
     let mut store = original.clone();
-    for zone in &home.zones {
+    for zone in home.zones() {
+        let zone = zone.as_str();
         match ns_query_verified(zone, &home.addr, NSSET_RECORD_TYPE, &trust).await {
             Ok(NsAnswer::Verified(rec)) => match merge_nsset(&store, &rec) {
                 Ok(next) => store = next,
@@ -240,9 +250,14 @@ mod tests {
             servers: vec![NsServerTrust {
                 addr: "203.0.113.10:23096".into(),
                 key: pk(1),
-                zones: zones.iter().map(|z| z.to_string()).collect(),
                 home: true,
-                grant_expires_at: None,
+                grants: zones
+                    .iter()
+                    .map(|z| ZoneGrant {
+                        zone: z.to_string(),
+                        expires_at: None,
+                    })
+                    .collect(),
             }],
         }
     }
@@ -307,10 +322,7 @@ mod tests {
             1,
             nsset_cbor(
                 "example.ztlp",
-                &[
-                    ("203.0.113.10:23096", pk(1)),
-                    ("44.230.7.100:23096", pk(2)),
-                ],
+                &[("203.0.113.10:23096", pk(1)), ("203.0.113.20:23096", pk(2))],
             ),
             7,
         );
@@ -318,13 +330,16 @@ mod tests {
         assert_eq!(out.servers.len(), 2);
         assert!(out.servers[0].home, "home stays first and unchanged");
         assert_eq!(out.servers[0], store.servers[0]);
-        assert_eq!(out.servers[1].addr, "44.230.7.100:23096");
-        assert_eq!(out.servers[1].zones, vec!["example.ztlp"]);
+        assert_eq!(out.servers[1].addr, "203.0.113.20:23096");
+        assert_eq!(out.servers[1].zones(), vec!["example.ztlp"]);
         assert!(!out.servers[1].home);
         // SEC-82: the replica was just added under an NSSET that is still
         // live, so it anchors immediately.
-        let now = out.servers[1].grant_expires_at.unwrap() - 1;
-        assert_eq!(out.anchors_for_at("www.example.ztlp", now), vec![pk(1), pk(2)]);
+        let now = out.servers[1].grants[0].expires_at.unwrap() - 1;
+        assert_eq!(
+            out.anchors_for_at("www.example.ztlp", now),
+            vec![pk(1), pk(2)]
+        );
         assert_eq!(out.anchors_for_at("www.example-app.ztlp", now), vec![pk(1)]);
     }
 
@@ -340,19 +355,16 @@ mod tests {
             1,
             nsset_cbor(
                 "example.ztlp",
-                &[
-                    ("203.0.113.10:23096", pk(1)),
-                    ("44.230.7.100:23096", pk(2)),
-                ],
+                &[("203.0.113.10:23096", pk(1)), ("203.0.113.20:23096", pk(2))],
             ),
             7,
             issued_at,
         );
         let out = merge_nsset(&store, &n).unwrap();
         let expires = issued_at + 86_400;
-        assert_eq!(out.servers[1].grant_expires_at, Some(expires));
+        assert_eq!(out.servers[1].grants[0].expires_at, Some(expires));
         // Home never carries an expiration (token provenance).
-        assert_eq!(out.servers[0].grant_expires_at, None);
+        assert!(out.servers[0].grants.iter().all(|g| g.expires_at.is_none()));
         // While live: the delegate anchors.
         assert_eq!(
             out.anchors_for_at("www.example.ztlp", issued_at + 1),
@@ -385,11 +397,14 @@ mod tests {
             &rec("example-app.ztlp", 1, both("example-app.ztlp"), 7),
         )
         .unwrap();
-        assert_eq!(s2.servers[1].zones, vec!["example.ztlp", "example-app.ztlp"]);
+        assert_eq!(
+            s2.servers[1].zones(),
+            vec!["example.ztlp", "example-app.ztlp"]
+        );
 
         let only_home = nsset_cbor("example.ztlp", &[("h:1", pk(1))]);
         let s3 = merge_nsset(&s2, &rec("example.ztlp", 1, only_home, 7)).unwrap();
-        assert_eq!(s3.servers[1].zones, vec!["example-app.ztlp"]);
+        assert_eq!(s3.servers[1].zones(), vec!["example-app.ztlp"]);
         let only_home_cf = nsset_cbor("example-app.ztlp", &[("h:1", pk(1))]);
         let s4 = merge_nsset(&s3, &rec("example-app.ztlp", 1, only_home_cf, 7)).unwrap();
         assert_eq!(s4.servers.len(), 1, "replica with no zones left is removed");
@@ -401,9 +416,11 @@ mod tests {
         store.servers.push(NsServerTrust {
             addr: "r:1".into(),
             key: pk(2),
-            zones: vec!["example.ztlp".into()],
             home: false,
-            grant_expires_at: None,
+            grants: vec![ZoneGrant {
+                zone: "example.ztlp".into(),
+                expires_at: None,
+            }],
         });
         // Even a trusted replica cannot vouch for servers.
         let n = rec(
@@ -534,7 +551,12 @@ mod tests {
         let trust_path = d.path().join("ns_trust.toml");
         let cache = d.path().join("ns_cache");
         let ns = fake_ns(vec![
-            signed_nsset_reply(&sk(1), "example.ztlp", &[("h:1", pk(1)), ("r:1", pk(2))], 10),
+            signed_nsset_reply(
+                &sk(1),
+                "example.ztlp",
+                &[("h:1", pk(1)), ("r:1", pk(2))],
+                10,
+            ),
             // Replay of an older list without the replica.
             signed_nsset_reply(&sk(1), "example.ztlp", &[("h:1", pk(1))], 9),
         ])

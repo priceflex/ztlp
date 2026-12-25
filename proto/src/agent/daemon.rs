@@ -1445,6 +1445,13 @@ pub async fn run_unenrolled_standby(
             MacosAction::LoopbackAlias(ip).execute();
         }
         MacosAction::TokenGuiReadable(token_path.to_path_buf()).execute();
+        // PR #205 fix #7 (SEC-81): the one-shot grant above resolves the
+        // console user ONCE — before any login it falls back to root:wheel
+        // 0600 and the later-login user would never get the token grant.
+        // Re-apply it periodically while standby runs (mirrors the Windows
+        // `spawn_token_acl_refresher` just below); never broadens the
+        // fallback (still chown <user> + 0600, single owner).
+        crate::agent::macos_daemon::spawn_token_acl_refresher(token_path.to_path_buf());
     }
     // Windows service: grant the console user read on agent.token BEFORE
     // enrollment. Previously this ran only in the full daemon (identity
@@ -2001,6 +2008,14 @@ pub async fn run_daemon_with_hooks(
     if let Some(mut i) = macos_inputs {
         i.dns_listen = effective_dns_listen.clone();
         crate::agent::macos_daemon::run_startup_post_bind(&i);
+        // PR #205 fix #7 (SEC-81): phase 2's TokenGuiReadable grant is
+        // one-shot; keep re-applying it so a user who logs in AFTER the
+        // root daemon started (boot autostart precedes logon) still gets
+        // token read access. Mirrors the Windows standby/full-daemon
+        // token ACL refreshers; the fallback stays root-only 0600 — never
+        // group-readable 0640.
+        #[cfg(target_os = "macos")]
+        crate::agent::macos_daemon::spawn_token_acl_refresher(config::default_token_path());
     }
 
     // ── Windows service startup (CA trust, NRPT, token ACL) — Phase D

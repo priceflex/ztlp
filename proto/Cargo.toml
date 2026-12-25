@@ -195,6 +195,12 @@ rustls = { version = "0.23.46" }
 # layer is effectively ignored). Gated behind `quic-transport` to keep the
 # default + ios-sync builds lean.
 rcgen = { version = "0.13", default-features = false, features = ["x509-parser", "pem", "aws_lc_rs"] }
+# SEC-79 provenance check (PR #205): machine_setup::validate_root_cert_pem
+# verifies an adopted root is truly SELF-SIGNED (signature over its own
+# TBS) before it may enter machine-wide trust. x509-parser is already in
+# the tree via rcgen's `x509-parser` feature; declaring it directly keeps
+# the import stable across rcgen bumps (same pattern as `time` above).
+x509-parser = "0.16"
 # D5.T2: cert_mint needs explicit time::OffsetDateTime for leaf validity
 # windows. Already pulled transitively by rcgen but we declare it directly
 # so future rcgen bumps don't silently break us.

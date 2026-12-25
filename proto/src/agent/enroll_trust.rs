@@ -12,7 +12,7 @@
 //!    the token key: this proves the server it enrolled with holds that key.
 //!    If it does not verify, enrollment fails.
 
-use super::ns_trust::{NsServerTrust, NsTrustStore};
+use super::ns_trust::{NsServerTrust, NsTrustStore, ZoneGrant};
 use crate::ns_verify;
 
 /// The optional signed NSSET appended to the ENROLL success config
@@ -73,11 +73,15 @@ pub fn initial_trust_store(
         servers: vec![NsServerTrust {
             addr: ns_addr.to_string(),
             key: ns_key,
-            zones: vec![zone],
             home: true,
             // SEC-82: home provenance is the enrollment token; it never
-            // carries an NSSET expiration.
-            grant_expires_at: None,
+            // carries an NSSET expiration. The home server's zone list is
+            // carried in `grants` (one entry per home zone, expiration
+            // meaningless for home).
+            grants: vec![ZoneGrant {
+                zone,
+                expires_at: None,
+            }],
         }],
     };
     let Some(raw) = nsset_raw else {
@@ -237,11 +241,11 @@ mod tests {
     #[test]
     fn trust_store_without_nsset_is_just_the_home_server() {
         let k = home().verifying_key().to_bytes();
-        let s = initial_trust_store("44.227.148.151:23096", "TRS.ztlp.", k, None, NOW).unwrap();
+        let s = initial_trust_store("203.0.113.10:23096", "example.ztlp.", k, None, NOW).unwrap();
         assert_eq!(s.servers.len(), 1);
         assert!(s.servers[0].home);
-        assert_eq!(s.servers[0].zones, vec!["trs.ztlp"]);
-        assert!(s.strict_for("www.trs.ztlp"));
+        assert_eq!(s.servers[0].zones(), vec!["example.ztlp"]);
+        assert!(s.strict_for("www.example.ztlp"));
     }
 
     #[test]

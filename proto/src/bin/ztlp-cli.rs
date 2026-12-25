@@ -14878,6 +14878,40 @@ async fn cmd_agent_install_windows(
             Ok(()) => {
                 eprintln!("{} Service installed: {}", c_green("✓"), def.service_name);
                 eprintln!("  {}", winsvc_binary.display());
+                // D5 (Phase D plan): lock down the fixed ProgramData state
+                // dir the service will write to (SEC-84) BEFORE starting
+                // it: reset inherited + foreign ACEs and ownership on any
+                // preexisting tree, apply the restrictive
+                // Administrators/SYSTEM grant, and VERIFY the protection
+                // landed (recursively, `/T`). PR #205 fix #6: this used to
+                // run AFTER `windows_service_start`, so the service could
+                // already have written an exposed `agent.token` into an
+                // unsecured tree, and an ACL failure merely exited the
+                // installer while leaving the service RUNNING against that
+                // tree. A failure here now STOPS the just-registered
+                // service (it stays registered but stopped; the next
+                // `ztlp agent install` re-runs this whole sequence) and
+                // fails the install — the service must never run against a
+                // tree a lower-privilege account can still read.
+                if let Err(e) = ztlp_proto::agent::windows_service_install::apply_programdata_acl()
+                {
+                    eprintln!("{} State dir could not be secured: {e}", c_red("✗"));
+                    // Roll back: never leave a running service writing into
+                    // an unsecured state tree. Best-effort stop; report
+                    // whichever failure matters most.
+                    if let Err(se) =
+                        ztlp_proto::agent::windows_service_install::windows_service_stop(
+                            &def.service_name,
+                        )
+                    {
+                        eprintln!("{} Service could not be stopped: {se}", c_red("✗"));
+                        eprintln!(
+                            "  Run: sc stop {} — it must not run against this state dir",
+                            def.service_name
+                        );
+                    }
+                    return Err(format!("ProgramData state dir not secured: {e}").into());
+                }
                 // Start it now (it is AutoStart, so it also starts at boot).
                 // Without this a fresh install sat STOPPED until reboot.
                 match ztlp_proto::agent::windows_service_install::windows_service_start(
@@ -14889,18 +14923,6 @@ async fn cmd_agent_install_windows(
                         eprintln!("  Try: sc start {}", def.service_name);
                         return Err(format!("service did not start: {e}").into());
                     }
-                }
-                // D5 (Phase D plan): lock down the fixed ProgramData state
-                // dir the service will write to (SEC-84): reset inherited
-                // + foreign ACEs and ownership on any preexisting tree,
-                // apply the restrictive Administrators/SYSTEM grant, and
-                // VERIFY the protection landed. A failure here FAILS the
-                // install — the service must not write its private identity
-                // into a tree a lower-privilege account can still read.
-                if let Err(e) = ztlp_proto::agent::windows_service_install::apply_programdata_acl()
-                {
-                    eprintln!("{} State dir could not be secured: {e}", c_red("✗"));
-                    return Err(format!("ProgramData state dir not secured: {e}").into());
                 }
             }
             Err(e) => {

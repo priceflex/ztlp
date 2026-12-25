@@ -457,6 +457,45 @@ fn token_owner_commands(user: Option<&str>, path: &Path) -> Vec<Vec<String>> {
     }
 }
 
+/// SEC-81 follow-up (PR #205 fix #7): re-apply the token grant every 30s
+/// while the root daemon runs, so a user who logs in AFTER the daemon
+/// started (boot autostart precedes logon) still gets read access. The
+/// one-shot [`MacosAction::TokenGuiReadable`] startup step resolves the
+/// console user ONCE; before any login it correctly falls back to the
+/// root-owned 0600 form — but nothing ever re-applied the user grant, so
+/// the desktop app could not authenticate until a daemon restart. This
+/// refresher keeps the SEC-81 guarantee (never broaden to group-readable
+/// 0640; the grant is always `chown <user>:staff` + `chmod 0600`, i.e.
+/// exactly ONE owner) while making later logins work. Mirrors
+/// `windows_daemon::spawn_token_acl_refresher`. Single thread per
+/// process; the action is idempotent. No-op off macOS.
+pub fn spawn_token_acl_refresher(token_path: PathBuf) {
+    #[cfg(target_os = "macos")]
+    {
+        static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("ztlp-token-grant".into())
+            .spawn(move || {
+                let mut last: Option<String> = None;
+                loop {
+                    let now = console_user_name();
+                    if now != last {
+                        if now.is_some() {
+                            MacosAction::TokenGuiReadable(token_path.clone()).execute();
+                        }
+                        last = now;
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                }
+            });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = token_path;
+}
+
 /// Resolve the current console (GUI-logged-in) user via `scutil`, the same
 /// mechanism macOS itself uses to answer "who is at the screen right now".
 /// Returns `None` if nobody is logged in at the console, or on any parse

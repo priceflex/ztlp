@@ -153,6 +153,41 @@ pub fn windows_service_start(service_name: &str) -> Result<(), Box<dyn std::erro
     Err(format!("{service_name} did not reach RUNNING within 15s").into())
 }
 
+/// Stop a RUNNING service (bounded wait, same shape as
+/// [`windows_service_start`]). Used by the installer to roll back a
+/// registration whose ProgramData state dir could not be secured (SEC-84
+/// fix #6): an unsecured tree must never be left with a running service
+/// writing into it. Already-stopped is success; returns Err if the service
+/// does not reach STOPPED within the bounded wait.
+#[cfg(windows)]
+pub fn windows_service_stop(service_name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use windows_service::service::{ServiceAccess, ServiceState};
+    use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = manager.open_service(
+        service_name,
+        ServiceAccess::STOP | ServiceAccess::QUERY_STATUS,
+    )?;
+    if service.query_status()?.current_state == ServiceState::Running {
+        // ERROR_SERVICE_NOT_ACTIVE (1062) is fine (raced with a stop).
+        if let Err(windows_service::Error::Winapi(e)) = service.stop() {
+            if e.raw_os_error() != Some(1062) {
+                return Err(e.into());
+            }
+        }
+    }
+    for _ in 0..60 {
+        match service.query_status()?.current_state {
+            ServiceState::Stopped => return Ok(()),
+            ServiceState::Running => std::thread::sleep(std::time::Duration::from_millis(250)),
+            // Start-pending / pause-pending etc.: keep waiting for STOPPED.
+            _ => std::thread::sleep(std::time::Duration::from_millis(250)),
+        }
+    }
+    Err(format!("{service_name} did not reach STOPPED within 15s").into())
+}
+
 /// Unregister the service from the SCM (real, not unit-tested).
 #[cfg(windows)]
 pub fn windows_service_uninstall(service_name: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -359,8 +394,14 @@ pub fn apply_programdata_acl() -> Result<(), String> {
         }
     }
     // SEC-84: verify the lockdown before the service writes identity here.
+    // `/T` (recursive) is REQUIRED: the strip/grant commands walk the whole
+    // tree, and a precreated child (e.g. a `.ztlp` subdir with its own
+    // explicit grant) could still hand a foreign account read access that
+    // a top-level-only listing would never see (PR #205 fix #5). Every
+    // existing descendant must verify clean or the install fails.
     let out = std::process::Command::new("icacls")
         .arg(WINDOWS_SYSTEM_CONFIG_DIR)
+        .arg("/T")
         .output()
         .map_err(|e| format!("icacls verify failed to spawn: {e}"))?;
     if !out.status.success() {

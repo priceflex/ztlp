@@ -2134,9 +2134,11 @@ mod tests {
             servers: vec![super::super::ns_trust::NsServerTrust {
                 addr: "127.0.0.1:1".into(),
                 key: ns_key().verifying_key().to_bytes(),
-                zones: vec![zone.into()],
                 home: true,
-                grant_expires_at: None,
+                grants: vec![super::super::ns_trust::ZoneGrant {
+                    zone: zone.into(),
+                    expires_at: None,
+                }],
             }],
         }
     }

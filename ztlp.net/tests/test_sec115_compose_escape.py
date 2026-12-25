@@ -320,9 +320,9 @@ class SEC115ComposeDollarEscapeTest(unittest.TestCase):
             "ZTLP_BOOTSTRAP_ADMIN_NAME value",
         )
 
-    def test_generated_instance_env_contains_single_quoted_literal_values(self):
+    def test_generated_instance_env_contains_double_quoted_literal_values(self):
         """SEC-115 review (P2): instance.env user values must be written in
-        the literal single-quoted dotenv shape so no consumer can expand
+        the literal double-quoted dotenv shape so no consumer can expand
         them. Exact-match assertions, not just absence-of-secret checks.
         """
         self._claim_and_provision()
@@ -340,12 +340,101 @@ class SEC115ComposeDollarEscapeTest(unittest.TestCase):
             with open(env_path) as fh:
                 env_text = fh.read()
 
-            # Org name "Dollar Corp" must be single-quoted literal.
-            self.assertIn("ZTLP_ORG_NAME='Dollar Corp'", env_text)
+            # Org name "Dollar Corp" must be double-quoted literal.
+            self.assertIn('ZTLP_ORG_NAME="Dollar Corp"', env_text)
             # Zone likewise.
             self.assertIn("ZTLP_ZONE=", env_text)
             # No raw unquoted org name line (regression: raw write-back).
             self.assertNotIn("\nZTLP_ORG_NAME=Dollar Corp\n", env_text)
+
+
+class SEC115DotenvRoundTripTest(unittest.TestCase):
+    """CodeRabbit PR #198: _quote_dotenv_literal must round-trip through
+    Compose-compatible parsing for apostrophes, trailing backslashes, and
+    dollar signs alongside the plain-name case.
+    """
+
+    def _parse_compose_dotenv_line(self, line: str) -> str:
+        """Simulate compose-go dotenv parsing of a single KEY=VALUE line.
+
+        Compose-go v2 rules:
+        - Double-quoted: process ``$$`` → ``$``, ``\\\\` → ``\\``, ``\\"`` → ``"``
+        - Single-quoted: literal (but compose-go does NOT support '' escaping)
+        - Unquoted: take as-is, no interpolation
+        """
+        if "=" not in line:
+            return line
+        _, v = line.split("=", 1)
+        v = v.strip()
+        if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+            # Double-quoted: process escape sequences
+            inner = v[1:-1]
+            result = []
+            i = 0
+            while i < len(inner):
+                if inner[i] == "\\" and i + 1 < len(inner):
+                    next_c = inner[i + 1]
+                    if next_c == "\\":
+                        result.append("\\")
+                        i += 2
+                        continue
+                    elif next_c == '"':
+                        result.append('"')
+                        i += 2
+                        continue
+                if inner[i] == "$" and i + 1 < len(inner) and inner[i + 1] == "$":
+                    result.append("$")
+                    i += 2
+                    continue
+                result.append(inner[i])
+                i += 1
+            return "".join(result)
+        elif len(v) >= 2 and v[0] == "'" and v[-1] == "'":
+            # Single-quoted: literal (no escape processing)
+            return v[1:-1]
+        return v
+
+    def test_plain_name_roundtrip(self):
+        from launch_app.app import _quote_dotenv_literal
+        quoted = _quote_dotenv_literal("Acme Corp")
+        self.assertEqual(quoted, '"Acme Corp"')
+        parsed = self._parse_compose_dotenv_line(f"ZTLP_ORG_NAME={quoted}")
+        self.assertEqual(parsed, "Acme Corp")
+
+    def test_apostrophe_roundtrip(self):
+        from launch_app.app import _quote_dotenv_literal
+        quoted = _quote_dotenv_literal("O'Brien")
+        self.assertEqual(quoted, '"O\'Brien"')
+        parsed = self._parse_compose_dotenv_line(f"ZTLP_ORG_NAME={quoted}")
+        self.assertEqual(parsed, "O'Brien")
+
+    def test_trailing_backslash_roundtrip(self):
+        from launch_app.app import _quote_dotenv_literal
+        quoted = _quote_dotenv_literal("path\\")
+        self.assertEqual(quoted, '"path\\\\"')
+        parsed = self._parse_compose_dotenv_line(f"ZTLP_ORG_NAME={quoted}")
+        self.assertEqual(parsed, "path\\")
+
+    def test_dollar_sign_roundtrip(self):
+        from launch_app.app import _quote_dotenv_literal
+        quoted = _quote_dotenv_literal("Alice$Bob")
+        self.assertEqual(quoted, '"Alice$$Bob"')
+        parsed = self._parse_compose_dotenv_line(f"ZTLP_ORG_NAME={quoted}")
+        self.assertEqual(parsed, "Alice$Bob")
+
+    def test_double_quote_roundtrip(self):
+        from launch_app.app import _quote_dotenv_literal
+        quoted = _quote_dotenv_literal('say "hi"')
+        self.assertEqual(quoted, '"say \\"hi\\""')
+        parsed = self._parse_compose_dotenv_line(f"ZTLP_ORG_NAME={quoted}")
+        self.assertEqual(parsed, 'say "hi"')
+
+    def test_all_special_chars_combined(self):
+        from launch_app.app import _quote_dotenv_literal
+        value = "O'Brien $50 \\back quote\""
+        quoted = _quote_dotenv_literal(value)
+        parsed = self._parse_compose_dotenv_line(f"ZTLP_ORG_NAME={quoted}")
+        self.assertEqual(parsed, value)
 
 
 if __name__ == "__main__":

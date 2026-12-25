@@ -1078,7 +1078,7 @@ class ProvisionZoneDockersTest(unittest.TestCase):
         with open(env_path) as fh:
             env_text = fh.read()
         self.assertIn("ZTLP_INSTANCE_SLUG=acme-corp", env_text)
-        self.assertIn("ZTLP_ORG_NAME='Acme Corp'", env_text)
+        self.assertIn("ZTLP_ORG_NAME=\"Acme Corp\"", env_text)
         self.assertIn("ZTLP_ZONE=acme.ztlp", env_text)
         self.assertIn(f"ZTLP_PRIVATE_PORT={result['port']}", env_text)
         with open(compose_path) as fh:

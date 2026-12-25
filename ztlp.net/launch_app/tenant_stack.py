@@ -260,7 +260,14 @@ def _parse_env_file(path: str) -> Dict[str, str]:
             if not line or line.startswith("#") or "=" not in line:
                 continue
             k, v = line.split("=", 1)
-            parsed[k.strip()] = v.strip()
+            v = v.strip()
+            # Strip surrounding quotes (dotenv convention): both single and
+            # double-quoted values are common. Compose env_file and
+            # python-dotenv both honour this; our writer (_quote_dotenv_literal)
+            # emits double-quoted values for user-supplied strings.
+            if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+                v = v[1:-1]
+            parsed[k.strip()] = v
     return parsed
 
 

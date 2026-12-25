@@ -2715,10 +2715,31 @@ class LaunchApp:
         received = 0
         try:
             while received < length:
-                if time.monotonic() > deadline:
+                now = time.monotonic()
+                if now >= deadline:
                     raise TimeoutError("Request body read timed out.")
+                # Re-arm the socket timeout to the remaining deadline before
+                # each read so a slow client cannot exceed the total budget:
+                # the previous timeout was set once before the loop, but each
+                # individual read can legitimately take up to that long, so
+                # the total could be N * timeout for N chunks.
+                remaining = deadline - now
+                if sock is not None:
+                    try:
+                        sock.settimeout(max(remaining, 0.001))
+                    except (OSError, ValueError):
+                        pass
                 try:
-                    chunk = stream.read(min(length - received, 65536))
+                    # Prefer read1() over read(): read1 returns after a single
+                    # underlying recv, so the socket timeout actually bounds
+                    # the wait. A buffered read() can loop over many receives
+                    # internally, letting a client drip one byte every few
+                    # seconds hold the call far past the deadline (SEC-119
+                    # review / CodeRabbit: slow-loris on single-threaded server).
+                    if hasattr(stream, "read1"):
+                        chunk = stream.read1(min(length - received, 65536))
+                    else:
+                        chunk = stream.read(min(length - received, 65536))
                 except socket.timeout:
                     raise TimeoutError("Request body read timed out.")
                 if not chunk:
@@ -3055,22 +3076,30 @@ def _escape_compose_dollars(value: str) -> str:
 def _quote_dotenv_literal(value: str) -> str:
     """SEC-115 review: render a user-supplied value as a literal dotenv value.
 
-    Docker Compose env_file parsing (v2+) honors single quotes: the content
-    between the quotes is taken literally — no ``${VAR}`` interpolation, no
-    backslash expansion. This blocks both Compose interpolation attacks and
-    dotenv backslash expansion for values that may contain ``$``, `\\`, or
-    quotes.
+    Docker Compose env_file parsing honors two quoting modes:
 
-    The function wraps the value in single quotes and escapes any embedded
-    single quotes by doubling them (the dotenv standard). Backslashes are
-    passed through as-is because they are literal inside single quotes.
+    * **Double quotes** (``"..."``): the content is processed for Compose
+      variable interpolation (``$VAR`` / ``${VAR}``) and backslash escape
+      sequences.  Doubling ``$`` to ``$$`` produces a literal ``$``.
+      Backslash-escaped characters (``\\"``, ``\\\\``) are recognised.
 
-    Example: ``Alice$Bob`` → ``'Alice$Bob'`` (literal, no interpolation).
+    * **Single quotes** (``'...'``): the content is taken completely
+      literally — no interpolation, no escape processing.  However
+      compose-go v2.0+ does **not** support doubled apostrophes (``''``)
+      inside single-quoted strings; an embedded ``'`` terminates the value
+      and the rest becomes a parse error (CodeRabbit PR #198 review).
+
+    Because user-supplied values (org names like ``O'Brien``) may contain
+    apostrophes, we use double quotes and escape the three characters that
+    have special meaning inside them: ``\\`` → ``\\\\``, ``"`` → ``\\"``,
+    ``$`` → ``$$`` (Compose interpolation escape).  This is round-trip safe
+    for all printable characters and matches what compose-go parses back.
+
+    Example: ``O'Brien`` → ``"O'Brien"`` (no escaping needed).
+    Example: ``Alice$Bob`` → ``"Alice$$Bob"`` (renders as ``Alice$Bob``).
     """
-    # Escape embedded single quotes by doubling them (dotenv convention).
-    escaped = value.replace("'", "''")
-    return f"'{escaped}'"
-
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "$$")
+    return f'"' + escaped + '"'
 
 def _compose_restricted_env() -> Dict[str, str]:
     """SEC-115 review: explicit, restricted environment for docker compose.

@@ -158,6 +158,78 @@ class SEC119NegativeContentLengthTest(unittest.TestCase):
         status_code = int(captured["status"].split()[0])
         self.assertEqual(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, status_code)
 
+    def test_stalled_body_times_out(self):
+        """A stream that delivers data slower than the deadline must raise
+        TimeoutError, not block forever (CodeRabbit PR #198: slow-loris)."""
+        import time
+        from launch_app.app import LaunchApp
+
+        class StallStream:
+            """Simulates a client that sends data slowly, never EOF."""
+            def __init__(self):
+                self._sent = 0
+
+            def read(self, n):
+                # Sleep to simulate a slow client, then return one byte
+                time.sleep(0.05)
+                self._sent += 1
+                return b"x"
+
+            def read1(self, n):
+                return self.read(n)
+
+            def peek(self, n):
+                return b"x"
+
+        # Use a very short timeout for testing
+        import launch_app.app as app_mod
+        orig_timeout = app_mod.REQUEST_BODY_TIMEOUT_SECONDS
+        app_mod.REQUEST_BODY_TIMEOUT_SECONDS = 0.2
+
+        try:
+            stream = StallStream()
+            start = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                LaunchApp._read_body_with_deadline(stream, 1000)
+            elapsed = time.monotonic() - start
+            # Should finish in roughly the timeout, not 1000 * 0.05s = 50s
+            self.assertLess(elapsed, 2.0,
+                           f"Deadline enforcement took {elapsed:.1f}s, expected < 2s")
+        finally:
+            app_mod.REQUEST_BODY_TIMEOUT_SECONDS = orig_timeout
+
+    def test_read1_preferred_over_read(self):
+        """_read_body_with_deadline must use read1() when available so the
+        socket timeout bounds each iteration (CodeRabbit PR #198)."""
+        import io
+        from launch_app.app import LaunchApp
+
+        class Read1Tracker:
+            def __init__(self, data):
+                self._buf = io.BufferedReader(io.BytesIO(data))
+                self.read1_called = False
+                self.read_called = False
+
+            def read1(self, n):
+                self.read1_called = True
+                return self._buf.read1(n)
+
+            def read(self, n):
+                self.read_called = True
+                return self._buf.read(n)
+
+            def peek(self, n):
+                return self._buf.peek(n)
+
+        data = b"hello world"
+        stream = Read1Tracker(data)
+        result = LaunchApp._read_body_with_deadline(stream, len(data))
+        self.assertEqual(result, data)
+        self.assertTrue(stream.read1_called,
+                       "read1() must be preferred when available")
+        self.assertFalse(stream.read_called,
+                        "read() should not be called when read1() exists")
+
 
 if __name__ == "__main__":
     unittest.main()

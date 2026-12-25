@@ -6805,8 +6805,18 @@ pub fn ensure_token_file(path: &Path) -> std::io::Result<String> {
     // in place before the final path ever carries bearer bytes. The DACL
     // applied is the same hardened service ACL (Administrators + SYSTEM),
     // so a previously hardened destination is never downgraded.
+    //
+    // Fail-closed: a hardening failure aborts publication — an unhardened
+    // bearer token must never reach the final path.
     #[cfg(windows)]
-    harden_token_file_before_publish(&tmp_path, path);
+    {
+        if let Err(e) = harden_token_file_before_publish(&tmp_path, path) {
+            // Best effort: remove the unhardened tmp file (it carries bearer
+            // bytes under the directory's inherited ACL) before propagating.
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    }
 
     std::fs::rename(&tmp_path, path)?;
 
@@ -6827,12 +6837,19 @@ pub fn ensure_token_file(path: &Path) -> std::io::Result<String> {
 /// hardened destination is replaced by an equivalent DACL — no hardening is
 /// ever lost on regeneration.
 ///
-/// Best-effort: a failure to harden is logged but never crashes the daemon
-/// (the token is still written and the rename still happens). The caller
-/// (`ensure_token_file`) treats this as non-fatal.
+/// Fail-closed: returns `Err` on any hardening failure so the caller never
+/// publishes an unhardened bearer token. The SDDL descriptor's DACL is
+/// extracted explicitly and applied with
+/// `DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION` —
+/// passing the whole descriptor to `SetSecurityInfo` (as this helper once
+/// did) is rejected by Windows and leaves the file readable under the
+/// directory's inherited ACL.
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn harden_token_file_before_publish(tmp_path: &Path, _final_path: &Path) {
+fn harden_token_file_before_publish(
+    tmp_path: &Path,
+    _final_path: &Path,
+) -> Result<(), std::io::Error> {
     use std::ptr;
     use tracing::{info, warn};
 
@@ -6856,13 +6873,7 @@ fn harden_token_file_before_publish(tmp_path: &Path, _final_path: &Path) {
             ptr::null_mut(),
         );
         if h_tmp == INVALID_HANDLE_VALUE {
-            warn!(
-                "Windows: cannot open {} for DACL hardening (error {}); \
-                 token will carry the directory's inherited ACL",
-                tmp_path.display(),
-                std::io::Error::last_os_error()
-            );
-            return;
+            return Err(std::io::Error::last_os_error());
         }
 
         // Hardened DACL: protected (no inheritance), Administrators + SYSTEM
@@ -6882,23 +6893,49 @@ fn harden_token_file_before_publish(tmp_path: &Path, _final_path: &Path) {
             ptr::null_mut(),
         );
         if ok == 0 {
+            let err = std::io::Error::last_os_error();
             warn!(
                 "Windows: cannot build hardened DACL for {} (error {})",
                 tmp_path.display(),
-                std::io::Error::last_os_error()
+                err
             );
             CloseHandle(h_tmp);
-            return;
+            return Err(err);
         }
 
-        // Apply the DACL to the tmp file, then release everything.
+        // SetSecurityInfo's ACL parameter requires the DACL *pointer*, not the
+        // self-relative security descriptor. Extract it from the descriptor
+        // and fail closed if it is missing or null.
+        let mut dacl_present: i32 = 0;
+        let mut dacl_defaulted: i32 = 0;
+        let mut dacl_ptr: *mut std::ffi::c_void = ptr::null_mut();
+        let ok = GetSecurityDescriptorDacl(
+            sd_ptr,
+            &mut dacl_present,
+            &mut dacl_ptr,
+            &mut dacl_defaulted,
+        );
+        if ok == 0 || dacl_present == 0 || dacl_ptr.is_null() {
+            let err = std::io::Error::last_os_error();
+            warn!(
+                "Windows: cannot extract DACL from hardened descriptor for {} (error {})",
+                tmp_path.display(),
+                err
+            );
+            LocalFree(sd_ptr);
+            CloseHandle(h_tmp);
+            return Err(err);
+        }
+
+        // Apply the DACL (protected — no inherited ACEs) to the tmp file,
+        // then release everything.
         let ok = SetSecurityInfo(
             h_tmp,
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             ptr::null_mut(),
             ptr::null_mut(),
-            sd_ptr as *mut _,
+            dacl_ptr,
             ptr::null_mut(),
         );
         LocalFree(sd_ptr);
@@ -6910,13 +6947,16 @@ fn harden_token_file_before_publish(tmp_path: &Path, _final_path: &Path) {
                 "Windows: {} hardened to service DACL (Administrators + SYSTEM only)",
                 tmp_path.display()
             );
+            Ok(())
         } else {
+            let err = std::io::Error::last_os_error();
             warn!(
                 "Windows: SetSecurityInfo failed for {} (error {}); \
-                 token will carry the directory's inherited ACL",
+                 refusing to publish an unhardened token",
                 tmp_path.display(),
-                std::io::Error::last_os_error()
+                err
             );
+            Err(err)
         }
     }
 }
@@ -6937,6 +6977,8 @@ mod win32_hardening {
     pub const SE_FILE_OBJECT: u32 = 1;
     /// winbase.h: DACL_SECURITY_INFORMATION — replace the DACL only.
     pub const DACL_SECURITY_INFORMATION: u32 = 0x00000004;
+    /// winbase.h: PROTECTED_DACL_SECURITY_INFORMATION — disable inheritance.
+    pub const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x40000000;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -6964,6 +7006,12 @@ mod win32_hardening {
             revision: u32,
             sd: *mut *mut c_void,
             locale: *const c_void,
+        ) -> i32;
+        pub fn GetSecurityDescriptorDacl(
+            sd: *const c_void,
+            dacl_present: *mut i32,
+            dacl: *mut *mut c_void,
+            dacl_defaulted: *mut i32,
         ) -> i32;
         pub fn LocalFree(mem: *mut c_void) -> *mut c_void;
     }

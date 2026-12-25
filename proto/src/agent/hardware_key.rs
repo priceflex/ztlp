@@ -1886,10 +1886,11 @@ impl YubiKeyHandle {
     /// 64-hex-char (32-byte) uncompressed-P-256 x-coordinates (or a parsed
     /// PEM) are accepted — never invented bytes.
     fn read_piv_public_key(runner: &dyn YubiKeyCommandRunner, slot: &str) -> Option<[u8; 32]> {
-        // Primary path: `ykman piv keys export <slot>` prints the slot's
-        // public key. Recent ykman emits a PEM block; older ones print raw
+        // Primary path: `ykman piv keys export <slot> -` writes the slot's
+        // public key to stdout (YubiKey Manager 5.8+ requires the `-` output
+        // argument). Recent ykman emits a PEM block; older ones print raw
         // hex. Both are handled below.
-        if let Ok(Some(out)) = runner.run_capture("ykman", &["piv", "keys", "export", slot]) {
+        if let Ok(Some(out)) = runner.run_capture("ykman", &["piv", "keys", "export", slot, "-"]) {
             if let Some(pk) = Self::parse_exported_public_key(&out) {
                 return Some(pk);
             }
@@ -6301,8 +6302,8 @@ mod tests {
             match (program, args) {
                 ("ykman", ["info"]) => Ok(self.info_output.clone()),
                 ("ykman", ["piv", "info"]) => Ok(self.piv_info_output.clone()),
-                // PR #195 MAJ[10]: handle `ykman piv keys export <slot>`.
-                ("ykman", ["piv", "keys", "export", _slot]) => {
+                // PR #195 MAJ[10]: handle `ykman piv keys export <slot> -`.
+                ("ykman", ["piv", "keys", "export", _slot, "-"]) => {
                     Ok(self.piv_keys_export_output.clone())
                 }
                 _ => Ok(None),
@@ -6343,7 +6344,7 @@ mod tests {
         // called when the export succeeds.
         assert!(calls
             .iter()
-            .any(|(p, a)| p == "ykman" && a == &["piv", "keys", "export", "9a"]));
+            .any(|(p, a)| p == "ykman" && a == &["piv", "keys", "export", "9a", "-"]));
     }
 
     /// PR #195 review fix MAJ[10]: a populated PIV slot yields a NON-ZERO
@@ -7309,7 +7310,12 @@ mod tests {
             // must be internally consistent: provisioned => hardware level
             // kept; not provisioned => honest Level 1 software.
             if p.selection.hardware_key_provisioned {
-                assert_eq!(p.effective_assurance(), backend.assurance());
+                // Cascade may succeed on the initial backend OR a fallback
+                // hardware backend on this host — assert consistency against
+                // the winning backend.
+                assert_ne!(p.selection.backend, EnrollmentKeyBackend::Software);
+                assert_eq!(p.effective_assurance(), p.selection.backend.assurance());
+                assert!(p.effective_assurance().numeric_level() >= 2);
                 assert!(p.hardware_key_id.is_some());
                 assert!(p.hardware_public_key.is_some());
                 assert!(p.failure_reason.is_none());
@@ -7368,7 +7374,9 @@ mod tests {
             let sel = hw6_sel(backend);
             let p = provision_enrollment_hardware_key(&sel, &SystemHardwareKeyProvisioner);
             if p.selection.hardware_key_provisioned {
-                assert_eq!(p.effective_assurance(), sel.assurance);
+                assert_ne!(p.selection.backend, EnrollmentKeyBackend::Software);
+                assert_eq!(p.effective_assurance(), p.selection.backend.assurance());
+                assert!(p.effective_assurance().numeric_level() >= 2);
                 assert!(p.hardware_key_id.is_some());
             } else {
                 assert_eq!(p.effective_assurance(), KeyAssurance::Software);

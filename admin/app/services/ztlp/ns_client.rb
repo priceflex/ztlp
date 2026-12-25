@@ -282,17 +282,21 @@ module Ztlp
 
     # SEC-27: https gets certificate- and hostname-verified TLS; http stays
     # plaintext (the documented container-network default). The port comes
-    # from the URI when it carries one, else the caller's argument.
+    # from the URI when it carries an EXPLICIT one, else the caller's argument.
+    # URI.parse("http://host") reports port 80 (the scheme default), so we
+    # compare against the scheme default to detect "no explicit port".
     def self.build_admin_http(uri, port)
       host = uri.host.to_s
-      port = uri.port || port
+      scheme_default = uri.scheme == "https" ? 443 : 80
+      # Use the caller's port when the URI has no explicit port (uri.port == scheme default)
+      actual_port = (uri.port && uri.port != scheme_default) ? uri.port : port
       if uri.scheme == "https"
-        http = Net::HTTP.new(host, port)
+        http = Net::HTTP.new(host, actual_port)
         http.use_ssl = true
         http.verify_mode = OpenSSL::SSL::VERIFY_PEER # certificate + hostname verification
         http
       else
-        Net::HTTP.new(host, port)
+        Net::HTTP.new(host, actual_port)
       end
     end
 

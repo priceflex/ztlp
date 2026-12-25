@@ -80,15 +80,17 @@ module Ztlp
       result
     end
 
-    # The authenticated receipt (SEC-26): every revoked id must answer the
-    # SIGNED query as revoked. :revoked on every id = committed; anything else
-    # (a record still served, a forged ack, an unreachable NS) is not proof.
+    # SEC-26/27: the receipt query uses the panel-reachable NS address (same
+    # as the write), not the public device-facing address. An on-path attacker
+    # can substitute the 0x04 "revoked" reply, so the receipt requires a
+    # server-authenticated read-back: a signed query (query_verified) proving
+    # the NS committed the revocation, not just a bare 0x04 reply.
     def self.revoke_receipt_ok?(zone, ns_client, revoked_ids)
       return false if revoked_ids.empty?
       return false if zone.ns_pubkey_hex.blank? # no pinned key: nothing can authenticate the read-back
 
       revoked_ids.all? do |id|
-        answer = ns_client.query_verified(zone.ns_addr, NS_TIMEOUT, name: id.to_s, type: "revoke",
+        answer = ns_client.query_verified(zone.ns_publish_addr, NS_TIMEOUT, name: id.to_s, type: "revoke",
                                                               trusted_keys: [ zone.ns_pubkey_hex ])
         answer == :revoked
       end

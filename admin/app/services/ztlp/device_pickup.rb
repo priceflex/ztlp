@@ -174,13 +174,24 @@ module Ztlp
     # needs operator authority, not general directory write access. A
     # helpdesk admin adopting into such an identity would create an effective
     # sign-in device for a super administrator.
+    #
+    # SEC-23/SSO: check the actual SSO-to-Admin mapping (Admin table by
+    # username), not just the directory role. A directory user with the same
+    # username as an active Admin is privileged even if their User.role is "user".
     PRIVILEGED_USER_ROLES = %w[admin].freeze
 
     def self.privileged_identity?(user)
       return false if user.nil?
 
-      (user.respond_to?(:role) && PRIVILEGED_USER_ROLES.include?(user.role.to_s)) ||
-        (user.respond_to?(:type) && user.type.to_s == "Admin")
+      # Check directory role first
+      directory_privileged = (user.respond_to?(:role) && PRIVILEGED_USER_ROLES.include?(user.role.to_s)) ||
+                             (user.respond_to?(:type) && user.type.to_s == "Admin")
+      return true if directory_privileged
+
+      # SEC-23/SSO: check if this user maps to an active Admin by username
+      return false if user.username.blank?
+
+      Admin.active.exists?(username: user.username)
     end
 
     def self.adopt!(zone, user, name, ns_client: NsClient, admin: nil)
@@ -272,7 +283,16 @@ module Ztlp
       return nil if ref.blank? || zone.ns_admin_secret.blank? || !ns_client.respond_to?(:list)
 
       ref = ref.downcase
-      records = ns_client.list(Reconciler.ns_admin_port(zone), zone.ns_admin_secret, type: "key", zone: zone.name)
+      records = begin
+        ns_client.list(Reconciler.ns_admin_port(zone), zone.ns_admin_secret, type: "key", zone: zone.name)
+      rescue JSON::ParserError => e
+        # SEC-29: one stored KEY that exceeds JSON's nesting limit makes the
+        # ENTIRE zone listing unparsable. The listing is only a hint: degrade
+        # to the device-name lookup (check's existing fallback), which reads
+        # the single record over the signed wire instead.
+        Rails.logger.warn("device_pickup: NS listing is unparsable (#{e.class}); falling back to the device name")
+        return nil
+      end
       hits = Array(records).select { |r| ref_of(r) == ref }
       return [ :ambiguous, nil ] if hits.map { |r| (r[:name] || r["name"]).to_s.downcase }.uniq.size > 1
 
@@ -307,15 +327,22 @@ module Ztlp
       nil
     end
 
-    # SEC-20: a JSON listing record over the nesting/size budget is contained
-    # here (RecordParseError); callers that treat the listing as a hint
-    # downgrade it, the signed-answer path surfaces it as :record_error.
+    # SEC-20/SEC-29: a JSON listing record over the nesting/size budget is
+    # contained here (RecordParseError); callers that treat the listing as a
+    # hint downgrade it, the signed-answer path surfaces it as :record_error.
+    # The NS supports CBOR null values in KEY records, but Ruby's Cbor.encode
+    # rejects nil — convert that ArgumentError to RecordParseError so one null
+    # field degrades to a per-enrollment error, never a batch abort.
     def self.check_listing_depth!(records)
       Array(records).each do |r|
         data = r.is_a?(Hash) ? (r[:data] || r["data"]) : nil
         next unless data
 
-        bin = Cbor.encode(data)
+        bin = begin
+          Cbor.encode(data)
+        rescue ArgumentError => e
+          raise RecordParseError, "listed record data cannot be encoded (#{e.message})"
+        end
         raise RecordParseError, "listed record data exceeds #{MAX_RECORD_BYTES} bytes" if bin.bytesize > MAX_RECORD_BYTES
 
         begin
@@ -363,8 +390,22 @@ module Ztlp
       # inherit them from a replaced device: the record's own key_source and
       # assurance (defaulting to unknown/1 when the NS carries none) replace
       # whatever the old row held.
+      #
+      # SEC-29: a device-supplied "hardware" claim is NOT a trusted attestation.
+      # The NS signature authenticates the RECORD, not the hardware claim inside
+      # it. Cap hardware claims to device-bound (3) unless ATTESTATION_VERIFIED=1.
+      # Lower claims (software/device-bound) are honored as-is.
       key_source = Assurance::KEY_SOURCES.include?(data["key_source"].to_s) ? data["key_source"] : "unknown"
-      assurance = data.key?("assurance") ? Assurance.level(data["assurance"]) : Assurance::MIN_LEVEL
+      if data.key?("assurance")
+        claimed = Assurance.level(data["assurance"])
+        assurance = if claimed == 4 && !Assurance.attested?
+                      3 # cap hardware to device-bound unless attested
+                    else
+                      claimed
+                    end
+      else
+        assurance = Assurance::MIN_LEVEL
+      end
 
       device.assign_attributes(user: user || device.user, status: "enrolled",
                                node_id_hex: data["node_id"].to_s.downcase.presence,

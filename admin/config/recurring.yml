@@ -8,6 +8,7 @@
 #   expire_enrollments  every 5 minutes  pending enrollment tokens past expires_at -> expired
 #   gateway_status      every 30 minutes each Rust gateway's SVC record -> online / stale
 #   enrollment_pickup   every minute     pending tokens -> KEY lookup -> device listed + owner published
+#   pending_revocations every 5 minutes  unconfirmed revocations -> re-verify / re-submit -> confirm
 default: &default
   republish_ns:
     class: RepublishNsJob
@@ -24,6 +25,9 @@ default: &default
   enrollment_pickup:
     class: EnrollmentPickupJob
     schedule: every minute
+  pending_revocations:
+    class: PendingRevocationRetryJob
+    schedule: every 5 minutes
 
 production:
   <<: *default

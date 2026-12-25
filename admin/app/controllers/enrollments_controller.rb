@@ -99,7 +99,17 @@ class EnrollmentsController < ApplicationController
     untrusted: [ :alert, "The name server's answer did not verify against this zone's name server key, so nothing was listed." ],
     revoked_user: [ :alert, "This token's user is revoked, so the device is not listed." ],
     ambiguous_ref: [ :alert, "More than one key on the name server carries this token's fingerprint, so neither was listed. " \
-                             "Check the enrolled names, then use Add an existing device on the user's page." ]
+                             "Check the enrolled names, then use Add an existing device on the user's page." ],
+    legacy_unverified: [ :alert, "This token has no server-side fingerprint, and the name server already has a key under " \
+                                 "this device name. The token was expired instead of assigning the device: reissue a new " \
+                                 "token, or use Add an existing device on the user's page." ],
+    name_conflict: [ :alert, "The device name is already an established device in this zone. A new enrollment cannot " \
+                             "replace its key. Use Add an existing device on the owner's page for a separately " \
+                             "authorized replacement." ],
+    record_error: [ :alert, "The name server's record for this device could not be parsed (it may carry unexpected " \
+                            "fields). Nothing was listed. Check the device on the name server, or reissue the token." ],
+    stale_enrollment: [ :alert, "The enrollment changed while the name server was being queried (it may have been " \
+                                "revoked, expired, or used). Nothing was listed. Check the token's current status." ]
   }.freeze
 
   def check

@@ -8,7 +8,7 @@ class CreatePendingRevocations < ActiveRecord::Migration[7.1]
     create_table :pending_revocations do |t|
       t.bigint :zone_id, null: false
       t.string :ns_name, null: false
-      t.string :reason
+      t.text :reason # full revocation reason (no length limit)
       t.text :also_names # JSON array of extra names in the same REVOKE record
       t.boolean :confirmed, default: false, null: false
       t.datetime :confirmed_at

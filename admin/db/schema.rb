@@ -177,7 +177,7 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_25_000001) do
   create_table "pending_revocations", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.bigint "zone_id", null: false
     t.string "ns_name", null: false
-    t.string "reason"
+    t.text "reason"
     t.text "also_names"
     t.boolean "confirmed", default: false, null: false
     t.datetime "confirmed_at"

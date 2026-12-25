@@ -109,13 +109,16 @@ module Ztlp
       d = data_of(rec)
       owner = resolve_reference(d["owner"], user: true)
       if owner.nil? && d["owner"].to_s.present?
-        # SEC-28: an owner reference outside this zone (or matching more than
-        # one local user) is PRESERVED for reference and reported; it never
-        # becomes a local look-alike owner, so the next publication keeps the
-        # original NS reference instead of replacing it with a local identity.
+        # SEC-28/SEC-29: an owner reference outside this zone (or matching more
+        # than one local user) is NOT imported. Creating the device with no
+        # local owner would let the republisher write `owner: ""` over the
+        # original NS reference, erasing it. Skip the device entirely; the
+        # operator reconciles the owner reference first (or the device is
+        # adopted manually through the panel's adopt! flow).
         foreign_ref = d["owner"].to_s
         @foreign_refs << [ ns_name, foreign_ref ]
-        @errors << "#{ns_name}: owner reference #{foreign_ref} is not a user of this zone (preserved, not assigned)"
+        @errors << "#{ns_name}: owner reference #{foreign_ref} is not a user of this zone (not imported; reconcile the owner first)"
+        return
       end
       key_source = Assurance::KEY_SOURCES.include?(d["key_source"].to_s) ? d["key_source"].to_s : "unknown"
       @zone.devices.create!(name: label, status: "enrolled", user: owner || nil,
@@ -155,12 +158,17 @@ module Ztlp
       @errors << "#{ns_name}: #{e.record.errors.full_messages.to_sentence}"
     end
 
-    # SEC-28: resolve an NS identity reference (a GROUP member or a DEVICE
+    # SEC-28/SEC-29: resolve an NS identity reference (a GROUP member or a DEVICE
     # owner) against the COMPLETE name, in THIS zone only. The supported
     # aliases are the panel conventions for zone users: "steve@zone",
     # "steve.users.zone" (and the group/device forms for completeness). A
     # reference outside the zone, or one matching more than one local user,
     # resolves to nil — never to a short-label look-alike.
+    #
+    # SEC-29: delegated users ("aipc@aicomputer.trs.ztlp" -> local user
+    # "aipc") are resolved by matching the label part against users whose
+    # ns_name follows the panel convention, requiring exactly one match.
+    # The zone_part may be the zone itself OR a subzone (delegated form).
     def resolve_reference(raw, user:)
       ref = raw.to_s.strip
       return nil if ref.empty?
@@ -180,12 +188,21 @@ module Ztlp
 
           [ parts.first, parts[idx..].join(".") ]
         end
-      return nil unless zone_part == @zone.name
+
+      # SEC-29: the zone_part must be the zone itself OR a subzone of it
+      # (delegated form: "aicomputer.trs.ztlp" is a subzone of "trs.ztlp").
+      return nil unless zone_part == @zone.name || zone_part.to_s.end_with?(".#{@zone.name}")
 
       username = dns_label(label)
       return nil if username.empty?
 
-      matches = @zone.users.where(username: username).to_a
+      # SEC-29: match against the full NS identity, not just the short label.
+      # A delegated user "aipc@aicomputer.trs.ztlp" has ns_name
+      # "aipc.users.trs.ztlp", but the ref is "aipc@aicomputer.trs.ztlp".
+      # Match the label part against users whose ns_name starts with
+      # "#{label}.users.#{@zone.name}" (the panel convention), requiring
+      # exactly one match.
+      matches = @zone.users.where("ns_name LIKE ?", "#{username}.users.#{@zone.name}").to_a
       return nil unless matches.length == 1
 
       matches.first

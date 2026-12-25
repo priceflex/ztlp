@@ -103,11 +103,17 @@ class NsImporterTest < ActiveSupport::TestCase
     assert_nil @zone.devices.find_by(name: "box")
   end
 
-  test "a device whose owner is not an NS user still imports, unowned" do
+  test "a device whose owner is not an NS user is NOT imported (reconcile the owner first)" do
     ns = FakeNsClient.new(devices: [ rec("kiosk.#{@zone.name}", { "node_id" => "77" * 16, "public_key" => "77" * 32,
                                                                    "owner" => "ghost@#{@zone.name}" }) ])
-    Ztlp::NsImporter.run(@zone, ns_client: ns)
-    assert_nil @zone.devices.find_by!(name: "kiosk").user
+    r = Ztlp::NsImporter.run(@zone, ns_client: ns)
+    # SEC-29: a device with an unresolved owner is NOT imported. Creating it
+    # unowned would let the republisher write `owner: ""` over the original NS
+    # reference. The operator reconciles the owner first, or adopts manually.
+    assert_nil @zone.devices.find_by(name: "kiosk"), "device with unresolved owner is not imported"
+    assert_equal 0, r[:created]["devices"]
+    assert_equal 1, r[:foreign_refs].size
+    assert_match(/not imported/, r[:errors].join)
   end
 
   test "not configured (no NS admin API secret) returns :not_configured and touches nothing" do
@@ -143,16 +149,18 @@ class NsImporterTest < ActiveSupport::TestCase
     assert_not_nil local_steve, "the local look-alike is untouched"
   end
 
-  test "SEC-28: a foreign device owner reference is preserved, the device imports unowned" do
+  test "SEC-28/SEC-29: a foreign device owner reference is preserved, the device is NOT imported" do
     @zone.users.create!(username: "steve", display_name: "Local Steve", role: "user", status: "active")
     ns = FakeNsClient.new(
       devices: [ rec("kiosk.#{@zone.name}", { "node_id" => "77" * 16, "public_key" => "77" * 32,
                                               "owner" => "steve@foreign.ztlp" }) ]
     )
     r = Ztlp::NsImporter.run(@zone, ns_client: ns)
-    dev = @zone.devices.find_by!(name: "kiosk")
-    assert_nil dev.user, "a foreign owner reference never binds the local look-alike"
-    assert_equal 1, r[:created]["devices"]
+    # SEC-29: the device is NOT imported when the owner is unresolved. Creating
+    # it unowned would let the republisher write `owner: ""` over the original
+    # NS reference. The operator reconciles the owner first, or adopts manually.
+    assert_nil @zone.devices.find_by(name: "kiosk"), "device with foreign owner is not imported"
+    assert_equal 0, r[:created]["devices"]
     assert_equal 1, r[:foreign_refs].size
     assert_match(/not a user of this zone/, r[:errors].join)
   end

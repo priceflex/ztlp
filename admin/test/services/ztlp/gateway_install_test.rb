@@ -188,9 +188,17 @@ class GatewayInstallTest < ActiveSupport::TestCase
   test "SEC-25: a custom image with an unknown version and a configured NS key stops generation" do
     @zone.update!(ns_pubkey_hex: NS_KEY)
     @gw.update!(image_tag: "registry.example/gw:latest")
+    # SEC-25/SEC-29: establish the no-opt-in condition explicitly. If the test
+    # process inherits ZTLP_GATEWAY_CUSTOM_NS_KEY=1, compose_args emits
+    # --ns-key instead of raising, and this assertion fails. Save, remove,
+    # restore in ensure so the test is independent of the surrounding env.
+    old = ENV["ZTLP_GATEWAY_CUSTOM_NS_KEY"]
+    ENV.delete("ZTLP_GATEWAY_CUSTOM_NS_KEY")
     err = assert_raises(Ztlp::GatewayInstall::Unsafe) { compose_args }
     assert_match(/ns-key/, err.message)
     assert_match(/ZTLP_GATEWAY_CUSTOM_NS_KEY/, err.message)
+  ensure
+    old.nil? ? ENV.delete("ZTLP_GATEWAY_CUSTOM_NS_KEY") : ENV["ZTLP_GATEWAY_CUSTOM_NS_KEY"] = old
   end
 
   test "SEC-25: an explicitly confirmed custom build gets --ns-key" do

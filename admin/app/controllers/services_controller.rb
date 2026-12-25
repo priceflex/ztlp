@@ -135,6 +135,11 @@ class ServicesController < ApplicationController
                                 "and is no longer viewable. Use Regenerate to show it again (it rotates the header secret)."
     end
 
+    # SEC-25/SEC-29: run the NS-key capability preflight BEFORE any writes
+    # (header-secret rotation, install_shown_at). A refusal must not leave
+    # the panel with a rotated secret the running gateway never sees.
+    Ztlp::GatewayInstall.verify_ns_key_support!(gw)
+
     gw.rotate_header_secret! if gw.inject_headers && (@regenerated || gw.header_secret_ct.blank?)
     gw.update!(install_shown_at: Time.current) if @regenerated || gw.install_shown_at.nil?
     gateway_token, token_ref = mint_gateway_token(gw) if Ztlp::GatewayInstall.gateway_enroll?(gw)

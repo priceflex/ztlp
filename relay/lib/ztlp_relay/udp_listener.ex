@@ -634,12 +634,33 @@ defmodule ZtlpRelay.UdpListener do
 
   defp declared_ip("", sender_ip), do: {:ok, sender_ip}
 
+  # SEC-101 fix: Validate UTF-8 encoding before converting to charlist.
+  # String.to_charlist/1 raises UnicodeConversionError on invalid UTF-8,
+  # which would crash the shared UDP listener process. We validate first
+  # and return a normal error tuple for invalid input.
   defp declared_ip(ip_str, _sender_ip) do
-    case :inet.parse_address(String.to_charlist(ip_str)) do
-      {:ok, ip} -> {:ok, ip}
-      _ -> {:error, :bad_addr}
+    # Check if the string is valid UTF-8 before attempting conversion
+    case valid_utf8?(ip_str) do
+      true ->
+        case :inet.parse_address(String.to_charlist(ip_str)) do
+          {:ok, ip} -> {:ok, ip}
+          _ -> {:error, :bad_addr}
+        end
+      false ->
+        {:error, :bad_addr}
     end
   end
+
+  # SEC-101: Check if a binary is valid UTF-8
+  defp valid_utf8?(str) when is_binary(str) do
+    # String.valid?/1 returns true if the binary is valid UTF-8
+    String.valid?(str)
+  rescue
+    # Catch any unexpected errors from String.valid?/1
+    _ -> false
+  end
+
+  defp valid_utf8?(_), do: false
 
   # ---------------------------------------------------------------------------
   # GATEWAY_REGISTER_V2 (FRAME_GATEWAY_REGISTER_V2 / 0x5A 0x37 0x0E)
@@ -1355,7 +1376,45 @@ defmodule ZtlpRelay.UdpListener do
          now_ms
        )
        when dcid_len <= 20 and scid_len > 0 and scid_len <= 20 do
-    :ets.insert(:ztlp_forwarded_quic_tuples, {{:cid, gateway, scid}, {client, now_ms}})
+    # SEC-102 fix: Check if this CID is already owned by another active client.
+    # If so, reject the claim to prevent one client from overwriting another's route.
+    cid_key = {:cid, gateway, scid}
+
+    case :ets.lookup(:ztlp_forwarded_quic_tuples, cid_key) do
+      [] ->
+        # No existing owner — safe to claim
+        insert_cid_claim(cid_key, client, now_ms, scid, scid_len, gateway)
+
+      [{^cid_key, {existing_client, last_seen}}] ->
+        # CID already exists. Check if the existing owner is still active.
+        # If the entry is stale (older than TTL), allow the takeover.
+        # Otherwise, reject the claim to prevent route hijacking.
+        age_ms = now_ms - last_seen
+
+        if age_ms > @client_route_ttl_ms do
+          # Entry is stale — allow takeover
+          Logger.debug(
+            "[UdpListener] SEC-102: Allowing CID takeover (stale entry, age=#{age_ms}ms)"
+          )
+          insert_cid_claim(cid_key, client, now_ms, scid, scid_len, gateway)
+        else
+          # Entry is active and owned by another client — reject the claim
+          if existing_client != client do
+            Logger.warning(
+              "[UdpListener] SEC-102: Rejected CID claim from #{inspect(client)} " <>
+                "for CID owned by #{inspect(existing_client)} (age=#{age_ms}ms)"
+            )
+          end
+          :ok
+        end
+    end
+  end
+
+  defp learn_quic_cid(_data, _client, _gateway, _now_ms), do: :ok
+
+  # SEC-102: Helper to insert CID claim and prefix if applicable
+  defp insert_cid_claim(cid_key, client, now_ms, scid, scid_len, gateway) do
+    :ets.insert(:ztlp_forwarded_quic_tuples, {cid_key, {client, now_ms}})
 
     # ZTLP clients stamp every CID of an endpoint with the same random
     # @cid_prefix_len-byte prefix (proto RelayRoutableCidGenerator), so the
@@ -1367,8 +1426,6 @@ defmodule ZtlpRelay.UdpListener do
 
     :ok
   end
-
-  defp learn_quic_cid(_data, _client, _gateway, _now_ms), do: :ok
 
   defp quic_cid_route(data, gateway) do
     case quic_exact_cid_route(data, gateway) do

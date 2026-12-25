@@ -153,9 +153,12 @@ defmodule ZtlpRelay.MetricsServer do
             end
           else
             # Per-IP rate limited — close the socket, no process spawned
+            # SEC-99 fix: release the global connection slot reserved by
+            # maybe_bump_conn_count/0 before closing the socket
             :inet.setopts(client, [packet: :raw])
             :gen_tcp.send(client, "HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n")
             :gen_tcp.close(client)
+            untrack_conn()
           end
         else
           # Global cap hit — close immediately, no process spawned
@@ -282,16 +285,35 @@ defmodule ZtlpRelay.MetricsServer do
 
   # ── Request handling ───────────────────────────────────────────────
 
+  # SEC-100: Overall deadline for header phase + aggregate limits to prevent
+  # slow-drip header attacks from exhausting handler slots indefinitely.
+  @header_phase_deadline_ms 10_000  # 10 second overall deadline for all headers
+  @max_header_count 50              # Max number of headers allowed
+  @max_header_bytes 8_192           # Max total header bytes (8KB)
+
   defp handle_request(socket) do
+    # SEC-100: Set monotonic deadline for the entire request handling phase
+    deadline = System.monotonic_time(:millisecond) + @header_phase_deadline_ms
+
     case :gen_tcp.recv(socket, 0, 5_000) do
       {:ok, {:http_request, :GET, {:abs_path, path}, _version}} ->
-        # Consume remaining headers
-        drain_headers(socket)
-        handle_path(socket, path)
+        # Consume remaining headers with deadline and limits
+        case drain_headers(socket, deadline, 0, 0) do
+          :ok ->
+            handle_path(socket, path)
+          {:error, reason} ->
+            Logger.debug("[metrics] Header phase error: #{inspect(reason)}")
+            send_response(socket, 400, "text/plain", "Bad Request\n")
+        end
 
       {:ok, {:http_request, _method, {:abs_path, _path}, _version}} ->
-        drain_headers(socket)
-        send_response(socket, 405, "text/plain", "Method Not Allowed\n")
+        case drain_headers(socket, deadline, 0, 0) do
+          :ok ->
+            send_response(socket, 405, "text/plain", "Method Not Allowed\n")
+          {:error, reason} ->
+            Logger.debug("[metrics] Header phase error: #{inspect(reason)}")
+            send_response(socket, 400, "text/plain", "Bad Request\n")
+        end
 
       _ ->
         :ok
@@ -299,11 +321,44 @@ defmodule ZtlpRelay.MetricsServer do
     :gen_tcp.close(socket)
   end
 
-  defp drain_headers(socket) do
-    case :gen_tcp.recv(socket, 0, 2_000) do
-      {:ok, :http_eoh} -> :ok
-      {:ok, {:http_header, _, _, _, _}} -> drain_headers(socket)
-      _ -> :ok
+  # SEC-100: Enforce deadline, header count, and aggregate byte limits
+  defp drain_headers(socket, deadline, header_count, total_bytes) do
+    # Check deadline
+    now = System.monotonic_time(:millisecond)
+    if now >= deadline do
+      {:error, :deadline_exceeded}
+    else
+      # Calculate remaining time for this recv call
+      remaining = deadline - now
+      timeout = min(2_000, remaining)  # Use at most 2s per recv, but respect deadline
+
+      case :gen_tcp.recv(socket, 0, timeout) do
+        {:ok, :http_eoh} ->
+          :ok
+
+        {:ok, {:http_header, _, _, _, value}} ->
+          # Increment counters
+          new_count = header_count + 1
+          # Estimate header size (name + value + overhead)
+          value_bytes = if is_binary(value), do: byte_size(value), else: 0
+          new_bytes = total_bytes + value_bytes + 20  # +20 for overhead estimate
+
+          # Check limits
+          cond do
+            new_count > @max_header_count ->
+              {:error, :too_many_headers}
+            new_bytes > @max_header_bytes ->
+              {:error, :headers_too_large}
+            true ->
+              drain_headers(socket, deadline, new_count, new_bytes)
+          end
+
+        {:error, :timeout} ->
+          {:error, :timeout}
+
+        _ ->
+          :ok
+      end
     end
   end
 

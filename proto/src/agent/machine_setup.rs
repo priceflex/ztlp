@@ -310,7 +310,12 @@ fn create_private_key_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 
     unsafe {
-        FlushFileBuffers(handle);
+        let flush_ok = FlushFileBuffers(handle);
+        if flush_ok == 0 {
+            let err = std::io::Error::last_os_error();
+            CloseHandle(handle);
+            return Err(err);
+        }
         CloseHandle(handle);
     }
     Ok(())
@@ -444,7 +449,6 @@ pub fn validate_root_cert_pem(root_pem: &str) -> Result<(), String> {
     // against the certificate's own public key. A CA signed by someone
     // else fails here even if the attacker also forged matching DNs.
     // x509-parser 0.16 requires the `verify` feature for `verify_signature`.
-    #[cfg(feature = "verify")]
     cert.verify_signature(None)
         .map_err(|e| format!("root.pem is not self-signed (signature check failed): {e}"))?;
     let subject_cn = cert

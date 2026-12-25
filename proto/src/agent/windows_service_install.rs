@@ -228,7 +228,11 @@ pub fn windows_service_disable_autostart(
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     let service = manager.open_service(
         service_name,
-        ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_STATUS,
+        // PR #205 review fix #7 (CodeRabbit major, CWE-693): include
+        // QUERY_CONFIG so `query_config()` does not fail with ERROR_ACCESS_DENIED
+        // after an ACL failure. Without it, rollback returns before changing
+        // the start type, leaving the service as AutoStart at next boot.
+        ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG,
     )?;
     // Build a ServiceInfo with OnDemand start type, preserving the other
     // fields from the current config. The service name and binary path are

@@ -492,9 +492,19 @@ pub fn spawn_token_acl_refresher(token_path: PathBuf) {
                             // recorded `last = Some(A)`, so later polls skipped
                             // the action and the GUI never got its grant back.
                             // Failed grants stay eligible for retry.
+                            // PR #205 review fix #5 (CodeRabbit minor): invalidate
+                            // the cached grant after a partially failed update.
+                            // If chown succeeds but chmod fails, ownership has
+                            // already changed, so `last` must be cleared to force
+                            // a retry even if the console returns to the prior user.
                             let ok = token_grant_applied_to(token_path.as_path(), user);
                             if ok {
                                 last = now;
+                            } else {
+                                // Partial progress: chown may have succeeded while
+                                // chmod failed. Invalidate the cache so the next poll
+                                // retries even if the owner returns to `last`.
+                                last = None;
                             }
                         } else {
                             // No console user: root-only 0600 fallback, and it is

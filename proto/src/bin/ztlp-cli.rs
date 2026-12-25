@@ -3194,7 +3194,10 @@ fn connect_trust_name(
         return None;
     }
     let (name, _port) = parse_target_name_and_port(target);
-    store.strict_for(name).then(|| name.to_string())
+    // PR #205 review fix #6 (CodeRabbit major): use `strict_for_configured`
+    // so an expired delegate's zone stays strict. The CLI must not downgrade
+    // to nonverifying resolution when a configured delegate expires.
+    store.strict_for_configured(name).then(|| name.to_string())
 }
 
 /// Which certificate the direct candidates of a connect must present, and

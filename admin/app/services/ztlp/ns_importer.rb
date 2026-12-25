@@ -165,20 +165,21 @@ module Ztlp
       ref = raw.to_s.strip
       return nil if ref.empty?
 
-      label, zone_part = if ref.include?("@")
-                           ref.split("@", 2)
-                         else
-                           # "steve.users.zone" or "steve.zone" — skip type indicators
-                           parts = ref.split(".")
-                           return nil if parts.length < 2
+      label, zone_part =
+        if ref.include?("@")
+          ref.split("@", 2)
+        else
+          # "steve.users.zone" or "steve.zone" — skip type indicators
+          parts = ref.split(".")
+          return nil if parts.length < 2
 
-                           # Skip type indicators like "users", "groups", "devices"
-                           idx = 1
-                           idx += 1 if %w[users groups devices].include?(parts[1])
-                           return nil if idx >= parts.length
+          # Skip type indicators like "users", "groups", "devices"
+          idx = 1
+          idx += 1 if %w[users groups devices].include?(parts[1])
+          return nil if idx >= parts.length
 
-                           [ parts.first, parts[idx..].join(".") ]
-                         end
+          [ parts.first, parts[idx..].join(".") ]
+        end
       return nil unless zone_part == @zone.name
 
       username = dns_label(label)

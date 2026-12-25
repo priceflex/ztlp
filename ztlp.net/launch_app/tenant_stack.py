@@ -250,6 +250,52 @@ def allocate_tenant_ports(
     return TenantPorts(slug=slug, ns_port=chosen[0], relay_port=chosen[1])
 
 
+def _decode_dotenv_double_quoted(inner: str) -> str:
+    """Decode escape sequences emitted by _quote_dotenv_literal (app.py).
+
+    The writer escapes backslash -> double-backslash,
+    double-quote -> backslash-quote, and
+    ``$`` -> ``$$`` inside double quotes.  Compose's env_file parser
+    decodes those back; our _parse_env_file must do the same so callers
+    get the original value, not the encoded one.  Unquoted and
+    single-quoted values are taken verbatim (no interpolation).
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch == "\\" and i + 1 < len(inner):
+            nxt = inner[i + 1]
+            if nxt == "\\":
+                out.append("\\")
+            elif nxt == '"':
+                out.append('"')
+            else:
+                out.append(ch)
+                out.append(nxt)
+            i += 2
+            continue
+        if ch == "$" and i + 1 < len(inner) and inner[i + 1] == "$":
+            out.append("$")
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _encode_dotenv_double_quoted(value: str) -> str:
+    """Encode a value into a Compose-compatible double-quoted dotenv literal.
+
+    Inverse of _decode_dotenv_double_quoted: escapes backslash -> double
+    backslash, double-quote -> backslash-quote, and ``$`` -> ``$$`` (Compose
+    interpolation escape). Surrounding double quotes are preserved for both
+    Compose env_file parsing and _parse_env_file round-trip.
+    """
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "$$")
+    return f'"{escaped}"'
+
+
 def _parse_env_file(path: str) -> Dict[str, str]:
     parsed: Dict[str, str] = {}
     if not os.path.exists(path):
@@ -260,7 +306,21 @@ def _parse_env_file(path: str) -> Dict[str, str]:
             if not line or line.startswith("#") or "=" not in line:
                 continue
             k, v = line.split("=", 1)
-            parsed[k.strip()] = v.strip()
+            v = v.strip()
+            # Strip surrounding quotes (dotenv convention): both single and
+            # double-quoted values are common. Compose env_file and
+            # python-dotenv both honour this; our writer (_quote_dotenv_literal)
+            # emits double-quoted values for user-supplied strings.
+            # Double-quoted values also decode the escape sequences the
+            # writer emits (CodeRabbit PR #198: doubled dollar -> dollar,
+            # doubled backslash -> backslash, backslash-quote -> quote) so
+            # callers receive the original value, not the encoded one.
+            # Single-quoted and unquoted values are literal.
+            if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+                v = _decode_dotenv_double_quoted(v[1:-1])
+            elif len(v) >= 2 and v[0] == "'" and v[-1] == "'":
+                v = v[1:-1]
+            parsed[k.strip()] = v
     return parsed
 
 
@@ -275,14 +335,37 @@ def _chown_recursive(path: str, uid: int, gid: int) -> None:
         pass
 
 
-def ensure_tenant_secrets(instance_dir: str, zone: str) -> str:
+def ensure_tenant_secrets(instance_dir: str, zone: str) -> Dict[str, str]:
     """Create or preserve per-tenant secrets in <instance_dir>/secrets.env (chmod 600).
 
     Never rotates existing secrets on re-provision; only back-fills missing keys.
+
+    Existing serialized lines are preserved VERBATIM during backfill so a
+    quoted value like ``"Alice$$Bob"`` keeps its quoting/escaping (CodeRabbit
+    PR #198). Re-serializing decoded values as bare ``KEY=value`` would expose
+    ``$`` to Compose interpolation on the next start and strip surrounding-space
+    protection. Newly back-filled keys are encoded with
+    _encode_dotenv_double_quoted so they match the parser and Compose.
     """
     os.makedirs(instance_dir, exist_ok=True)
     secrets_path = os.path.join(instance_dir, "secrets.env")
-    existing = _parse_env_file(secrets_path)
+
+    # Preserve exact on-disk serialization for every existing KEY=value line,
+    # while also building the decoded lookup dict via the shared parser.
+    existing: Dict[str, str] = _parse_env_file(secrets_path)
+    existing_lines_by_key: Dict[str, str] = {}
+    if os.path.exists(secrets_path):
+        with open(secrets_path, "r", encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.rstrip("\n")
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or "=" not in line:
+                    continue
+                key = line.split("=", 1)[0].strip()
+                # Match _parse_env_file last-wins semantics for duplicate keys.
+                existing_lines_by_key[key] = line
+    existing_lines: List[str] = list(existing_lines_by_key.values())
+
     zslug = zone_env_slug(zone)
     hmac_key = f"ZTLP_HMAC_SECRET_{zslug}"
 
@@ -303,13 +386,18 @@ def ensure_tenant_secrets(instance_dir: str, zone: str) -> str:
 
     changed = not os.path.exists(secrets_path)
     merged = dict(existing)
+    # Newly-generated keys, in generator order, encoded for write-back.
+    new_lines: List[str] = []
     for key, gen in desired_generators:
         if not merged.get(key):
-            merged[key] = gen()
+            value = gen()
+            merged[key] = value
+            new_lines.append(f"{key}={_encode_dotenv_double_quoted(value)}")
             changed = True
 
     if changed:
-        lines = [f"{k}={v}" for k, v in merged.items()]
+        # Keep every existing line byte-for-byte; only append back-filled keys.
+        lines = existing_lines + new_lines
         payload = "\n".join(lines) + "\n"
         fd = os.open(secrets_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:

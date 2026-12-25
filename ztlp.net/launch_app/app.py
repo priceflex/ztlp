@@ -21,7 +21,7 @@ import urllib.parse
 from http import HTTPStatus
 from typing import Callable, Dict, Iterable, Optional, Tuple
 from urllib.parse import parse_qs
-from wsgiref.simple_server import make_server
+from wsgiref.simple_server import make_server, WSGIRequestHandler
 
 DEFAULT_DB_PATH = os.environ.get(
     "LAUNCH_DB_PATH",
@@ -33,6 +33,12 @@ TOKEN_TTL_DAYS = int(os.environ.get("LAUNCH_CLAIM_TOKEN_TTL_DAYS", "7"))
 DEFAULT_ENVIRONMENT = os.environ.get("LAUNCH_ENV", os.environ.get("APP_ENV", "development")).lower()
 DEV_TOKEN_SECRET = "ztlp-launch-dev-secret-change-me"
 MAX_FORM_BYTES = int(os.environ.get("LAUNCH_MAX_FORM_BYTES", "65536"))
+# SEC-119 review: deadline for reading a declared Content-Length body. The
+# shipped server is single-worker and synchronous, so a client that declares
+# a positive Content-Length but sends fewer bytes (and keeps the socket
+# open) would otherwise block wsgi.input.read(length) forever and stall
+# every other request, including /health.
+REQUEST_BODY_TIMEOUT_SECONDS = float(os.environ.get("LAUNCH_REQUEST_BODY_TIMEOUT_SECONDS", "10"))
 RELEASE_TAG = os.environ.get("ZTLP_RELEASE_TAG", "v-before-nebula-collapse")
 RELEASE_BASE_URL = os.environ.get("ZTLP_RELEASE_BASE_URL", f"https://github.com/priceflex/ztlp/releases/download/{RELEASE_TAG}")
 RELEASE_PAGE_URL = os.environ.get("ZTLP_RELEASE_PAGE_URL", f"https://github.com/priceflex/ztlp/releases/tag/{RELEASE_TAG}")
@@ -445,6 +451,15 @@ class LaunchApp:
             existing = {row[1] for row in conn.execute("PRAGMA table_info(onboarding_requests)")}
             if "enrollment_pubkey_bound" not in existing:
                 conn.execute("ALTER TABLE onboarding_requests ADD COLUMN enrollment_pubkey_bound TEXT")
+            # SEC-117 (CWE-863): persist the COMPLETE winning pubkey so a
+            # losing enrollment key can never replace the recorded winner.
+            # enrollment_pubkey_bound stores only the first 16 chars; two
+            # keys sharing that prefix are indistinguishable, so the
+            # race-refused branch could hand the loser's key to the file
+            # updater. The full key is the authoritative winner record used
+            # by every downstream binding decision.
+            if "enrollment_pubkey_full" not in existing:
+                conn.execute("ALTER TABLE onboarding_requests ADD COLUMN enrollment_pubkey_full TEXT")
             # v0.30.13: audit trail for every admin-pubkey bind attempt.
             # Tracks issue #55. Written by _apply_admin_pubkey on every
             # call — applied, refused-by-first-bind, error, anything.
@@ -717,6 +732,27 @@ class LaunchApp:
         if parse_iso(row["claim_expires_at"]) < self.now():
             return self.invalid_token("That claim token has expired or was revoked.")
 
+        # SEC-116 review (P1): the claim token is bearer-auth; the admin_email
+        # stored in the onboarding row was NOT necessarily re-validated by the
+        # current validate_email() rules (rows saved before the upgrade, or via
+        # a path that bypassed validate_start). Re-check the SAVED value before
+        # provisioning. A stored value like
+        #   "admin@example.com --forward extra:127.0.0.1:22"
+        # would otherwise flow into the gateway's unquoted command substitution
+        # and inject extra listener arguments.
+        stored_admin_email = (row["admin_email"] or "").strip()
+        stored_email_error = validate_email(stored_admin_email)
+        if stored_email_error:
+            return (
+                HTTPStatus.BAD_REQUEST,
+                "text/html; charset=utf-8",
+                self.page(
+                    "Claim rejected",
+                    "<p>That claim cannot be completed: the stored admin email "
+                    "is no longer valid. Please contact support.</p>",
+                ),
+            )
+
         if pubkey_hex and not re.fullmatch(r"[0-9a-f]{64}", pubkey_hex):
             # Re-render the confirm form with an error so the user can fix
             # their paste instead of being thrown to an empty 400 page.
@@ -974,6 +1010,7 @@ class LaunchApp:
             capture_output=True,
             text=True,
             check=False,
+            env=_compose_restricted_env(),
         )
         print(f"docker compose up stdout for {slug}: {result.stdout}", file=sys.stderr)
         print(f"docker compose up stderr for {slug}: {result.stderr}", file=sys.stderr)
@@ -1041,6 +1078,15 @@ class LaunchApp:
             admin_email = row["admin_email"] or ""
             admin_name = row["admin_name"] or "Admin"
             created_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+
+            # SEC-115 (CWE-74): escape dollar signs in user-supplied values
+            # before writing them into the compose file's `environment:` block.
+            # Docker Compose interpolates $VAR and ${VAR} in the compose YAML
+            # from the launcher's environment; without escaping, a name like
+            # "$LAUNCH_TOKEN_SECRET" would leak the launcher's private value
+            # into the tenant's container. instance.env / secrets.env are
+            # loaded via env_file: and ARE subject to dotenv parsing, so they
+            # use _quote_dotenv_literal() instead (single-quoted literal).
 
             # Each bootstrap instance gets a stable, randomly-generated set of
             # Rails secrets so sessions survive container restarts and ActiveRecord
@@ -1120,10 +1166,40 @@ class LaunchApp:
             except Exception as exc:  # never let this block provisioning
                 print(f"_emit_ns_admin_tenant failed for {slug}: {exc}", file=sys.stderr)
 
+            # instance.env holds only tenant-safe values: no launcher secrets.
+            # Write user-supplied values in a literal single-quoted dotenv
+            # shape so dotenv consumers (Compose env_file, python-dotenv) take
+            # them verbatim — no interpolation, no escape expansion.
+            #
+            # SEC-116 review: build the gateway's admin-pubkey listener
+            # arguments WITHOUT shell command substitution. The old shape ran
+            # `$(... echo "--admin-pubkey-email $PUBKEY=$EMAIL")` inside the
+            # container shell; any whitespace/metacharacter in the stored
+            # email split into extra `ztlp listen` arguments (repeated
+            # `--forward` destinations). Instead, embed the literal flag only
+            # when the stored pubkey is a strict 64-hex key AND the stored
+            # email passes validate_email(); both are then single-token safe
+            # and no command substitution is needed at runtime.
+            pubkey_arg_fragment = ""
+            if re.fullmatch(r"[0-9a-f]{64}", pubkey_hex or ""):
+                if validate_email(admin_email):
+                    print(
+                        f"_provision_zone_dockers: stored admin_email for {slug} "
+                        "failed validation; omitting --admin-pubkey-email",
+                        file=sys.stderr,
+                    )
+                else:
+                    # EMAIL_SHAPE_RE already excludes whitespace, quotes, $,
+                    # and shell metacharacters, so the literal interpolation
+                    # below cannot split into extra listener arguments.
+                    pubkey_arg_fragment = (
+                        f"--admin-pubkey-email {pubkey_hex}={admin_email}"
+                    )
+
             env_lines = [
                 f"ZTLP_INSTANCE_SLUG={slug}",
-                f"ZTLP_ORG_NAME={org_name}",
-                f"ZTLP_ADMIN_EMAIL={admin_email}",
+                f"ZTLP_ORG_NAME={_quote_dotenv_literal(org_name)}",
+                f"ZTLP_ADMIN_EMAIL={_quote_dotenv_literal(admin_email)}",
                 f"ZTLP_ZONE={zone}",
                 f"ZTLP_PRIVATE_PORT={port}",
                 f"ZTLP_CREATED_AT={created_at}",
@@ -1182,10 +1258,10 @@ class LaunchApp:
                 "      RAILS_ENV: \"production\"\n"
                 "      DATABASE_PATH: \"/data/production.sqlite3\"\n"
                 f"      ZTLP_INSTANCE_SLUG: \"{slug}\"\n"
-                f"      ORG_NAME: \"{org_name}\"\n"
-                f"      ADMIN_EMAIL: \"{admin_email}\"\n"
-                f"      ADMIN_NAME: \"{admin_name}\"\n"
-                f"      ZONE: \"{zone}\"\n"
+                f"      ORG_NAME: \"{_escape_compose_dollars(org_name)}\"\n"
+                f"      ADMIN_EMAIL: \"{_escape_compose_dollars(admin_email)}\"\n"
+                f"      ADMIN_NAME: \"{_escape_compose_dollars(admin_name)}\"\n"
+                f"      ZONE: \"{_escape_compose_dollars(zone)}\"\n"
                 # BS-PR-4: tell the bootstrap container where to find
                 # the NS so its boot-time UDP reachability diagnostic
                 # logs a useful status line. The bootstrap container
@@ -1217,8 +1293,8 @@ class LaunchApp:
                 "      # to auto-promote the registering admin to super_admin on\n"
                 "      # first start. The matching ZTLP_BOOTSTRAP_ADMIN_PASSWORD is\n"
                 "      # NOT set here — admin sets it during ZTLP-native enrollment.\n"
-                "      ZTLP_BOOTSTRAP_ADMIN_EMAIL: \"" + admin_email + "\"\n"
-                f"      ZTLP_BOOTSTRAP_ADMIN_NAME: \"{admin_name}\"\n"
+                "      ZTLP_BOOTSTRAP_ADMIN_EMAIL: \"" + _escape_compose_dollars(admin_email) + "\"\n"
+                f"      ZTLP_BOOTSTRAP_ADMIN_NAME: \"{_escape_compose_dollars(admin_name)}\"\n"
                 "      # Trust X-ZTLP-Authenticated + X-ZTLP-Admin-Email headers\n"
                 "      # injected by an upstream ZTLP gateway, so users authenticate\n"
                 "      # via their ZTLP identity instead of passwords. The variable\n"
@@ -1301,7 +1377,7 @@ class LaunchApp:
                 # so the gateway accepts the tenant-routed HELLO and bridges
                 # to Bootstrap. Verified end-to-end with `ztlp connect` +
                 # passwordless autologin on 2026-05-21.
-                f"    command: [\"sh\", \"-c\", \"[ -s /data/keys/identity.json ] && ! grep -Eq '\\\"node_id\\\"[[:space:]]*:[[:space:]]*\\\"\\\"' /data/keys/identity.json || ztlp keygen --output /data/keys/identity.json && exec ztlp listen --bind 0.0.0.0:{gw_port} --forward 127.0.0.1:{port} --key /data/keys/identity.json --gateway --ns-server {LAUNCH_NS_SERVER} --relay {BOOTSTRAP_LISTENER_ADDR} --service-name gw-{slug[:11]} --zone {zone} --ns-register-name {service} --http-inject-headers --quic --header-hmac-secret \\\"$$ZTLP_GATEWAY_HEADER_SECRET\\\" $$([ -n \\\"$$ZTLP_ADMIN_PUBKEY_HEX\\\" ] && echo \\\"--admin-pubkey-email $$ZTLP_ADMIN_PUBKEY_HEX=$$ZTLP_ADMIN_EMAIL\\\")\"]\n"
+                f"    command: [\"sh\", \"-c\", \"[ -s /data/keys/identity.json ] && ! grep -Eq '\\\"node_id\\\"[[:space:]]*:[[:space:]]*\\\"\\\"' /data/keys/identity.json || ztlp keygen --output /data/keys/identity.json; set -- ztlp listen --bind 0.0.0.0:{gw_port} --forward 127.0.0.1:{port} --key /data/keys/identity.json --gateway --ns-server {LAUNCH_NS_SERVER} --relay {BOOTSTRAP_LISTENER_ADDR} --service-name gw-{slug[:11]} --zone {zone} --ns-register-name {service} --http-inject-headers --quic --header-hmac-secret \\\"$$ZTLP_GATEWAY_HEADER_SECRET\\\"; if [ -n \\\"$$ZTLP_ADMIN_PUBKEY_HEX\\\" ]; then set -- \\\"$$@\\\" --admin-pubkey-email \\\"$$ZTLP_ADMIN_PUBKEY_HEX=$$ZTLP_ADMIN_EMAIL\\\"; fi; exec \\\"$$@\\\"\"]\n"
                 "    restart: unless-stopped\n"
                 "\n"
                 # NOTE: the legacy `register_ns` sidecar (which ran
@@ -1327,6 +1403,7 @@ class LaunchApp:
                 capture_output=True,
                 text=True,
                 check=False,
+                env=_compose_restricted_env(),
             )
             print(f"docker compose up stdout for {slug}: {result.stdout}", file=sys.stderr)
             print(f"docker compose up stderr for {slug}: {result.stderr}", file=sys.stderr)
@@ -1799,15 +1876,19 @@ class LaunchApp:
                 # concurrent request wins.
                 pubkey_short = pubkey_hex[:16]
                 bound_before = row["enrollment_pubkey_bound"] if "enrollment_pubkey_bound" in row.keys() else None
+                # SEC-117 (CWE-863): read the FULL winner key so the
+                # race-refused branch can enforce it instead of handing the
+                # loser's key to the file updater.
+                full_before = row["enrollment_pubkey_full"] if "enrollment_pubkey_full" in row.keys() else None
                 if bound_before is None:
                     # Try to atomically claim the first-bind slot.
                     # If the UPDATE touches 0 rows, someone beat us.
                     with self.connect() as conn:
                         cur = conn.execute(
                             "UPDATE onboarding_requests "
-                            "SET enrollment_pubkey_bound = ?, updated_at = ? "
+                            "SET enrollment_pubkey_bound = ?, enrollment_pubkey_full = ?, updated_at = ? "
                             "WHERE id = ? AND enrollment_pubkey_bound IS NULL",
-                            (pubkey_short, now_iso, row["id"]),
+                            (pubkey_short, pubkey_hex, now_iso, row["id"]),
                         )
                         conn.commit()
                         won_race = cur.rowcount > 0
@@ -1818,26 +1899,61 @@ class LaunchApp:
                     # Someone else already claimed the first-bind.
                     # This is the race-refused path — attacker lost, or
                     # the legit admin retried with the same pubkey.
-                    if bound_before and bound_before == pubkey_short:
+                    if (full_before and full_before == pubkey_hex) or (
+                        not full_before and bound_before and bound_before == pubkey_short
+                    ):
                         autobind_status = "applied"
                         autobind_detail = "already bound (idempotent retry)"
                     else:
                         autobind_status = "already_bound"
                         autobind_detail = f"first-bind won by pubkey {bound_before or '(unknown)'}"
-                    # Still call _apply_admin_pubkey so instance.env is in
-                    # sync, but pass first_bind_only=True — the file-level
-                    # check will also refuse a different pubkey.
-                    slug = self._slug_for_row(row)
-                    if slug:
-                        instance_dir = self._instance_dir_for_slug(slug)
-                        if os.path.isfile(os.path.join(instance_dir, "instance.env")):
-                            _, detail = self._apply_admin_pubkey(
-                                instance_dir=instance_dir,
-                                pubkey_hex=pubkey_hex,
-                                first_bind_only=True,
-                            )
-                            if autobind_status == "applied" and detail:
-                                autobind_detail = detail
+                    # SEC-117 (CWE-863): enforce the RECORDED WINNER, never
+                    # the loser's key. A losing key must NEVER reach the
+                    # file updater. The only file mutation permitted on
+                    # this path is re-asserting the recorded winner when
+                    # provisioning left the file binding EMPTY (delayed
+                    # provisioning) — that repair is idempotent and skips
+                    # the gateway recreate when the file already matches.
+                    # If the full winner key is unknown (legacy row bound
+                    # before the enrollment_pubkey_full column existed),
+                    # refuse the file mutation entirely rather than risk
+                    # installing the loser's key.
+                    winner_key = full_before
+                    if winner_key:
+                        slug = self._slug_for_row(row)
+                        if slug:
+                            instance_dir = self._instance_dir_for_slug(slug)
+                            instance_env_path = os.path.join(instance_dir, "instance.env")
+                            if os.path.isfile(instance_env_path):
+                                try:
+                                    with open(instance_env_path, "r", encoding="utf-8") as fh:
+                                        _current_key = ""
+                                        for _line in fh:
+                                            if _line.startswith("ZTLP_ADMIN_PUBKEY_HEX="):
+                                                _current_key = _line.split("=", 1)[1].strip()
+                                                break
+                                except OSError:
+                                    _current_key = ""
+                                if _current_key and _current_key.lower() != winner_key.lower():
+                                    # File already carries a DIFFERENT key:
+                                    # refuse. Never let this loser (or any
+                                    # other confirmed key) replace it here.
+                                    autobind_status = "already_bound"
+                                    autobind_detail = (
+                                        f"first-bind won by pubkey {bound_before or '(unknown)'}; "
+                                        "instance.env already carries a different key"
+                                    )
+                                elif not _current_key:
+                                    # File binding is empty (delayed
+                                    # provisioning): repair with the
+                                    # recorded winner.
+                                    _, detail = self._apply_admin_pubkey(
+                                        instance_dir=instance_dir,
+                                        pubkey_hex=winner_key,
+                                        first_bind_only=True,
+                                    )
+                                    if autobind_status == "applied" and detail:
+                                        autobind_detail = detail
                 else:
                     # We won the DB-level race — proceed with the file bind.
                     slug = self._slug_for_row(row)
@@ -2207,6 +2323,7 @@ class LaunchApp:
                 text=True,
                 check=False,
                 timeout=60,
+                env=_compose_restricted_env(),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return (False, f"docker recreate failed: {exc}")
@@ -2533,10 +2650,114 @@ class LaunchApp:
             length = int(environ.get("CONTENT_LENGTH") or "0")
         except ValueError as exc:
             raise ValueError("Invalid content length.") from exc
+        # SEC-119 (CWE-400): reject negative content lengths BEFORE reading.
+        # A negative length makes wsgi.input.read(-1) block until EOF; on the
+        # shipped single-worker synchronous server an unauthenticated
+        # incomplete request could occupy the only worker indefinitely.
+        if length < 0:
+            raise ValueError("Invalid content length.")
         if length > MAX_FORM_BYTES:
             raise RequestTooLarge("The request body is too large.")
-        raw = environ["wsgi.input"].read(length).decode("utf-8")
-        return parse_qs(raw, keep_blank_values=True)
+        # SEC-119 review (P1): a declared POSITIVE Content-Length whose body
+        # never fully arrives also stalls the single worker: read(length)
+        # blocks until the client sends everything or closes. Bound the read
+        # with a socket deadline so an incomplete request times out instead
+        # of hanging the server (and /health) forever.
+        stream = environ["wsgi.input"]
+        if length > 0:
+            raw = self._read_body_with_deadline(stream, length)
+        else:
+            raw = b""
+        return parse_qs(raw.decode("utf-8"), keep_blank_values=True)
+
+    @staticmethod
+    def _read_body_with_deadline(stream, length: int) -> bytes:
+        """Read exactly ``length`` bytes from a WSGI input stream under a deadline.
+
+        The shipped wsgiref server exposes the raw socket via the underlying
+        ``makefile``; when available we set a socket timeout so a stalled
+        body raises ``socket.timeout`` instead of blocking forever. Streams
+        without an accessible socket fall back to a bounded chunked read that
+        gives up after ``REQUEST_BODY_TIMEOUT_SECONDS`` total wait.
+        """
+        import socket
+        import time
+
+        deadline = time.monotonic() + REQUEST_BODY_TIMEOUT_SECONDS
+
+        # Fast path: the whole body is already buffered (tests, BytesIO).
+        try:
+            available = stream.peek(1) if hasattr(stream, "peek") else b""
+        except (OSError, ValueError):
+            available = b""
+        if available:
+            # peek() returns at most a chunk; still need the full read, but a
+            # socket timeout can be applied below.
+            pass
+
+        # Set a socket-level timeout when we can reach the underlying socket.
+        sock = None
+        for attr in ("_sock", "_socket", "raw", "_buffer"):
+            candidate = getattr(stream, attr, None)
+            if candidate is None:
+                continue
+            inner = getattr(candidate, "_sock", None) or candidate
+            if isinstance(inner, socket.socket):
+                sock = inner
+                break
+        if sock is not None:
+            try:
+                sock.settimeout(REQUEST_BODY_TIMEOUT_SECONDS)
+            except (OSError, ValueError):
+                sock = None
+
+        chunks = []
+        received = 0
+        try:
+            while received < length:
+                now = time.monotonic()
+                if now >= deadline:
+                    raise TimeoutError("Request body read timed out.")
+                # Re-arm the socket timeout to the remaining deadline before
+                # each read so a slow client cannot exceed the total budget:
+                # the previous timeout was set once before the loop, but each
+                # individual read can legitimately take up to that long, so
+                # the total could be N * timeout for N chunks.
+                remaining = deadline - now
+                if sock is not None:
+                    try:
+                        sock.settimeout(max(remaining, 0.001))
+                    except (OSError, ValueError):
+                        pass
+                try:
+                    # Prefer read1() over read(): read1 returns after a single
+                    # underlying recv, so the socket timeout actually bounds
+                    # the wait. A buffered read() can loop over many receives
+                    # internally, letting a client drip one byte every few
+                    # seconds hold the call far past the deadline (SEC-119
+                    # review / CodeRabbit: slow-loris on single-threaded server).
+                    if hasattr(stream, "read1"):
+                        chunk = stream.read1(min(length - received, 65536))
+                    else:
+                        chunk = stream.read(min(length - received, 65536))
+                except socket.timeout:
+                    raise TimeoutError("Request body read timed out.")
+                if not chunk:
+                    # EOF before the declared length — client stalled/closed.
+                    break
+                chunks.append(chunk)
+                received += len(chunk)
+        finally:
+            if sock is not None:
+                try:
+                    sock.settimeout(None)
+                except (OSError, ValueError):
+                    pass
+        if received < length:
+            raise TimeoutError(
+                f"Incomplete request body: got {received} of {length} bytes."
+            )
+        return b"".join(chunks)
 
     def query_param(self, environ: dict, name: str) -> str:
         return parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True).get(name, [""])[0]
@@ -2839,8 +3060,112 @@ def clean(value: str) -> str:
     return " ".join((value or "").strip().split())
 
 
+def _escape_compose_dollars(value: str) -> str:
+    """SEC-115 (CWE-74): escape dollar signs for Docker Compose interpolation.
+
+    Docker Compose performs variable substitution on ``$VAR`` and ``${VAR}``
+    expressions found in the compose file. If a user-supplied value (admin
+    name, org name) contains ``$LAUNCH_TOKEN_SECRET`` or ``${SECRET_KEY}``,
+    Compose substitutes the launcher's environment value, and the tenant
+    receives it. Doubling every ``$`` makes Compose treat the value as
+    literal text: ``Alice$Bob`` → ``Alice$$Bob`` renders as ``Alice$Bob``.
+    """
+    return value.replace("$", "$$")
+
+
+def _quote_dotenv_literal(value: str) -> str:
+    """SEC-115 review: render a user-supplied value as a literal dotenv value.
+
+    Docker Compose env_file parsing honors two quoting modes:
+
+    * **Double quotes** (``"..."``): the content is processed for Compose
+      variable interpolation (``$VAR`` / ``${VAR}``) and backslash escape
+      sequences.  Doubling ``$`` to ``$$`` produces a literal ``$``.
+      Backslash-escaped characters (``\\"``, ``\\\\``) are recognised.
+
+    * **Single quotes** (``'...'``): the content is taken completely
+      literally — no interpolation, no escape processing.  However
+      compose-go v2.0+ does **not** support doubled apostrophes (``''``)
+      inside single-quoted strings; an embedded ``'`` terminates the value
+      and the rest becomes a parse error (CodeRabbit PR #198 review).
+
+    Because user-supplied values (org names like ``O'Brien``) may contain
+    apostrophes, we use double quotes and escape the three characters that
+    have special meaning inside them: ``\\`` → ``\\\\``, ``"`` → ``\\"``,
+    ``$`` → ``$$`` (Compose interpolation escape).  This is round-trip safe
+    for all printable characters and matches what compose-go parses back.
+
+    Example: ``O'Brien`` → ``"O'Brien"`` (no escaping needed).
+    Example: ``Alice$Bob`` → ``"Alice$$Bob"`` (renders as ``Alice$Bob``).
+    """
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "$$")
+    return f'"' + escaped + '"'
+
+def _compose_restricted_env() -> Dict[str, str]:
+    """SEC-115 review: explicit, restricted environment for docker compose.
+
+    The compose subprocess must NOT inherit the launcher's full environment.
+    A tenant name containing ``${LAUNCH_TOKEN_SECRET}`` or ``${SMTP_PASSWORD}``
+    would interpolate the launcher's private value into the tenant's container
+    if Compose sees those vars in its own environment. Instead of relying on
+    escaping alone, pass Compose an explicit minimal env that excludes every
+    launcher secret and credential.
+
+    Docker Compose itself needs only a handful of vars to run (PATH, HOME,
+    DOCKER_* context, etc.); everything else is tenant-safe or comes from
+    the per-instance env_file / secrets.env files it reads from disk.
+    """
+    # Allowlist: only pass through vars Compose itself needs.
+    allowed_prefixes = (
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TMPDIR",
+        "LANG",
+        "LC_",
+        "TERM",
+        "DOCKER_",
+        "COMPOSE_",
+        "XDG_",
+    )
+    restricted: Dict[str, str] = {}
+    for key, val in os.environ.items():
+        if any(key.startswith(prefix) for prefix in allowed_prefixes):
+            restricted[key] = val
+    return restricted
+
+
 def normalize_zone(value: str) -> str:
     return clean(value).lower().strip(".")
+
+
+EMAIL_SHAPE_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
+
+
+def validate_email(value: str) -> Optional[str]:
+    """SEC-116 (CWE-88): strict admin-email validation.
+
+    The email flows into the generated docker-compose gateway command via
+    ``--admin-pubkey-email HEX=$$ZTLP_ADMIN_EMAIL``. Internal spaces or
+    shell metacharacters would split the mapping into separate listener
+    arguments at the container shell boundary, letting a tenant creator add
+    forwarding destinations outside their allocated Bootstrap backend.
+    Require a conservative single-token shape: no whitespace, no shell
+    metacharacters, no quotes, no control characters, no ``$`` (which would
+    also be a Compose interpolation vector).
+    """
+    if not value:
+        return "A valid admin email is required."
+    if len(value) > 320:
+        return "Admin email is too long (must be 320 characters or fewer)."
+    if not EMAIL_SHAPE_RE.match(value):
+        return (
+            "Admin email must be a simple address (letters, digits, and . _ % + - only) "
+            "with no spaces or special characters."
+        )
+    return None
 
 
 def validate_start(values: dict) -> list[str]:
@@ -2849,8 +3174,9 @@ def validate_start(values: dict) -> list[str]:
         errors.append("Organization name is required.")
     if not values["admin_name"]:
         errors.append("Admin name is required.")
-    if "@" not in values["admin_email"] or values["admin_email"].startswith("@") or values["admin_email"].endswith("@"):
-        errors.append("A valid admin email is required.")
+    email_error = validate_email(values["admin_email"])
+    if email_error:
+        errors.append(email_error)
     zone = values["zone"]
     zone_errors = validate_zone(zone)
     if zone_errors:
@@ -3151,7 +3477,30 @@ def main() -> None:
     host = os.environ.get("LAUNCH_BIND_HOST", "0.0.0.0")
     port = int(os.environ.get("LAUNCH_BIND_PORT", "8080"))
     print(f"ZTLP Launch listening on {host}:{port}; db={application.db_path}", flush=True)
-    with make_server(host, port, application) as httpd:
+
+    # SEC-119 review (P1): bound every accepted connection with a request
+    # deadline so a client that opens a socket and stalls (or declares a
+    # positive Content-Length and sends fewer bytes) cannot occupy the
+    # single-worker synchronous server forever — /health and all other
+    # endpoints would otherwise stall behind it.
+    class _TimeoutRequestHandler(WSGIRequestHandler):
+        def handle(self) -> None:
+            try:
+                self.connection.settimeout(REQUEST_BODY_TIMEOUT_SECONDS)
+            except (OSError, ValueError):
+                pass
+            try:
+                super().handle()
+            finally:
+                try:
+                    self.connection.settimeout(None)
+                except (OSError, ValueError):
+                    pass
+
+    with make_server(
+        host, port, application,
+        handler_class=_TimeoutRequestHandler,
+    ) as httpd:
         httpd.serve_forever()
 
 

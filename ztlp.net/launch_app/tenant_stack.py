@@ -272,6 +272,7 @@ def _decode_dotenv_double_quoted(inner: str) -> str:
                 out.append('"')
             else:
                 out.append(ch)
+                out.append(nxt)
             i += 2
             continue
         if ch == "$" and i + 1 < len(inner) and inner[i + 1] == "$":

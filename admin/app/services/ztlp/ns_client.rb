@@ -45,6 +45,12 @@ module Ztlp
     QUERY_PAD_SIZE = 600
     MAX_REPLY = 65_535
 
+    # Raised when the NS acked a registration without an authenticated receipt
+    # bound to the submitted operation (SEC-26). The 0x06 ack byte alone is
+    # forgeable by an on-path attacker, so it is never treated as proof the
+    # NS committed the record (a revocation stays retryable, not locally done).
+    class UnconfirmedReceipt < StandardError; end
+
     # Raised for every NS rejection and transport failure. `code` is a
     # REASON_CODES key; `reason` is its string name.
     class NsError < StandardError
@@ -62,7 +68,16 @@ module Ztlp
     # Register a record signed by `seed` (64-hex Ed25519 seed). Returns :ok
     # on a 0x06 ack; raises NsError on 0xFF+code, timeout or connection
     # refusal. Retries once on timeout (spec: 5 s timeout, 1 retry).
-    def self.register(ns_addr, timeout, name:, type:, data:, seed:, socket: nil)
+    #
+    # SEC-26: the 0x06 ack byte is not authenticated to the registrant — an
+    # on-path attacker on the panel-to-NS UDP path can substitute it. A caller
+    # that needs proof the NS COMMITTED the record (revocation flows) passes
+    # `receipt` — a callable invoked with the reply; it re-reads the
+    # committed state from an authenticated path and returns true only when
+    # the state matches what was submitted. The receipt result, never the ack
+    # byte, decides success: false or an exception leaves the revocation
+    # retryable, never locally complete.
+    def self.register(ns_addr, timeout, name:, type:, data:, seed:, socket: nil, receipt: nil)
       type_byte = require_type(type)
       data_bin = Cbor.encode(data)
       sig_hex = Ed25519.sign(seed_hex: seed, message: canonical(type_byte, name, data_bin))
@@ -74,7 +89,14 @@ module Ztlp
       send_one(ns_addr, timeout, packet, socket: socket).then do |reply|
         first = reply.getbyte(0)
         if first == 0x06
-          :ok
+          if receipt
+            unless receipt.call(reply)
+              raise UnconfirmedReceipt, "the name server ack was not confirmed by an authenticated read-back"
+            end
+            :ok
+          else
+            :ok
+          end
         elsif first == 0xFF
           code = reply.getbyte(1) || 0x00
           raise NsError.new(code, REASON_CODES[code] || "unspecified")
@@ -190,7 +212,12 @@ module Ztlp
       { name: rec_name, type: TYPE_BYTES.key(rec_type).to_s, data: data, created_at: created_at, ttl: ttl,
         serial: serial, signer: signer_hex }
     rescue ArgumentError, TypeError, NoMethodError => e
+      # SEC-20: Cbor.decode raises ArgumentError for over-deep nesting and
+      # oversized payloads; a SystemStackError from an unbounded recursion is
+      # also a malformed record, never a crash that escapes the caller.
       raise UntrustedAnswer, "malformed record (#{e.class})"
+    rescue SystemStackError
+      raise UntrustedAnswer, "malformed record (SystemStackError)"
     end
     private_class_method :verify_signed_record
 
@@ -198,15 +225,24 @@ module Ztlp
     # is the metrics port (9103 by default, ZTLP_NS_METRICS_PORT);
     # `ns_admin_api_secret` is the 64-hex (or 32-raw) secret behind
     # /admin/records. Test seams: `http:`, `ts:`, `headers:`.
+    #
+    # SEC-27: the endpoint is parsed ONCE as a complete URI from
+    # ZTLP_NS_ADMIN_BASE_URL, and the scheme decides the connection: http
+    # connects plain (the documented intra-network default), https enables
+    # certificate- and hostname-verified TLS on the SAME host/port the URI
+    # carries — never a plaintext request under an https configuration. Any
+    # other scheme is refused (NsError 0x00).
     def self.list(ns_admin_api_port, ns_admin_api_secret, type: nil, zone: nil, http: nil, ts: nil, headers: nil)
       ts ||= Time.now.to_i
       headers ||= admin_headers(ns_admin_api_secret, ts, path_for(type: type, zone: zone))
-      http ||= Net::HTTP.new(ns_admin_host, ns_admin_api_port)
+      path = path_for(type: type, zone: zone)
+      uri = admin_api_uri
+      http ||= build_admin_http(uri, ns_admin_api_port)
       # Test seams (mocha doubles) reject setter invocations; real
       # sockets get a 5 s read + open budget.
       http.read_timeout = 5 if http.is_a?(Net::HTTP)
       http.open_timeout = 5 if http.is_a?(Net::HTTP)
-      resp = http.get(path_for(type: type, zone: zone), headers)
+      resp = http.get(path, headers)
       unless resp.code == "200"
         code = resp.code == "401" ? 0x05 : 0x00
         raise NsError.new(code, REASON_CODES[code])
@@ -216,11 +252,55 @@ module Ztlp
       Array(parsed["records"]).map { |r| symbolize_record(r) }
     end
 
+    # The configured admin API endpoint as a complete URI (host AND port from
+    # ZTLP_NS_ADMIN_BASE_URL when it carries one; the port argument covers the
+    # no-port form). SEC-27: the scheme decides the connection — an unset
+    # endpoint stays the documented plaintext default (127.0.0.1), an explicit
+    # https configuration is NEVER downgraded to plaintext, and any other
+    # scheme is refused.
+    def self.admin_api_uri(base_url = ENV["ZTLP_NS_ADMIN_BASE_URL"], port = nil)
+      raw = base_url.to_s.strip
+      return URI::HTTP.build(host: "127.0.0.1", port: port.to_s) if raw.empty? # documented default
+
+      uri = begin
+        URI.parse(raw)
+      rescue URI::Error
+        raise NsError.new(0x00, "bad_admin_url") # not even parseable
+      end
+      unless %w[http https].include?(uri.scheme&.downcase)
+        raise NsError.new(0x00, "unsupported_admin_scheme")
+      end
+
+      uri = uri.dup
+      uri.host = uri.host.to_s.split(":").first.to_s # strip any stray port from the host part
+      uri.port ||= port # keep the URI's own port when present
+      uri.fragment = nil
+      uri.query = nil
+      uri.user = uri.password = nil # credentials never belong on this endpoint
+      uri
+    end
+
+    # SEC-27: https gets certificate- and hostname-verified TLS; http stays
+    # plaintext (the documented container-network default). The port comes
+    # from the URI when it carries one, else the caller's argument.
+    def self.build_admin_http(uri, port)
+      host = uri.host.to_s
+      port = uri.port || port
+      if uri.scheme == "https"
+        http = Net::HTTP.new(host, port)
+        http.use_ssl = true
+        http.verify_mode = OpenSSL::SSL::VERIFY_PEER # certificate + hostname verification
+        http
+      else
+        Net::HTTP.new(host, port)
+      end
+    end
+
     # Host of the NS admin API, from ZTLP_NS_ADMIN_BASE_URL ("http://ztlp-ns:9103" in prod, where
     # the panel reaches the NS container by name on a shared docker network; 127.0.0.1 inside the
     # panel container is the container itself). Defaults to 127.0.0.1.
     def self.ns_admin_host
-      ENV["ZTLP_NS_ADMIN_BASE_URL"].to_s[%r{\Ahttps?://([^:/\s]+)}, 1] || "127.0.0.1"
+      admin_api_uri.host.presence || "127.0.0.1"
     end
 
     # ── wire helpers (public for tests) ────────────────────────────
@@ -315,7 +395,7 @@ module Ztlp
       created_at, ttl, serial = tail.unpack("Q> N Q>")
       { name: name.force_encoding(Encoding::UTF_8), type: TYPE_BYTES.key(type_byte).to_s,
         data: Cbor.decode(data_bin), created_at: created_at, ttl: ttl, serial: serial }
-    rescue ArgumentError, NoMethodError, TypeError
+    rescue ArgumentError, NoMethodError, TypeError, SystemStackError
       raise NsError.new(0x0A, REASON_CODES[0x0A])
     end
     private_class_method :parse_record

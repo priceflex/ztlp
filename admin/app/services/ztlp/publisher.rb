@@ -38,16 +38,35 @@ module Ztlp
     # row's target. Never republishes the entity.
     # `also:` = extra ns names revoked by the SAME record (one write, one rate-limit slot).
     # A revocation is PERMANENT in the NS: a revoked name can never be re-registered.
-    def self.revoke!(zone, name:, also: [], reason: nil, target: nil, ns_client: NsClient, admin: nil, **kw)
+    #
+    # SEC-26: success requires a server-authenticated receipt bound to the
+    # submitted revocation — after the 0x06 ack the client re-queries the
+    # revoked names over the signed wire (NS query_verified) and counts the
+    # revocation committed only when every name answers :revoked. The ack byte
+    # alone is forgeable by an on-path attacker, so a bare ack is an
+    # UnconfirmedReceipt, never :ok: the revocation stays retryable (the
+    # PendingRevocation row keeps it visible) and callers must not report it
+    # as complete.
+    def self.revoke!(zone, name:, also: [], reason: nil, target: nil, ns_client: NsClient, admin: nil,
+                     receipt: ->(names) { revoke_receipt_ok?(zone, ns_client, names) }, **kw)
       data = Records.revoke_data(name, reason, also)
       seed = zone.authority_seed_ct # 64-hex Ed25519 seed (identity.json signing_key_seed)
       audit_target = target || zone
+      revoked_ids = data["revoked_ids"]
 
       result = begin
         # REVOKE records live at "revoke.<name>" (ztlp-cli.rs:11293 `admin revoke`).
-        call_register(ns_client, zone.ns_publish_addr, name: "revoke.#{name}", type: "revoke",
-                      data: data, seed: seed, **kw)
+        ack = call_register(ns_client, zone.ns_publish_addr, name: "revoke.#{name}", type: "revoke",
+                            data: data, seed: seed, receipt: ->(_reply) { receipt.call(revoked_ids) }, **kw)
+        # `receipt` decides; a false receipt raised UnconfirmedReceipt above, so
+        # reaching here means an authenticated read-back proved the commit.
+        _ = ack
         :ok
+      rescue NsClient::UnconfirmedReceipt => e
+        PendingRevocation.record!(zone: zone, name: name, also: also, reason: reason, confirmed: false)
+        audit(zone, "ns.publish", audit_target, "failed",
+              { "name" => name, "type" => "revoke", "result" => "unconfirmed_receipt" }, admin)
+        raise
       rescue NsClient::NsError => e
         audit(zone, "ns.publish", audit_target, "failed",
               { "name" => name, "type" => "revoke", "result" => format("0x%02X %s", e.code, e.reason) },
@@ -55,9 +74,26 @@ module Ztlp
         raise
       end
 
+      PendingRevocation.record!(zone: zone, name: name, also: also, reason: reason, confirmed: true)
       audit(zone, "ns.publish", audit_target, "ok",
             { "name" => name, "type" => "revoke", "result" => "ok" }, admin)
       result
+    end
+
+    # The authenticated receipt (SEC-26): every revoked id must answer the
+    # SIGNED query as revoked. :revoked on every id = committed; anything else
+    # (a record still served, a forged ack, an unreachable NS) is not proof.
+    def self.revoke_receipt_ok?(zone, ns_client, revoked_ids)
+      return false if revoked_ids.empty?
+      return false if zone.ns_pubkey_hex.blank? # no pinned key: nothing can authenticate the read-back
+
+      revoked_ids.all? do |id|
+        answer = ns_client.query_verified(zone.ns_addr, NS_TIMEOUT, name: id.to_s, type: "revoke",
+                                                              trusted_keys: [ zone.ns_pubkey_hex ])
+        answer == :revoked
+      end
+    rescue NsClient::UntrustedAnswer, NsClient::NsError, SystemCallError, IOError, Timeout::Error, SocketError
+      false
     end
 
     # Publish the zone's authority KEY record (0x01) — the record the zone's

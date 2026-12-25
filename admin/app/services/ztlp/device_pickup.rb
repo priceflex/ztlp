@@ -18,12 +18,63 @@ module Ztlp
   module DevicePickup
     class NotFound < StandardError; end
 
+    # SEC-24: the name belongs to an established device; automatic pickup
+    # refuses to re-key it (the device keeps its keys).
+    class DeviceNameConflict < StandardError; end
+
     NS_TIMEOUT = 3
     # A KEY record a little older than the token is still this redemption (clock skew between the
     # panel and the NS); anything older is an earlier enrollment of the same name.
     CLOCK_SKEW = 120
     NS_ERRORS = [ Ztlp::NsClient::NsError, SystemCallError, IOError, Timeout::Error, SocketError ].freeze
     NO_NS_KEY = "set the zone's name server key first (Name server page): without it the panel cannot verify the answer"
+
+    # Raised when a remote record fails parsing at the enrollment boundary
+    # (SEC-20): over-deep nesting, an oversized payload, or a JSON/CBOR
+    # failure. Contained per enrollment so one stored record can never abort
+    # the pickup batch or stop the publication retries.
+    class RecordParseError < StandardError; end
+
+    # Raised when the enrollment row changed under us between the pre-check
+    # and the transaction (SEC-21): a revocation, expiry or use exhaustion
+    # committed while the NS lookups were in flight. The stale redeem is
+    # abandoned, never applied.
+    class StaleRedemption < StandardError; end
+
+    # SEC-20: a remote record's nesting budget. The NS stores extra fields an
+    # enrolled device pushed with a KEY refresh; nothing on the wire stops one
+    # record from nesting deeply enough to blow the decoder's stack (or, for
+    # the JSON admin listing, to raise JSON::NestingError) before record
+    # selection ever runs. Both the CBOR decoder and the JSON listing are
+    # bounded here so a single stored record is a bounded per-enrollment
+    # error, never a batch abort.
+    MAX_RECORD_DEPTH = 32
+    MAX_RECORD_BYTES = 64 * 1024
+
+    # The record's data may not nest deeper than MAX_RECORD_DEPTH or exceed
+    # MAX_RECORD_BYTES once re-encoded. Raises RecordParseError otherwise;
+    # JSON::NestingError / Cbor decode failures are converted, never raised.
+    def self.check_record_depth!(rec)
+      data = rec.is_a?(Hash) ? (rec[:data] || rec["data"]) : nil
+      return if data.nil?
+
+      bin = begin
+        Cbor.encode(data)
+      rescue StandardError => e
+        raise RecordParseError, "record data cannot be decoded (#{e.class})"
+      end
+      raise RecordParseError, "record data exceeds #{MAX_RECORD_BYTES} bytes" if bin.bytesize > MAX_RECORD_BYTES
+      # Re-decode under the same budget the wire decoder uses: a record the
+      # NS stored with extra nested fields must not be able to exhaust the
+      # stack (or the decoder budget) of any consumer.
+      decoded = begin
+        Cbor.decode(bin)
+      rescue ArgumentError => e
+        raise RecordParseError, "record data is too deeply nested (#{e.message})"
+      end
+      raise RecordParseError, "record data decoded to an unsupported shape" unless decoded.is_a?(Hash)
+      decoded
+    end
 
     def self.check(enrollment, ns_client: NsClient)
       return :not_pending unless enrollment.pending? && !enrollment.expired?
@@ -44,32 +95,92 @@ module Ztlp
         name = enrollment.device_name
         rec = lookup_key(zone, name, ns_client)
         via = "ns_key_lookup"
-        # A fingerprinted token only takes a KEY carrying its fingerprint: the typed name may hold
-        # another token's device (two pending tokens for one name).
-        rec = nil if rec && enrollment.token_ref.present? && ref_of(rec) != enrollment.token_ref.downcase
+        # SEC-22: a token WITHOUT a server-authenticated enrollment reference
+        # (token_ref) cannot prove the KEY on the name server belongs to THIS
+        # enrollment: a valid zone signature authenticates the record, not the
+        # link to this token. Another token holder's device registered at the
+        # known, available name would otherwise receive this enrollment's
+        # owner. Automatic pickup refuses such legacy enrollments: the row is
+        # expired (never auto-assigned) and reissued with a token_ref, or the
+        # association is made manually through adopt! (separately authorized).
+        if rec && enrollment.token_ref.blank?
+          enrollment.update_columns(status: "expired") unless enrollment.expired?
+          return :legacy_unverified
+        end
+        # The fingerprinted token only takes a KEY carrying ITS fingerprint.
+        rec = nil if rec && ref_of(rec) != enrollment.token_ref&.downcase
       end
       return :pending unless rec
+
+      # SEC-20: enforce the same nesting budget on the accepted record before
+      # it reaches upsert_device!/the DB. One stored record that nests too deep
+      # is this enrollment's error, never the batch's.
+      check_record_depth!(rec)
       return :stale_key if rec[:created_at].to_i < enrollment.created_at.to_i - CLOCK_SKEW
 
-      device = Enrollment.transaction do
-        d = upsert_device!(zone, enrollment.user, name, rec, enrollment: enrollment)
-        enrollment.update!(status: "redeemed", uses: enrollment.uses.to_i + 1, redeemed_device: d,
-                           redeemed_at: Time.current)
-        AuditLog.record!("enrollment.redeem", admin: nil, target: enrollment, status: "ok",
-                                              details: { code: enrollment.code, device: d.ns_name,
+      # SEC-21/SEC-22: the row loaded before the NS lookups may be stale (a
+      # revocation can commit while we are on the wire). Reload AND lock it
+      # inside the transaction, then re-verify it is still pending, unexpired,
+      # and has uses left before touching the device or consuming it. Pickup
+      # and revocation serialize on this row lock, so a revocation committed
+      # during the lookup can no longer be overwritten by a stale redeem.
+      redeemed = Enrollment.transaction do
+        fresh = Enrollment.lock.find_by(id: enrollment.id)
+        unless fresh&.pending? && !fresh.expired? &&
+               fresh.uses.to_i < (fresh.max_uses || 1).to_i
+          raise StaleRedemption, "the enrollment changed while the name server was being queried"
+        end
+
+        d = begin
+          upsert_device!(zone, fresh.user, name, rec, enrollment: fresh)
+        rescue DeviceNameConflict
+          # SEC-24: an established device owns this name. Leave the token
+          # pending and surface the collision; the device keeps its keys.
+          raise
+        end
+        fresh.update!(status: "redeemed", uses: fresh.uses.to_i + 1, redeemed_device: d,
+                      redeemed_at: Time.current)
+        AuditLog.record!("enrollment.redeem", admin: nil, target: fresh, status: "ok",
+                                              details: { code: fresh.code, device: d.ns_name,
                                                          node_id: d.node_id_hex, via: via })
         d
       end
+
       # The DEVICE record carries the owner the gateways sign into X-ZTLP-* (whoami, app sign-in).
       # Write it now instead of waiting for the 6-hourly republish. Outside the transaction: the
       # device IS enrolled either way; a failed write is retried by publish_pending! next run.
-      publish_owner(device, ns_client)
+      publish_owner(redeemed, ns_client)
       :redeemed
     rescue Ztlp::NsClient::UntrustedAnswer => e
       Rails.logger.warn("device_pickup #{enrollment.code}: #{e.message}")
       :untrusted
+    rescue RecordParseError => e
+      Rails.logger.warn("device_pickup #{enrollment.code}: #{e.message}")
+      :record_error
+    rescue DeviceNameConflict => e
+      Rails.logger.warn("device_pickup #{enrollment.code}: #{e.message}")
+      :name_conflict
+    rescue StaleRedemption => e
+      Rails.logger.warn("device_pickup #{enrollment.code}: #{e.message}")
+      :stale_enrollment
     rescue *NS_ERRORS
       :ns_error
+    end
+
+    # SEC-23: adoption publishes an owner as the gateway subject, which panel
+    # SSO turns into an administrator session. A directory identity that can
+    # authenticate as an administrator (User role "admin", or a panel Admin
+    # account) is a privileged authentication identity: assigning its devices
+    # needs operator authority, not general directory write access. A
+    # helpdesk admin adopting into such an identity would create an effective
+    # sign-in device for a super administrator.
+    PRIVILEGED_USER_ROLES = %w[admin].freeze
+
+    def self.privileged_identity?(user)
+      return false if user.nil?
+
+      (user.respond_to?(:role) && PRIVILEGED_USER_ROLES.include?(user.role.to_s)) ||
+        (user.respond_to?(:type) && user.type.to_s == "Admin")
     end
 
     def self.adopt!(zone, user, name, ns_client: NsClient, admin: nil)
@@ -79,6 +190,12 @@ module Ztlp
       raise ActiveRecord::RecordInvalid, probe if probe.errors[:name].any?
       raise NotFound, "#{user.display_name} is revoked; a revoked user cannot get devices" if user&.revoked?
       raise NotFound, NO_NS_KEY if zone.ns_pubkey_hex.blank?
+      # SEC-23: only an operator may assign devices to an identity that can
+      # authenticate as an administrator.
+      if privileged_identity?(user) && !(admin&.operator?)
+        raise NotFound, "#{user.display_name} can authenticate as an administrator: " \
+                        "assigning their devices requires an operator (admin or super_admin) account"
+      end
 
       rec = begin
         lookup_key(zone, name, ns_client)
@@ -165,6 +282,24 @@ module Ztlp
       label = (hit[:name] || hit["name"]).to_s.delete_suffix(".#{zone.name}")
       return nil if label.empty? || label.include?(".")
 
+      # SEC-20: bound the listing parse before any record selection: one stored
+      # record that nests too deep must not raise JSON::NestingError out of the
+      # pickup batch (the listing is only a hint; a parse failure degrades to
+      # the device-name lookup, contained per enrollment).
+      # But if we have a specific hit, try the signed query anyway (it will
+      # also fail with RecordParseError, which propagates to :record_error).
+      # Only check the hit record's depth, not the whole listing.
+      begin
+        check_listing_depth!([ hit ])
+      rescue RecordParseError => e
+        # If the hit itself is unparsable, let the error propagate (signed query
+        # will also fail, giving :record_error). If other records in the listing
+        # are bad but not our hit, degrade to nil and fall back to name lookup.
+        raise if hit && ref_of(hit) == ref
+        Rails.logger.warn("device_pickup: NS listing has unparsable records (#{e.class}); falling back to the device name")
+        return nil
+      end
+
       rec = lookup_key(zone, label, ns_client)
       rec && ref_of(rec) == ref ? [ label, rec ] : nil
     rescue *NS_ERRORS => e
@@ -172,9 +307,33 @@ module Ztlp
       nil
     end
 
+    # SEC-20: a JSON listing record over the nesting/size budget is contained
+    # here (RecordParseError); callers that treat the listing as a hint
+    # downgrade it, the signed-answer path surfaces it as :record_error.
+    def self.check_listing_depth!(records)
+      Array(records).each do |r|
+        data = r.is_a?(Hash) ? (r[:data] || r["data"]) : nil
+        next unless data
+
+        bin = Cbor.encode(data)
+        raise RecordParseError, "listed record data exceeds #{MAX_RECORD_BYTES} bytes" if bin.bytesize > MAX_RECORD_BYTES
+
+        begin
+          Cbor.decode(bin)
+        rescue ArgumentError => e
+          raise RecordParseError, "listed record data is too deeply nested (#{e.message})"
+        end
+      end
+    end
+
     def self.ref_of(rec)
       data = rec[:data] || rec["data"]
-      data.is_a?(Hash) ? data.transform_keys(&:to_s)["enrollment_ref"].to_s.downcase : nil
+      # SEC-22: a record WITHOUT an enrollment_ref carries no fingerprint. A
+      # token whose fingerprint is blank must NOT match it (blank == blank
+      # would otherwise match every ref-less record), so a missing fingerprint
+      # is a distinct value that never compares equal.
+      ref = data.is_a?(Hash) ? data.transform_keys(&:to_s)["enrollment_ref"] : nil
+      ref.to_s.downcase.presence
     end
 
     def self.lookup_key(zone, name, ns_client)
@@ -186,10 +345,32 @@ module Ztlp
     def self.upsert_device!(zone, user, name, rec, enrollment: nil)
       data = rec[:data].is_a?(Hash) ? rec[:data].transform_keys(&:to_s) : {}
       device = zone.devices.find_or_initialize_by(name: name)
+
+      # SEC-24: automatic pickup may not install a new key over an ESTABLISHED
+      # device. A pending row this enrollment created is the token's own
+      # (pre-created placeholder) and may be filled in; a row that is already
+      # enrolled (or disabled/revoked) belongs to an existing identity, and
+      # replacing its key would transfer ownership/assurance metadata to a new
+      # key without proving the new key continues that identity. Refuse: the
+      # device keeps its keys, and the collision is reported instead.
+      if device.persisted? && enrollment && device.status != "pending" && device.enrollment_id != enrollment.id
+        raise DeviceNameConflict, "the name #{name} is already an established device in this zone; " \
+                                  "a new enrollment cannot replace its key (use Add an existing device " \
+                                  "on the owner's page for a separately authorized replacement)"
+      end
+
+      # SEC-24: initialize security attributes from the NEW enrollment, never
+      # inherit them from a replaced device: the record's own key_source and
+      # assurance (defaulting to unknown/1 when the NS carries none) replace
+      # whatever the old row held.
+      key_source = Assurance::KEY_SOURCES.include?(data["key_source"].to_s) ? data["key_source"] : "unknown"
+      assurance = data.key?("assurance") ? Assurance.level(data["assurance"]) : Assurance::MIN_LEVEL
+
       device.assign_attributes(user: user || device.user, status: "enrolled",
                                node_id_hex: data["node_id"].to_s.downcase.presence,
                                noise_pubkey_hex: data["public_key"].to_s.downcase.presence,
-                               enrolled_at: Time.current, revoked_at: nil, revocation_reason: nil)
+                               enrolled_at: Time.current, revoked_at: nil, revocation_reason: nil,
+                               key_source: key_source, assurance: assurance)
       device.enrollment_id = enrollment.id if enrollment
       device.save!
       user.update!(status: "active") if user&.status == "invited"

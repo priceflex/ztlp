@@ -16,18 +16,28 @@ class PublisherTest < ActiveSupport::TestCase
   class FakeNs
     attr_reader :calls
 
-    def initialize(throw: nil)
+    def initialize(throw: nil, revoked: [])
       @throw = throw
       @calls = []
+      @revoked = revoked
     end
 
     # The registered seam method: Publisher calls this with the exact
-    # NsClient.register keyword contract.
-    def register(ns_addr, timeout, name:, type:, data:, seed:)
+    # NsClient.register keyword contract. SEC-26: `receipt` is the
+    # authenticated read-back callable; a nil receipt means the ack alone
+    # decides, a false result raises UnconfirmedReceipt (as the real client).
+    def register(ns_addr, timeout, name:, type:, data:, seed:, receipt: nil, **)
       @calls << { ns_addr: ns_addr, timeout: timeout, name: name, type: type,
                   data: data, seed: seed }
       raise @throw if @throw
+      raise Ztlp::NsClient::UnconfirmedReceipt, "read-back did not confirm" unless receipt.nil? || receipt.call(nil)
       :ok
+    end
+
+    # The SEC-26 receipt path: Publisher.revoke! queries the revoked ids over
+    # query_verified; :revoked means the NS committed the revocation.
+    def query_verified(_addr, _timeout, name:, type:, trusted_keys:, **)
+      @revoked.include?(name) ? :revoked : :not_found
     end
   end
 
@@ -137,11 +147,13 @@ class PublisherTest < ActiveSupport::TestCase
   end
 
   test "revoke! writes a REVOKE record for the ns name, never republishing the entity" do
-    result = revoke(@zone, name: "alice-mbp.test.ztlp",
+    @zone.update_columns(ns_pubkey_hex: "77" * 32)
+    fake = FakeNs.new(revoked: [ "alice-mbp.test.ztlp" ])
+    result = revoke(@zone, fake, name: "alice-mbp.test.ztlp",
                     target: @device, reason: "stolen")
 
     assert_equal :ok, result
-    call = @fake.calls.pop
+    call = fake.calls.pop
     assert_equal "revoke", call[:type]
     # REVOKE records live at "revoke.<name>" (ztlp-cli.rs:11293 admin revoke).
     assert_equal "revoke.alice-mbp.test.ztlp", call[:name]
@@ -156,12 +168,60 @@ class PublisherTest < ActiveSupport::TestCase
   end
 
   test "revoke! with also: lists every id in ONE record named for the primary name" do
-    assert_equal :ok, revoke(@zone, name: "alice.users.test.ztlp", also: [ "alice-mbp.test.ztlp", "alice-pc.test.ztlp" ],
-                                    reason: "user revoked")
-    call = @fake.calls.pop
+    @zone.update_columns(ns_pubkey_hex: "77" * 32)
+    fake = FakeNs.new(revoked: [ "alice.users.test.ztlp", "alice-mbp.test.ztlp", "alice-pc.test.ztlp" ])
+    assert_equal :ok, revoke(@zone, fake, name: "alice.users.test.ztlp",
+                                          also: [ "alice-mbp.test.ztlp", "alice-pc.test.ztlp" ],
+                                          reason: "user revoked")
+    call = fake.calls.pop
     assert_equal "revoke.alice.users.test.ztlp", call[:name]
     assert_equal [ "alice.users.test.ztlp", "alice-mbp.test.ztlp", "alice-pc.test.ztlp" ], call[:data]["revoked_ids"]
-    assert_empty @fake.calls, "one REVOKE record, not one per id"
+    assert_empty fake.calls, "one REVOKE record, not one per id"
+  end
+
+  # SEC-26: the 0x06 ack byte is not authenticated to the registrant. A bare
+  # ack (no authenticated read-back) must NOT complete the revocation: the
+  # revocation stays retryable (PendingRevocation), never locally done.
+  test "SEC-26: an unconfirmed ack does not complete the revocation; it stays pending and retryable" do
+    assert_raises(Ztlp::NsClient::UnconfirmedReceipt) do
+      revoke(@zone, FakeNs.new(revoked: []), name: "alice-mbp.test.ztlp", reason: "stolen")
+    end
+    row = Ztlp::PendingRevocation.find_by(zone_id: @zone.id, ns_name: "alice-mbp.test.ztlp")
+    refute_nil row, "the revocation is recorded as pending"
+    refute row.confirmed, "an unconfirmed ack is not a receipt"
+    assert Ztlp::PendingRevocation.pending_for?(@zone, "alice-mbp.test.ztlp")
+    audit = AuditLog.where(action: "ns.publish", target_type: "Zone", target_id: @zone.id).order(:id).last
+    assert_equal "failed", audit.status
+    assert_equal "unconfirmed_receipt", audit.details["result"]
+  end
+
+  test "SEC-26: an authenticated read-back confirms the revocation" do
+    @zone.update_columns(ns_pubkey_hex: "77" * 32)
+    fake = FakeNs.new(revoked: [ "alice-mbp.test.ztlp" ])
+    assert_equal :ok, revoke(@zone, fake, name: "alice-mbp.test.ztlp", reason: "stolen")
+    row = Ztlp::PendingRevocation.find_by(zone_id: @zone.id, ns_name: "alice-mbp.test.ztlp")
+    refute_nil row
+    assert row.confirmed, "the signed read-back proved the NS committed the revocation"
+    refute Ztlp::PendingRevocation.pending_for?(@zone, "alice-mbp.test.ztlp")
+  end
+
+  test "SEC-26: a zone without a pinned NS key cannot confirm a revocation (fail closed)" do
+    assert_raises(Ztlp::NsClient::UnconfirmedReceipt) do
+      revoke(@zone, FakeNs.new(revoked: [ "alice-mbp.test.ztlp" ]), name: "alice-mbp.test.ztlp", reason: "stolen")
+    end
+    assert Ztlp::PendingRevocation.pending_for?(@zone, "alice-mbp.test.ztlp"),
+           "without a pinned key the read-back authenticates nothing: stays retryable"
+  end
+
+  test "SEC-26: a revoked name that still answers with a record is not confirmed" do
+    # The read-back returns a record (not :revoked): the NS did not commit.
+    @zone.update_columns(ns_pubkey_hex: "77" * 32)
+    fake = FakeNs.new(revoked: [])
+    assert_raises(Ztlp::NsClient::UnconfirmedReceipt) do
+      revoke(@zone, fake, name: "alice-mbp.test.ztlp", reason: "stolen")
+    end
+    assert Ztlp::PendingRevocation.pending_for?(@zone, "alice-mbp.test.ztlp"),
+           "the revocation stays retryable"
   end
 
   test "a zone without an authority seed raises before any NS call" do

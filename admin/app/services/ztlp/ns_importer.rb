@@ -31,6 +31,10 @@ module Ztlp
       @created = { "users" => 0, "devices" => 0, "groups" => 0, "memberships" => 0 }
       @skipped = []
       @errors = []
+      # SEC-28: identity references outside this zone (or ambiguous ones),
+      # preserved for reference in the audit row — never resolved to a local
+      # look-alike user, so publication keeps the original NS reference.
+      @foreign_refs = []
     end
 
     def run(ns_client, secret)
@@ -42,7 +46,8 @@ module Ztlp
         records["group"].each { |r| import_group(r) }
       end
       AuditLog.record!("ns.import", admin: @admin, target: @zone, status: "ok",
-                                    details: { created: @created, skipped: @skipped.size, errors: @errors })
+                                    details: { created: @created, skipped: @skipped.size, errors: @errors,
+                                               foreign_refs: @foreign_refs })
       result
     rescue NsClient::NsError => e
       @errors << format("NS list failed: 0x%02X %s", e.code, e.reason)
@@ -52,7 +57,7 @@ module Ztlp
 
     private
 
-    def result = { created: @created, skipped: @skipped, errors: @errors }
+    def result = { created: @created, skipped: @skipped, errors: @errors, foreign_refs: @foreign_refs }
 
     def field(rec, key) = rec[key.to_sym] || rec[key.to_s]
 
@@ -102,7 +107,16 @@ module Ztlp
       return @skipped << ns_name if @zone.devices.exists?(name: label)
 
       d = data_of(rec)
-      owner = d["owner"].to_s.presence && @zone.users.find_by(username: principal_label(d["owner"]))
+      owner = resolve_reference(d["owner"], user: true)
+      if owner.nil? && d["owner"].to_s.present?
+        # SEC-28: an owner reference outside this zone (or matching more than
+        # one local user) is PRESERVED for reference and reported; it never
+        # becomes a local look-alike owner, so the next publication keeps the
+        # original NS reference instead of replacing it with a local identity.
+        foreign_ref = d["owner"].to_s
+        @foreign_refs << [ ns_name, foreign_ref ]
+        @errors << "#{ns_name}: owner reference #{foreign_ref} is not a user of this zone (preserved, not assigned)"
+      end
       key_source = Assurance::KEY_SOURCES.include?(d["key_source"].to_s) ? d["key_source"].to_s : "unknown"
       @zone.devices.create!(name: label, status: "enrolled", user: owner || nil,
                             node_id_hex: d["node_id"].presence, noise_pubkey_hex: d["public_key"].presence,
@@ -124,14 +138,56 @@ module Ztlp
       group = @zone.groups.create!(name: label, description: desc[0, 255])
       @created["groups"] += 1
       Array(d["members"]).each do |m|
-        user = @zone.users.find_by(username: principal_label(m))
-        next @errors << "#{ns_name}: member #{m} is not in the panel" unless user
-
-        group.group_memberships.create!(user: user, added_by_admin: @admin)
-        @created["memberships"] += 1
+        user = resolve_reference(m, user: true)
+        if user
+          group.group_memberships.create!(user: user, added_by_admin: @admin)
+          @created["memberships"] += 1
+        else
+          # SEC-28: a member reference outside this zone (or matching more than
+          # one local user) never becomes a membership: it is preserved for
+          # reference in the audit row and reported, instead of being replaced
+          # by a local look-alike's identity on the next publication.
+          @foreign_refs << [ ns_name, m.to_s ]
+          @errors << "#{ns_name}: member #{m} is not a user of this zone (preserved, not added)"
+        end
       end
     rescue ActiveRecord::RecordInvalid => e
       @errors << "#{ns_name}: #{e.record.errors.full_messages.to_sentence}"
+    end
+
+    # SEC-28: resolve an NS identity reference (a GROUP member or a DEVICE
+    # owner) against the COMPLETE name, in THIS zone only. The supported
+    # aliases are the panel conventions for zone users: "steve@zone",
+    # "steve.users.zone" (and the group/device forms for completeness). A
+    # reference outside the zone, or one matching more than one local user,
+    # resolves to nil — never to a short-label look-alike.
+    def resolve_reference(raw, user:)
+      ref = raw.to_s.strip
+      return nil if ref.empty?
+
+      label, zone_part = if ref.include?("@")
+                           ref.split("@", 2)
+                         else
+                           # "steve.users.zone" or "steve.zone" — skip type indicators
+                           parts = ref.split(".")
+                           return nil if parts.length < 2
+
+                           # Skip type indicators like "users", "groups", "devices"
+                           idx = 1
+                           idx += 1 if %w[users groups devices].include?(parts[1])
+                           return nil if idx >= parts.length
+
+                           [ parts.first, parts[idx..].join(".") ]
+                         end
+      return nil unless zone_part == @zone.name
+
+      username = dns_label(label)
+      return nil if username.empty?
+
+      matches = @zone.users.where(username: username).to_a
+      return nil unless matches.length == 1
+
+      matches.first
     end
   end
 end

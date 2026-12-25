@@ -49,6 +49,13 @@ class DevicePickupTest < ActiveSupport::TestCase
       created_at: created_at, ttl: 31_536_000, serial: 1 }
   end
 
+  # KEY record with the enrollment's token_ref in enrollment_ref
+  def key_rec_with_ref(name, node:, pub:, created_at:, ref:)
+    rec = key_rec(name, node: node, pub: pub, created_at: created_at)
+    rec[:data]["enrollment_ref"] = ref
+    rec
+  end
+
   NS_KEY = "58" * 32
 
   setup do
@@ -56,16 +63,18 @@ class DevicePickupTest < ActiveSupport::TestCase
     @zone.update!(ns_pubkey_hex: NS_KEY)
     @admin = Admin.create!(username: "op", display_name: "Op", pubkey_hex: "aa" * 32, role: "admin")
     @heidy = @zone.users.create!(username: "heidy", display_name: "Heidy", role: "user", status: "invited")
+    # A token_ref (the NS enrollment reference) is minted with every modern
+    # token; legacy rows without one are refused by SEC-22 below.
     @enr = @zone.enrollments.create!(kind: "user_device", user: @heidy, device_name: "heidy-mba",
                                      embed_relay_secret: true, max_uses: 1, uses: 0, status: "pending",
                                      expires_at: 1.hour.from_now, created_by_admin: @admin,
-                                     token_id: "cc" * 16)
+                                     token_id: "cc" * 16, token_ref: "e0" * 16)
     @name = "heidy-mba.#{@zone.name}"
   end
 
   test "a KEY published after the token was minted redeems it and creates the enrolled device" do
-    ns = FakeNs.new([ @name, "key" ] => key_rec(@name, node: "3f" * 16, pub: "0e" * 32,
-                                                       created_at: @enr.created_at.to_i + 30))
+    ns = FakeNs.new([ @name, "key" ] => key_rec_with_ref(@name, node: "3f" * 16, pub: "0e" * 32,
+                                                       created_at: @enr.created_at.to_i + 30, ref: @enr.token_ref))
     result = Ztlp::DevicePickup.check(@enr, ns_client: ns)
     assert_equal :redeemed, result
     d = @zone.devices.find_by!(name: "heidy-mba")
@@ -91,30 +100,162 @@ class DevicePickupTest < ActiveSupport::TestCase
   end
 
   test "a KEY older than the token is someone else's earlier enrollment, not this redemption" do
-    ns = FakeNs.new([ @name, "key" ] => key_rec(@name, node: "3f" * 16, pub: "0e" * 32,
-                                                       created_at: @enr.created_at.to_i - 3600))
+    ns = FakeNs.new([ @name, "key" ] => key_rec_with_ref(@name, node: "3f" * 16, pub: "0e" * 32,
+                                                       created_at: @enr.created_at.to_i - 3600, ref: @enr.token_ref))
     assert_equal :stale_key, Ztlp::DevicePickup.check(@enr, ns_client: ns)
     assert_equal "pending", @enr.reload.status
   end
 
   test "checking twice is harmless" do
-    ns = FakeNs.new([ @name, "key" ] => key_rec(@name, node: "3f" * 16, pub: "0e" * 32,
-                                                       created_at: @enr.created_at.to_i + 5))
+    ns = FakeNs.new([ @name, "key" ] => key_rec_with_ref(@name, node: "3f" * 16, pub: "0e" * 32,
+                                                       created_at: @enr.created_at.to_i + 5, ref: @enr.token_ref))
     Ztlp::DevicePickup.check(@enr, ns_client: ns)
     assert_equal :not_pending, Ztlp::DevicePickup.check(@enr.reload, ns_client: ns)
     assert_equal 1, @zone.devices.where(name: "heidy-mba").count
   end
 
-  test "re-enrolling an existing device row updates its key instead of failing on the name" do
+  # SEC-24: a device-only (ownerless) token may not re-key an ESTABLISHED
+  # device row. The collision is reported (:name_conflict); the device keeps
+  # its keys, owner and security attributes.
+  test "SEC-24: pickup refuses to re-key an established device (name collision)" do
+    @enr.update_columns(user_id: nil, kind: "device_only")
+    old = @zone.devices.create!(name: "heidy-mba", status: "enrolled", user: @heidy,
+                                node_id_hex: "11" * 16, noise_pubkey_hex: "22" * 32,
+                                assurance: 4, key_source: "yubikey")
+    ns = FakeNs.new([ @name, "key" ] => key_rec_with_ref(@name, node: "3f" * 16, pub: "0e" * 32,
+                                                       created_at: @enr.created_at.to_i + 5, ref: @enr.token_ref))
+    assert_equal :name_conflict, Ztlp::DevicePickup.check(@enr.reload, ns_client: ns)
+    old.reload
+    assert_equal "11" * 16, old.node_id_hex, "the established device keeps its node id"
+    assert_equal "22" * 32, old.noise_pubkey_hex, "the established device keeps its key"
+    assert_equal @heidy, old.user, "the established device keeps its owner"
+    assert_equal 4, old.assurance, "security attributes are not inherited by a replacement key"
+    assert_equal "yubikey", old.key_source
+    assert_equal "pending", @enr.reload.status, "the token stays pending for an operator decision"
+  end
+
+  # SEC-24: an UNKEYED pending row (the token's own pre-created placeholder)
+  # may be filled in, and security attributes come from the NEW enrollment.
+  test "SEC-24: a pending placeholder row is filled in, attributes from the new enrollment" do
+    pending = @zone.devices.create!(name: "heidy-mba", status: "pending")
+    ns = FakeNs.new([ @name, "key" ] => key_rec_with_ref(@name, node: "3f" * 16, pub: "0e" * 32,
+                                                       created_at: @enr.created_at.to_i + 5, ref: @enr.token_ref))
+    assert_equal :redeemed, Ztlp::DevicePickup.check(@enr, ns_client: ns)
+    pending.reload
+    assert_equal "enrolled", pending.status
+    assert_equal "3f" * 16, pending.node_id_hex
+    assert_equal 1, pending.assurance, "a record without an assurance attests only 'unknown'"
+    assert_equal "unknown", pending.key_source
+  end
+
+  # SEC-24: replacing the device of the SAME enrollment (re-enrollment) is
+  # allowed and re-derives attributes from the new record.
+  test "SEC-24: re-enrollment of the same device row updates its key and re-derives attributes" do
     old = @zone.devices.create!(name: "heidy-mba", user: @heidy, status: "enrolled",
-                                node_id_hex: "11" * 16, noise_pubkey_hex: "22" * 32)
-    ns = FakeNs.new([ @name, "key" ] => key_rec(@name, node: "3f" * 16, pub: "0e" * 32,
-                                                       created_at: @enr.created_at.to_i + 5))
+                                node_id_hex: "11" * 16, noise_pubkey_hex: "22" * 32,
+                                assurance: 4, key_source: "yubikey", enrollment: @enr)
+    rec = key_rec_with_ref(@name, node: "3f" * 16, pub: "0e" * 32, created_at: @enr.created_at.to_i + 5, ref: @enr.token_ref)
+    rec[:data]["key_source"] = "tpm"
+    rec[:data]["assurance"] = "software"
+    ns = FakeNs.new([ @name, "key" ] => rec)
     assert_equal :redeemed, Ztlp::DevicePickup.check(@enr, ns_client: ns)
     old.reload
     assert_equal "3f" * 16, old.node_id_hex
     assert_equal "0e" * 32, old.noise_pubkey_hex
     assert_equal @enr.id, old.enrollment_id
+    assert_equal "tpm", old.key_source, "attributes come from the NEW record, never inherited"
+    assert_equal 2, old.assurance
+  end
+
+  # SEC-21: a revocation committed while the NS lookups were in flight must
+  # not be overwritten. The pickup reloads and locks the enrollment row inside
+  # the redemption transaction and re-checks pending/expiry/uses there.
+  test "SEC-21: a revocation during the NS lookup is not overwritten by the stale redeem" do
+    enr_id = @enr.id
+    rec = key_rec_with_ref(@name, node: "3f" * 16, pub: "0e" * 32, created_at: @enr.created_at.to_i + 30, ref: @enr.token_ref)
+    ns = FakeNs.new([ @name, "key" ] => rec)
+    # The revocation commits while the signed KEY lookup is in flight, then the
+    # lookup answers with a KEY that passes every other gate.
+    ns.define_singleton_method(:query_verified) do |*_a, **_kw|
+      Enrollment.where(id: enr_id).update_all(status: "revoked", revoked_at: Time.current)
+      rec
+    end
+    assert_equal :stale_enrollment, Ztlp::DevicePickup.check(@enr, ns_client: ns)
+    @enr.reload
+    assert_equal "revoked", @enr.status, "the revocation stands; the stale redeem was abandoned"
+    assert_nil @zone.devices.find_by(name: "heidy-mba")
+    assert_equal 0, @enr.uses, "the enrollment was not consumed"
+  end
+
+  test "SEC-21: an enrollment that expired during the lookup is not redeemed" do
+    enr_id = @enr.id
+    rec = key_rec_with_ref(@name, node: "3f" * 16, pub: "0e" * 32, created_at: @enr.created_at.to_i + 30, ref: @enr.token_ref)
+    ns = FakeNs.new([ @name, "key" ] => rec)
+    ns.define_singleton_method(:query_verified) do |*_a, **_kw|
+      Enrollment.where(id: enr_id).update_all(expires_at: 1.minute.ago)
+      rec
+    end
+    assert_equal :stale_enrollment, Ztlp::DevicePickup.check(@enr, ns_client: ns)
+    assert_nil @zone.devices.find_by(name: "heidy-mba")
+    assert_equal "pending", @enr.reload.status
+  end
+
+  # SEC-23: adoption into a directory identity that can authenticate as an
+  # administrator requires operator authority (panel SSO would turn the owned
+  # device into an administrator session).
+  test "SEC-23: adopting into an admin-role identity requires an operator" do
+    boss = @zone.users.create!(username: "boss", display_name: "Boss", role: "admin", status: "active")
+    name = "boss-workstation.#{@zone.name}"
+    ns = FakeNs.new([ name, "key" ] => key_rec(name, node: "9a" * 16, pub: "8b" * 32, created_at: 1))
+    helpdesk, = make_admin(role: "helpdesk", username: "help")
+    assert_raises(Ztlp::DevicePickup::NotFound) do
+      Ztlp::DevicePickup.adopt!(@zone, boss, "boss-workstation", ns_client: ns, admin: helpdesk)
+    end
+    assert_nil @zone.devices.find_by(name: "boss-workstation")
+    # An operator (admin) may adopt into the same identity.
+    d = Ztlp::DevicePickup.adopt!(@zone, boss, "boss-workstation", ns_client: ns, admin: @admin)
+    assert_equal boss, d.user
+  end
+
+  test "SEC-23: adopting into a normal user needs no operator authority" do
+    ns = FakeNs.new([ @name, "key" ] => key_rec(@name, node: "3f" * 16, pub: "0e" * 32, created_at: 1))
+    helpdesk, = make_admin(role: "helpdesk", username: "help2")
+    d = Ztlp::DevicePickup.adopt!(@zone, @heidy, "heidy-mba", ns_client: ns, admin: helpdesk)
+    assert_equal @heidy, d.user
+  end
+
+  # SEC-20: one stored record that nests too deep (or is oversized) is a
+  # bounded per-enrollment error, never a batch abort.
+  test "SEC-20: an over-deep KEY record is a per-enrollment record error, not a crash" do
+    deep = { "node_id" => "3f" * 16 }
+    33.times { deep = { "x" => deep } }
+    rec = key_rec_with_ref(@name, node: "3f" * 16, pub: "0e" * 32, created_at: @enr.created_at.to_i + 30, ref: @enr.token_ref)
+    rec[:data]["extra"] = deep
+    ns = FakeNs.new([ @name, "key" ] => rec)
+    assert_equal :record_error, Ztlp::DevicePickup.check(@enr, ns_client: ns)
+    assert_equal "pending", @enr.reload.status
+    assert_nil @zone.devices.find_by(name: "heidy-mba")
+  end
+
+  test "SEC-20: the job contains one unparsable listing record and still checks the others" do
+    @zone.update!(ns_admin_api_secret_ct: "01" * 32)
+    ref = Enrollment.token_ref_for("\x21" * 16)
+    @enr.update!(token_ref: ref)
+    other_ref = Enrollment.token_ref_for("\x22" * 16)
+    other = @zone.enrollments.create!(kind: "user_device", user: @heidy, device_name: "heidy-ipad",
+                                      status: "pending", expires_at: 1.hour.from_now,
+                                      token_id: "dd" * 16, created_by_admin: @admin, token_ref: other_ref)
+    deep = { "a" => 1 }
+    33.times { deep = { "x" => deep } }
+    bad = ref_rec("bad.#{@zone.name}", ref, created_at: @enr.created_at.to_i + 30)
+    bad[:data]["evil"] = deep
+    ns = FakeNs.new([ "bad.#{@zone.name}", "key" ] => bad,
+                    [ other.device_name.to_s + ".#{@zone.name}", "key" ] =>
+                      ref_rec("#{other.device_name}.#{@zone.name}", other_ref,
+                              created_at: other.created_at.to_i + 30))
+    results = EnrollmentPickupJob.new.perform(ns_client: ns)
+    assert_equal :record_error, results[@enr.code], "the deep record is contained for its enrollment"
+    assert_equal :redeemed, results[other.code], "the batch continued to the other enrollment"
   end
 
   test "an expired or revoked token is not picked up" do
@@ -123,7 +264,7 @@ class DevicePickupTest < ActiveSupport::TestCase
   end
 
   test "a token without a device name cannot be picked up" do
-    @enr.update_columns(device_name: nil)
+    @enr.update_columns(device_name: nil, token_ref: nil)
     assert_equal :no_device_name, Ztlp::DevicePickup.check(@enr, ns_client: FakeNs.new)
   end
 
@@ -200,8 +341,8 @@ class DevicePickupTest < ActiveSupport::TestCase
   end
 
   def fresh_key_ns(**kw)
-    FakeNs.new({ [ @name, "key" ] => key_rec(@name, node: "3f" * 16, pub: "0e" * 32,
-                                                     created_at: @enr.created_at.to_i + 30) }, **kw)
+    FakeNs.new({ [ @name, "key" ] => key_rec_with_ref(@name, node: "3f" * 16, pub: "0e" * 32,
+                                                     created_at: @enr.created_at.to_i + 30, ref: @enr.token_ref) }, **kw)
   end
 
   test "pickup publishes the DEVICE record with the owner immediately, not at the next republish" do
@@ -378,11 +519,24 @@ class DevicePickupTest < ActiveSupport::TestCase
     assert_equal :redeemed, Ztlp::DevicePickup.check(@enr, ns_client: ns), "the right fingerprint still works by name"
   end
 
-  test "a token without a fingerprint still matches by name alone" do
-    assert_nil @enr.token_ref
+  # SEC-22: a token WITHOUT a server-authenticated enrollment reference cannot
+  # prove the NS KEY belongs to THIS enrollment. Automatic pickup refuses it:
+  # the row expires (never auto-assigned by name alone) and the association is
+  # made manually through adopt! instead.
+  test "SEC-22: a token without a fingerprint is never auto-assigned by name; the row expires" do
+    @enr.update!(token_ref: nil)
     ns = FakeNs.new([ @name, "key" ] => ref_rec(@name, Enrollment.token_ref_for("\x0c" * 16),
                                                 created_at: @enr.created_at.to_i + 30))
+    assert_equal :legacy_unverified, Ztlp::DevicePickup.check(@enr, ns_client: ns)
+    assert_equal "expired", @enr.reload.status, "the row is expired, never redeemed by name alone"
+    assert_nil @zone.devices.find_by(name: "heidy-mba")
+  end
+
+  test "SEC-22: a fingerprinted token still redeems through the name fallback" do
+    @enr.update!(token_ref: Enrollment.token_ref_for("\x0e" * 16))
+    ns = FakeNs.new([ @name, "key" ] => ref_rec(@name, @enr.token_ref, created_at: @enr.created_at.to_i + 30))
     assert_equal :redeemed, Ztlp::DevicePickup.check(@enr, ns_client: ns)
+    assert_equal @heidy, @zone.devices.find_by!(name: "heidy-mba").user
   end
 
   # CodeRabbit #149: in an open-registration zone another registrant can copy a device's public

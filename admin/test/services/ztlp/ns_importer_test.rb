@@ -123,4 +123,65 @@ class NsImporterTest < ActiveSupport::TestCase
     assert_equal 0, @zone.users.count
     assert AuditLog.exists?(action: "ns.import", status: "failed")
   end
+
+  # SEC-28: a member/owner reference is resolved against the COMPLETE identity
+  # in THIS zone only. A foreign reference never binds a local look-alike.
+  test "SEC-28: a foreign member reference is preserved, never bound to a local look-alike" do
+    local_steve = @zone.users.create!(username: "steve", display_name: "Local Steve", role: "user", status: "active")
+    z = @zone.name
+    ns = FakeNsClient.new(
+      users: [ rec("steve@#{z}", { "public_key" => "28" * 32, "role" => "user", "devices" => [] }) ],
+      groups: [ rec("blitz@#{z}", { "description" => "", "members" => [ "steve@foreign.ztlp" ] }) ]
+    )
+    r = Ztlp::NsImporter.run(@zone, ns_client: ns)
+    assert_equal 0, r[:created]["memberships"], "a foreign reference never becomes a membership"
+    assert_equal 1, r[:foreign_refs].size
+    assert_equal [ "blitz@#{z}", "steve@foreign.ztlp" ], r[:foreign_refs].first
+    assert_match(/not a user of this zone/, r[:errors].join)
+    blitz = @zone.groups.find_by!(name: "blitz")
+    assert_empty blitz.users.to_a, "no local user is bound to the foreign reference"
+    assert_not_nil local_steve, "the local look-alike is untouched"
+  end
+
+  test "SEC-28: a foreign device owner reference is preserved, the device imports unowned" do
+    @zone.users.create!(username: "steve", display_name: "Local Steve", role: "user", status: "active")
+    ns = FakeNsClient.new(
+      devices: [ rec("kiosk.#{@zone.name}", { "node_id" => "77" * 16, "public_key" => "77" * 32,
+                                              "owner" => "steve@foreign.ztlp" }) ]
+    )
+    r = Ztlp::NsImporter.run(@zone, ns_client: ns)
+    dev = @zone.devices.find_by!(name: "kiosk")
+    assert_nil dev.user, "a foreign owner reference never binds the local look-alike"
+    assert_equal 1, r[:created]["devices"]
+    assert_equal 1, r[:foreign_refs].size
+    assert_match(/not a user of this zone/, r[:errors].join)
+  end
+
+  test "SEC-28: an unresolvable in-zone reference is preserved, not guessed" do
+    ns = FakeNsClient.new(
+      groups: [ rec("team@#{@zone.name}", { "description" => "", "members" => [ "ghost.users.#{@zone.name}" ] }) ]
+    )
+    r = Ztlp::NsImporter.run(@zone, ns_client: ns)
+    assert_equal 0, r[:created]["memberships"]
+    assert_equal 1, r[:foreign_refs].size
+    assert_equal [ "team@#{@zone.name}", "ghost.users.#{@zone.name}" ], r[:foreign_refs].first
+  end
+
+  test "SEC-28: in-zone references in both supported forms still resolve" do
+    z = @zone.name
+    ns = FakeNsClient.new(
+      users: [ rec("steve@#{z}", { "public_key" => "28" * 32, "role" => "user", "devices" => [] }) ],
+      groups: [ rec("blitz@#{z}", { "description" => "", "members" => [ "steve.users.#{z}" ] }) ],
+      devices: [ rec("kiosk.#{z}", { "node_id" => "77" * 16, "public_key" => "77" * 32,
+                                     "owner" => "steve@#{z}" }) ]
+    )
+    r = Ztlp::NsImporter.run(@zone, ns_client: ns)
+    assert_equal 1, r[:created]["memberships"]
+    assert_equal 1, r[:created]["devices"]
+    assert_empty r[:errors]
+    assert_empty r[:foreign_refs]
+    steve = @zone.users.find_by!(username: "steve")
+    assert_equal [ steve ], @zone.groups.find_by!(name: "blitz").users.to_a
+    assert_equal steve, @zone.devices.find_by!(name: "kiosk").user
+  end
 end

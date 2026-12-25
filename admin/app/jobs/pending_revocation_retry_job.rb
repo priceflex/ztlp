@@ -45,11 +45,46 @@ class PendingRevocationRetryJob < ApplicationJob
       next unless Array(locked.also_names).map(&:to_s) == Array(pr.also_names).map(&:to_s)
       next if locked.confirmed
 
+      # NEW: expand `also_names` to include any devices the local state is about to revoke.
+      # The controller submitted the user revoke + the devices that were enrolled at that time.
+      # But while this revocation is pending retry, the user may have enrolled new devices
+      # (or the same devices changed their ns_name). `complete_local_state!` will mark all
+      # currently enrolled devices as revoked, but only the saved `also_names` were submitted
+      # to the NS. We need to add the missing device IDs before confirming.
+      expanded = expand_also_names_with_current_devices(zone, locked)
+      if expanded != Array(locked.also_names).map(&:to_s)
+        # The row's also_names changed; update it and leave pending for the next cycle
+        # with the expanded operation (re-submitted with the new IDs).
+        locked.update!(also_names: expanded)
+        next
+      end
+
       Ztlp::PendingRevocation.confirm!(zone, locked.ns_name)
       complete_local_state!(zone, locked)
       AuditLog.record!("ns.publish_retry", admin: nil, target: zone, status: "ok",
                                   details: { name: locked.ns_name, type: "revoke", result: "confirmed" })
     end
+  end
+
+  # SEC-26: expand the revocation's also_names to include all devices that will be
+  # marked revoked locally. The controller submitted the user revoke + devices enrolled
+  # at that time, but new devices may have enrolled while the revocation is pending.
+  # complete_local_state! will revoke all currently enrolled devices, so we need to
+  # ensure they are in the NS operation before confirming.
+  def expand_also_names_with_current_devices(zone, pr)
+    saved = Array(pr.also_names).map(&:to_s)
+    return saved unless pr.ns_name.end_with?(".users.#{zone.name}")
+
+    user = zone.users.find_by(ns_name: pr.ns_name)
+    return saved if user.nil? || user.revoked?
+
+    # Get all currently enrolled devices for this user
+    devices = user.devices.where(status: "enrolled").to_a
+    # Extract their ns_names and node_ids
+    device_ids = devices.flat_map { |d| [ d.ns_name, d.node_id_hex ] }.compact
+
+    # Merge with saved IDs (deduplicate)
+    (saved + device_ids).uniq
   end
 
   # SEC-26: after the retry confirms a revocation, apply the local state

@@ -1158,8 +1158,16 @@ pub const SETUP_DEFAULT_DNS_LISTEN: &str = "127.0.0.55:15353";
 /// `dns_setup_windows`, so every platform enforces one alphabet):
 /// * non-empty, at most 253 chars;
 /// * every character in `[A-Za-z0-9.-]`;
-/// * no leading dot (a zone is a bare name, not an NRPT namespace), no
-///   empty labels (`..`, trailing `.`), no `--`.
+/// * no leading dot (a zone is a bare name, not an NRPT namespace);
+/// * no empty labels (`..`, trailing `.`) and no label that starts or ends
+///   with a hyphen (per RFC 1035 / RFC 1123 label rules).
+///
+/// PR #206 review #4: consecutive hyphens INSIDE a label are legal
+/// (`a--b.ztlp`, punycode `xn--bcher-kva.example`) — the bootstrap accepts
+/// and mints enrollment tokens for such zones, so rejecting `--` wholesale
+/// locked valid devices out of enrolling. Only empty labels and
+/// leading/trailing hyphens are rejected; the empty-label check is done per
+/// label so `..` and a trailing `.` are still caught precisely.
 pub fn validate_zone(zone: &str) -> Result<(), String> {
     let trimmed = zone.trim();
     if trimmed.is_empty() {
@@ -1180,11 +1188,22 @@ pub fn validate_zone(zone: &str) -> Result<(), String> {
             zone
         ));
     }
-    if trimmed.starts_with('-') || trimmed.ends_with('-') {
-        return Err(format!("zone {:?} has an empty or malformed label", zone));
+    if trimmed.ends_with('.') {
+        return Err(format!("zone {:?} must not end with a dot", zone));
     }
-    if trimmed.contains("..") || trimmed.contains("--") || trimmed.ends_with('.') {
-        return Err(format!("zone {:?} has an empty label", zone));
+    // Per-label validation: empty labels (`..`, trailing `.` handled above)
+    // and labels that start or end with a hyphen are rejected. Consecutive
+    // hyphens within a label are legal (punycode `xn--`, `a--b`).
+    for label in trimmed.split('.') {
+        if label.is_empty() {
+            return Err(format!("zone {:?} has an empty label", zone));
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(format!(
+                "zone {:?} has a label that starts or ends with a hyphen",
+                zone
+            ));
+        }
     }
     Ok(())
 }
@@ -1608,5 +1627,60 @@ pub async fn ns_query_raw(
             Ok(Some(NsQueryResult { data_bytes }))
         }
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_zone;
+
+    // ─── validate_zone: PR #206 review #4 ─────────────────────────────────
+    //
+    // Consecutive hyphens INSIDE a label are legal (punycode `xn--`,
+    // `a--b`). Only empty labels and labels that start/end with a hyphen
+    // are rejected. This matches the bootstrap's zone acceptance so a zone
+    // that can be enrolled can also pass enrollment validation.
+
+    #[test]
+    fn validate_zone_allows_consecutive_hyphens_inside_label() {
+        assert!(validate_zone("a--b.ztlp").is_ok());
+        assert!(validate_zone("xn--bcher-kva.example").is_ok());
+        assert!(validate_zone("my--zone.ztlp").is_ok());
+    }
+
+    #[test]
+    fn validate_zone_rejects_empty_labels() {
+        assert!(validate_zone("bad..ztlp").is_err());
+        assert!(validate_zone("example.ztlp.").is_err());
+        assert!(validate_zone(".example.ztlp").is_err());
+    }
+
+    #[test]
+    fn validate_zone_rejects_leading_trailing_hyphen_labels() {
+        assert!(validate_zone("-bad.ztlp").is_err());
+        assert!(validate_zone("bad-.ztlp").is_err());
+        assert!(validate_zone("-.ztlp").is_err());
+    }
+
+    #[test]
+    fn validate_zone_rejects_empty_and_too_long() {
+        assert!(validate_zone("").is_err());
+        assert!(validate_zone("   ").is_err());
+        let long = "a".repeat(254);
+        assert!(validate_zone(&long).is_err());
+    }
+
+    #[test]
+    fn validate_zone_rejects_invalid_characters() {
+        assert!(validate_zone("bad space.ztlp").is_err());
+        assert!(validate_zone("bad_under.ztlp").is_err());
+        assert!(validate_zone("bad!char.ztlp").is_err());
+    }
+
+    #[test]
+    fn validate_zone_accepts_normal_zones() {
+        assert!(validate_zone("example.ztlp").is_ok());
+        assert!(validate_zone("office.acme.ztlp").is_ok());
+        assert!(validate_zone("a.ztlp").is_ok());
     }
 }

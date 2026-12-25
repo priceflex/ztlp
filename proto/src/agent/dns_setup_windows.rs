@@ -505,7 +505,14 @@ pub fn normalize_namespace(zone: &str) -> String {
 /// * non-empty after trim, at most 253 chars (DNS name limit);
 /// * every character in `[A-Za-z0-9.-]` after stripping one optional
 ///   leading dot (the NRPT leading-dot form);
-/// * no leading/trailing dot on the body, no empty label, no `..`.
+/// * no leading/trailing dot on the body, no empty label.
+///
+/// PR #206 review #4: consecutive hyphens INSIDE a label are legal
+/// (`a--b.ztlp`, punycode `xn--bcher-kva.example`) — the bootstrap accepts
+/// and mints enrollment tokens for such zones, and the NRPT path must accept
+/// the same names or Windows DNS setup fails for zones enrollment allows.
+/// Only empty labels and leading/trailing hyphens on a label are rejected
+/// (RFC 1035 / RFC 1123 label rules); the empty-label check runs per label.
 pub fn validate_namespace(zone: &str) -> Result<(), String> {
     let trimmed = zone.trim();
     if trimmed.is_empty() {
@@ -531,14 +538,25 @@ pub fn validate_namespace(zone: &str) -> Result<(), String> {
             zone
         ));
     }
-    if body.starts_with('.') || body.ends_with('.') || body.ends_with('-') {
+    if body.starts_with('.') || body.ends_with('.') {
         return Err(format!(
             "namespace {:?} has an empty or malformed label",
             zone
         ));
     }
-    if body.contains("..") || body.contains("--") {
-        return Err(format!("namespace {:?} has an empty label", zone));
+    // Per-label validation: empty labels (`..`) and labels that start or end
+    // with a hyphen are rejected. Consecutive hyphens within a label are
+    // legal (punycode `xn--`, `a--b`).
+    for label in body.split('.') {
+        if label.is_empty() {
+            return Err(format!("namespace {:?} has an empty label", zone));
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(format!(
+                "namespace {:?} has a label that starts or ends with a hyphen",
+                zone
+            ));
+        }
     }
     Ok(())
 }
@@ -576,6 +594,13 @@ pub fn validate_nrpt_resolver(value: &str) -> Result<(), String> {
 /// nothing installed, so a malformed zone can never reach PowerShell or
 /// the NRPT store partially.
 ///
+/// PR #206 review #5: the normalize + validate pass runs over the ENTIRE
+/// list before the first `add_rule` — previously each namespace was
+/// validated only when the loop reached it, so `good.ztlp` followed by
+/// `bad..ztlp` installed the good rule and THEN failed, leaving Windows DNS
+/// changed for a call that reported an error. Now a bad value anywhere in
+/// the list aborts before any rule is touched.
+///
 /// Returns the list of namespaces actually installed (after normalization +
 /// dedup). The operation is idempotent — calling `setup_zones` twice with
 /// the same args results in the same final state.
@@ -588,7 +613,11 @@ pub fn setup_zones<A: NrptApi + ?Sized>(
         what: "resolver",
         detail: e,
     })?;
-    let mut installed = Vec::new();
+    // PR #206 review #5: validate the WHOLE list first — no rule is
+    // installed until every namespace has passed, so a malformed entry
+    // anywhere aborts with nothing installed (the "invalid input leaves
+    // nothing installed" promise).
+    let mut plan: Vec<String> = Vec::with_capacity(namespaces.len());
     let mut seen = std::collections::HashSet::new();
     for raw in namespaces {
         let ns = normalize_namespace(raw);
@@ -596,9 +625,12 @@ pub fn setup_zones<A: NrptApi + ?Sized>(
             what: "namespace",
             detail: e,
         })?;
-        if !seen.insert(ns.clone()) {
-            continue; // dedup: same namespace already processed this call
+        if seen.insert(ns.clone()) {
+            plan.push(ns);
         }
+    }
+    let mut installed = Vec::with_capacity(plan.len());
+    for ns in plan {
         let rule = NrptRule {
             namespace: ns.clone(),
             name_servers: vec![agent_resolver.to_string()],
@@ -1138,6 +1170,97 @@ mod tests {
         // downstream PowerShell shows a clear "invalid namespace" error
         // instead of us crashing.
         assert_eq!(normalize_namespace(""), ".");
+    }
+
+    // ─── validate_namespace: PR #206 review #4 ────────────────────────────
+    //
+    // Consecutive hyphens INSIDE a label are legal (punycode `xn--`,
+    // `a--b`). Only empty labels and labels that start/end with a hyphen
+    // are rejected. This matches the bootstrap's zone acceptance so a zone
+    // that can be enrolled can also be DNS-set-up on Windows.
+
+    #[test]
+    fn validate_namespace_allows_consecutive_hyphens_inside_label() {
+        assert!(validate_namespace("a--b.ztlp").is_ok());
+        assert!(validate_namespace("xn--bcher-kva.example").is_ok());
+        assert!(validate_namespace("my--zone.ztlp").is_ok());
+    }
+
+    #[test]
+    fn validate_namespace_rejects_empty_labels() {
+        assert!(validate_namespace("bad..ztlp").is_err());
+        assert!(validate_namespace("example.ztlp.").is_err());
+        // A leading dot is the NRPT form — normalize_namespace adds it,
+        // validate_namespace strips it, so ".example.ztlp" is VALID.
+        assert!(validate_namespace(".example.ztlp").is_ok());
+    }
+
+    #[test]
+    fn validate_namespace_rejects_leading_trailing_hyphen_labels() {
+        assert!(validate_namespace("-bad.ztlp").is_err());
+        assert!(validate_namespace("bad-.ztlp").is_err());
+        assert!(validate_namespace("-.ztlp").is_err());
+    }
+
+    #[test]
+    fn validate_namespace_rejects_empty_and_too_long() {
+        assert!(validate_namespace("").is_err());
+        assert!(validate_namespace("   ").is_err());
+        let long = "a".repeat(254);
+        assert!(validate_namespace(&long).is_err());
+    }
+
+    #[test]
+    fn validate_namespace_rejects_invalid_characters() {
+        assert!(validate_namespace("bad space.ztlp").is_err());
+        assert!(validate_namespace("bad_under.ztlp").is_err());
+        assert!(validate_namespace("bad!char.ztlp").is_err());
+    }
+
+    // ─── setup_zones atomicity: PR #206 review #5 ─────────────────────────
+    //
+    // A bad namespace ANYWHERE in the list must abort BEFORE any rule is
+    // installed — the "invalid input leaves nothing installed" promise.
+
+    #[test]
+    fn setup_zones_invalid_input_installs_nothing() {
+        let api = FakeNrptApi::new();
+        let result = setup_zones(
+            &api,
+            &["good.ztlp".into(), "bad..ztlp".into()],
+            "127.0.0.53",
+        );
+        assert!(result.is_err());
+        assert_eq!(api.len(), 0, "no rule may be installed on invalid input");
+    }
+
+    #[test]
+    fn setup_zones_invalid_second_element_installs_nothing() {
+        let api = FakeNrptApi::new();
+        let result = setup_zones(
+            &api,
+            &[
+                "first.ztlp".into(),
+                "second.ztlp".into(),
+                "-bad.ztlp".into(),
+            ],
+            "127.0.0.53",
+        );
+        assert!(result.is_err());
+        assert_eq!(api.len(), 0, "no rule may be installed on invalid input");
+    }
+
+    #[test]
+    fn setup_zones_valid_punycode_installs() {
+        let api = FakeNrptApi::new();
+        let installed = setup_zones(
+            &api,
+            &["xn--bcher-kva.example".into(), "a--b.ztlp".into()],
+            "127.0.0.53",
+        )
+        .unwrap();
+        assert_eq!(installed.len(), 2);
+        assert_eq!(api.len(), 2);
     }
 
     #[test]

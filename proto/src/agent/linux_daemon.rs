@@ -301,6 +301,17 @@ pub fn share_token_with_gui_if_service(token: &Path) -> Option<String> {
 /// copied value held by the former recipient stops working, and the fresh
 /// file carries only the new user's ACL entry (the old inode, and with it
 /// every stale `setfacl -m` grant, is gone). See [`plan_session_change`].
+///
+/// PR #206 review #2: `last` starts as `Some(SENTINEL_UNSHARED)` — NOT
+/// `None`. A token file that already exists when the refresher starts was
+/// shared with SOME user in a previous run (the service reuses non-empty
+/// token files on restart), so the first observed user must be treated as
+/// a CHANGE: rotate the old bearer (invalidating the previous recipient's
+/// copied value) and re-grant for the new user. `None` is reserved for
+/// "no user has ever been seen in THIS process", where `GrantOnly` is
+/// correct because this process has not handed the token to anyone yet.
+#[cfg(target_os = "linux")]
+const SENTINEL_UNSHARED: &str = "\u{0}unshared";
 #[cfg(target_os = "linux")]
 pub fn spawn_token_share_refresher(token: PathBuf) {
     spawn_token_share_refresher_with_hook(token, |_| {});
@@ -326,7 +337,20 @@ pub fn spawn_token_share_refresher_with_hook(
     let _ = std::thread::Builder::new()
         .name("ztlp-token-share".into())
         .spawn(move || {
-            let mut last: Option<String> = None;
+            // PR #206 review #2: start at the SENTINEL, not None. The token
+            // file on disk may already have been shared with a user in a
+            // previous run (restarts reuse non-empty token files); the first
+            // observed user is therefore treated as a CHANGE — rotate first
+            // (the previous recipient's copied bearer stops working), then
+            // re-grant for the new user. `plan_session_change` maps
+            // (Some(sentinel), Some(user)) to RotateAndRegrant, which is
+            // exactly that. None is only ever produced by this function
+            // itself (user logged out), never handed in as the start state.
+            let mut last: Option<String> = if token.exists() {
+                Some(SENTINEL_UNSHARED.to_string())
+            } else {
+                None
+            };
             loop {
                 let now = graphical_session_user();
                 match plan_session_change(last.as_deref(), now.as_deref()) {

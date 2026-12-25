@@ -813,8 +813,17 @@ fn write_secret_file(dir: &Path, prefix: &str, content: &str) -> std::io::Result
     }
     let mut file = opts.open(&path)?;
     use std::io::Write;
-    file.write_all(content.as_bytes())?;
-    file.flush()?;
+    // PR #206 review #6: if the write or flush fails, the file already
+    // exists at `path` with partial (or zero) secret bytes. Remove it so a
+    // failed staging write never leaves a secret fragment on disk.
+    if let Err(e) = file
+        .write_all(content.as_bytes())
+        .and_then(|_| file.flush())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
     Ok(path)
 }
 
@@ -874,8 +883,16 @@ pub fn build_enroll_exec_plan_with(
 
     if let Some(secret) = cmd.relay_secret.as_deref().filter(|s| !s.trim().is_empty()) {
         // Write the relay secret to a 0600 file; pass the path to the child.
-        let secret_path = write_secret_file(&state_dir, "ztlp-enroll-relay-secret", secret)
-            .map_err(|e| format!("cannot stage relay secret file: {e}"))?;
+        // PR #206 review #6: if this write fails, the token file staged
+        // above is already on disk — remove it before returning Err so a
+        // failed plan build never leaves a staged secret behind.
+        let secret_path = match write_secret_file(&state_dir, "ztlp-enroll-relay-secret", secret) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = std::fs::remove_file(&token_path);
+                return Err(format!("cannot stage relay secret file: {e}"));
+            }
+        };
         args.push("--relay-secret-file".to_string());
         args.push(secret_path.to_string_lossy().to_string());
     }
@@ -970,9 +987,38 @@ async fn cmd_enroll(cmd: &ControlCommand) -> ControlResponse {
         Err(e) => return ControlResponse::err(e),
     };
 
+    // PR #206 review #6: from here on, EVERY early return must remove the
+    // staged secret files. `build_enroll_exec_plan_with` already wrote them
+    // to disk (0600); leaking them on an error path leaves the enrollment
+    // token / relay secret readable in the state dir until something else
+    // deletes them. The cleanup runs after the child exits on the success
+    // path (below) and on every early-return error path via the guard
+    // closure.
+    let cleanup_staged_secrets = |plan: &EnrollExecPlan| {
+        for (i, arg) in plan.args.iter().enumerate() {
+            if (arg == "--token-file" || arg == "--relay-secret-file") && i + 1 < plan.args.len() {
+                let p = std::path::Path::new(&plan.args[i + 1]);
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.starts_with("ztlp-enroll-token-")
+                    || name.starts_with("ztlp-enroll-relay-secret-")
+                {
+                    if let Err(e) = std::fs::remove_file(p) {
+                        warn!(
+                            "enroll: could not remove staged secret file {}: {e}",
+                            p.display()
+                        );
+                    }
+                }
+            }
+        }
+    };
+
     let exe = match std::env::current_exe() {
         Ok(p) => resolve_enroll_exec_path(&p),
-        Err(e) => return ControlResponse::err(format!("cannot resolve own binary path: {}", e)),
+        Err(e) => {
+            cleanup_staged_secrets(&plan);
+            return ControlResponse::err(format!("cannot resolve own binary path: {}", e));
+        }
     };
 
     info!(
@@ -986,26 +1032,12 @@ async fn cmd_enroll(cmd: &ControlCommand) -> ControlResponse {
         .output()
         .await;
 
-    // SEC-69 (CR-60): the staged token / relay-secret files held the
-    // secrets for the child's lifetime only. Remove them now that the child
-    // has exited (success OR failure — a failed setup must not leave the
-    // enrollment token readable on disk any longer than necessary).
-    for (i, arg) in plan.args.iter().enumerate() {
-        if (arg == "--token-file" || arg == "--relay-secret-file") && i + 1 < plan.args.len() {
-            let p = std::path::Path::new(&plan.args[i + 1]);
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name.starts_with("ztlp-enroll-token-")
-                || name.starts_with("ztlp-enroll-relay-secret-")
-            {
-                if let Err(e) = std::fs::remove_file(p) {
-                    warn!(
-                        "enroll: could not remove staged secret file {}: {e}",
-                        p.display()
-                    );
-                }
-            }
-        }
-    }
+    // SEC-69 (CR-60) / PR #206 review #6: the staged token / relay-secret
+    // files held the secrets for the child's lifetime only. Remove them
+    // now that the child has exited (success OR failure — a failed setup
+    // must not leave the enrollment token readable on disk any longer than
+    // necessary).
+    cleanup_staged_secrets(&plan);
 
     match output {
         Ok(out) if out.status.success() => {

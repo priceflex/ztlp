@@ -2915,14 +2915,42 @@ async fn run_tcp_proxy(
             // Abort any listeners the previous target left behind so a
             // reassigned address never keeps forwarding to the previous
             // service (SEC-70).
+            //
+            // PR #206 review #3: `abort()` only REQUESTS cancellation — the
+            // old listener task can still hold its bound socket for a few
+            // scheduling quanta. Spawning the replacement immediately
+            // could bind into `AddrInUse`, fail, and (because the new target
+            // is already recorded in `listener_targets`) never be retried:
+            // the port would stay closed until the next target change or
+            // restart. So AWAIT the aborted handles first (bounded — a
+            // listener parked in `accept()` cancels at its next poll point,
+            // well within the timeout), and retry failed binds below.
+            let mut aborted: Vec<tokio::task::JoinHandle<()>> = Vec::new();
             {
                 let mut handles = listener_handles.lock().await;
                 if let Some(hs) = handles.remove(&vip) {
-                    for h in hs {
-                        h.abort();
-                    }
+                    aborted = hs;
                 }
             }
+            for h in &aborted {
+                h.abort();
+            }
+            // Await every aborted handle (bounded): the listener tasks only
+            // ever park in `listener.accept()` — a cancel-safe poll point —
+            // so cancellation completes in milliseconds once the runtime
+            // polls them. The ceiling keeps a pathological task from
+            // wedging the 50 ms poll loop; on timeout we proceed anyway
+            // (the bind retry below covers the residual AddrInUse window).
+            let join_all = |handles: Vec<tokio::task::JoinHandle<()>>| async move {
+                for h in handles {
+                    let _ = h.await;
+                }
+            };
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                join_all(std::mem::take(&mut aborted)),
+            )
+            .await;
             {
                 let mut targets = listener_targets.lock().await;
                 targets.insert(vip, target.clone());
@@ -2939,10 +2967,32 @@ async fn run_tcp_proxy(
             // For each VIP, listen on the full range of ports that matter:
             // the startup-resolved `effective_ports` (built-in eight ∪
             // `[tunnel] vip_ports`, deduped) — see `run_tcp_proxy`.
+            //
+            // PR #206 review #3: a bind can still fail with AddrInUse for a
+            // short window after the abort+join above (the OS releases the
+            // listening socket asynchronously, and on macOS the lo0 alias
+            // may lag). `spawn_listener` reports bind failure by returning a
+            // handle whose task finishes immediately (it returns right after
+            // the warn!); a successfully bound listener parks in accept()
+            // forever. So probe each spawned handle with a zero-duration
+            // timeout: if it is already done, the bind failed — respawn with
+            // a short backoff, bounded so a genuinely occupied port gives up
+            // (and logs) instead of spinning forever.
             let mut handles = listener_handles.lock().await;
             let mut hs = Vec::new();
             for &port in &effective_ports {
-                hs.push(spawn_listener(vip, port, &target));
+                let mut h = spawn_listener(vip, port, &target);
+                let mut tries = 0u32;
+                loop {
+                    let done = tokio::time::timeout(Duration::ZERO, &mut h).await.is_ok();
+                    if !done || tries >= 5 {
+                        break;
+                    }
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    h = spawn_listener(vip, port, &target);
+                }
+                hs.push(h);
             }
             handles.insert(vip, hs);
         }
@@ -6697,7 +6747,10 @@ fn service_name_for_ztlp_name(ztlp_name: &str, port: u16) -> String {
 /// 1. Create parent directories as needed.
 /// 2. Write the new token to `<path>.tmp`.
 /// 3. On unix, chmod the tmp file to `0o600` *before* renaming, so the final
-///    path is never world-readable, not even for a microsecond.
+///    path is never world-readable, not even for a microsecond. On Windows,
+///    [`harden_token_file_before_publish`] replaces the tmp file's inherited
+///    DACL with the service ACL (Administrators + SYSTEM only) in the same
+///    write-then-rename window.
 /// 4. Rename tmp → final. Rename is atomic on the same filesystem.
 ///
 /// Whitespace-only existing files are treated as missing and regenerated.
@@ -6749,16 +6802,175 @@ pub fn ensure_token_file(path: &Path) -> std::io::Result<String> {
     // the secret bytes are written but BEFORE the rename publishes the
     // file: the window in which the replacement credential exists at an
     // unprotected path is the write-then-rename interval, and the DACL is
-    // in place before the final path ever carries bearer bytes. If the
-    // existing destination already carries a hardened DACL, preserve it
-    // instead (a previous hardening must not be lost on regeneration).
+    // in place before the final path ever carries bearer bytes. The DACL
+    // applied is the same hardened service ACL (Administrators + SYSTEM),
+    // so a previously hardened destination is never downgraded.
     #[cfg(windows)]
-    crate::agent::windows_daemon::harden_token_file_before_publish(&tmp_path, path);
+    harden_token_file_before_publish(&tmp_path, path);
 
     std::fs::rename(&tmp_path, path)?;
 
     Ok(token)
 }
+
+/// SEC-71 (CR-62): restrict `tmp_path` to the service DACL (Administrators +
+/// SYSTEM only) BEFORE it is renamed to `path`. The tmp file inherits the
+/// token directory's ACL on creation, which may include local accounts the
+/// installer's hardened token DACL deliberately excludes. Hardening happens
+/// after the secret bytes are written but before the rename publishes the
+/// file: the window in which the replacement credential exists at an
+/// unprotected path is the write-then-rename interval, and the DACL is in
+/// place before the final path ever carries bearer bytes.
+///
+/// The DACL applied is the same hardened service ACL the installer uses
+/// (protected, Administrators + SYSTEM full-control only), so a previously
+/// hardened destination is replaced by an equivalent DACL — no hardening is
+/// ever lost on regeneration.
+///
+/// Best-effort: a failure to harden is logged but never crashes the daemon
+/// (the token is still written and the rename still happens). The caller
+/// (`ensure_token_file`) treats this as non-fatal.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn harden_token_file_before_publish(tmp_path: &Path, _final_path: &Path) {
+    use std::ptr;
+    use tracing::{info, warn};
+
+    // Open the tmp file with WRITE_DAC access so its inherited DACL can be
+    // replaced. The fresh file inherits the token directory's ACL, which may
+    // include local accounts the installer's hardened token DACL excludes.
+    // (encode_utf16 + NUL, same wide-string pattern as machine_setup.rs.)
+    let tmp_w: Vec<u16> = tmp_path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let h_tmp = CreateFileW(
+            tmp_w.as_ptr(),
+            FILE_WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        );
+        if h_tmp == INVALID_HANDLE_VALUE {
+            warn!(
+                "Windows: cannot open {} for DACL hardening (error {}); \
+                 token will carry the directory's inherited ACL",
+                tmp_path.display(),
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+
+        // Hardened DACL: protected (no inheritance), Administrators + SYSTEM
+        // full-control only — the same grant set the installer's hardened
+        // token DACL carries (SID_ADMINISTRATORS / SID_SYSTEM in
+        // machine_setup.rs). SDDL: D = DACL, P = protected, A = allowed ACE,
+        // GA = generic-all, BA = Built-in Administrators, SY = Local System.
+        let sddl: Vec<u16> = "D:P(A;;GA;;;BA)(A;;GA;;;SY)"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut sd_ptr: *mut std::ffi::c_void = ptr::null_mut();
+        let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1, // SDDL_REVISION_1
+            &mut sd_ptr,
+            ptr::null_mut(),
+        );
+        if ok == 0 {
+            warn!(
+                "Windows: cannot build hardened DACL for {} (error {})",
+                tmp_path.display(),
+                std::io::Error::last_os_error()
+            );
+            CloseHandle(h_tmp);
+            return;
+        }
+
+        // Apply the DACL to the tmp file, then release everything.
+        let ok = SetSecurityInfo(
+            h_tmp,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            sd_ptr as *mut _,
+            ptr::null_mut(),
+        );
+        LocalFree(sd_ptr);
+        CloseHandle(h_tmp);
+
+        if ok != 0 {
+            // ERROR_SUCCESS
+            info!(
+                "Windows: {} hardened to service DACL (Administrators + SYSTEM only)",
+                tmp_path.display()
+            );
+        } else {
+            warn!(
+                "Windows: SetSecurityInfo failed for {} (error {}); \
+                 token will carry the directory's inherited ACL",
+                tmp_path.display(),
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+}
+
+// Win32 FFI for harden_token_file_before_publish (cfg(windows) only).
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win32_hardening {
+    use std::ffi::c_void;
+
+    pub const INVALID_HANDLE_VALUE: *mut c_void = usize::MAX as *mut c_void;
+    pub const FILE_WRITE_DAC: u32 = 0x00040000;
+    pub const FILE_SHARE_READ: u32 = 0x00000001;
+    pub const FILE_SHARE_WRITE: u32 = 0x00000002;
+    pub const OPEN_EXISTING: u32 = 3;
+    pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x00000080;
+    /// wintrust.h: SE_FILE_OBJECT object class for SetSecurityInfo.
+    pub const SE_FILE_OBJECT: u32 = 1;
+    /// winbase.h: DACL_SECURITY_INFORMATION — replace the DACL only.
+    pub const DACL_SECURITY_INFORMATION: u32 = 0x00000004;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            sa: *const c_void,
+            creation: u32,
+            flags: u32,
+            template: *const c_void,
+        ) -> *mut c_void;
+        pub fn CloseHandle(handle: *mut c_void) -> i32;
+        pub fn SetSecurityInfo(
+            handle: *mut c_void,
+            object_type: u32,
+            info: u32,
+            owner: *const c_void,
+            group: *const c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> i32;
+        pub fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            sd: *mut *mut c_void,
+            locale: *const c_void,
+        ) -> i32;
+        pub fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+}
+
+#[cfg(windows)]
+use win32_hardening::*;
 
 // ────────────────────────────────────────────────────────────────────────────
 // Option A — split-socket 504 delivery (PR #108, follow-up to PR #106/#107)

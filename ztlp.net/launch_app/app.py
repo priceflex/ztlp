@@ -21,7 +21,7 @@ import urllib.parse
 from http import HTTPStatus
 from typing import Callable, Dict, Iterable, Optional, Tuple
 from urllib.parse import parse_qs
-from wsgiref.simple_server import make_server
+from wsgiref.simple_server import make_server, WSGIRequestHandler
 
 DEFAULT_DB_PATH = os.environ.get(
     "LAUNCH_DB_PATH",
@@ -33,6 +33,12 @@ TOKEN_TTL_DAYS = int(os.environ.get("LAUNCH_CLAIM_TOKEN_TTL_DAYS", "7"))
 DEFAULT_ENVIRONMENT = os.environ.get("LAUNCH_ENV", os.environ.get("APP_ENV", "development")).lower()
 DEV_TOKEN_SECRET = "ztlp-launch-dev-secret-change-me"
 MAX_FORM_BYTES = int(os.environ.get("LAUNCH_MAX_FORM_BYTES", "65536"))
+# SEC-119 review: deadline for reading a declared Content-Length body. The
+# shipped server is single-worker and synchronous, so a client that declares
+# a positive Content-Length but sends fewer bytes (and keeps the socket
+# open) would otherwise block wsgi.input.read(length) forever and stall
+# every other request, including /health.
+REQUEST_BODY_TIMEOUT_SECONDS = float(os.environ.get("LAUNCH_REQUEST_BODY_TIMEOUT_SECONDS", "10"))
 RELEASE_TAG = os.environ.get("ZTLP_RELEASE_TAG", "v-before-nebula-collapse")
 RELEASE_BASE_URL = os.environ.get("ZTLP_RELEASE_BASE_URL", f"https://github.com/priceflex/ztlp/releases/download/{RELEASE_TAG}")
 RELEASE_PAGE_URL = os.environ.get("ZTLP_RELEASE_PAGE_URL", f"https://github.com/priceflex/ztlp/releases/tag/{RELEASE_TAG}")
@@ -726,6 +732,27 @@ class LaunchApp:
         if parse_iso(row["claim_expires_at"]) < self.now():
             return self.invalid_token("That claim token has expired or was revoked.")
 
+        # SEC-116 review (P1): the claim token is bearer-auth; the admin_email
+        # stored in the onboarding row was NOT necessarily re-validated by the
+        # current validate_email() rules (rows saved before the upgrade, or via
+        # a path that bypassed validate_start). Re-check the SAVED value before
+        # provisioning. A stored value like
+        #   "admin@example.com --forward extra:127.0.0.1:22"
+        # would otherwise flow into the gateway's unquoted command substitution
+        # and inject extra listener arguments.
+        stored_admin_email = (row["admin_email"] or "").strip()
+        stored_email_error = validate_email(stored_admin_email)
+        if stored_email_error:
+            return (
+                HTTPStatus.BAD_REQUEST,
+                "text/html; charset=utf-8",
+                self.page(
+                    "Claim rejected",
+                    "<p>That claim cannot be completed: the stored admin email "
+                    "is no longer valid. Please contact support.</p>",
+                ),
+            )
+
         if pubkey_hex and not re.fullmatch(r"[0-9a-f]{64}", pubkey_hex):
             # Re-render the confirm form with an error so the user can fix
             # their paste instead of being thrown to an empty 400 page.
@@ -983,6 +1010,7 @@ class LaunchApp:
             capture_output=True,
             text=True,
             check=False,
+            env=_compose_restricted_env(),
         )
         print(f"docker compose up stdout for {slug}: {result.stdout}", file=sys.stderr)
         print(f"docker compose up stderr for {slug}: {result.stderr}", file=sys.stderr)
@@ -1056,12 +1084,9 @@ class LaunchApp:
             # Docker Compose interpolates $VAR and ${VAR} in the compose YAML
             # from the launcher's environment; without escaping, a name like
             # "$LAUNCH_TOKEN_SECRET" would leak the launcher's private value
-            # into the tenant's container. NOTE: instance.env / secrets.env are
-            # loaded via env_file: and are NOT subject to Compose
-            # interpolation, so they keep the raw values.
-            compose_org_name = _escape_compose_dollars(org_name)
-            compose_admin_name = _escape_compose_dollars(admin_name)
-            compose_admin_email = _escape_compose_dollars(admin_email)
+            # into the tenant's container. instance.env / secrets.env are
+            # loaded via env_file: and ARE subject to dotenv parsing, so they
+            # use _quote_dotenv_literal() instead (single-quoted literal).
 
             # Each bootstrap instance gets a stable, randomly-generated set of
             # Rails secrets so sessions survive container restarts and ActiveRecord
@@ -1141,11 +1166,41 @@ class LaunchApp:
             except Exception as exc:  # never let this block provisioning
                 print(f"_emit_ns_admin_tenant failed for {slug}: {exc}", file=sys.stderr)
 
+            # instance.env holds only tenant-safe values: no launcher secrets.
+            # Write user-supplied values in a literal single-quoted dotenv
+            # shape so dotenv consumers (Compose env_file, python-dotenv) take
+            # them verbatim — no interpolation, no escape expansion.
+            #
+            # SEC-116 review: build the gateway's admin-pubkey listener
+            # arguments WITHOUT shell command substitution. The old shape ran
+            # `$(... echo "--admin-pubkey-email $PUBKEY=$EMAIL")` inside the
+            # container shell; any whitespace/metacharacter in the stored
+            # email split into extra `ztlp listen` arguments (repeated
+            # `--forward` destinations). Instead, embed the literal flag only
+            # when the stored pubkey is a strict 64-hex key AND the stored
+            # email passes validate_email(); both are then single-token safe
+            # and no command substitution is needed at runtime.
+            pubkey_arg_fragment = ""
+            if re.fullmatch(r"[0-9a-f]{64}", pubkey_hex or ""):
+                if validate_email(admin_email):
+                    print(
+                        f"_provision_zone_dockers: stored admin_email for {slug} "
+                        "failed validation; omitting --admin-pubkey-email",
+                        file=sys.stderr,
+                    )
+                else:
+                    # EMAIL_SHAPE_RE already excludes whitespace, quotes, $,
+                    # and shell metacharacters, so the literal interpolation
+                    # below cannot split into extra listener arguments.
+                    pubkey_arg_fragment = (
+                        f"--admin-pubkey-email {pubkey_hex}={admin_email}"
+                    )
+
             env_lines = [
-                f"ZTLP_INSTANCE_SLUG={slug}",
-                f"ZTLP_ORG_NAME={org_name}",
-                f"ZTLP_ADMIN_EMAIL={admin_email}",
-                f"ZTLP_ZONE={zone}",
+                f"ZTLP_INSTANCE_SLUG={_quote_dotenv_literal(slug)}",
+                f"ZTLP_ORG_NAME={_quote_dotenv_literal(org_name)}",
+                f"ZTLP_ADMIN_EMAIL={_quote_dotenv_literal(admin_email)}",
+                f"ZTLP_ZONE={_quote_dotenv_literal(zone)}",
                 f"ZTLP_PRIVATE_PORT={port}",
                 f"ZTLP_CREATED_AT={created_at}",
                 # ZTLP_ADMIN_PUBKEY_HEX: the admin's Noise static public key
@@ -1203,10 +1258,10 @@ class LaunchApp:
                 "      RAILS_ENV: \"production\"\n"
                 "      DATABASE_PATH: \"/data/production.sqlite3\"\n"
                 f"      ZTLP_INSTANCE_SLUG: \"{slug}\"\n"
-                f"      ORG_NAME: \"{compose_org_name}\"\n"
-                f"      ADMIN_EMAIL: \"{compose_admin_email}\"\n"
-                f"      ADMIN_NAME: \"{compose_admin_name}\"\n"
-                f"      ZONE: \"{zone}\"\n"
+                f"      ORG_NAME: \"{_escape_compose_dollars(org_name)}\"\n"
+                f"      ADMIN_EMAIL: \"{_escape_compose_dollars(admin_email)}\"\n"
+                f"      ADMIN_NAME: \"{_escape_compose_dollars(admin_name)}\"\n"
+                f"      ZONE: \"{_escape_compose_dollars(zone)}\"\n"
                 # BS-PR-4: tell the bootstrap container where to find
                 # the NS so its boot-time UDP reachability diagnostic
                 # logs a useful status line. The bootstrap container
@@ -1238,8 +1293,8 @@ class LaunchApp:
                 "      # to auto-promote the registering admin to super_admin on\n"
                 "      # first start. The matching ZTLP_BOOTSTRAP_ADMIN_PASSWORD is\n"
                 "      # NOT set here — admin sets it during ZTLP-native enrollment.\n"
-                "      ZTLP_BOOTSTRAP_ADMIN_EMAIL: \"" + compose_admin_email + "\"\n"
-                f"      ZTLP_BOOTSTRAP_ADMIN_NAME: \"{compose_admin_name}\"\n"
+                "      ZTLP_BOOTSTRAP_ADMIN_EMAIL: \"" + _escape_compose_dollars(admin_email) + "\"\n"
+                f"      ZTLP_BOOTSTRAP_ADMIN_NAME: \"{_escape_compose_dollars(admin_name)}\"\n"
                 "      # Trust X-ZTLP-Authenticated + X-ZTLP-Admin-Email headers\n"
                 "      # injected by an upstream ZTLP gateway, so users authenticate\n"
                 "      # via their ZTLP identity instead of passwords. The variable\n"
@@ -1322,7 +1377,7 @@ class LaunchApp:
                 # so the gateway accepts the tenant-routed HELLO and bridges
                 # to Bootstrap. Verified end-to-end with `ztlp connect` +
                 # passwordless autologin on 2026-05-21.
-                f"    command: [\"sh\", \"-c\", \"[ -s /data/keys/identity.json ] && ! grep -Eq '\\\"node_id\\\"[[:space:]]*:[[:space:]]*\\\"\\\"' /data/keys/identity.json || ztlp keygen --output /data/keys/identity.json && exec ztlp listen --bind 0.0.0.0:{gw_port} --forward 127.0.0.1:{port} --key /data/keys/identity.json --gateway --ns-server {LAUNCH_NS_SERVER} --relay {BOOTSTRAP_LISTENER_ADDR} --service-name gw-{slug[:11]} --zone {zone} --ns-register-name {service} --http-inject-headers --quic --header-hmac-secret \\\"$$ZTLP_GATEWAY_HEADER_SECRET\\\" $$([ -n \\\"$$ZTLP_ADMIN_PUBKEY_HEX\\\" ] && echo \\\"--admin-pubkey-email $$ZTLP_ADMIN_PUBKEY_HEX=$$ZTLP_ADMIN_EMAIL\\\")\"]\n"
+                f"    command: [\"sh\", \"-c\", \"[ -s /data/keys/identity.json ] && ! grep -Eq '\\\"node_id\\\"[[:space:]]*:[[:space:]]*\\\"\\\"' /data/keys/identity.json || ztlp keygen --output /data/keys/identity.json && exec ztlp listen --bind 0.0.0.0:{gw_port} --forward 127.0.0.1:{port} --key /data/keys/identity.json --gateway --ns-server {LAUNCH_NS_SERVER} --relay {BOOTSTRAP_LISTENER_ADDR} --service-name gw-{slug[:11]} --zone {zone} --ns-register-name {service} --http-inject-headers --quic --header-hmac-secret \\\"$$ZTLP_GATEWAY_HEADER_SECRET\\\" {pubkey_arg_fragment}\"]\n"
                 "    restart: unless-stopped\n"
                 "\n"
                 # NOTE: the legacy `register_ns` sidecar (which ran
@@ -1348,6 +1403,7 @@ class LaunchApp:
                 capture_output=True,
                 text=True,
                 check=False,
+                env=_compose_restricted_env(),
             )
             print(f"docker compose up stdout for {slug}: {result.stdout}", file=sys.stderr)
             print(f"docker compose up stderr for {slug}: {result.stderr}", file=sys.stderr)
@@ -2265,6 +2321,7 @@ class LaunchApp:
                 text=True,
                 check=False,
                 timeout=60,
+                env=_compose_restricted_env(),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return (False, f"docker recreate failed: {exc}")
@@ -2599,8 +2656,85 @@ class LaunchApp:
             raise ValueError("Invalid content length.")
         if length > MAX_FORM_BYTES:
             raise RequestTooLarge("The request body is too large.")
-        raw = environ["wsgi.input"].read(length).decode("utf-8")
-        return parse_qs(raw, keep_blank_values=True)
+        # SEC-119 review (P1): a declared POSITIVE Content-Length whose body
+        # never fully arrives also stalls the single worker: read(length)
+        # blocks until the client sends everything or closes. Bound the read
+        # with a socket deadline so an incomplete request times out instead
+        # of hanging the server (and /health) forever.
+        stream = environ["wsgi.input"]
+        if length > 0:
+            raw = self._read_body_with_deadline(stream, length)
+        else:
+            raw = b""
+        return parse_qs(raw.decode("utf-8"), keep_blank_values=True)
+
+    @staticmethod
+    def _read_body_with_deadline(stream, length: int) -> bytes:
+        """Read exactly ``length`` bytes from a WSGI input stream under a deadline.
+
+        The shipped wsgiref server exposes the raw socket via the underlying
+        ``makefile``; when available we set a socket timeout so a stalled
+        body raises ``socket.timeout`` instead of blocking forever. Streams
+        without an accessible socket fall back to a bounded chunked read that
+        gives up after ``REQUEST_BODY_TIMEOUT_SECONDS`` total wait.
+        """
+        import socket
+        import time
+
+        deadline = time.monotonic() + REQUEST_BODY_TIMEOUT_SECONDS
+
+        # Fast path: the whole body is already buffered (tests, BytesIO).
+        try:
+            available = stream.peek(1) if hasattr(stream, "peek") else b""
+        except (OSError, ValueError):
+            available = b""
+        if available:
+            # peek() returns at most a chunk; still need the full read, but a
+            # socket timeout can be applied below.
+            pass
+
+        # Set a socket-level timeout when we can reach the underlying socket.
+        sock = None
+        for attr in ("_sock", "_socket", "raw", "_buffer"):
+            candidate = getattr(stream, attr, None)
+            if candidate is None:
+                continue
+            inner = getattr(candidate, "_sock", None) or candidate
+            if isinstance(inner, socket.socket):
+                sock = inner
+                break
+        if sock is not None:
+            try:
+                sock.settimeout(REQUEST_BODY_TIMEOUT_SECONDS)
+            except (OSError, ValueError):
+                sock = None
+
+        chunks = []
+        received = 0
+        try:
+            while received < length:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("Request body read timed out.")
+                try:
+                    chunk = stream.read(min(length - received, 65536))
+                except socket.timeout:
+                    raise TimeoutError("Request body read timed out.")
+                if not chunk:
+                    # EOF before the declared length — client stalled/closed.
+                    break
+                chunks.append(chunk)
+                received += len(chunk)
+        finally:
+            if sock is not None:
+                try:
+                    sock.settimeout(None)
+                except (OSError, ValueError):
+                    pass
+        if received < length:
+            raise TimeoutError(
+                f"Incomplete request body: got {received} of {length} bytes."
+            )
+        return b"".join(chunks)
 
     def query_param(self, environ: dict, name: str) -> str:
         return parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True).get(name, [""])[0]
@@ -2914,6 +3048,62 @@ def _escape_compose_dollars(value: str) -> str:
     literal text: ``Alice$Bob`` → ``Alice$$Bob`` renders as ``Alice$Bob``.
     """
     return value.replace("$", "$$")
+
+
+def _quote_dotenv_literal(value: str) -> str:
+    """SEC-115 review: render a user-supplied value as a literal dotenv value.
+
+    Docker Compose env_file parsing (v2+) honors single quotes: the content
+    between the quotes is taken literally — no ``${VAR}`` interpolation, no
+    backslash expansion. This blocks both Compose interpolation attacks and
+    dotenv backslash expansion for values that may contain ``$``, `\\`, or
+    quotes.
+
+    The function wraps the value in single quotes and escapes any embedded
+    single quotes by doubling them (the dotenv standard). Backslashes are
+    passed through as-is because they are literal inside single quotes.
+
+    Example: ``Alice$Bob`` → ``'Alice$Bob'`` (literal, no interpolation).
+    """
+    # Escape embedded single quotes by doubling them (dotenv convention).
+    escaped = value.replace("'", "''")
+    return f"'{escaped}'"
+
+
+def _compose_restricted_env() -> Dict[str, str]:
+    """SEC-115 review: explicit, restricted environment for docker compose.
+
+    The compose subprocess must NOT inherit the launcher's full environment.
+    A tenant name containing ``${LAUNCH_TOKEN_SECRET}`` or ``${SMTP_PASSWORD}``
+    would interpolate the launcher's private value into the tenant's container
+    if Compose sees those vars in its own environment. Instead of relying on
+    escaping alone, pass Compose an explicit minimal env that excludes every
+    launcher secret and credential.
+
+    Docker Compose itself needs only a handful of vars to run (PATH, HOME,
+    DOCKER_* context, etc.); everything else is tenant-safe or comes from
+    the per-instance env_file / secrets.env files it reads from disk.
+    """
+    # Allowlist: only pass through vars Compose itself needs.
+    allowed_prefixes = (
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TMPDIR",
+        "LANG",
+        "LC_",
+        "TERM",
+        "DOCKER_",
+        "COMPOSE_",
+        "XDG_",
+    )
+    restricted: Dict[str, str] = {}
+    for key, val in os.environ.items():
+        if any(key.startswith(prefix) for prefix in allowed_prefixes):
+            restricted[key] = val
+    return restricted
 
 
 def normalize_zone(value: str) -> str:
@@ -3256,7 +3446,30 @@ def main() -> None:
     host = os.environ.get("LAUNCH_BIND_HOST", "0.0.0.0")
     port = int(os.environ.get("LAUNCH_BIND_PORT", "8080"))
     print(f"ZTLP Launch listening on {host}:{port}; db={application.db_path}", flush=True)
-    with make_server(host, port, application) as httpd:
+
+    # SEC-119 review (P1): bound every accepted connection with a request
+    # deadline so a client that opens a socket and stalls (or declares a
+    # positive Content-Length and sends fewer bytes) cannot occupy the
+    # single-worker synchronous server forever — /health and all other
+    # endpoints would otherwise stall behind it.
+    class _TimeoutRequestHandler(WSGIRequestHandler):
+        def handle(self) -> None:
+            try:
+                self.connection.settimeout(REQUEST_BODY_TIMEOUT_SECONDS)
+            except (OSError, ValueError):
+                pass
+            try:
+                super().handle()
+            finally:
+                try:
+                    self.connection.settimeout(None)
+                except (OSError, ValueError):
+                    pass
+
+    with make_server(
+        host, port, application,
+        handler_class=_TimeoutRequestHandler,
+    ) as httpd:
         httpd.serve_forever()
 
 

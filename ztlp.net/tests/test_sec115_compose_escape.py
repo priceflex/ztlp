@@ -25,12 +25,7 @@ import unittest
 from http import HTTPStatus
 from urllib.parse import urlencode
 
-from launch_app.app import LaunchApp
-
-
-def _escape_compose_dollars(value: str) -> str:
-    """Double every $ so Docker Compose treats it literally."""
-    return value.replace("$", "$$")
+from launch_app.app import LaunchApp, _escape_compose_dollars
 
 
 class SEC115ComposeDollarEscapeTest(unittest.TestCase):
@@ -282,6 +277,75 @@ class SEC115ComposeDollarEscapeTest(unittest.TestCase):
         self.assertEqual("$${VAR}", _escape_compose_dollars("${VAR}"))
         self.assertEqual("no dollars", _escape_compose_dollars("no dollars"))
         self.assertEqual("$$$$", _escape_compose_dollars("$$"))
+
+    def test_generated_compose_file_contains_exact_escaped_values(self):
+        """SEC-115 review (P2): assert the EXACT escaped values in the
+        generated compose file, not just the absence of the secret. A
+        regression that drops escaping (or writes the raw value) must fail
+        here even though the raw secret happens to be absent from the file.
+        """
+        self._claim_and_provision()
+
+        instance_dirs = [
+            d for d in os.listdir(self.instance_root.name)
+            if os.path.isdir(os.path.join(self.instance_root.name, d))
+        ]
+        self.assertGreaterEqual(len(instance_dirs), 1)
+
+        found_admin_name_line = False
+        for d in instance_dirs:
+            compose_path = os.path.join(self.instance_root.name, d, "docker-compose.yml")
+            if not os.path.isfile(compose_path):
+                continue
+            with open(compose_path) as fh:
+                compose_text = fh.read()
+
+            # Exact escaped value: input "Admin $LAUNCH_TOKEN_SECRET" must
+            # appear as "Admin $$LAUNCH_TOKEN_SECRET" (Compose renders $$
+            # back to a single literal $ at container start).
+            expected = _escape_compose_dollars("Admin $LAUNCH_TOKEN_SECRET")
+            self.assertEqual("Admin $$LAUNCH_TOKEN_SECRET", expected)
+            if f"ZTLP_BOOTSTRAP_ADMIN_NAME: \"{expected}\"" in compose_text:
+                found_admin_name_line = True
+            # The raw (unescaped) form must never appear.
+            self.assertNotIn(
+                'ZTLP_BOOTSTRAP_ADMIN_NAME: "Admin $LAUNCH_TOKEN_SECRET"',
+                compose_text,
+                f"Unescaped admin name in compose for dir {d}",
+            )
+
+        self.assertTrue(
+            found_admin_name_line,
+            "No generated compose file carried the exact escaped "
+            "ZTLP_BOOTSTRAP_ADMIN_NAME value",
+        )
+
+    def test_generated_instance_env_contains_single_quoted_literal_values(self):
+        """SEC-115 review (P2): instance.env user values must be written in
+        the literal single-quoted dotenv shape so no consumer can expand
+        them. Exact-match assertions, not just absence-of-secret checks.
+        """
+        self._claim_and_provision()
+
+        instance_dirs = [
+            d for d in os.listdir(self.instance_root.name)
+            if os.path.isdir(os.path.join(self.instance_root.name, d))
+        ]
+        self.assertGreaterEqual(len(instance_dirs), 1)
+
+        for d in instance_dirs:
+            env_path = os.path.join(self.instance_root.name, d, "instance.env")
+            if not os.path.isfile(env_path):
+                continue
+            with open(env_path) as fh:
+                env_text = fh.read()
+
+            # Org name "Dollar Corp" must be single-quoted literal.
+            self.assertIn("ZTLP_ORG_NAME='Dollar Corp'", env_text)
+            # Zone likewise.
+            self.assertIn("ZTLP_ZONE=", env_text)
+            # No raw unquoted org name line (regression: raw write-back).
+            self.assertNotIn("\nZTLP_ORG_NAME=Dollar Corp\n", env_text)
 
 
 if __name__ == "__main__":

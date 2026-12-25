@@ -164,8 +164,16 @@ class SEC117LoserKeyCannotOverwriteWinnerTest(unittest.TestCase):
         """A second confirm with a DIFFERENT pubkey that shares the first
         16 chars must NOT overwrite the winner in instance.env."""
         _claim, token_id = self._start_and_claim()
-        winner = "aabb" + "cc" * 30  # starts with "aabbcc..."
-        loser = "aabb" + "dd" * 30   # same 16-char prefix, different suffix
+        # SEC-117 review (P2): the pair MUST actually share the exact same
+        # 16-char prefix, or the test silently exercises the different-prefix
+        # branch and misses the case SEC-117 exists to cover.
+        prefix16 = "0123456789abcdef"
+        winner = prefix16 + "cc" * 24   # 64 hex chars
+        loser = prefix16 + "dd" * 24    # same 16-char prefix, different suffix
+        self.assertEqual(64, len(winner))
+        self.assertEqual(64, len(loser))
+        self.assertEqual(winner[:16], loser[:16], "test setup broken: keys must share the 16-char prefix")
+        self.assertNotEqual(winner, loser)
 
         # First bind: legit admin wins.
         s1, _h1, b1 = self._post_form("/api/enrollment/confirm", {
@@ -217,8 +225,15 @@ class SEC117LoserKeyCannotOverwriteWinnerTest(unittest.TestCase):
         confirm. The race-refused branch must enforce the recorded winner —
         never install the loser's key into the empty file binding."""
         _claim, token_id = self._start_and_claim()
-        winner = "aabbcc" + "11" * 29  # 64 hex chars
-        loser = "aabbcc" + "22" * 29   # same first 16 chars, different tail
+        # SEC-117 review (P2): same explicit shared 16-char prefix, asserted
+        # before any request is sent.
+        prefix16 = "fedcba9876543210"
+        winner = prefix16 + "11" * 24  # 64 hex chars
+        loser = prefix16 + "22" * 24   # same first 16 chars, different tail
+        self.assertEqual(64, len(winner))
+        self.assertEqual(64, len(loser))
+        self.assertEqual(winner[:16], loser[:16], "test setup broken: keys must share the 16-char prefix")
+        self.assertNotEqual(winner, loser)
 
         # 1. Legit admin confirms BEFORE provisioning (pre-provision confirm).
         s1, _h1, b1 = self._post_form("/api/enrollment/confirm", {

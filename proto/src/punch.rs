@@ -627,9 +627,16 @@ pub async fn execute_punch(
                 }
 
                 if is_punch_notify(data) {
-                    // We received a PUNCH_NOTIFY — parse it and start punching
-                    // those addrs too. Only endpoints belonging to the peer we
-                    // are punching are allowed to join the response set.
+                    // We received a PUNCH_NOTIFY — only trust notifications
+                    // coming from the configured NS address, and only endpoints
+                    // belonging to the peer we are punching.
+                    if from != ns_addr {
+                        debug!(
+                            "punch: ignoring PUNCH_NOTIFY from non-NS sender {} (expected {})",
+                            from, ns_addr
+                        );
+                        continue;
+                    }
                     if let Ok((notify_node_id, new_endpoints)) = decode_punch_notify(data) {
                         if &notify_node_id != peer_node_id {
                             debug!(

@@ -249,13 +249,11 @@ impl FecDecoder {
             };
         }
 
-        // PR #204 review #7/#8: capacity is enforced at insert time (O(1)
-        // amortized via eviction_order); the TTL sweep runs on a timer, not
-        // on every packet. An existing group is never evicted here (review
-        // #7: evicting the group a packet belongs to destroyed data needed
-        // for recovery).
-        self.ensure_capacity_for(group_id);
+        // PR #204 review #7/#8: run the timer-based TTL sweep BEFORE queuing
+        // the incoming group so the sweep never strips the newly queued
+        // group's eviction entry before it is inserted into `self.groups`.
         self.maybe_ttl_sweep();
+        self.ensure_capacity_for(group_id);
 
         let group = self.groups.entry(group_id).or_insert_with(|| FecGroup {
             size: group_size,
@@ -298,14 +296,11 @@ impl FecDecoder {
             return None;
         }
 
-        // PR #204 review #7: parity for an ALREADY-STORED group must never
-        // evict that group — the pre-fix `gc_old_groups` ran before the
-        // lookup and could delete the oldest pending group (the very group
-        // the parity was meant to recover) immediately before recovery.
-        // Capacity eviction only happens for NEW groups; the TTL sweep is
-        // time-based (review #8).
-        self.ensure_capacity_for(group_id);
+        // PR #204 review #7/#8: run the timer-based TTL sweep BEFORE queuing
+        // the incoming group so the sweep never strips the newly queued
+        // group's eviction entry before it is inserted into `self.groups`.
         self.maybe_ttl_sweep();
+        self.ensure_capacity_for(group_id);
 
         let group = self.groups.entry(group_id).or_insert_with(|| FecGroup {
             size: group_size,

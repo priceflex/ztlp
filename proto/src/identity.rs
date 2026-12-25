@@ -448,8 +448,17 @@ impl NodeIdentity {
                         .unwrap_or(0),
                 ));
 
-                // PR #204 review #10: remove the temp file unless the rename
-                // succeeds.
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)
+                    .map_err(IdentityError::Io)?;
+
+                // Arm the cleanup guard only after exclusive creation succeeds so a
+                // collision (EEXIST from a stale temp name after PID reuse) leaves any
+                // pre-existing file at this path untouched. The guard still removes the
+                // temp file on every subsequent failure path (write, sync, rename).
                 struct TmpGuard<'a>(&'a Path);
                 impl Drop for TmpGuard<'_> {
                     fn drop(&mut self) {
@@ -459,12 +468,6 @@ impl NodeIdentity {
                 let _tmp_guard = TmpGuard(&tmp);
 
                 // 0600 at create time — the secret is never world-readable.
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&tmp)
-                    .map_err(IdentityError::Io)?;
                 file.set_permissions(std::fs::Permissions::from_mode(0o600))
                     .map_err(IdentityError::Io)?;
                 file.write_all(json.as_bytes()).map_err(IdentityError::Io)?;

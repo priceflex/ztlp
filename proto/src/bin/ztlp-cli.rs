@@ -2607,7 +2607,18 @@ fn write_secret_file_private(path: &Path, contents: &[u8]) -> std::io::Result<()
             .unwrap_or(0),
     ));
 
-    // PR #204 review #10: remove the temp file unless the rename succeeds.
+    // Open with 0600 AT CREATE TIME — the secret never exists on disk
+    // with looser permissions.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+
+    // Arm the cleanup guard only after exclusive creation succeeds so a
+    // collision (EEXIST from a stale temp name after PID reuse) leaves any
+    // pre-existing file at this path untouched. The guard still removes the
+    // temp file on every subsequent failure path (write, sync, rename).
     struct TmpGuard<'a>(&'a Path);
     impl Drop for TmpGuard<'_> {
         fn drop(&mut self) {
@@ -2616,13 +2627,6 @@ fn write_secret_file_private(path: &Path, contents: &[u8]) -> std::io::Result<()
     }
     let _tmp_guard = TmpGuard(&tmp);
 
-    // Open with 0600 AT CREATE TIME — the secret never exists on disk
-    // with looser permissions.
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
     // Enforce the mode even if the file already existed (create_new fails
     // then, but be explicit) — and propagate any failure.
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
@@ -2668,6 +2672,15 @@ fn write_secret_file_private(path: &Path, contents: &[u8]) -> std::io::Result<()
         ))
     };
 
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+
+    // Arm the cleanup guard only after exclusive creation succeeds so a
+    // collision (EEXIST from a stale temp name after PID reuse) leaves any
+    // pre-existing file at this path untouched. The guard still removes the
+    // temp file on every subsequent failure path (write, sync, rename).
     struct TmpGuard<'a>(&'a Path);
     impl Drop for TmpGuard<'_> {
         fn drop(&mut self) {
@@ -2678,7 +2691,6 @@ fn write_secret_file_private(path: &Path, contents: &[u8]) -> std::io::Result<()
 
     {
         use std::io::Write;
-        let mut file = std::fs::File::create(&tmp)?;
         file.write_all(contents)?;
         file.sync_all()?;
     }
@@ -6311,6 +6323,18 @@ async fn cmd_listen(
         (true, Some(t)) => eprintln!(
             "  NS records: signature-verified against the pinned --ns-key (NS {})",
             t.addr
+        ),
+        // PR #204 review (gateway_ns_verify.rs:396): with a resolvable
+        // --ns-server but no --ns-key, SEC-93 rejects every NS record, so
+        // name-based policy checks (GROUP/USER/DEVICE rules) can NEVER
+        // match. The old message only said records were "not
+        // signature-verified", which understated the consequence and relied
+        // on a debug-level log line hidden at the default level. Say
+        // plainly that NS-based rules cannot match and what to do.
+        (false, Some(t)) => eprintln!(
+            "  NS records: NOT signature-verified and NS-based rules CANNOT MATCH \
+             (no --ns-key pinned; every NS lookup is rejected by SEC-93 — pass the \
+             zone's NS key to enable name-based policy, or remove --ns-server)"
         ),
         _ => eprintln!(
             "  NS records: NOT signature-verified (no --ns-key; pass the zone's NS key to pin it)"

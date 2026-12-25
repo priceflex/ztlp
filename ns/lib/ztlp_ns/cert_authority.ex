@@ -65,6 +65,14 @@ defmodule ZtlpNs.CertAuthority do
     key_type = Keyword.get(opts, :key_type, :ecdsa_p256)
     ZtlpNs.CertAuthority.validate_key_type!(key_type)
 
+    # Check for oracle mode in the caller's process — [SEC-164][CR-155][LOW]
+    if System.get_env("ZTLP_CA_MODE") == "oracle" do
+      raise ArgumentError, """
+      Oracle CA mode is not supported until hardware-backed root key custody is implemented.
+      Remove ZTLP_CA_MODE=oracle and use a software root key only if local custody is acceptable.
+      """
+    end
+
     opts =
       if Keyword.has_key?(opts, :passphrase) do
         opts
@@ -273,12 +281,13 @@ defmodule ZtlpNs.CertAuthority do
     passphrase = Keyword.get(opts, :passphrase) || default_passphrase()
     ca_dir = state.ca_dir
 
-    # Check for oracle mode
-    oracle_mode = System.get_env("ZTLP_CA_MODE") == "oracle"
-    if oracle_mode do
-      Logger.info("[CertAuthority] Oracle mode enabled — root key operations will be delegated to Signing Oracle")
-      # For now, still generate locally but warn that oracle should be configured
-      # Full oracle integration will come in the signing-oracle implementation
+    # Check for oracle mode — [SEC-164][CR-155][LOW] hardware-backed root key custody is
+    # not implemented; reject before generating/persisting/loading/using a software root key.
+    if System.get_env("ZTLP_CA_MODE") == "oracle" do
+      raise ArgumentError, """
+      Oracle CA mode is not supported until hardware-backed root key custody is implemented.
+      Remove ZTLP_CA_MODE=oracle and use a software root key only if local custody is acceptable.
+      """
     end
 
     # Ensure directory exists

@@ -65,6 +65,7 @@ defmodule ZtlpNs.EndpointAuth do
   alias ZtlpNs.{Crypto, Record, Store}
 
   @pin_table :ztlp_ns_endpoint_auth_pins
+  @replay_table :ztlp_ns_endpoint_auth_replay
 
   # How far the claimed timestamp may drift from NS's clock (replay
   # protection). Generous enough for real clock skew across a WAN
@@ -83,6 +84,10 @@ defmodule ZtlpNs.EndpointAuth do
       :ets.new(@pin_table, [:named_table, :set, :public, write_concurrency: true])
     end
 
+    if :ets.whereis(@replay_table) == :undefined do
+      :ets.new(@replay_table, [:named_table, :set, :public, write_concurrency: true])
+    end
+
     :ok
   end
 
@@ -94,27 +99,34 @@ defmodule ZtlpNs.EndpointAuth do
   `:stale_timestamp`, `:invalid_signature`, `:not_key_owner`,
   `:pubkey_mismatch`.
   """
-  @spec verify_and_bind(binary(), non_neg_integer(), binary(), binary()) ::
+  @spec verify_and_bind(0x0A | 0x0C, binary(), non_neg_integer(), binary(), binary(), binary()) ::
           :ok | {:error, atom()}
-  def verify_and_bind(node_id, timestamp, sig, pubkey)
-      when is_binary(node_id) and byte_size(node_id) == 16 and is_integer(timestamp) and
-             is_binary(sig) and is_binary(pubkey) do
+  def verify_and_bind(operation, node_id, timestamp, sig, pubkey, reported_wire)
+      when operation in [0x0A, 0x0C] and is_binary(node_id) and byte_size(node_id) == 16 and
+             is_integer(timestamp) and is_binary(sig) and is_binary(pubkey) and
+             is_binary(reported_wire) do
     with :ok <- check_timestamp(timestamp),
-         :ok <- check_signature(node_id, timestamp, sig, pubkey),
+         :ok <- check_replay({operation, node_id}, timestamp),
+         :ok <- check_signature(operation, node_id, timestamp, sig, pubkey, reported_wire),
          :ok <- check_ownership(node_id, pubkey) do
       :ok
     end
   end
 
-  def verify_and_bind(_node_id, _timestamp, _sig, _pubkey), do: {:error, :malformed}
+  def verify_and_bind(_operation, _node_id, _timestamp, _sig, _pubkey, _reported_wire),
+    do: {:error, :malformed}
 
   @doc """
-  Clear all pins (used in tests).
+  Clear all pins and replay state (used in tests).
   """
   @spec clear_pins() :: :ok
   def clear_pins do
     if :ets.whereis(@pin_table) != :undefined do
       :ets.delete_all_objects(@pin_table)
+    end
+
+    if :ets.whereis(@replay_table) != :undefined do
+      :ets.delete_all_objects(@replay_table)
     end
 
     :ok
@@ -132,8 +144,10 @@ defmodule ZtlpNs.EndpointAuth do
     end
   end
 
-  defp check_signature(node_id, timestamp, sig, pubkey) do
-    message = <<node_id::binary-size(16), timestamp::unsigned-big-64>>
+  defp check_signature(operation, node_id, timestamp, sig, pubkey, reported_wire) do
+    # [SEC-165][CR-156][LOW] Bind the endpoint operation, node_id, timestamp, and all
+    # reported addresses to the signed authorization.
+    message = endpoint_action_message(operation, node_id, timestamp, reported_wire)
 
     if Crypto.verify(message, sig, pubkey) do
       :ok
@@ -187,13 +201,27 @@ defmodule ZtlpNs.EndpointAuth do
     end
   end
 
-  # O(1) ownership check: the Store maintains a node_id → name index (see
-  # Store.lookup_by_node_id/1), maintained on insert of KEY/DEVICE records.
-  # This replaces the previous full record-table scan, which copied every
-  # record on each signed 0x0A/0x0C request — O(N²) CPU at fleet scale
-  # (issue #137). A single index read + one record lookup is the hot path
-  # now; the index is defensive and falls back to :not_found (→ TOFU) if it
-  # is unavailable, which is the safe direction.
+  @doc false
+  def endpoint_action_message(operation, node_id, timestamp, reported_wire)
+      when operation in [0x0A, 0x0C] and is_binary(reported_wire) do
+    # [SEC-165] Bind the endpoint operation, node_id, timestamp, and the complete
+    # reported-address payload (wire format: count byte followed by entries) to the
+    # signed authorization. The wire payload is signed verbatim so an observed
+    # authorization cannot be reused to store different addresses.
+    <<operation::8, node_id::binary-size(16), timestamp::unsigned-big-64,
+      byte_size(reported_wire)::unsigned-big-16>> <> reported_wire
+  end
+
+  @doc false
+  def check_replay(node_id, timestamp) do
+    key = {node_id, timestamp}
+
+    case :ets.insert_new(@replay_table, {key, true}) do
+      true -> :ok
+      false -> {:error, :replay_detected}
+    end
+  end
+
   defp find_registered_pubkey(node_id) do
     node_id_hex = Base.encode16(node_id, case: :lower)
 

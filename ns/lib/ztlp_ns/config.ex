@@ -342,6 +342,39 @@ defmodule ZtlpNs.Config do
 
 
   @doc """
+  Whether component authentication is required for namespace queries.
+
+  [SEC-167][CR-157][LOW] When true, namespace reads (0x01) require an authenticated
+  component identity before serving records. The caller must appear in the configured
+  allowlist (`component_allowlist/0`). Unsigned UDP queries are rejected when this is
+  enabled.
+
+  Set `ZTLP_NS_COMPONENT_AUTH_ENABLED=true` to enforce.
+  Default: `false` (backward-compatible with existing deployments).
+  """
+  @spec component_auth_enabled?() :: boolean()
+  def component_auth_enabled? do
+    case System.get_env("ZTLP_NS_COMPONENT_AUTH_ENABLED") do
+      val when val in ["true", "1", "yes"] -> true
+      nil -> Application.get_env(:ztlp_ns, :component_auth_enabled, false)
+      _ -> false
+    end
+  end
+
+  @doc """
+  Allowlist of component IPs permitted to make namespace queries when
+  `component_auth_enabled?/0` is true.
+
+  Returns a list of IP tuples (e.g., `{127, 0, 0, 1}` for IPv4). An empty
+  list means no components are allowed. Configure via
+  `config :ztlp_ns, :component_allowlist, [{127, 0, 0, 1}]`.
+  """
+  @spec component_allowlist() :: [:inet.ip_address()]
+  def component_allowlist do
+    Application.get_env(:ztlp_ns, :component_allowlist, [])
+  end
+
+  @doc """
   Whether PEER_ENDPOINTS (0x0A) and PUNCH_REPORT (0x0C) requests must
   carry a valid Ed25519 signature over the claimed node_id before their
   reported/learned endpoints are written to the EndpointStore.

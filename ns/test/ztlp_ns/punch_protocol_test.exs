@@ -40,14 +40,21 @@ defmodule ZtlpNs.PunchProtocolTest do
     {pub, priv}
   end
 
-  defp sign_endpoint_claim(node_id, timestamp, priv) do
-    message = <<node_id::binary-size(16), timestamp::unsigned-big-64>>
+  defp sign_endpoint_claim(operation, node_id, timestamp, reported \\ <<0::8>>, priv) do
+    # [SEC-165] The signature covers the operation byte, node_id, timestamp, and the
+    # complete reported-address wire payload (count byte + entries) exactly as the
+    # server reconstructs them in EndpointAuth.endpoint_action_message/4:
+    #   <<operation::8, node_id::16, timestamp::64, byte_size(reported_wire)::16>> <> reported_wire
+    message =
+      <<operation::8, node_id::binary-size(16), timestamp::unsigned-big-64,
+        byte_size(reported)::unsigned-big-16>> <> reported
+
     Crypto.sign(message, priv)
   end
 
   defp build_v2_peer_endpoints_request(requester_id, target_id, {pub, priv}, reported \\ <<0::8>>) do
     timestamp = System.system_time(:second)
-    sig = sign_endpoint_claim(requester_id, timestamp, priv)
+    sig = sign_endpoint_claim(0x0A, requester_id, timestamp, reported, priv)
 
     <<0x0A, requester_id::binary-size(16), target_id::binary-size(16),
       timestamp::unsigned-big-64, sig::binary-size(64), pub::binary-size(32),
@@ -56,7 +63,7 @@ defmodule ZtlpNs.PunchProtocolTest do
 
   defp build_v2_punch_report(node_id, {pub, priv}, reported \\ <<0::8>>) do
     timestamp = System.system_time(:second)
-    sig = sign_endpoint_claim(node_id, timestamp, priv)
+    sig = sign_endpoint_claim(0x0C, node_id, timestamp, reported, priv)
 
     <<0x0C, node_id::binary-size(16), timestamp::unsigned-big-64,
       sig::binary-size(64), pub::binary-size(32), reported::binary>>

@@ -118,19 +118,30 @@ pub struct SoftwareIdentityProvider {
 
 impl SoftwareIdentityProvider {
     /// Create a new software identity provider from an existing identity.
-    pub fn new(identity: NodeIdentity) -> Self {
+    ///
+    /// SEC-95 fix: Validate that the public key is exactly 32 bytes before
+    /// copying into the fixed-size array. Return an error instead of panicking
+    /// if the key is malformed (e.g., wrong length from a corrupted identity file).
+    pub fn new(identity: NodeIdentity) -> Result<Self, String> {
+        if identity.static_public_key.len() != 32 {
+            return Err(format!(
+                "identity public key must be exactly 32 bytes, got {}",
+                identity.static_public_key.len()
+            ));
+        }
+
         let mut public_key_array = [0u8; 32];
         public_key_array.copy_from_slice(&identity.static_public_key);
-        Self {
+        Ok(Self {
             identity,
             public_key_array,
-        }
+        })
     }
 
     /// Generate a fresh software identity.
     pub fn generate() -> Result<Self, String> {
         let identity = NodeIdentity::generate().map_err(|e| e.to_string())?;
-        Ok(Self::new(identity))
+        Self::new(identity)
     }
 
     /// Get a reference to the underlying [`NodeIdentity`].
@@ -442,6 +453,38 @@ mod tests {
     }
 
     #[test]
+    fn test_software_provider_new_from_identity() {
+        let identity = NodeIdentity::generate().expect("should generate");
+        let provider = SoftwareIdentityProvider::new(identity).expect("should construct provider");
+        assert_eq!(provider.provider(), IdentityProvider::Software);
+    }
+
+    /// SEC-95 regression: an identity with a malformed (wrong-length) public
+    /// key must be rejected by the constructor instead of panicking across
+    /// the C boundary.
+    #[test]
+    fn test_software_provider_new_rejects_wrong_length_pubkey() {
+        let mut identity = NodeIdentity::generate().expect("should generate");
+        identity.static_public_key = vec![0xAB; 31]; // too short
+        let err = match SoftwareIdentityProvider::new(identity) {
+            Ok(_) => panic!("31-byte pubkey must be rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("32 bytes"),
+            "error should mention required length: {err}"
+        );
+
+        let mut identity = NodeIdentity::generate().expect("should generate");
+        identity.static_public_key = vec![0xAB; 33]; // too long
+        assert!(SoftwareIdentityProvider::new(identity).is_err());
+
+        let mut identity = NodeIdentity::generate().expect("should generate");
+        identity.static_public_key = vec![]; // empty
+        assert!(SoftwareIdentityProvider::new(identity).is_err());
+    }
+
+    #[test]
     fn test_software_provider_node_id() {
         let provider = SoftwareIdentityProvider::generate().unwrap();
         let node_id = provider.node_id();
@@ -495,7 +538,7 @@ mod tests {
     fn test_software_provider_from_identity() {
         let identity = NodeIdentity::generate().unwrap();
         let expected_node_id = identity.node_id;
-        let provider = SoftwareIdentityProvider::new(identity);
+        let provider = SoftwareIdentityProvider::new(identity).expect("should construct provider");
         assert_eq!(*provider.node_id(), expected_node_id);
     }
 

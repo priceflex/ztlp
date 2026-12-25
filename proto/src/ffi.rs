@@ -380,7 +380,15 @@ pub extern "C" fn ztlp_identity_from_file(path: *const c_char) -> *mut ZtlpIdent
     };
     match NodeIdentity::load(Path::new(path_str)) {
         Ok(node_identity) => {
-            let provider = SoftwareIdentityProvider::new(node_identity);
+            // SEC-95 fix: Validate public key length before constructing provider.
+            // Return error instead of panicking if the key is malformed.
+            let provider = match SoftwareIdentityProvider::new(node_identity) {
+                Ok(p) => p,
+                Err(e) => {
+                    set_last_error(&format!("invalid identity file: {e}"));
+                    return std::ptr::null_mut();
+                }
+            };
             let node_id_hex = hex::encode(provider.node_id().as_bytes());
             let pubkey_hex = hex::encode(provider.public_key());
             let identity = ZtlpIdentity {
@@ -848,6 +856,110 @@ pub extern "C" fn ztlp_connect(
     ZtlpResult::Ok as i32
 }
 
+/// Load the configured gateway key pins (base64-encoded 32-byte X25519 static
+/// keys) from `~/.ztlp/config.toml` for FFI connection paths.
+///
+/// SEC-91/SEC-92 fix: The public pinning API (`ztlp_pin_gateway_key`) promises
+/// that subsequent connections reject gateways whose static key does not match a
+/// pin. The async and blocking connection paths (`do_connect`, `do_connect_sync`)
+/// previously finalized sessions without comparing the responder's static key
+/// with these pins, so a redirected connection could authenticate the wrong
+/// gateway.
+///
+/// Available in BOTH builds (tokio-runtime and ios-sync): pin verification is
+/// part of the synchronous handshake too, so the helper must not be gated on
+/// tokio. Parsing uses the `toml` crate (already a core dependency), which
+/// handles multiline arrays, comments, and quoted strings correctly.
+///
+/// Fail-closed semantics:
+/// * No config file on disk -> `Ok(vec![])` (nothing pinned; empty pin list
+///   accepts any peer, matching `HandshakeContext::verify_gateway_pin`).
+/// * Config file present but unreadable or unparseable, or a `pinned_gateway_keys`
+///   entry that is not base64 or not 32 bytes -> `Err` (a damaged pin must
+///   disable the connection, not silently disable pin verification).
+///
+/// The config path mirrors `ztlp_pin_gateway_key` (`dirs::home_dir()`). The
+/// `dirs` dependency is optional and only enabled by the `tokio-runtime`
+/// feature, so ios-sync builds (which must stay tokio-free) fall back to the
+/// `HOME` environment variable instead.
+#[cfg(any(
+    feature = "tokio-runtime",
+    any(target_os = "ios", feature = "ios-sync")
+))]
+fn load_gateway_pins_for_ffi() -> Result<Vec<[u8; 32]>, String> {
+    use base64::Engine;
+
+    let config_path = ffi_config_path();
+    let contents = match std::fs::read_to_string(&config_path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "cannot read gateway pin config {}: {e}",
+                config_path.display()
+            ));
+        }
+    };
+
+    let doc: toml::Value = toml::from_str(&contents)
+        .map_err(|e| format!("invalid gateway pin config {}: {e}", config_path.display()))?;
+    let Some(keys) = doc.get("pinned_gateway_keys") else {
+        return Ok(Vec::new());
+    };
+    let mut pins = Vec::new();
+    for item in keys.as_array().ok_or_else(|| {
+        format!(
+            "pinned_gateway_keys in {} must be an array of base64 strings",
+            config_path.display()
+        )
+    })? {
+        let key_str = item.as_str().ok_or_else(|| {
+            format!(
+                "pinned_gateway_keys entry in {} is not a string",
+                config_path.display()
+            )
+        })?;
+        match base64::engine::general_purpose::STANDARD.decode(key_str.trim()) {
+            Ok(bytes) if bytes.len() == 32 => {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&bytes);
+                pins.push(arr);
+            }
+            Ok(bytes) => {
+                return Err(format!(
+                    "pinned_gateway_keys entry in {} is {} bytes (expected 32)",
+                    config_path.display(),
+                    bytes.len()
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "pinned_gateway_keys entry in {} is not valid base64: {e}",
+                    config_path.display()
+                ));
+            }
+        }
+    }
+    Ok(pins)
+}
+
+/// Config file location for the FFI pin loader: `dirs::home_dir()` when the
+/// optional `dirs` dependency is available (tokio-runtime builds), else the
+/// `HOME` environment variable (ios-sync builds must stay tokio-free).
+#[cfg(any(
+    feature = "tokio-runtime",
+    any(target_os = "ios", feature = "ios-sync")
+))]
+fn ffi_config_path() -> std::path::PathBuf {
+    #[cfg(feature = "tokio-runtime")]
+    let home = dirs::home_dir();
+    #[cfg(not(feature = "tokio-runtime"))]
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+
+    home.map(|h| h.join(".ztlp").join("config.toml"))
+        .unwrap_or_else(|| std::path::PathBuf::from(".ztlp/config.toml"))
+}
+
 /// Perform the actual Noise_XX handshake over UDP.
 #[cfg(feature = "tokio-runtime")]
 async fn do_connect(
@@ -987,6 +1099,19 @@ async fn do_connect(
     // Verify handshake completed
     if !ctx.is_finished() {
         return Err("handshake did not complete after 3 messages".to_string());
+    }
+
+    // SEC-91 fix: Verify the responder's static key against the configured
+    // gateway pins BEFORE finalizing the session. The public pinning API
+    // (`ztlp_pin_gateway_key`) promises that subsequent connections reject
+    // gateways whose static key does not match a pin. Without this check,
+    // a redirected connection could authenticate the wrong gateway.
+    // Fail closed: a damaged pin config aborts the connection instead of
+    // silently skipping verification.
+    let gateway_pins = load_gateway_pins_for_ffi()?;
+    if !gateway_pins.is_empty() {
+        ctx.verify_gateway_pin(&gateway_pins)
+            .map_err(|e| format!("gateway pin verification failed: {e}"))?;
     }
 
     let peer_node_id = NodeId::from_bytes(recv2_header.src_node_id);
@@ -5962,6 +6087,16 @@ fn do_connect_sync(
 
     if !ctx.is_finished() {
         return Err("handshake did not complete after 3 messages".to_string());
+    }
+
+    // SEC-92 fix: Same gateway pin verification for the sync path.
+    // Fail closed: a damaged pin config aborts the connection instead of
+    // silently skipping verification. This helper is available in the
+    // ios-sync (no-tokio) build too — see `load_gateway_pins_for_ffi`.
+    let gateway_pins = load_gateway_pins_for_ffi()?;
+    if !gateway_pins.is_empty() {
+        ctx.verify_gateway_pin(&gateway_pins)
+            .map_err(|e| format!("gateway pin verification failed: {e}"))?;
     }
 
     let peer_node_id = crate::identity::NodeId::from_bytes(recv2_header.src_node_id);

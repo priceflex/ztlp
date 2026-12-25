@@ -2543,20 +2543,46 @@ class LaunchApp:
         a trusted proxy. Without this check, an attacker can spoof X-Forwarded-For
         to bypass onboarding IP quotas or pollute audit logs with forged IPs.
 
+        SEC-225 review (P1): Walk X-Forwarded-For from right to left, skipping
+        only trusted proxies, to find the first untrusted client address. This
+        prevents attackers from forging the first XFF value to bypass quotas.
+
         Production runs behind a reverse proxy that sets HTTP_X_FORWARDED_FOR.
-        The first value in the list is the original client. Fall back to
-        REMOTE_ADDR for direct connections or untrusted peers, then to 'unknown'.
+        The rightmost untrusted value in the list is the original client. Fall
+        back to REMOTE_ADDR for direct connections or untrusted peers, then to
+        'unknown'.
         """
         remote_addr = environ.get("REMOTE_ADDR", "").strip()
         is_trusted = self._is_trusted_proxy(remote_addr)
         
         if is_trusted:
-            # Peer is a trusted proxy — accept its forwarded client IP claim.
+            # Peer is a trusted proxy — walk XFF from right to left, skipping
+            # trusted proxies, to find the first untrusted client address.
             xff = environ.get("HTTP_X_FORWARDED_FOR", "")
             if xff:
-                first = xff.split(",")[0].strip()
-                if first:
-                    return first
+                # Split into individual addresses and walk from right to left
+                addresses = [addr.strip() for addr in xff.split(",")]
+                
+                # Walk backwards through the chain
+                for addr in reversed(addresses):
+                    if not addr:
+                        continue
+                    
+                    # Check if this address is a trusted proxy
+                    is_addr_trusted = self._is_trusted_proxy(addr)
+                    
+                    if not is_addr_trusted:
+                        # This is the first untrusted address — it's the real client
+                        # Validate it's a proper IP address before returning
+                        import ipaddress
+                        try:
+                            ipaddress.ip_address(addr)
+                            return addr
+                        except ValueError:
+                            # Invalid IP in XFF, skip it
+                            continue
+                
+                # All addresses in XFF are trusted or invalid — fall through to REMOTE_ADDR
         
         # Peer is NOT trusted, or no XFF header — use direct connection address.
         return remote_addr or "unknown"

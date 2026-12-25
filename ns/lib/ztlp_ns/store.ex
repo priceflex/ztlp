@@ -63,6 +63,19 @@ defmodule ZtlpNs.Store do
   @spec mnesia_wait_timeout() :: pos_integer()
   def mnesia_wait_timeout, do: @mnesia_wait_timeout_ms
 
+  @doc """
+  Rebuild the pubkey and node_id indexes from the records table.
+
+  Called after cluster transitions (join/leave) that replace the local
+  schema, since the index tables are not part of the cluster's replicated
+  tables and must be re-derived from the records. See Greptile #4.
+  """
+  @spec rebuild_indexes() :: :ok
+  def rebuild_indexes do
+    backfill_pubkey_index()
+    backfill_node_id_index()
+  end
+
   @spec start_link(any()) :: GenServer.on_start()
   def start_link(_args) do
     GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
@@ -228,8 +241,18 @@ defmodule ZtlpNs.Store do
               [{@records_table, _key, existing}] when existing.serial >= record.serial ->
                 :mnesia.abort(:stale_serial)
 
-              [{@records_table, _key, _existing}] ->
-                acc
+              [{@records_table, _key, existing}] ->
+                # SEC-56: Check ownership before allowing replacement
+                # If existing record has a different public key, reject the write
+                existing_pubkey = Map.get(existing.data, :public_key) || Map.get(existing.data, "public_key")
+                new_pubkey = Map.get(record.data, :public_key) || Map.get(record.data, "public_key")
+                
+                if existing_pubkey && new_pubkey && existing_pubkey != new_pubkey do
+                  # Different keys trying to claim the same name - reject
+                  :mnesia.abort(:ownership_conflict)
+                else
+                  acc
+                end
 
               [] ->
                 MapSet.put(acc, key)
@@ -335,7 +358,13 @@ defmodule ZtlpNs.Store do
             :mnesia.dirty_delete(@records_table, key)
             :not_found
           else
-            {:ok, record}
+            # SEC-64: Check NodeID revocation for KEY and DEVICE records
+            node_id = Map.get(record.data, :node_id) || Map.get(record.data, "node_id")
+            if node_id && type in [:key, :device] && revoked?(node_id) do
+              {:error, :revoked}
+            else
+              {:ok, record}
+            end
           end
 
         [] ->
@@ -691,6 +720,15 @@ defmodule ZtlpNs.Store do
     # pre-existing records. Only at real startup (not from clear/0, which
     # wipes tables immediately after).
     backfill_node_id_index()
+
+    # SEC-63: Backfill the pubkey index from any persisted KEY records. Same
+    # rationale as the node_id backfill: the records table survives restarts
+    # but a newly-added index table starts empty. The pubkey query path
+    # (0x05) is served entirely from this index — there is no full-table
+    # fallback scan anymore — so the index must be complete before the first
+    # query is served.
+    backfill_pubkey_index()
+
     Process.send_after(self(), :prune_enrollment_tokens, @enrollment_prune_interval_ms)
 
     {:ok, %{}}
@@ -802,6 +840,47 @@ defmodule ZtlpNs.Store do
         :exit, _ -> :ok
       end
     end
+  end
+
+  # SEC-63: Rebuild the pubkey → name index from every persisted KEY record.
+  # Called once at Store startup (after wait_for_tables) so the index is
+  # complete before any pubkey query (0x05) is served. The query path has no
+  # full-table fallback scan anymore, so a missing index entry would be a
+  # false :not_found.
+  #
+  # When multiple records share a pubkey, prefer non-expired records to ensure
+  # lookups don't accidentally point at stale/expired data.
+  defp backfill_pubkey_index do
+    records =
+      :mnesia.dirty_match_object({@records_table, :_, :_})
+      |> Enum.map(fn {@records_table, {_name, _type}, rec} -> rec end)
+      # Only KEY records carry a public_key to index.
+      |> Enum.filter(fn %Record{type: t} -> t == :key end)
+
+    # Group by pubkey, then for each pubkey pick a non-expired record if available
+    records
+    |> Enum.group_by(fn %Record{data: data} ->
+      pubkey = Map.get(data, :public_key) || Map.get(data, "public_key")
+      is_binary(pubkey) && pubkey != "" && String.downcase(pubkey)
+    end)
+    |> Enum.each(fn {pk_lower, pk_records} ->
+      if pk_lower do
+        # Prefer non-expired; fall back to first record if all expired
+        record_to_index =
+          Enum.find(pk_records, fn %Record{} = r -> not Record.expired?(r) end) ||
+            hd(pk_records)
+
+        name = record_to_index.name
+
+        try do
+          :mnesia.dirty_write({@pubkey_index_table, pk_lower, name})
+        rescue
+          _ -> :ok
+        catch
+          :exit, _ -> :ok
+        end
+      end
+    end)
   end
 
   defp create_table(name, opts) do

@@ -141,6 +141,7 @@ defmodule ZtlpNs.Query do
   #      revoked via any ZTLP_REVOKE record.
   # A retired delegation must not keep authenticating records that are
   # still live in the store — the chain is rejected instead.
+  # SEC-57/58: Delegation namespace scope enforcement and cycle detection
   defp find_delegation(public_key, zone_name, depth) do
     pub_hex = Base.encode16(public_key, case: :lower)
 
@@ -158,8 +159,7 @@ defmodule ZtlpNs.Query do
     end)
     |> case do
       {_name, _type, delegation} ->
-        # SEC-14 fix #3: Bound the delegation chain walk.
-        # Check for self-signed or cyclic delegation before continuing
+        # SEC-58: Check for self-signed or cyclic delegation before continuing
         if delegation.signer_public_key == public_key do
           {:error, :untrusted_chain}
         else
@@ -173,9 +173,16 @@ defmodule ZtlpNs.Query do
               {:error, :delegation_revoked}
 
             true ->
-              # Found a valid delegation — continue up the chain
-              # Pass depth + 1 to prevent infinite loops
-              verify_chain(delegation.signer_public_key, delegation.name, depth + 1)
+              # SEC-57: Verify that the delegation's zone covers the queried name
+              # The delegation must be for a zone that encompasses the queried name
+              if delegation_for_zone?(delegation, zone_name) do
+                # Found a valid delegation — continue up the chain
+                # Pass depth + 1 to prevent infinite loops (SEC-58)
+                verify_chain(delegation.signer_public_key, delegation.name, depth + 1)
+              else
+                # SEC-57: Delegation doesn't cover the queried zone
+                {:error, :untrusted_chain}
+              end
           end
         end
 

@@ -868,12 +868,12 @@ pub fn generate_enrollment_secret() -> [u8; 32] {
 /// `ffi.rs` / `ztlp-cli.rs`) then saw no pins at all and both FFI
 /// connection paths silently skipped gateway-pin verification even though
 /// this function returned success. The writer now parses the config,
-/// reads/migrates/validates the existing pins through TOML, and splices the
-/// canonical root-level `pinned_gateway_keys = [...]` array in immediately
-/// after the root key/value section (before any `[table]` header), so pins
-/// are always where the loaders look. A `pinned_gateway_keys` key nested
-/// inside a table is rejected with an actionable error rather than silently
-/// treated as absent.
+/// reads/migrates/validates the existing pins through TOML, and edits the
+/// document with `toml_edit` (syntax-aware, NOT a line-prefix scan) so pins
+/// are spliced at the TOML **root** regardless of multiline string values
+/// (`identity = '''...'''`), comments, or trailing tables — always where the
+/// loaders look. A `pinned_gateway_keys` key nested inside a table is
+/// rejected with an actionable error rather than silently treated as absent.
 pub fn pin_gateway_key(
     config_path: &Path,
     key: &[u8; 32],
@@ -959,64 +959,52 @@ pub fn pin_gateway_key(
     }
     existing_keys.push(encoded.clone());
 
-    // Canonical root-level pins line.
-    let keys_toml = format!(
-        "pinned_gateway_keys = [{}]",
-        existing_keys
-            .iter()
-            .map(|k| format!("\"{k}\""))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-
-    // Splice the pins into the ROOT key/value section: after the last root
-    // key/value line and before the first `[table]` header. Appending at the
-    // end of the file (the pre-fix behaviour) would place the pins inside
+    // Splice the pins into the ROOT key/value section with a SYNTAX-AWARE
+    // edit (toml_edit): the insertion point is found by the TOML parser, not
+    // by a line-prefix scan, so multiline strings (`identity = '''...'''`),
+    // comments, and trailing whitespace all survive untouched. Appending at
+    // the end of the file (the pre-fix behaviour) would place the pins inside
     // whatever table the config ends with.
     //
-    // PR #204 review: if a `pinned_gateway_keys` declaration already exists at
-    // root, REPLACE it with the combined array. Inserting a new declaration
-    // while retaining the old one produces duplicate TOML keys, and the reparse
-    // at line 1009 fails before saving.
+    // PR #204 review: if a root `pinned_gateway_keys` already exists, REPLACE
+    // its array in place with the combined list — never insert a second
+    // declaration, which would produce duplicate TOML keys and fail the
+    // reparse below before saving.
     let new_contents = {
-        let lines: Vec<&str> = contents.lines().collect();
-        let first_table = lines.iter().position(|l| l.trim_start().starts_with('['));
-        let insert_at = match first_table {
-            // Insert before the first table header, skipping trailing blank
-            // lines of the root section so the file stays tidy.
-            Some(i) => {
-                let mut j = i;
-                while j > 0 && lines[j - 1].trim().is_empty() {
-                    j -= 1;
-                }
-                j
+        let mut doc = match contents.parse::<toml_edit::DocumentMut>() {
+            Ok(d) => d,
+            // Unparseable config: the toml::Value parse above would have
+            // failed already; be explicit rather than silently mangling.
+            Err(e) => {
+                return Err(format!("cannot parse {}: {e}", config_path.display()).into());
             }
-            // No tables: append at the end of the root section.
-            None => lines.len(),
         };
-        let mut out = String::new();
-        let mut inserted = false;
-        for (idx, line) in lines.iter().enumerate() {
-            // Replace any existing root-level pinned_gateway_keys line.
-            if !inserted && line.trim_start().starts_with("pinned_gateway_keys") {
-                out.push_str(&keys_toml);
-                out.push('\n');
-                inserted = true;
-                continue;
+        // `Table::entry` on the root table appends a NEW key/value pair at
+        // the end of the root section when vacant (after the last root
+        // key/value, before any `[table]` header) and returns the existing
+        // item when occupied — exactly the replace-or-insert semantics we
+        // need, with zero text scanning.
+        match doc.entry("pinned_gateway_keys") {
+            toml_edit::Entry::Occupied(occ) => {
+                let item = occ.into_mut();
+                let arr = item.as_array_mut().ok_or_else(|| {
+                    format!(
+                        "pinned_gateway_keys in {} must be an array of base64 strings",
+                        config_path.display()
+                    )
+                })?;
+                arr.push(toml_edit::Value::from(encoded.clone()));
             }
-            if idx == insert_at && !inserted {
-                out.push_str(&keys_toml);
-                out.push('\n');
-                inserted = true;
+            toml_edit::Entry::Vacant(vac) => {
+                let arr: toml_edit::Array = existing_keys
+                    .iter()
+                    .cloned()
+                    .map(toml_edit::Value::from)
+                    .collect();
+                vac.insert(toml_edit::Item::Value(toml_edit::Value::Array(arr)));
             }
-            out.push_str(line);
-            out.push('\n');
         }
-        if !inserted {
-            out.push_str(&keys_toml);
-            out.push('\n');
-        }
-        out
+        doc.to_string()
     };
 
     // Verify the result parses and the pins land at the root before writing.
@@ -1223,6 +1211,53 @@ mod tests {
         assert!(
             format!("{err}").contains("nested"),
             "expected nested-pins error, got: {err}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// PR #204 review (enrollment.rs:983): a multiline string value whose
+    /// continuation lines start with `[` (e.g. `identity = '''\n[work]/...\n'''`)
+    /// must NOT be mistaken for a table header by the insertion-point scan.
+    /// The pre-fix line-prefix scan treated the continuation as a `[table]`
+    /// header and inserted the pins inside the string, so the reparse found
+    /// no root `pinned_gateway_keys` and the call failed. The syntax-aware
+    /// toml_edit writer preserves multiline values and lands the pins at the
+    /// root regardless.
+    #[test]
+    fn pin_gateway_key_preserves_multiline_string_values() {
+        let dir = std::env::temp_dir().join(format!("ztlp-pin-ml-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("test value");
+        let cfg = dir.join("config.toml");
+        // Multiline string with a `[` at the start of a continuation line.
+        std::fs::write(
+            &cfg,
+            "identity = '''\n[work]/identity.json\nzone = \"test\"\n'''\n",
+        )
+        .expect("test value");
+
+        let key = [0xABu8; 32];
+        super::pin_gateway_key(&cfg, &key).expect("test value");
+
+        let contents = std::fs::read_to_string(&cfg).expect("test value");
+        let doc: toml::Value = contents.parse().expect("test value");
+
+        // The multiline string must be intact...
+        assert_eq!(
+            doc.get("identity").and_then(|v| v.as_str()),
+            Some("[work]/identity.json\nzone = \"test\"\n"),
+            "multiline string must survive untouched: {contents}"
+        );
+        // ...and the pins must be at the root.
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(key);
+        let pins = doc
+            .get("pinned_gateway_keys")
+            .and_then(|v| v.as_array())
+            .expect("pinned_gateway_keys must be at the TOML root");
+        assert!(
+            pins.iter().any(|v| v.as_str() == Some(encoded.as_str())),
+            "root pins must contain the new key: {contents}"
         );
 
         std::fs::remove_dir_all(&dir).ok();

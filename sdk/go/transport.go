@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -63,6 +64,23 @@ type TransportNode struct {
 	// transport in practice (Listener.AcceptContext serializes handshakes;
 	// a Client handshakes alone on its own transport).
 	handshakeCh chan *routedPacket
+
+	// unclaimed holds packets consumed by waitAnyPacket's temporary
+	// multiplexer helpers but not returned to the caller. Every such
+	// packet is preserved here so it is not lost when the temporary
+	// multiplexer's doneCh closes (PR #202 review: preserve consumed
+	// packets). waitAnyPacket drains it non-blocking before waiting on
+	// the shared queues again.
+	unclaimedMu sync.Mutex
+	unclaimed   chan muxResult
+
+	// deadlineNotified is closed when the shared reader observes a read
+	// deadline timeout, so waitHandshake / RecvRaw can surface it
+	// (PR #202 review: propagate read-deadline expiry without
+	// terminating the reader). Replaced with a fresh channel after each
+	// notification; capacity 1, non-blocking send from readLoop.
+	deadlineMu       sync.Mutex
+	deadlineNotified chan struct{}
 }
 
 // NewTransportNode binds a new UDP transport node.
@@ -87,7 +105,9 @@ func NewTransportNode(bindAddr string) (*TransportNode, error) {
 		pendingLimit:      1024, // max 1024 pending packets total
 		sessionSetChanged: make(chan struct{}),
 		handshakeCh:       make(chan *routedPacket, 1),
+		deadlineNotified:  make(chan struct{}, 1),
 	}
+	t.unclaimed = make(chan muxResult, 64)
 	go t.readLoop()
 	return t, nil
 }
@@ -111,6 +131,18 @@ func (t *TransportNode) readLoop() {
 			// Sleep briefly on timeout to avoid a busy loop while the
 			// expired deadline remains set.
 			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+				// PR #202 review: notify receive waiters (waitHandshake /
+				// RecvRaw) that the read deadline expired, so a caller
+				// using the public socket-deadline API is not silently
+				// retried forever. Non-blocking: one pending notification
+				// is enough; the reader stays alive (deadline may be
+				// cleared/extended, restoring reception).
+				t.deadlineMu.Lock()
+				select {
+				case t.deadlineNotified <- struct{}{}:
+				default:
+				}
+				t.deadlineMu.Unlock()
 				time.Sleep(time.Millisecond)
 				continue
 			}
@@ -157,13 +189,14 @@ func (t *TransportNode) readLoop() {
 							continue
 						}
 					}
-					t.queuesMu.Unlock()
-
-					// No queue yet: stage in pending buffer until registered.
+					// No queue yet: stage in pending buffer while holding
+					// queuesMu, so registration cannot drain between the check
+					// and the stage (PR #202 review: stranded-packet race).
 					// Do NOT also offer to handshakeCh: a subsequent
 					// AcceptContext would consume this data packet as a
 					// handshake message.
 					t.stagePendingPacket(hdr.SessionID, pkt)
+					t.queuesMu.Unlock()
 					continue
 				}
 			}
@@ -171,6 +204,15 @@ func (t *TransportNode) readLoop() {
 
 		// Not routed: offer to a handshake / RecvData waiter (HELLO /
 		// HELLO_ACK / msg3, or data for an unadmitted session).
+		// Only offer handshake packets to handshakeCh; data packets for
+		// unadmitted sessions are staged in the pending buffer above
+		// (PR #202 review: stale datagram poisoning handshakeCh).
+		isHandshake, err := DetectPacketType(data)
+		if err == nil && !isHandshake {
+			// This is a data packet that failed admission or routing; drop it.
+			continue
+		}
+
 		pkt := &routedPacket{data: data, addr: addr}
 		select {
 		case t.handshakeCh <- pkt:
@@ -303,14 +345,29 @@ func (t *TransportNode) closeAllSessionQueues() {
 
 // waitHandshake waits for the next datagram offered by the shared reader
 // (a handshake message, or data no session queue claimed).
+//
+// PR #202 review: also surfaces read-deadline expiry from the shared
+// reader (deadlineNotified) so callers using the public SetReadDeadline
+// API get a timeout error instead of an indefinite silent retry. The
+// notification is consumed once and replaced with a fresh signal, so
+// reception resumes if the deadline is cleared or extended.
 func (t *TransportNode) waitHandshake(ctx context.Context) (*routedPacket, error) {
-	select {
-	case pkt := <-t.handshakeCh:
-		return pkt, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-t.readDone:
-		return nil, errors.New("ztlp: transport closed")
+	for {
+		select {
+		case pkt := <-t.handshakeCh:
+			return pkt, nil
+		case <-t.deadlineNotified:
+			// Consume the notification and re-arm so the next deadline
+			// expiry can be observed (the reader stays alive).
+			t.deadlineMu.Lock()
+			t.deadlineNotified = make(chan struct{}, 1)
+			t.deadlineMu.Unlock()
+			return nil, os.ErrDeadlineExceeded
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-t.readDone:
+			return nil, errors.New("ztlp: transport closed")
+		}
 	}
 }
 
@@ -474,7 +531,27 @@ func (t *TransportNode) RecvData(ctx context.Context) ([]byte, *net.UDPAddr, err
 // started — always wake the receiver.
 func (t *TransportNode) waitAnyPacket(ctx context.Context) (*routedPacket, SessionID, bool) {
 	for {
-		// Snapshot current queues (they can change as sessions register).
+		// First, drain any unclaimed packets that were preserved when
+		// previous multiplexer invocations closed their helpers early
+		// (PR #202 review #6: preserve every packet consumed by the
+		// temporary multiplexer).
+		t.unclaimedMu.Lock()
+		select {
+		case res := <-t.unclaimed:
+			t.unclaimedMu.Unlock()
+			if res.pkt != nil {
+				return res.pkt, res.sid, true
+			}
+			continue // nil packet: skip and try next
+		default:
+			t.unclaimedMu.Unlock()
+		}
+
+		// PR #202 review #5: snapshot the queue set and its change
+		// signal atomically under queuesMu, matching the lock order
+		// used by session registration, so a session registering
+		// between the two snapshots cannot leave this receiver waiting
+		// with an old queue set and the new, open notification channel.
 		t.queuesMu.Lock()
 		queues := make([]chan *routedPacket, 0, len(t.queues))
 		sids := make([]SessionID, 0, len(t.queues))
@@ -482,12 +559,8 @@ func (t *TransportNode) waitAnyPacket(ctx context.Context) (*routedPacket, Sessi
 			queues = append(queues, q)
 			sids = append(sids, sid)
 		}
-		t.queuesMu.Unlock()
-
-		// Snapshot the session-set-change signal for this iteration.
-		t.sessionSetMu.Lock()
 		sessionSetChanged := t.sessionSetChanged
-		t.sessionSetMu.Unlock()
+		t.queuesMu.Unlock()
 
 		// Non-blocking pass over handshakeCh first.
 		select {
@@ -543,34 +616,54 @@ func (t *TransportNode) waitAnyPacket(ctx context.Context) (*routedPacket, Sessi
 					select {
 					case mux <- muxResult{pkt: pkt, sid: sids[i]}:
 					case <-doneCh:
+						// Helper consumed a packet but the multiplexer is
+						// closing: preserve it in transport-owned storage so
+						// it is not lost (PR #202 review #6).
+						t.unclaimedMu.Lock()
+						select {
+						case t.unclaimed <- muxResult{pkt: pkt, sid: sids[i]}:
+						default:
+						}
+						t.unclaimedMu.Unlock()
 					}
 				case <-doneCh:
 				}
 			}(i, q)
 		}
 
+		// helper to drain the mux channel and preserve any remaining results
+		preserveMux := func() {
+			close(doneCh)
+			wg.Wait()
+			close(mux)
+			for res := range mux {
+				if res.pkt != nil {
+					t.unclaimedMu.Lock()
+					select {
+					case t.unclaimed <- res:
+					default:
+					}
+					t.unclaimedMu.Unlock()
+				}
+			}
+		}
+
 		select {
 		case pkt := <-t.handshakeCh:
-			close(doneCh)
-			wg.Wait()
+			preserveMux()
 			return pkt, pkt.sid, true
 		case <-ctx.Done():
-			close(doneCh)
-			wg.Wait()
+			preserveMux()
 			return nil, SessionID{}, false
 		case <-t.readDone:
-			close(doneCh)
-			wg.Wait()
+			preserveMux()
 			return nil, SessionID{}, false
 		case <-sessionSetChanged:
-			close(doneCh)
-			wg.Wait()
-			// Drain any result the mux goroutines may have queued, then
-			// re-snapshot (the set changed; stale queue snapshots are wrong).
+			preserveMux()
+			// Session set changed: re-snapshot and retry.
 			continue
 		case res := <-mux:
-			close(doneCh)
-			wg.Wait()
+			preserveMux()
 			if res.pkt != nil {
 				return res.pkt, res.sid, true
 			}
@@ -585,7 +678,6 @@ type muxResult struct {
 	pkt *routedPacket
 	sid SessionID
 }
-
 
 // popAnyQueued pops one packet from any non-empty session queue.
 func (t *TransportNode) popAnyQueued() (*routedPacket, SessionID, bool) {

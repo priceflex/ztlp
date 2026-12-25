@@ -728,6 +728,9 @@ fn do_enroll(enrollment_uri: &str, device_name: Option<&str>) -> IosResult<i32> 
             force: false,
             relay_secret: None,
             relay: None,
+            // HW-6: the iOS agent always uses its own Secure Enclave path;
+            // this software fallback selection is the honest default there.
+            force_software_key: false,
         };
         enroll::enroll_with_token(&token, &name, &dir, false, &opts, &LogUi)
             .await

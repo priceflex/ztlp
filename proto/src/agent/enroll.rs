@@ -55,6 +55,11 @@ pub struct EnrollOutcome {
     pub key_path: PathBuf,
     pub config_path: PathBuf,
     pub agent_config_path: PathBuf,
+    /// HW-6: which key backend the identity key material is backed by
+    /// (auto-selected: macOS Secure Enclave / Windows TPM 2.0 / software
+    /// fallback). Always populated — enrollment never fails on hardware
+    /// absence.
+    pub key_selection: crate::agent::hardware_key::EnrollmentKeySelection,
 }
 
 /// File (in the `.ztlp` directory) holding an enrollment callback that this
@@ -126,7 +131,47 @@ pub async fn enroll_with_token(
     // Generate identity
     ui.say("");
     ui.say(&format!("  {} Generating identity...", ui.dim("→")));
+
+    // HW-6: zero-config hardware key selection. Default (no --software-key,
+    // no ZTLP_FORCE_SOFTWARE_KEY) probes the platform security chip and
+    // lands on Level 2 (macOS Secure Enclave / Windows TPM 2.0) silently;
+    // when no hardware exists (Linux, VM, Intel Mac without T2, headless
+    // CI) it falls back transparently to a Level 1 software key — the
+    // identity file is encrypted at rest (SEC-19). Enrollment NEVER fails
+    // because hardware is missing.
+    let probed_selection =
+        crate::agent::hardware_key::resolve_enrollment_selection(opts.force_software_key);
+    // Actually provision/verify the hardware key before claiming hardware
+    // assurance. If provisioning fails at runtime (e.g. headless keychain or
+    // locked TPM), degrade honestly to Level 1 encrypted software identity.
+    let provision = crate::agent::hardware_key::provision_enrollment_hardware_key(
+        &probed_selection,
+        &crate::agent::hardware_key::SystemHardwareKeyProvisioner,
+    );
+    if let Some(ref why) = provision.failure_reason {
+        ui.say(&format!("  {} {}", ui.dim("!"), ui.dim(why)));
+    }
+    let key_selection = provision.selection;
+    ui.say(&format!(
+        "  {} {}",
+        ui.dim("→"),
+        ui.cyan(&crate::agent::hardware_key::identity_label(&key_selection))
+    ));
+    if !key_selection.hardware_available {
+        ui.say(&format!("    {}", ui.dim(&key_selection.reason),));
+    }
     let mut identity = NodeIdentity::generate()?;
+    // HW-6: record the auto-selected assurance level on the identity so it
+    // persists across reload (`ztlp status`, the desktop and macOS apps all
+    // read it back). Level 2 = macOS Secure Enclave / Windows TPM 2.0,
+    // Level 1 = software fallback encrypted at rest (SEC-19). Stored as the
+    // canonical wire string (the typed enum lives behind `tokio-runtime`).
+    identity.key_assurance = Some(key_selection.assurance.as_wire_str().to_string());
+    // PR #195 review fix MAJ[4]: persist the provisioned hardware key id so
+    // the enrolled identity is actually BOUND to the key that was provisioned
+    // (the binding survives reload; `None` on software fallback). The
+    // hardware public key is recorded alongside for verification.
+    identity.hardware_key_id = provision.hardware_key_id.clone();
 
     // D3.T1: --bind-user records the current OS user's SID/UID so the daemon
     // refuses to operate under any other user. We resolve eagerly here so an
@@ -419,6 +464,7 @@ pub async fn enroll_with_token(
                         key_path,
                         config_path,
                         agent_config_path,
+                        key_selection,
                     });
                 }
                 [0x08, 0x01] => {
@@ -953,6 +999,10 @@ pub struct SetupOpts {
     pub relay_secret: Option<String>,
     /// `--relay` override (empty token/NS relays).
     pub relay: Option<String>,
+    /// HW-6: force a Level 1 software key instead of auto-selecting hardware
+    /// (macOS Secure Enclave / Windows TPM 2.0). Set by `--software-key` or
+    /// `ZTLP_FORCE_SOFTWARE_KEY=1`. Default `false` = zero-config hardware.
+    pub force_software_key: bool,
 }
 
 /// Relay list to persist after enrollment. Precedence: explicit `--relay`,

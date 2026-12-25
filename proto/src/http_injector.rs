@@ -223,10 +223,91 @@ pub struct IdentityBundle {
     /// "hardware" | "software" | "unknown" — see agent/hardware_key.rs.
     /// NOT currently attested; treat as advisory until a real attestation
     /// path (TPM quote / secure-enclave cert) is added.
+    ///
+    /// HW-6: this field also carries the per-peer assurance level resolved
+    /// from the device record — either the canonical
+    /// [`KeyAssurance`](crate::agent::hardware_key::KeyAssurance) wire
+    /// string (`software` / `tpm` / `secure_enclave` / `yubikey` / `fido2`,
+    /// e.g. what zero-config hardware enrollment records) or the coarse
+    /// `"hardware"` / `"software"` / `"unknown"` legacy values. Use
+    /// [`normalize_assurance_wire`] to map any of these onto the canonical
+    /// form without breaking older peers.
     pub assurance: String,
     /// Short hex fingerprint of the tunnel's authenticated static pubkey,
     /// for backend audit logs (not a secret, just an identifier).
     pub pubkey_fingerprint: String,
+}
+
+/// HW-6: Map any assurance spelling a device record may carry onto the
+/// canonical [`KeyAssurance`](crate::agent::hardware_key::KeyAssurance) wire
+/// string used by `X-ZTLP-Assurance`, WITHOUT breaking backwards
+/// compatibility:
+///
+/// - canonical values (`software`, `tpm`, `secure_enclave`, `yubikey`,
+///   `fido2`, plus the legacy `secure-enclave` alias) pass through unchanged;
+/// - the coarse legacy values map deterministically: `"hardware"` →
+///   `"tpm"` is WRONG (we cannot know the chip), so `"hardware"` maps to
+///   itself and is reported as unverified by callers that need a level;
+///   `"software"` and `"unknown"` pass through;
+/// - numeric HW-6 levels (`"1"`.."`"4"`) map to their canonical wire string
+///   (1 → software, 2 → tpm, 3 → tpm, 4 → yubikey);
+/// - anything else maps to `"unknown"` (never fabricated).
+///
+/// The 8-field HMAC contract is untouched: this only normalizes the VALUE
+/// of the existing `assurance` field before it is signed/injected.
+///
+/// Compiles without `tokio-runtime` (the lean iOS tree): the typed
+/// `KeyAssurance` enum is only consulted when the `agent` module exists;
+/// the fallback vocabulary list is identical.
+pub fn normalize_assurance_wire(raw: &str) -> String {
+    let trimmed = raw.trim();
+    // Canonical (and legacy-alias) values pass through unchanged.
+    #[cfg(feature = "tokio-runtime")]
+    {
+        use crate::agent::hardware_key::KeyAssurance;
+        if let Some(ka) = KeyAssurance::from_wire_str(trimmed) {
+            return ka.as_wire_str().to_string();
+        }
+        // Numeric HW-6 levels.
+        if let Some(ka) = KeyAssurance::from_numeric_level(trimmed) {
+            return ka.as_wire_str().to_string();
+        }
+    }
+    #[cfg(not(feature = "tokio-runtime"))]
+    {
+        if matches!(
+            trimmed,
+            "software" | "tpm" | "secure_enclave" | "secure-enclave" | "yubikey" | "fido2"
+        ) {
+            return if trimmed == "secure-enclave" {
+                "secure_enclave".to_string()
+            } else {
+                trimmed.to_string()
+            };
+        }
+        if matches!(trimmed, "1" | "2" | "3" | "4") {
+            return match trimmed {
+                "1" => "software".to_string(),
+                "2" | "3" => "tpm".to_string(),
+                _ => "yubikey".to_string(),
+            };
+        }
+    }
+    // Coarse legacy vocabulary: pass through verbatim so older backends
+    // that switched on "hardware"/"software"/"unknown" keep working.
+    match trimmed {
+        "hardware" | "software" | "unknown" => trimmed.to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+/// HW-6: Normalize the `assurance` field of an [`IdentityBundle`] in place
+/// to the canonical wire vocabulary (see [`normalize_assurance_wire`]),
+/// preserving backwards compatibility for every legacy spelling. Called on
+/// NS-resolved bundles before injection so `X-ZTLP-Assurance` carries one
+/// clean vocabulary while the 8-field HMAC contract stays byte-identical.
+pub fn normalize_bundle_assurance(bundle: &mut IdentityBundle) {
+    bundle.assurance = normalize_assurance_wire(&bundle.assurance);
 }
 
 /// Inject a signed, audience-bound identity bundle into one HTTP request.
@@ -2725,6 +2806,105 @@ mod tests {
         // Empty assurance value is still injected (backward compat).
         assert!(s.contains("X-ZTLP-Assurance: \r\n") || s.contains("X-ZTLP-Assurance:\r\n"));
         assert!(s.contains("X-ZTLP-Signature: "));
+    }
+
+    // ── HW-6: assurance wire normalization ─────────────────────────────
+
+    #[test]
+    fn hw6_normalize_assurance_wire_canonical_passes_through() {
+        for v in [
+            "software",
+            "tpm",
+            "secure_enclave",
+            "yubikey",
+            "fido2",
+            "secure-enclave", // legacy alias -> canonical spelling
+        ] {
+            let got = normalize_assurance_wire(v);
+            let expected = if v == "secure-enclave" {
+                "secure_enclave".to_string()
+            } else {
+                v.to_string()
+            };
+            assert_eq!(
+                got, expected,
+                "canonical value {v} must normalize to {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn hw6_normalize_assurance_wire_numeric_levels() {
+        assert_eq!(normalize_assurance_wire("1"), "software");
+        assert_eq!(normalize_assurance_wire("2"), "tpm");
+        assert_eq!(normalize_assurance_wire("3"), "tpm");
+        assert_eq!(normalize_assurance_wire("4"), "yubikey");
+        // Out-of-range numerics are unknown, never fabricated.
+        assert_eq!(normalize_assurance_wire("0"), "unknown");
+        assert_eq!(normalize_assurance_wire("5"), "unknown");
+        assert_eq!(normalize_assurance_wire("99"), "unknown");
+    }
+
+    #[test]
+    fn hw6_normalize_assurance_wire_legacy_coarse_values_pass_through() {
+        // Older device records carry the coarse vocabulary; backends that
+        // switched on it must keep working.
+        assert_eq!(normalize_assurance_wire("hardware"), "hardware");
+        assert_eq!(normalize_assurance_wire("software"), "software");
+        assert_eq!(normalize_assurance_wire("unknown"), "unknown");
+        // Garbage is unknown, never a fabricated level.
+        assert_eq!(normalize_assurance_wire("garbage"), "unknown");
+        assert_eq!(normalize_assurance_wire(""), "unknown");
+        assert_eq!(normalize_assurance_wire("  tpm  "), "tpm");
+    }
+
+    #[test]
+    fn hw6_normalize_bundle_assurance_in_place() {
+        let mut bundle = IdentityBundle {
+            owner_email: "a@example.com".to_string(),
+            device_name: "d.ztlp".to_string(),
+            zone: "z.ztlp".to_string(),
+            group: String::new(),
+            assurance: "2".to_string(),
+            pubkey_fingerprint: "ab".to_string(),
+        };
+        normalize_bundle_assurance(&mut bundle);
+        assert_eq!(bundle.assurance, "tpm");
+
+        // Idempotent: normalizing an already-canonical value is a no-op.
+        normalize_bundle_assurance(&mut bundle);
+        assert_eq!(bundle.assurance, "tpm");
+    }
+
+    #[test]
+    fn hw6_normalized_assurance_still_signs_cleanly_8field_contract() {
+        // The 8-field HMAC contract must be untouched: a bundle whose
+        // assurance was normalized injects + signs exactly like any other.
+        let mut bundle = IdentityBundle {
+            owner_email: "u@example.com".to_string(),
+            device_name: "hw.ztlp".to_string(),
+            zone: "z.ztlp".to_string(),
+            group: "g@z.ztlp".to_string(),
+            assurance: "secure-enclave".to_string(), // legacy alias
+            pubkey_fingerprint: "cd".to_string(),
+        };
+        normalize_bundle_assurance(&mut bundle);
+        assert_eq!(bundle.assurance, "secure_enclave");
+
+        let raw_req = b"GET / HTTP/1.1\r\nHost: hw.ztlp\r\n\r\n";
+        let out = inject_headers(
+            raw_req,
+            &bundle,
+            "hw.ztlp",
+            "2026-12-24T00:00:00Z",
+            b"hw6-key",
+        )
+        .expect("injection must succeed");
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("X-ZTLP-Assurance: secure_enclave\r\n"));
+        assert!(s.contains("X-ZTLP-Signature: "));
+        // Exactly one assurance header (no duplicates from normalization).
+        assert_eq!(s.matches("X-ZTLP-Assurance: ").count(), 1);
     }
 
     #[test]

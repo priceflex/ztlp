@@ -106,6 +106,7 @@ fn main() {
             commands::save_config,
             commands::get_traffic_stats,
             hardware_key::hardware_key_status,
+            hardware_key::enrollment_key_status,
             hardware_key::enroll_hardware_key,
             hardware_key::request_user_presence,
             hardware_key::presence_cache_status,

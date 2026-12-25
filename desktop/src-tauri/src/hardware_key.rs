@@ -270,6 +270,45 @@ fn save_record_at(record: &HardwareKeyRecord, path: &Path) -> Result<(), String>
 
 // ── Status assembly ────────────────────────────────────────────────────
 
+/// HW-6: Everything the UI needs about the AUTO-SELECTED enrollment key
+/// backend in one serializable shape (zero-config: no user configuration
+/// required — the platform chip is probed and, when absent, a Level 1
+/// software key is used transparently).
+#[derive(Debug, Clone, Serialize)]
+pub struct EnrollmentKeyStatusUi {
+    /// The selected backend: `secure_enclave` | `tpm` | `yubikey` |
+    /// `software`.
+    pub backend: String,
+    /// Numeric assurance level (1 = software … 4 = strongest hardware).
+    pub level: u8,
+    /// True when real hardware backs the selection.
+    pub hardware_backed: bool,
+    /// One-line summary, e.g.
+    /// `"Hardware-backed (macOS Secure Enclave, Level 2)"`.
+    pub summary: String,
+    /// The `"Identity: ..."` line shown verbatim in the UI.
+    pub identity_line: String,
+    /// Why the selection is what it is (e.g. the transparent-fallback
+    /// reason when no hardware device exists).
+    pub detail: String,
+}
+
+/// HW-6: Build the auto-enrollment status from an explicit device list +
+/// the force-software decision. Pure: tests feed explicit inputs so the
+/// result never depends on what hardware the test box happens to have.
+pub fn build_enrollment_status(
+    selection: &hardware_key::EnrollmentKeySelection,
+) -> EnrollmentKeyStatusUi {
+    EnrollmentKeyStatusUi {
+        backend: selection.backend.as_wire_str().to_string(),
+        level: selection.assurance.numeric_level(),
+        hardware_backed: selection.hardware_available,
+        summary: selection.assurance.display_summary(),
+        identity_line: hardware_key::identity_label(selection),
+        detail: selection.reason.clone(),
+    }
+}
+
 /// Everything the UI needs about hardware keys in one serializable shape.
 #[derive(Debug, Clone, Serialize)]
 pub struct HardwareKeyStatusUi {
@@ -391,6 +430,96 @@ pub fn current_status() -> HardwareKeyStatusUi {
     build_status(&devices, record.as_ref(), PresencePromptState::Idle)
 }
 
+/// HW-6: Build the enrollment status, preferring the ACTUAL persisted
+/// identity's `key_assurance` when enrolled (so `--software-key` accurately
+/// reports Level 1 Software even on a machine with Secure Enclave / TPM)
+/// and falling back to the fresh hardware probe before enrollment.
+pub fn build_enrollment_status_for_identity(
+    enrolled_assurance: Option<&str>,
+    probed: &hardware_key::EnrollmentKeySelection,
+) -> EnrollmentKeyStatusUi {
+    if let Some(wire) = enrolled_assurance {
+        if let Some(assurance) = hardware_key::KeyAssurance::from_wire_str(wire) {
+            let level = assurance.numeric_level();
+            let hardware_backed = level >= 2;
+            let summary = assurance.display_summary();
+            let detail = if hardware_backed {
+                format!("Enrolled identity uses {summary}.")
+            } else {
+                "Enrolled identity uses software key (encrypted at rest, Level 1).".to_string()
+            };
+            return EnrollmentKeyStatusUi {
+                backend: assurance.as_wire_str().to_string(),
+                level,
+                hardware_backed,
+                identity_line: format!("Identity: {summary}"),
+                summary,
+                detail,
+            };
+        }
+    }
+    build_enrollment_status(probed)
+}
+
+/// HW-6: Report the active enrolled identity's assurance level if an
+/// identity is already on disk, or the auto-selected hardware probe
+/// recommendation before enrollment. Never panics.
+///
+/// PR #195 review fix OTH[3]: distinguish three states instead of two:
+/// 1. Identity loaded WITH a recorded `key_assurance` → report it.
+/// 2. Identity loaded but `key_assurance` is `None` (a pre-HW-6 identity)
+///    → report "unrecorded" (Level 1 software, NOT hardware-backed). The
+///    hardware probe is a RECOMMENDATION for the next enrollment, not
+///    proof that this existing identity is hardware-bound.
+/// 3. No identity file at all → the hardware probe recommendation is the
+///    only honest answer (nothing is enrolled yet).
+///
+/// Identity-load ERRORS never produce a hardware-backed status either:
+/// an unreadable identity file is not evidence of hardware backing.
+pub fn current_enrollment_status() -> EnrollmentKeyStatusUi {
+    let id_path = ztlp_proto::agent::config::ztlp_state_dir()
+        .join(".ztlp")
+        .join("identity.json");
+
+    // Try to load the identity. Three outcomes matter:
+    // - Ok(identity) with Some(assurance) → enrolled, recorded level.
+    // - Ok(identity) with None → enrolled, pre-HW-6, unrecorded.
+    // - Err(_) or file missing → not enrolled (or unreadable).
+    match ztlp_proto::identity::NodeIdentity::load(&id_path) {
+        Ok(identity) => {
+            // An identity EXISTS on disk. Its assurance is whatever was
+            // recorded at enrollment — never the fresh probe result.
+            match identity.key_assurance {
+                Some(wire) => {
+                    // Recorded assurance: report it directly.
+                    let probed = hardware_key::resolve_enrollment_selection(false);
+                    build_enrollment_status_for_identity(Some(wire.as_str()), &probed)
+                }
+                None => {
+                    // Pre-HW-6 identity: loaded successfully but no
+                    // assurance recorded. Report as unrecorded (Level 1
+                    // software) — the hardware probe must NOT turn this
+                    // into a hardware-backed status (OTH[3]).
+                    EnrollmentKeyStatusUi {
+                        backend: "software".to_string(),
+                        level: 1,
+                        hardware_backed: false,
+                        identity_line: "Identity: software key (assurance unrecorded — enrolled before hardware-key tracking)".to_string(),
+                        summary: "Software key (assurance unrecorded)".to_string(),
+                        detail: "This identity was enrolled before hardware-key assurance tracking existed. The key is software-held (encrypted at rest). Re-enroll with `ztlp setup --force` to record a hardware-bound key if one is available.".to_string(),
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            // No identity file (or unreadable): not enrolled yet. The
+            // hardware probe recommendation is the honest answer.
+            let probed = hardware_key::resolve_enrollment_selection(false);
+            build_enrollment_status_for_identity(None, &probed)
+        }
+    }
+}
+
 // ── Enrollment ─────────────────────────────────────────────────────────
 
 /// Result of an enrollment attempt (valid + recorded, not necessarily
@@ -500,6 +629,25 @@ pub async fn hardware_key_status() -> HardwareKeyStatusUi {
         .unwrap_or_else(|e| HardwareKeyStatusUi {
             detail: format!("hardware key probe failed: {e}"),
             ..status_fallback()
+        })
+}
+
+/// HW-6: One-shot read of the AUTO-SELECTED enrollment key backend (the
+/// zero-config answer to "how strongly is this device's identity
+/// protected?"). Runs the platform probe off the window thread, like
+/// [`hardware_key_status`]. Never fails: a machine with no security chip
+/// reports the transparent Level 1 software fallback.
+#[tauri::command]
+pub async fn enrollment_key_status() -> EnrollmentKeyStatusUi {
+    tauri::async_runtime::spawn_blocking(current_enrollment_status)
+        .await
+        .unwrap_or_else(|e| EnrollmentKeyStatusUi {
+            backend: "software".to_string(),
+            level: 1,
+            hardware_backed: false,
+            summary: "Software (encrypted at rest, Level 1)".to_string(),
+            identity_line: "Identity: Software (encrypted at rest, Level 1)".to_string(),
+            detail: format!("enrollment key probe failed: {e}"),
         })
 }
 
@@ -1102,6 +1250,105 @@ mod tests {
         let s = current_status();
         assert!(!s.summary.is_empty());
         assert!(!s.assurance_level.is_empty());
+    }
+
+    // ── HW-6: zero-config auto-enrollment status ─────────────────────
+
+    fn hw6_selection(
+        backend: ztlp_proto::agent::hardware_key::EnrollmentKeyBackend,
+        hardware_available: bool,
+        reason: &str,
+    ) -> ztlp_proto::agent::hardware_key::EnrollmentKeySelection {
+        ztlp_proto::agent::hardware_key::EnrollmentKeySelection {
+            backend,
+            assurance: backend.assurance(),
+            hardware_available,
+            reason: reason.to_string(),
+            device_description: None,
+            // PR #195 review fix [1]: these pure-status tests model the
+            // PROBE result (pre-provisioning); the provisioned flag stays
+            // false and build_enrollment_status reports honestly from it.
+            hardware_key_provisioned: false,
+        }
+    }
+
+    #[test]
+    fn hw6_enrollment_status_reports_macos_secure_enclave_level2() {
+        let sel = hw6_selection(
+            ztlp_proto::agent::hardware_key::EnrollmentKeyBackend::SecureEnclave,
+            true,
+            "Auto-selected secure_enclave (Apple Secure Enclave)",
+        );
+        let ui = build_enrollment_status(&sel);
+        assert_eq!(ui.backend, "secure_enclave");
+        assert_eq!(ui.level, 2);
+        assert!(ui.hardware_backed);
+        assert_eq!(
+            ui.summary,
+            "Hardware-backed (macOS Secure Enclave, Level 2)"
+        );
+        assert!(ui.identity_line.starts_with("Identity: "));
+        assert!(ui.identity_line.contains("Level 2"));
+    }
+
+    #[test]
+    fn hw6_enrollment_status_reports_windows_tpm_level2() {
+        let sel = hw6_selection(
+            ztlp_proto::agent::hardware_key::EnrollmentKeyBackend::Tpm,
+            true,
+            "Auto-selected tpm (TPM 2.0)",
+        );
+        let ui = build_enrollment_status(&sel);
+        assert_eq!(ui.backend, "tpm");
+        assert_eq!(ui.level, 2);
+        assert!(ui.hardware_backed);
+        assert_eq!(ui.summary, "Hardware-backed (Windows TPM 2.0, Level 2)");
+    }
+
+    #[test]
+    fn hw6_enrollment_status_reports_software_fallback_level1() {
+        let sel = hw6_selection(
+            ztlp_proto::agent::hardware_key::EnrollmentKeyBackend::Software,
+            false,
+            "No hardware security device found — using software key (encrypted at rest)",
+        );
+        let ui = build_enrollment_status(&sel);
+        assert_eq!(ui.backend, "software");
+        assert_eq!(ui.level, 1);
+        assert!(!ui.hardware_backed);
+        assert_eq!(ui.summary, "Software (encrypted at rest, Level 1)");
+        assert!(ui.identity_line.contains("Level 1"));
+        // The transparent-fallback reason is surfaced verbatim.
+        assert!(ui.detail.contains("No hardware security device"));
+    }
+
+    #[test]
+    fn hw6_enrollment_status_serializes_for_frontend() {
+        let sel = hw6_selection(
+            ztlp_proto::agent::hardware_key::EnrollmentKeyBackend::Tpm,
+            true,
+            "Auto-selected tpm (TPM 2.0)",
+        );
+        let v = serde_json::to_value(build_enrollment_status(&sel)).expect("must serialize");
+        assert_eq!(v["backend"], serde_json::json!("tpm"));
+        assert_eq!(v["level"], serde_json::json!(2));
+        assert_eq!(v["hardware_backed"], serde_json::json!(true));
+        assert!(v["identity_line"].as_str().unwrap().contains("TPM"));
+    }
+
+    #[test]
+    fn hw6_current_enrollment_status_never_panics() {
+        // Whatever this machine has (or hasn't), the auto-enrollment probe
+        // must return a renderable status — the exact call the UI polls.
+        let ui = current_enrollment_status();
+        assert!(!ui.backend.is_empty());
+        assert!(ui.level >= 1 && ui.level <= 4);
+        assert!(!ui.identity_line.is_empty());
+        // Software fallback is honest about not being hardware-backed.
+        if ui.backend == "software" {
+            assert!(!ui.hardware_backed);
+            assert_eq!(ui.level, 1);
+        }
     }
 
     // ── HW-4: presence cache state ───────────────────────────────────

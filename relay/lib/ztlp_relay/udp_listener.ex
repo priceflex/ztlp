@@ -35,7 +35,8 @@ defmodule ZtlpRelay.UdpListener do
     GatewayForwarder,
     Packet,
     VipTcpTerminator,
-    ZonePrecheck
+    ZonePrecheck,
+    Transit
   }
 
   # v0.29.3: how often the GenServer sweeps stale `{:client_map, ...}` entries
@@ -431,7 +432,7 @@ defmodule ZtlpRelay.UdpListener do
       {:ok, :unverified_staging} ->
         Logger.warning(
           "[UdpListener] [STAGING] Accepting unverified GATEWAY_REGISTER from " <>
-            "#{inspect(sender)} service=#{service_name} zone=#{zone_id} — " <>
+            "#{inspect(sender)} service=#{escape_for_log(service_name)} zone=#{escape_for_log(zone_id)} — " <>
             "configure ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)} " <>
             "before promoting to prod."
         )
@@ -455,20 +456,20 @@ defmodule ZtlpRelay.UdpListener do
         if hmac == <<0::256>> do
           Logger.debug(
             "[UdpListener] GATEWAY_REGISTER from #{inspect(sender)} rejected: " <>
-              "invalid HMAC (zone=#{zone_id}) -- deprecated zero-HMAC V1 frame " <>
+              "invalid HMAC (zone=#{escape_for_log(zone_id)}) -- deprecated zero-HMAC V1 frame " <>
               "(un-upgraded gateway; sends signed V2 0x0E frames instead)"
           )
         else
           Logger.warning(
             "[UdpListener] GATEWAY_REGISTER from #{inspect(sender)} rejected: invalid HMAC " <>
-              "(zone=#{zone_id})"
+              "(zone=#{escape_for_log(zone_id)})"
           )
         end
 
       {:error, :no_secret_configured_prod} ->
         Logger.error(
           "[UdpListener] [PROD] GATEWAY_REGISTER from #{inspect(sender)} REJECTED: " <>
-            "no secret configured for zone=#{zone_id}. " <>
+            "no secret configured for zone=#{escape_for_log(zone_id)}. " <>
             "Set ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)} " <>
             "and restart, or downgrade ZTLP_RELAY_HMAC_MODE to staging/dev."
         )
@@ -498,7 +499,7 @@ defmodule ZtlpRelay.UdpListener do
     if ZtlpRelay.HmacSecrets.verifying_secrets(zone_id) != [] do
       Logger.info(
         "[UdpListener] V1 GATEWAY_REGISTER from #{inspect(sender)} verified " <>
-          "against per-zone key for zone=#{zone_id}. Migrate sender to V2 " <>
+          "against per-zone key for zone=#{escape_for_log(zone_id)}. Migrate sender to V2 " <>
           "frame (type 0x0E) once available — see docs/per_zone_hmac_design.md."
       )
     end
@@ -584,7 +585,7 @@ defmodule ZtlpRelay.UdpListener do
              {:ok, class} <- ZtlpRelay.HmacSecrets.verify_with_policy(zone_id, signed_data, hmac) do
           Logger.info(
             "[UdpListener] GATEWAY_REGISTER_ADDR from #{inspect(sender)} declares #{inspect(gw_addr)} " <>
-              "service=#{service_name} (#{class})"
+              "service=#{escape_for_log(service_name)} (#{class})"
           )
 
           guard_timestamp_then_register(gw_addr, node_id, service_name, ttl, timestamp)
@@ -597,7 +598,7 @@ defmodule ZtlpRelay.UdpListener do
           {:error, reason} ->
             Logger.warning(
               "[UdpListener] GATEWAY_REGISTER_ADDR from #{inspect(sender)} rejected: #{inspect(reason)} " <>
-                "(zone=#{zone_id})"
+                "(zone=#{escape_for_log(zone_id)})"
             )
         end
 
@@ -758,7 +759,7 @@ defmodule ZtlpRelay.UdpListener do
         if class == :grace do
           Logger.info(
             "[UdpListener] GATEWAY_REGISTER_V2 from #{inspect(sender)} verified " <>
-              "with grace key (zone=#{zone_id}) — sender should upgrade to current primary key."
+              "with grace key (zone=#{escape_for_log(zone_id)}) — sender should upgrade to current primary key."
           )
         end
 
@@ -770,7 +771,7 @@ defmodule ZtlpRelay.UdpListener do
         # warning than V1 because the operator clearly intended per-zone
         # auth (or they would still be sending V1).
         Logger.warning(
-          "[UdpListener] GATEWAY_REGISTER_V2 from #{inspect(sender)} zone=#{zone_id} " <>
+          "[UdpListener] GATEWAY_REGISTER_V2 from #{inspect(sender)} zone=#{escape_for_log(zone_id)} " <>
             "accepted via legacy ZTLP_RELAY_REGISTRATION_SECRET. Configure " <>
             "ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)} " <>
             "and remove the legacy fallback."
@@ -781,7 +782,7 @@ defmodule ZtlpRelay.UdpListener do
       {:ok, :unverified_dev} ->
         Logger.debug(
           "[UdpListener] Accepting unverified GATEWAY_REGISTER_V2 from #{inspect(sender)} " <>
-            "zone=#{zone_id} (mode=dev) routing_key=#{v2_routing_key}"
+            "zone=#{escape_for_log(zone_id)} (mode=dev) routing_key=#{v2_routing_key}"
         )
 
         do_register_gateway(sender, node_id, v2_routing_key, ttl)
@@ -789,7 +790,7 @@ defmodule ZtlpRelay.UdpListener do
       {:ok, :unverified_staging} ->
         Logger.warning(
           "[UdpListener] [STAGING] Accepting unverified GATEWAY_REGISTER_V2 from " <>
-            "#{inspect(sender)} service=#{service_name} zone=#{zone_id} " <>
+            "#{inspect(sender)} service=#{escape_for_log(service_name)} zone=#{escape_for_log(zone_id)} " <>
             "routing_key=#{v2_routing_key} — " <>
             "configure ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)} " <>
             "before promoting to prod."
@@ -800,13 +801,13 @@ defmodule ZtlpRelay.UdpListener do
       {:error, :bad_hmac} ->
         Logger.warning(
           "[UdpListener] GATEWAY_REGISTER_V2 from #{inspect(sender)} rejected: " <>
-            "invalid HMAC (zone=#{zone_id})"
+            "invalid HMAC (zone=#{escape_for_log(zone_id)})"
         )
 
       {:error, :no_secret_configured_prod} ->
         Logger.error(
           "[UdpListener] [PROD] GATEWAY_REGISTER_V2 from #{inspect(sender)} REJECTED: " <>
-            "no secret configured for zone=#{zone_id}. " <>
+            "no secret configured for zone=#{escape_for_log(zone_id)}. " <>
             "Set ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)} " <>
             "and restart, or downgrade ZTLP_RELAY_HMAC_MODE to staging/dev."
         )
@@ -904,7 +905,7 @@ defmodule ZtlpRelay.UdpListener do
       {:ok, :unverified_dev} ->
         Logger.debug(
           "[UdpListener] Accepting unverified CLIENT_ROUTE from #{inspect(sender)} " <>
-            "service=#{service_name} (mode=dev)"
+            "service=#{escape_for_log(service_name)} (mode=dev)"
         )
 
         do_install_client_route(sender, node_id, service_name, :v1, nil)
@@ -912,7 +913,7 @@ defmodule ZtlpRelay.UdpListener do
       {:ok, :unverified_staging} ->
         Logger.warning(
           "[UdpListener] [STAGING] Accepting unverified CLIENT_ROUTE from " <>
-            "#{inspect(sender)} service=#{service_name} zone=#{zone_id} — " <>
+            "#{inspect(sender)} service=#{escape_for_log(service_name)} zone=#{escape_for_log(zone_id)} — " <>
             "configure ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)} " <>
             "before promoting to prod."
         )
@@ -922,13 +923,13 @@ defmodule ZtlpRelay.UdpListener do
       {:error, :bad_hmac} ->
         Logger.warning(
           "[UdpListener] CLIENT_ROUTE from #{inspect(sender)} rejected: invalid HMAC " <>
-            "(zone=#{zone_id})"
+            "(zone=#{escape_for_log(zone_id)})"
         )
 
       {:error, :no_secret_configured_prod} ->
         Logger.error(
           "[UdpListener] [PROD] CLIENT_ROUTE from #{inspect(sender)} REJECTED: " <>
-            "no secret configured for zone=#{zone_id}. " <>
+            "no secret configured for zone=#{escape_for_log(zone_id)}. " <>
             "Set ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)} " <>
             "and restart, or downgrade ZTLP_RELAY_HMAC_MODE to staging/dev."
         )
@@ -1197,7 +1198,7 @@ defmodule ZtlpRelay.UdpListener do
 
             Logger.info(
               "[UdpListener] CLIENT_ROUTE accepted: client=#{inspect(sender)} " <>
-                "service=#{service_name} gateway=#{inspect(gateway_addr)} " <>
+                "service=#{escape_for_log(service_name)} gateway=#{inspect(gateway_addr)} " <>
                 "node_id=#{Base.encode16(node_id)}"
             )
 
@@ -1206,7 +1207,7 @@ defmodule ZtlpRelay.UdpListener do
           :error ->
             Logger.warning(
               "[UdpListener] CLIENT_ROUTE from #{inspect(sender)} rejected: " <>
-                "no gateway registered for service=#{service_name}"
+                "no gateway registered for service=#{escape_for_log(service_name)}"
             )
         end
     end
@@ -1293,7 +1294,7 @@ defmodule ZtlpRelay.UdpListener do
       {:ok, class} when class in [:primary, :grace, :legacy] ->
         if class == :legacy do
           Logger.warning(
-            "[UdpListener] CLIENT_ROUTE_V2 from #{inspect(sender)} zone=#{zone_id} " <>
+            "[UdpListener] CLIENT_ROUTE_V2 from #{inspect(sender)} zone=#{escape_for_log(zone_id)} " <>
               "accepted via legacy ZTLP_RELAY_REGISTRATION_SECRET. Configure " <>
               "ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)} " <>
               "and remove the legacy fallback."
@@ -1314,7 +1315,7 @@ defmodule ZtlpRelay.UdpListener do
       {:ok, :unverified_dev} ->
         Logger.debug(
           "[UdpListener] Accepting unverified CLIENT_ROUTE_V2 from #{inspect(sender)} " <>
-            "service=#{service_name} zone=#{zone_id} (mode=dev)"
+            "service=#{escape_for_log(service_name)} zone=#{escape_for_log(zone_id)} (mode=dev)"
         )
 
         do_install_client_route(sender, node_id, service_name, :v2, zone_id)
@@ -1322,7 +1323,7 @@ defmodule ZtlpRelay.UdpListener do
       {:ok, :unverified_staging} ->
         Logger.warning(
           "[UdpListener] [STAGING] Accepting unverified CLIENT_ROUTE_V2 from " <>
-            "#{inspect(sender)} service=#{service_name} zone=#{zone_id} — " <>
+            "#{inspect(sender)} service=#{escape_for_log(service_name)} zone=#{escape_for_log(zone_id)} — " <>
             "configure ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)} " <>
             "before promoting to prod."
         )
@@ -1332,13 +1333,13 @@ defmodule ZtlpRelay.UdpListener do
       {:error, :bad_hmac} ->
         Logger.warning(
           "[UdpListener] CLIENT_ROUTE_V2 from #{inspect(sender)} rejected: " <>
-            "invalid HMAC (zone=#{zone_id})"
+            "invalid HMAC (zone=#{escape_for_log(zone_id)})"
         )
 
       {:error, :no_secret_configured_prod} ->
         Logger.error(
           "[UdpListener] [PROD] CLIENT_ROUTE_V2 from #{inspect(sender)} REJECTED: " <>
-            "no secret configured for zone=#{zone_id}. " <>
+            "no secret configured for zone=#{escape_for_log(zone_id)}. " <>
             "Set ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)} " <>
             "and restart, or downgrade ZTLP_RELAY_HMAC_MODE to staging/dev."
         )
@@ -1856,11 +1857,41 @@ defmodule ZtlpRelay.UdpListener do
         end
 
       :error ->
-        # New session — check if we should forward to a gateway
-        if GatewayForwarder.enabled?() do
-          forward_hello_to_gateway(session_id, data, sender, parsed, state)
+        # New session — apply transit admission policy when configured.
+        #
+        # SECURITY (SEC-209): When the relay role is :transit, do NOT register
+        # or forward a new session unless the packet carries a valid Relay
+        # Admission Token (RAT). Without this check, a tokenless HELLO from an
+        # attacker-controlled UDP endpoint could establish relay forwarding.
+        #
+        # For other roles (:ingress, :service, :all), preserve existing
+        # behavior: forward to gateway if enabled, else create half-open.
+        if Config.relay_role() == :transit do
+          case Transit.accept_packet?(parsed, sender) do
+            {:accept, :new_session, _rat} ->
+              # Transit.accept_packet? already registered the session; we just
+              # need to forward the HELLO so peers can complete the handshake.
+              maybe_forward_hello(session_id, data, sender, parsed, state)
+
+            {:accept, :existing_session} ->
+              :ok
+
+            {:accept, :peer_b_learned} ->
+              :ok
+
+            :drop ->
+              Logger.debug(
+                "Transit role: dropped HELLO from #{inspect(sender)} — no session, no valid RAT"
+              )
+
+              Stats.increment(:dropped_no_admission)
+          end
         else
-          create_half_open_session(session_id, sender)
+          if GatewayForwarder.enabled?() do
+            forward_hello_to_gateway(session_id, data, sender, parsed, state)
+          else
+            create_half_open_session(session_id, sender)
+          end
         end
     end
   end
@@ -2012,6 +2043,18 @@ defmodule ZtlpRelay.UdpListener do
               :ok
             end
         end
+    end
+  end
+
+  # Forward a HELLO packet to a gateway (when gateway forwarding is enabled)
+  # or create a half-open session (when gateway forwarding is disabled).
+  # Used by the transit admission path to avoid double-registration.
+  defp maybe_forward_hello(session_id, data, sender, parsed, state) do
+    if GatewayForwarder.enabled?() do
+      forward_hello_to_gateway(session_id, data, sender, parsed, state)
+    else
+      # Session already registered by Transit.accept_packet?/2 — just log
+      Logger.debug("Transit: session #{Base.encode16(session_id)} established via RAT")
     end
   end
 
@@ -2243,4 +2286,32 @@ defmodule ZtlpRelay.UdpListener do
 
   defp format_addr({a, b, c, d}), do: "#{a}.#{b}.#{c}.#{d}"
   defp format_addr(addr), do: inspect(addr)
+
+  # SECURITY (SEC-208): Escape control characters in untrusted identifiers
+  # before interpolation into log messages. Without this, an attacker can
+  # inject line breaks (or other control characters) into zone_id or
+  # service_name fields, forging apparent additional log records under the
+  # default single-line text logger format.
+  #
+  # We escape:
+  #   - newline (\n) → \\n
+  #   - carriage return (\r) → \\r
+  #   - tab (\t) → \\t
+  #   - other control chars (0x00-0x1F, 0x7F) → \\xHH
+  #
+  # This keeps each log call to exactly one line regardless of attacker input.
+  @doc false
+  def escape_for_log(value) when is_binary(value) do
+    for <<char <- value>>, into: <<>>, do: escape_char(char)
+  end
+
+  defp escape_char(char) when char in [?\n], do: "\\n"
+  defp escape_char(char) when char in [?\r], do: "\\r"
+  defp escape_char(char) when char in [?\t], do: "\\t"
+
+  defp escape_char(char) when char <= 0x1F or char == 0x7F do
+    "\\x" <> String.downcase(Base.encode16(<<char>>, case: :lower))
+  end
+
+  defp escape_char(char), do: <<char>>
 end

@@ -32,7 +32,10 @@ defmodule ZtlpRelay.V2WireFramesTest do
   """
   use ExUnit.Case, async: false
 
-  alias ZtlpRelay.{GatewayForwarder, UdpListener}
+  alias ZtlpRelay.{GatewayForwarder, UdpListener, HmacSecrets}
+  # Dynamic env var name helpers (SEC-203: slugify_zone changed)
+  defp env_for(zone), do: "ZTLP_HMAC_SECRET_" <> HmacSecrets.slugify_zone(zone)
+
 
   # ---------------------------------------------------------------------------
   # Wire-format unit tests (no UDP, no env vars)
@@ -132,7 +135,7 @@ defmodule ZtlpRelay.V2WireFramesTest do
       System.put_env("ZTLP_RELAY_HMAC_MODE", "prod")
       zone_id = "acme.ztlp"
       acme_secret = :crypto.strong_rand_bytes(32)
-      System.put_env("ZTLP_HMAC_SECRET_ACME_ZTLP", Base.encode16(acme_secret))
+      System.put_env(env_for("acme.ztlp"), Base.encode16(acme_secret))
       System.delete_env("ZTLP_RELAY_REGISTRATION_SECRET")
 
       node_id = send_gateway_register_v2(zone_id, "gw-acme", acme_secret)
@@ -154,7 +157,7 @@ defmodule ZtlpRelay.V2WireFramesTest do
       System.put_env("ZTLP_RELAY_HMAC_MODE", "prod")
       zone_id = "techrockstars.ztlp"
       secret = :crypto.strong_rand_bytes(32)
-      System.put_env("ZTLP_HMAC_SECRET_TECHROCKSTARS_ZTLP", Base.encode16(secret))
+      System.put_env(env_for("techrockstars.ztlp"), Base.encode16(secret))
       System.delete_env("ZTLP_RELAY_REGISTRATION_SECRET")
 
       # Gateway sends V1 service_name = "gw-tech-rockst" (the legacy
@@ -179,8 +182,8 @@ defmodule ZtlpRelay.V2WireFramesTest do
       System.put_env("ZTLP_RELAY_HMAC_MODE", "prod")
       tr_secret = :crypto.strong_rand_bytes(32)
       tr_test_secret = :crypto.strong_rand_bytes(32)
-      System.put_env("ZTLP_HMAC_SECRET_TECHROCKSTARS_ZTLP", Base.encode16(tr_secret))
-      System.put_env("ZTLP_HMAC_SECRET_TEST_ZTLP", Base.encode16(tr_test_secret))
+      System.put_env(env_for("techrockstars.ztlp"), Base.encode16(tr_secret))
+      System.put_env(env_for("test.ztlp"), Base.encode16(tr_test_secret))
       System.delete_env("ZTLP_RELAY_REGISTRATION_SECRET")
 
       # Both tenants — same V1 truncated service_name, different zones.
@@ -204,8 +207,8 @@ defmodule ZtlpRelay.V2WireFramesTest do
       System.put_env("ZTLP_RELAY_HMAC_MODE", "prod")
       acme_secret = :crypto.strong_rand_bytes(32)
       evil_secret = :crypto.strong_rand_bytes(32)
-      System.put_env("ZTLP_HMAC_SECRET_ACME_ZTLP", Base.encode16(acme_secret))
-      System.put_env("ZTLP_HMAC_SECRET_EVIL_ZTLP", Base.encode16(evil_secret))
+      System.put_env(env_for("acme.ztlp"), Base.encode16(acme_secret))
+      System.put_env(env_for("evil.ztlp"), Base.encode16(evil_secret))
       System.delete_env("ZTLP_RELAY_REGISTRATION_SECRET")
 
       # Sign with EVIL's secret but claim the zone_id field is "acme.ztlp".
@@ -220,7 +223,7 @@ defmodule ZtlpRelay.V2WireFramesTest do
 
     test "prod mode + no secret configured for the claimed zone REJECTS" do
       System.put_env("ZTLP_RELAY_HMAC_MODE", "prod")
-      System.delete_env("ZTLP_HMAC_SECRET_ACME_ZTLP")
+      System.delete_env(env_for("acme.ztlp"))
       System.delete_env("ZTLP_RELAY_REGISTRATION_SECRET")
 
       # Sign with anything — the verifier rejects pre-HMAC because the
@@ -237,7 +240,7 @@ defmodule ZtlpRelay.V2WireFramesTest do
       grace = :crypto.strong_rand_bytes(32)
 
       System.put_env(
-        "ZTLP_HMAC_SECRET_ACME_ZTLP",
+        env_for("acme.ztlp"),
         Base.encode16(primary) <> "," <> Base.encode16(grace)
       )
 
@@ -254,7 +257,7 @@ defmodule ZtlpRelay.V2WireFramesTest do
 
     test "dev mode accepts any HMAC (backward-compat with V1 dev mode)" do
       System.put_env("ZTLP_RELAY_HMAC_MODE", "dev")
-      System.delete_env("ZTLP_HMAC_SECRET_ACME_ZTLP")
+      System.delete_env(env_for("acme.ztlp"))
       System.delete_env("ZTLP_RELAY_REGISTRATION_SECRET")
 
       node_id = send_gateway_register_v2("acme.ztlp", "gw-acme", :crypto.strong_rand_bytes(32))
@@ -286,7 +289,7 @@ defmodule ZtlpRelay.V2WireFramesTest do
     test "prod mode + matching per-zone secret installs the client_map entry" do
       System.put_env("ZTLP_RELAY_HMAC_MODE", "prod")
       acme_secret = :crypto.strong_rand_bytes(32)
-      System.put_env("ZTLP_HMAC_SECRET_ACME_ZTLP", Base.encode16(acme_secret))
+      System.put_env(env_for("acme.ztlp"), Base.encode16(acme_secret))
       System.delete_env("ZTLP_RELAY_REGISTRATION_SECRET")
 
       # Register a fake backend gateway for the target service first so
@@ -313,8 +316,8 @@ defmodule ZtlpRelay.V2WireFramesTest do
       System.put_env("ZTLP_RELAY_HMAC_MODE", "prod")
       acme_secret = :crypto.strong_rand_bytes(32)
       evil_secret = :crypto.strong_rand_bytes(32)
-      System.put_env("ZTLP_HMAC_SECRET_ACME_ZTLP", Base.encode16(acme_secret))
-      System.put_env("ZTLP_HMAC_SECRET_EVIL_ZTLP", Base.encode16(evil_secret))
+      System.put_env(env_for("acme.ztlp"), Base.encode16(acme_secret))
+      System.put_env(env_for("evil.ztlp"), Base.encode16(evil_secret))
       System.delete_env("ZTLP_RELAY_REGISTRATION_SECRET")
 
       gw_addr = {{10, 0, 0, 99}, 23097}
@@ -341,18 +344,23 @@ defmodule ZtlpRelay.V2WireFramesTest do
   # ---------------------------------------------------------------------------
 
   defp reset_env(_ctx) do
+    acme_slug = HmacSecrets.slugify_zone("acme.ztlp")
+    evil_slug = HmacSecrets.slugify_zone("evil.ztlp")
+    env_acme = "ZTLP_HMAC_SECRET_#{acme_slug}"
+    env_evil = "ZTLP_HMAC_SECRET_#{evil_slug}"
+
     saved = %{
       mode: System.get_env("ZTLP_RELAY_HMAC_MODE"),
-      acme: System.get_env("ZTLP_HMAC_SECRET_ACME_ZTLP"),
-      evil: System.get_env("ZTLP_HMAC_SECRET_EVIL_ZTLP"),
+      acme: System.get_env(env_acme),
+      evil: System.get_env(env_evil),
       legacy: System.get_env("ZTLP_RELAY_REGISTRATION_SECRET")
     }
 
     on_exit(fn ->
       for {name, val} <- [
             {"ZTLP_RELAY_HMAC_MODE", saved.mode},
-            {"ZTLP_HMAC_SECRET_ACME_ZTLP", saved.acme},
-            {"ZTLP_HMAC_SECRET_EVIL_ZTLP", saved.evil},
+            {env_acme, saved.acme},
+            {env_evil, saved.evil},
             {"ZTLP_RELAY_REGISTRATION_SECRET", saved.legacy}
           ] do
         case val do

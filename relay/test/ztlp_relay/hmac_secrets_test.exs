@@ -83,14 +83,21 @@ defmodule ZtlpRelay.HmacSecretsTest do
     end
 
     test "replaces non-alphanumeric runs with single underscore" do
-      assert HmacSecrets.slugify_zone("acme.ztlp") == "ACME_ZTLP"
-      assert HmacSecrets.slugify_zone("tech-rockstars.ztlp") == "TECH_ROCKSTARS_ZTLP"
-      assert HmacSecrets.slugify_zone("foo..bar") == "FOO_BAR"
+      # SEC-203: slugify_zone now encodes punctuation distinctly to prevent collisions.
+      # "acme.ztlp" → "ACME_DOT_ZTLP" (not "ACME_ZTLP")
+      # "tech-rockstars.ztlp" → "TECH_DASH_ROCKSTARS_DOT_ZTLP"
+      # Consecutive dots produce _DOT__DOT_ which collapses to _DOT_DOT_
+      assert HmacSecrets.slugify_zone("acme.ztlp") == "ACME_DOT_ZTLP"
+      assert HmacSecrets.slugify_zone("tech-rockstars.ztlp") == "TECH_DASH_ROCKSTARS_DOT_ZTLP"
+      assert HmacSecrets.slugify_zone("foo..bar") == "FOO_DOT_DOT_BAR"
     end
 
     test "strips leading and trailing underscores" do
-      assert HmacSecrets.slugify_zone(".acme.") == "ACME"
-      assert HmacSecrets.slugify_zone("---foo---") == "FOO"
+      # SEC-203: Leading/trailing dots are encoded, then trimmed
+      # ".acme." → "_DOT_ACME_DOT_" → trim → "DOT_ACME_DOT"
+      # "---foo---" → each dash becomes _DASH_, consecutive ones produce multiple underscores
+      assert HmacSecrets.slugify_zone(".acme.") == "DOT_ACME_DOT"
+      assert HmacSecrets.slugify_zone("---foo---") == "DASH_DASH_DASH_FOO_DASH_DASH_DASH"
     end
 
     test "is deterministic" do
@@ -355,11 +362,15 @@ defmodule ZtlpRelay.HmacSecretsTest do
       data = "signed"
       hmac_with_a = :crypto.mac(:hmac, :sha256, secret_a, data)
 
+      # SEC-203: Use dynamic slug computation for env var names
+      tenant_a_slug = HmacSecrets.slugify_zone("tenant-a")
+      tenant_b_slug = HmacSecrets.slugify_zone("tenant-b")
+
       with_env(
         [
           {"ZTLP_RELAY_HMAC_MODE", "prod"},
-          {"ZTLP_HMAC_SECRET_TENANT_A", Base.encode16(secret_a)},
-          {"ZTLP_HMAC_SECRET_TENANT_B", Base.encode16(:crypto.strong_rand_bytes(32))},
+          {"ZTLP_HMAC_SECRET_#{tenant_a_slug}", Base.encode16(secret_a)},
+          {"ZTLP_HMAC_SECRET_#{tenant_b_slug}", Base.encode16(:crypto.strong_rand_bytes(32))},
           {"ZTLP_RELAY_REGISTRATION_SECRET", nil}
         ],
         fn ->

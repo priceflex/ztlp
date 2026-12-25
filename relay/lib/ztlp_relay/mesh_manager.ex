@@ -37,7 +37,8 @@ defmodule ZtlpRelay.MeshManager do
           ping_interval: non_neg_integer(),
           scores: %{binary() => PathScore.metrics()},
           ping_sent_at: %{binary() => integer()},
-          probe_states: %{binary() => probe_state()}
+          probe_states: %{binary() => probe_state()},
+          authenticated_peers: MapSet.t(binary())
         }
 
   def start_link(opts \\ []) do
@@ -115,7 +116,8 @@ defmodule ZtlpRelay.MeshManager do
       ping_interval: ping_interval,
       scores: %{},
       ping_sent_at: %{},
-      probe_states: %{}
+      probe_states: %{},
+      authenticated_peers: MapSet.new()
     }
 
     if socket do
@@ -347,25 +349,42 @@ defmodule ZtlpRelay.MeshManager do
   end
 
   defp handle_decoded_message({:relay_hello, sender_node_id, _ts, payload}, _sender, state) do
-    Logger.debug("Received RELAY_HELLO from \#{inspect(sender_node_id)}")
-    relay_info = %{node_id: sender_node_id, address: payload.address, role: payload.role}
-    RelayRegistry.register(relay_info)
-    ring = HashRing.add_node(state.ring, relay_info)
+    # SECURITY (SEC-204): When component authentication or TLS is enabled,
+    # reject unauthenticated HELLO messages. The mesh_signing_key check
+    # already happens in handle_message_with_auth, but we also verify that
+    # any configured authentication policy is being enforced.
+    if state.mesh_signing_key == nil and requires_authentication?() do
+      Logger.warning(
+        "[mesh] Rejecting unauthenticated HELLO from #{inspect(sender_node_id)} — " <>
+          "authentication policy enabled but no signing key configured"
+      )
 
-    if state.socket do
-      our_info = %{
-        node_id: state.node_id,
-        address: {Config.listen_address(), Config.listen_port()},
-        role: state.role,
-        capabilities: 0
-      }
+      state
+    else
+      Logger.debug("Received RELAY_HELLO from \#{inspect(sender_node_id)}")
+      relay_info = %{node_id: sender_node_id, address: payload.address, role: payload.role}
+      RelayRegistry.register(relay_info)
+      ring = HashRing.add_node(state.ring, relay_info)
 
-      ack_data = InterRelay.encode_hello_ack(our_info)
-      {ip, port} = payload.address
-      :gen_udp.send(state.socket, ip, port, ack_data)
+      # SECURITY (SEC-207): Record this peer as having completed a HELLO
+      # exchange so SESSION_SYNC will trust it (in unkeyed mode).
+      authenticated_peers = MapSet.put(state.authenticated_peers, sender_node_id)
+
+      if state.socket do
+        our_info = %{
+          node_id: state.node_id,
+          address: {Config.listen_address(), Config.listen_port()},
+          role: state.role,
+          capabilities: 0
+        }
+
+        ack_data = InterRelay.encode_hello_ack(our_info)
+        {ip, port} = payload.address
+        :gen_udp.send(state.socket, ip, port, ack_data)
+      end
+
+      %{state | ring: ring, authenticated_peers: authenticated_peers}
     end
-
-    %{state | ring: ring}
   end
 
   defp handle_decoded_message({:relay_hello_ack, sender_node_id, _ts, payload}, _sender, state) do
@@ -373,7 +392,12 @@ defmodule ZtlpRelay.MeshManager do
     relay_info = %{node_id: sender_node_id, address: payload.address, role: payload.role}
     RelayRegistry.register(relay_info)
     ring = HashRing.add_node(state.ring, relay_info)
-    %{state | ring: ring}
+
+    # SECURITY (SEC-207): Record this peer as having completed a HELLO_ACK
+    # exchange so SESSION_SYNC will trust it (in unkeyed mode).
+    authenticated_peers = MapSet.put(state.authenticated_peers, sender_node_id)
+
+    %{state | ring: ring, authenticated_peers: authenticated_peers}
   end
 
   defp handle_decoded_message({:relay_ping, sender_node_id, _ts, payload}, _sender, state) do
@@ -470,14 +494,47 @@ defmodule ZtlpRelay.MeshManager do
     }
   end
 
-  defp handle_decoded_message({:relay_leave, sender_node_id, _ts, _payload}, _sender, state) do
-    Logger.info("Relay \#{inspect(sender_node_id)} leaving mesh")
-    RelayRegistry.unregister(sender_node_id)
-    RelayRegistry.remove_health(sender_node_id)
-    ring = HashRing.remove_node(state.ring, sender_node_id)
-    scores = Map.delete(state.scores, sender_node_id)
-    probe_states = Map.delete(state.probe_states, sender_node_id)
-    %{state | ring: ring, scores: scores, probe_states: probe_states}
+  defp handle_decoded_message({:relay_leave, sender_node_id, _ts, _payload}, sender, state) do
+    # SECURITY (SEC-206): In the supported unkeyed mesh mode, the LEAVE handler
+    # previously removed membership using only the packet's claimed peer identifier
+    # without establishing that the sender owns that identity. This allowed peer
+    # impersonation: an unauthenticated sender could remove any registered peer.
+    #
+    # Fix: require that the sender's UDP address matches the registered address
+    # for the claimed node_id before removing it. This binds the authenticated
+    # sender (the UDP source tuple) to the affected peer identity. In keyless mode
+    # this is the strongest available binding — the XDP identifier lookup remains
+    # a preliminary traffic filter, not an authorization decision.
+    case RelayRegistry.lookup(sender_node_id) do
+      {:ok, relay} when relay.address == sender ->
+        # Sender address matches the registered address for this node_id — accept
+        Logger.info("Relay \#{inspect(sender_node_id)} leaving mesh (address-verified)")
+
+        RelayRegistry.unregister(sender_node_id)
+        RelayRegistry.remove_health(sender_node_id)
+        ring = HashRing.remove_node(state.ring, sender_node_id)
+        scores = Map.delete(state.scores, sender_node_id)
+        probe_states = Map.delete(state.probe_states, sender_node_id)
+        %{state | ring: ring, scores: scores, probe_states: probe_states}
+
+      {:ok, relay} ->
+        # Sender claims to be sender_node_id but its UDP address does not match
+        # the registered address — reject as potential impersonation.
+        Logger.warning(
+          "[mesh] Rejecting LEAVE from \#{inspect(sender_node_id)} at #{inspect(sender)} — " <>
+            "sender address does not match registered address #{inspect(relay.address)}"
+        )
+
+        state
+
+      :error ->
+        # Unknown node_id — nothing to remove, but log for visibility
+        Logger.debug(
+          "[mesh] Received LEAVE for unknown relay \#{inspect(sender_node_id)} at #{inspect(sender)}"
+        )
+
+        state
+    end
   end
 
   defp handle_decoded_message(
@@ -503,32 +560,103 @@ defmodule ZtlpRelay.MeshManager do
     # Reject SESSION_SYNC from unknown relays to prevent session-mapping hijack (CWE-639).
     # Only relays that have successfully performed a HELLO handshake and are registered
     # in the RelayRegistry are trusted to sync session state.
-    case RelayRegistry.lookup(sender_node_id) do
-      {:ok, relay} ->
-        # Verify the source address matches the registered relay address to prevent
-        # spoofed node_id attacks on unauthenticated (dev-mode) meshes.
-        if relay.address == sender do
-          Logger.debug(
-            "Received SESSION_SYNC from #{inspect(sender_node_id)} for #{inspect(payload.session_id)}"
-          )
+    #
+    # SECURITY (SEC-207): When the mesh verification key is nil, HELLO and unsolicited
+    # HELLO_ACK messages immediately establish attacker-selected peer identities and
+    # addresses. SESSION_SYNC treats that self-created membership and matching source
+    # tuple as authority to replace session endpoints.
+    #
+    # Fix: track which peers were admitted via a HELLO exchange (not merely claimed
+    # via SESSION_SYNC). Only peers present in `state.authenticated_peers` — the set
+    # of node_ids this relay has exchanged HELLO/HELLO_ACK with — may sync sessions.
+    # When a mesh signing key IS configured, signature verification upstream already
+    # authenticates the sender, so the set check is subsumed by the key check.
+    authenticated? =
+      state.mesh_signing_key != nil or
+        MapSet.member?(state.authenticated_peers, sender_node_id)
 
-          ZtlpRelay.SessionRegistry.register_session(
-            payload.session_id,
-            payload.peer_a,
-            payload.peer_b
-          )
-        else
-          Logger.warning(
-            "[mesh] Dropping SESSION_SYNC from unregistered sender #{inspect(sender)}"
-          )
-        end
-
-      :error ->
+    cond do
+      not authenticated? ->
         Logger.warning(
-          "[mesh] Dropping SESSION_SYNC from unknown relay #{inspect(sender_node_id)} at #{inspect(sender)}"
+          "[mesh] Dropping SESSION_SYNC from peer #{inspect(sender_node_id)} at #{inspect(sender)} " <>
+            "— no authenticated HELLO exchange on record (SEC-207)"
         )
+
+      true ->
+        case RelayRegistry.lookup(sender_node_id) do
+          {:ok, relay} ->
+            # Verify the source address matches the registered relay address to prevent
+            # spoofed node_id attacks on unauthenticated (dev-mode) meshes.
+            if relay.address == sender do
+              Logger.debug(
+                "Received SESSION_SYNC from #{inspect(sender_node_id)} for #{inspect(payload.session_id)}"
+              )
+
+              ZtlpRelay.SessionRegistry.register_session(
+                payload.session_id,
+                payload.peer_a,
+                payload.peer_b
+              )
+            else
+              Logger.warning(
+                "[mesh] Dropping SESSION_SYNC from address-mismatched sender #{inspect(sender)} " <>
+                  "(registered address #{inspect(relay.address)})"
+              )
+            end
+
+          :error ->
+            Logger.warning(
+              "[mesh] Dropping SESSION_SYNC from unknown relay #{inspect(sender_node_id)} at #{inspect(sender)}"
+            )
+        end
     end
 
+    state
+  end
+
+  # SECURITY (SEC-205): Handle DRAIN, DRAIN_CANCEL, and PEER_EXCHANGE messages
+  # that the decoder accepts but the dispatcher previously didn't handle.
+  # Without these clauses, an accepted message would raise FunctionClauseError
+  # and crash the shared MeshManager GenServer.
+
+  defp handle_decoded_message({:relay_drain, sender_node_id, _ts, _payload}, sender, state) do
+    # DRAIN message: peer is gracefully draining and should not receive new sessions.
+    # For now, log it and mark the peer as draining in the registry if supported.
+    Logger.info("[mesh] Received DRAIN from #{inspect(sender_node_id)} at #{inspect(sender)}")
+
+    # Future: mark relay as draining in RelayRegistry to avoid routing new sessions
+    state
+  end
+
+  defp handle_decoded_message(
+         {:relay_drain_cancel, sender_node_id, _ts, _payload},
+         sender,
+         state
+       ) do
+    # DRAIN_CANCEL message: peer has cancelled its drain and is back to normal.
+    Logger.info(
+      "[mesh] Received DRAIN_CANCEL from #{inspect(sender_node_id)} at #{inspect(sender)}"
+    )
+
+    # Future: clear draining status in RelayRegistry
+    state
+  end
+
+  defp handle_decoded_message(
+         {:relay_peer_exchange, sender_node_id, _ts, payload},
+         _sender,
+         state
+       ) do
+    # PEER_EXCHANGE message: peer is sharing its known peer list.
+    # For security, we log it but do not automatically trust or register
+    # the advertised peers — they must perform their own HELLO handshake.
+    peers = Map.get(payload, :peers, [])
+    Logger.debug(
+      "[mesh] Received PEER_EXCHANGE from #{inspect(sender_node_id)} with #{length(peers)} peers"
+    )
+
+    # Future: could use this to discover new relays, but each would still
+    # need to authenticate via HELLO before being trusted.
     state
   end
 
@@ -779,5 +907,19 @@ defmodule ZtlpRelay.MeshManager do
 
   defp schedule_ns_refresh(interval) do
     Process.send_after(self(), :ns_refresh, interval)
+  end
+
+  # SECURITY (SEC-204): Check whether any peer-authentication policy is
+  # enabled that the mesh transport should enforce. When this returns true
+  # and mesh_signing_key is nil, unauthenticated mesh messages must be
+  # rejected rather than silently accepted.
+  defp requires_authentication? do
+    # Component authentication enabled?
+    component_auth_enabled = Application.get_env(:ztlp_relay, :component_auth_enabled, false)
+
+    # TLS enabled?
+    tls_enabled = ZtlpRelay.TlsConfig.enabled?()
+
+    component_auth_enabled or tls_enabled
   end
 end

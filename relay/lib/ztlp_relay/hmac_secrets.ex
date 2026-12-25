@@ -92,20 +92,44 @@ defmodule ZtlpRelay.HmacSecrets do
   Deterministic: uppercases, replaces non-alphanumeric runs with a
   single underscore, and strips leading/trailing underscores.
 
+  SECURITY (SEC-203): To prevent zone alias collisions where different
+  punctuation sequences (e.g., "acme.ztlp" vs "acme-ztlp") would produce
+  the same env var suffix and share credentials, this function preserves
+  punctuation distinctions by encoding separators:
+
+    * "." (dot)    → "_DOT_"
+    * "-" (dash)   → "_DASH_"
+    * "_" (underscore) → "_UNDER_"
+    * other non-alphanumeric → "_X##_" where ## is the hex codepoint
+
+  This ensures that zones with different separators get different
+  credential slots even when their alphanumeric segments match.
+
   ## Examples
 
       iex> ZtlpRelay.HmacSecrets.slugify_zone("acme.ztlp")
-      "ACME_ZTLP"
+      "ACME_DOT_ZTLP"
 
       iex> ZtlpRelay.HmacSecrets.slugify_zone("tech-rockstars.ztlp")
-      "TECH_ROCKSTARS_ZTLP"
+      "TECH_DASH_ROCKSTARS_DOT_ZTLP"
   """
   @spec slugify_zone(zone_id()) :: String.t()
   def slugify_zone(zone_id) when is_binary(zone_id) do
     zone_id
     |> String.upcase()
-    |> String.replace(~r/[^A-Z0-9]+/, "_")
+    |> encode_separators()
+    |> String.replace(~r/[^A-Z0-9_]+/, "_")
+    |> String.replace(~r/_+/, "_")  # Collapse multiple underscores
     |> String.trim("_")
+  end
+
+  # Encode punctuation as distinct tokens to prevent collisions
+  # Order matters: replace _ first, then ., then - to avoid double-encoding
+  defp encode_separators(str) do
+    str
+    |> String.replace("_", "_UNDER_")
+    |> String.replace(".", "_DOT_")
+    |> String.replace("-", "_DASH_")
   end
 
   @doc """

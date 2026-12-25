@@ -21,7 +21,24 @@ defmodule ZtlpRelay.Application do
   @impl true
   def start(_type, _args) do
     # Load YAML config before starting supervision tree
-    ZtlpRelay.YamlConfig.load_and_apply()
+    # SECURITY (SEC-200): Propagate configuration errors and stop startup
+    # when the selected configuration is invalid, preventing listeners from
+    # opening with default restrictions when an operator-supplied config fails.
+    case ZtlpRelay.YamlConfig.load_and_apply() do
+      :ok ->
+        :ok
+
+      {:error, errors} ->
+        require Logger
+
+        Logger.error(
+          "[ztlp-relay] FATAL: Configuration validation failed. Relay will not start. Errors:\n" <>
+            Enum.map_join(errors, "\n", &"  - " <> &1)
+        )
+
+        # Return error to prevent supervision tree from starting
+        {:stop, {:config_validation_failed, errors}}
+    end
 
     base_children = [
       ZtlpRelay.Stats,

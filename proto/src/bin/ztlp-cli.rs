@@ -2851,13 +2851,13 @@ fn cmd_identity_status(
     use ztlp_proto::identity_store::inspect_identity_file;
 
     // Default to ~/.ztlp/identity.json if no path specified
-    let identity_path = path.cloned().unwrap_or_else(|| {
-        let home = std::env::var_os("HOME").expect("HOME environment variable not set");
-        let mut p = std::path::PathBuf::from(home);
-        p.push(".ztlp");
-        p.push("identity.json");
-        p
-    });
+    let identity_path = match path {
+        Some(p) => p.clone(),
+        None => {
+            let ztlp_dir = get_ztlp_dir()?;
+            ztlp_dir.join("identity.json")
+        }
+    };
 
     let inspection = match inspect_identity_file(&identity_path)? {
         Some(insp) => insp,

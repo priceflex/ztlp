@@ -167,10 +167,7 @@ pub fn inspect_identity_file(path: &Path) -> Result<Option<IdentityInspection>, 
         let sealer_byte = bytes[MAGIC_V2.len() + 1];
         let sealer = Sealer::from_u8(sealer_byte)?;
 
-        let is_hardware_sealed = matches!(
-            sealer,
-            Sealer::MacosKeychain | Sealer::WindowsTpmCng | Sealer::LinuxTpm2
-        );
+        let is_hardware_sealed = matches!(sealer, Sealer::WindowsTpmCng | Sealer::LinuxTpm2);
 
         Ok(Some(IdentityInspection {
             envelope_version: version,
@@ -298,29 +295,18 @@ impl Envelope {
 
     /// Build + encrypt an envelope for the platform sealer, encrypting
     /// `plaintext` with the derived/unwrapped AEAD key.
+    #[cfg(target_os = "windows")]
     fn seal(plaintext: &[u8]) -> Result<Vec<u8>, IdentityError> {
         let mut salt = [0u8; SALT_LEN];
         rand::thread_rng().fill_bytes(&mut salt);
         let mut nonce = [0u8; NONCE_LEN];
         rand::thread_rng().fill_bytes(&mut nonce);
 
-        #[cfg(target_os = "windows")]
         let (key, wrapped_key) = os_seal::wrap_key(&salt)?;
-        #[cfg(target_os = "macos")]
-        let (key, wrapped_key) = {
-            let master = os_seal::keychain_master_key()?;
-            (os_seal::derive_from_master(&master, &salt)?, Vec::new())
-        };
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let key = os_seal::derive_key(&salt)?;
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let wrapped_key: Vec<u8> = Vec::new();
 
         let cipher = ChaCha20Poly1305::new_from_slice(key.as_slice())
             .map_err(|e| IdentityError::InvalidKey(format!("cipher init: {e}")))?;
 
-        // AAD placeholder header with zero wrapped_key_len; replaced by the
-        // real header before encryption so the tag covers the true header.
         let mut aad = Vec::with_capacity(HEADER_FIXED_LEN);
         aad.extend_from_slice(MAGIC_V2);
         aad.push(VERSION_V2);
@@ -343,6 +329,108 @@ impl Envelope {
         let env = Envelope {
             version: VERSION_V2,
             sealer: PLATFORM_SEALER,
+            salt,
+            nonce,
+            wrapped_key,
+            ciphertext,
+        };
+        Ok(env.to_bytes())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn seal(plaintext: &[u8]) -> Result<Vec<u8>, IdentityError> {
+        let mut salt = [0u8; SALT_LEN];
+        rand::thread_rng().fill_bytes(&mut salt);
+        let mut nonce = [0u8; NONCE_LEN];
+        rand::thread_rng().fill_bytes(&mut nonce);
+
+        let master = os_seal::keychain_master_key()?;
+        let key = os_seal::derive_from_master(&master, &salt)?;
+        let wrapped_key: Vec<u8> = Vec::new();
+
+        let cipher = ChaCha20Poly1305::new_from_slice(key.as_slice())
+            .map_err(|e| IdentityError::InvalidKey(format!("cipher init: {e}")))?;
+
+        let mut aad = Vec::with_capacity(HEADER_FIXED_LEN);
+        aad.extend_from_slice(MAGIC_V2);
+        aad.push(VERSION_V2);
+        aad.push(PLATFORM_SEALER as u8);
+        aad.extend_from_slice(&salt);
+        aad.extend_from_slice(&nonce);
+        aad.extend_from_slice(&(wrapped_key.len() as u32).to_be_bytes());
+        aad.extend_from_slice(&wrapped_key);
+
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|e| IdentityError::InvalidKey(format!("encrypt: {e}")))?;
+
+        let env = Envelope {
+            version: VERSION_V2,
+            sealer: PLATFORM_SEALER,
+            salt,
+            nonce,
+            wrapped_key,
+            ciphertext,
+        };
+        Ok(env.to_bytes())
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    fn seal(plaintext: &[u8]) -> Result<Vec<u8>, IdentityError> {
+        let mut salt = [0u8; SALT_LEN];
+        rand::thread_rng().fill_bytes(&mut salt);
+        let mut nonce = [0u8; NONCE_LEN];
+        rand::thread_rng().fill_bytes(&mut nonce);
+
+        // Try TPM 2.0 first (Linux only), fall back to machine-HKDF.
+        let (key, wrapped_key, sealer) = if os_seal::tpm2_available() {
+            match os_seal::wrap_key(&salt) {
+                Ok((k, blob)) => (k, blob, Sealer::LinuxTpm2),
+                Err(_) => (
+                    os_seal::derive_key(&salt)?,
+                    Vec::new(),
+                    Sealer::UnixMachineHkdf,
+                ),
+            }
+        } else {
+            (
+                os_seal::derive_key(&salt)?,
+                Vec::new(),
+                Sealer::UnixMachineHkdf,
+            )
+        };
+
+        let cipher = ChaCha20Poly1305::new_from_slice(key.as_slice())
+            .map_err(|e| IdentityError::InvalidKey(format!("cipher init: {e}")))?;
+
+        let mut aad = Vec::with_capacity(HEADER_FIXED_LEN);
+        aad.extend_from_slice(MAGIC_V2);
+        aad.push(VERSION_V2);
+        aad.push(sealer as u8);
+        aad.extend_from_slice(&salt);
+        aad.extend_from_slice(&nonce);
+        aad.extend_from_slice(&(wrapped_key.len() as u32).to_be_bytes());
+        aad.extend_from_slice(&wrapped_key);
+
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|e| IdentityError::InvalidKey(format!("encrypt: {e}")))?;
+
+        let env = Envelope {
+            version: VERSION_V2,
+            sealer,
             salt,
             nonce,
             wrapped_key,
@@ -631,7 +719,7 @@ mod os_seal {
     }
 
     /// Check if /dev/tpmrm0 is available.
-    fn tpm2_available() -> bool {
+    pub fn tpm2_available() -> bool {
         std::path::Path::new("/dev/tpmrm0").exists()
     }
 
@@ -1222,15 +1310,15 @@ mod os_seal {
         fn NCryptCreatePersistedKey(
             provider: *mut std::ffi::c_void,
             key: *mut *mut std::ffi::c_void,
+            alg_id: *const u16,
             key_name: *const u16,
-            key_spec: u32,
             reserved: u32,
             flags: u32,
         ) -> i32;
         fn NCryptSetProperty(
             key: *mut std::ffi::c_void,
             property: *const u16,
-            input: *const u8,
+            input: *const std::ffi::c_void,
             input_length: u32,
             flags: u32,
         ) -> i32;
@@ -1240,7 +1328,6 @@ mod os_seal {
             plain: *const u8,
             plain_length: u32,
             auth: *const u8,
-            auth_length: u32,
             cipher: *mut u8,
             cipher_length: u32,
             result_length: *mut u32,
@@ -1251,7 +1338,6 @@ mod os_seal {
             cipher: *const u8,
             cipher_length: u32,
             auth: *const u8,
-            auth_length: u32,
             plain: *mut u8,
             plain_length: u32,
             result_length: *mut u32,
@@ -1275,6 +1361,9 @@ mod os_seal {
     const NCRYPT_LENGTH_PROPERTY: u32 = 1; // simplified; real value is a GUID, but we use numeric for this demo
     const BCRYPT_PAD_OAEP: u32 = 0x00000028;
     const NCRYPT_PROP_PAD_INFO: u32 = 3; // simplified
+    const BCRYPT_RSA_ALG_HANDLE: &[u16] = &[
+        0x0052, 0x0073, 0x0061, 0x0000, // "RSA\0"
+    ];
 
     /// TPM CNG-protect the 32-byte key using RSA-OAEP.
     fn tpm_cng_protect(data: &[u8]) -> Result<Vec<u8>, IdentityError> {
@@ -1306,8 +1395,8 @@ mod os_seal {
                 let hr = NCryptCreatePersistedKey(
                     provider,
                     &mut key,
+                    BCRYPT_RSA_ALG_HANDLE.as_ptr(),
                     ZTLP_TPM_KEY_NAME.as_ptr(),
-                    1,    // NCRYPT_RSA_KEY_SPEC
                     2048, // key size
                     NCRYPT_ALLOW_DECRYPT_FLAG,
                 );
@@ -1336,7 +1425,6 @@ mod os_seal {
                 data.as_ptr(),
                 data.len() as u32,
                 std::ptr::null(),
-                0,
                 std::ptr::null_mut(),
                 0,
                 &mut cipher_length,
@@ -1359,7 +1447,6 @@ mod os_seal {
                 data.as_ptr(),
                 data.len() as u32,
                 std::ptr::null(),
-                0,
                 cipher.as_mut_ptr(),
                 cipher_length,
                 &mut cipher_length,
@@ -1424,7 +1511,6 @@ mod os_seal {
                 wrapped.as_ptr(),
                 wrapped.len() as u32,
                 std::ptr::null(),
-                0,
                 std::ptr::null_mut(),
                 0,
                 &mut plain_length,
@@ -1455,7 +1541,6 @@ mod os_seal {
                 wrapped.as_ptr(),
                 wrapped.len() as u32,
                 std::ptr::null(),
-                0,
                 plain.as_mut_ptr(),
                 plain_length,
                 &mut plain_length,

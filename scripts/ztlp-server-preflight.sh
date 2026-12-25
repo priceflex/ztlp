@@ -7,7 +7,7 @@ set -euo pipefail
 NS_HOST="${NS_HOST:-34.217.62.46}"
 RELAY_HOST="${RELAY_HOST:-34.219.64.205}"
 GATEWAY_HOST="${GATEWAY_HOST:-44.246.33.34}"
-BOOTSTRAP_API="${BOOTSTRAP_API:-http://10.69.95.12:3000/api/benchmarks?limit=5}"
+BOOTSTRAP_API="${BOOTSTRAP_API:-https://10.69.95.12:3000/api/benchmarks?limit=5}"
 BOOTSTRAP_TOKEN="${BOOTSTRAP_TOKEN-}"
 SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=8)
 
@@ -151,9 +151,13 @@ else
 fi
 
 section "Bootstrap benchmark API"
-if [[ -z "${BOOTSTRAP_TOKEN-}" ]]; then
+# SEC-222 (CWE-319): reject non-HTTPS endpoints before sending the bearer
+# credential; a plaintext segment would expose it to on-path observers.
+if [[ "${BOOTSTRAP_API}" != https://* ]]; then
+  fail "BOOTSTRAP_API must use HTTPS (refusing to send bearer token over plaintext): ${BOOTSTRAP_API}"
+elif [[ -z "${BOOTSTRAP_TOKEN-}" ]]; then
   warn "BOOTSTRAP_TOKEN not set, skipping benchmark API check"
-elif curl -fsS -H "Authorization: Bearer ${BOOTSTRAP_TOKEN}" "$BOOTSTRAP_API" >"$WORK_DIR/bench_api.json" 2>"$WORK_DIR/bench_api.err"; then
+elif curl --proto '=https' -fsS -H "Authorization: Bearer ${BOOTSTRAP_TOKEN}" "$BOOTSTRAP_API" >"$WORK_DIR/bench_api.json" 2>"$WORK_DIR/bench_api.err"; then
   pass "Bootstrap benchmark API reachable"
   # SEC-108: read the response from the private working directory (passed as
   # argv so no predictable shared path is ever opened).

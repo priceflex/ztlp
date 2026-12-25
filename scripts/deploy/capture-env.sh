@@ -53,8 +53,12 @@
 # - stdout/stderr only ever mentions variable NAMES, never VALUES.
 # - The on-disk bundle DOES contain values (it must — that's the whole
 #   point). Treat the bundle dir as a secrets store. Don't commit it.
-#
+
 set -euo pipefail
+
+# SEC-210 (CWE-732): establish private permissions before any credential-bearing
+# output; SEC-211 (CWE-532): failure handler must not expose captured env values.
+umask 077
 
 # ── Argument parsing ──────────────────────────────────────────────────
 
@@ -100,7 +104,31 @@ out_root="${CAPTURE_ENV_OUT_DIR:-./env-captures}"
 
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
 bundle="$out_root/${container}-${timestamp}"
-mkdir -p "$bundle"
+
+# SEC-210: reject an existing bundle directory with unsafe ownership/permissions
+# before writing any credential-bearing output.
+if [[ -e "$bundle" ]]; then
+    if [[ ! -d "$bundle" ]]; then
+        echo "ERROR: bundle path exists but is not a directory: $bundle" >&2
+        exit 1
+    fi
+    # Check ownership (must be current user)
+    bundle_owner="$(stat -c '%u' "$bundle" 2>/dev/null || stat -f '%u' "$bundle" 2>/dev/null)"
+    if [[ "$bundle_owner" != "$(id -u)" ]]; then
+        echo "ERROR: bundle directory is not owned by current user: $bundle (owner: $bundle_owner)" >&2
+        exit 1
+    fi
+    # Check permissions (must not be world-readable)
+    bundle_perms="$(stat -c '%a' "$bundle" 2>/dev/null || stat -f '%Lp' "$bundle" 2>/dev/null)"
+    if [[ "$bundle_perms" =~ [0-7][0-7]7$ ]]; then
+        echo "ERROR: bundle directory has unsafe permissions: $bundle ($bundle_perms)" >&2
+        exit 1
+    fi
+    echo "WARNING: reusing existing bundle directory: $bundle" >&2
+else
+    mkdir -p "$bundle"
+    chmod 700 "$bundle"
+fi
 
 # ── Step 1: confirm the container exists ──────────────────────────────
 # `docker ps -q -f name=<c>` returns empty when not found, container ID
@@ -123,9 +151,12 @@ fi
 # even though it's "lying" about secrets — the redacted view is itself
 # diagnostic evidence.
 
+# SEC-211: Keep captured env private on failure; print fixed message + status + bundle
+# location without exposing partial credential-bearing output.
 if ! "${docker_cmd[@]}" exec "$container" env > "$bundle/exec-env.txt" 2>&1; then
-    echo "ERROR: docker exec env failed for container '${container}':" >&2
-    cat "$bundle/exec-env.txt" >&2
+    exit_code=$?
+    echo "ERROR: docker exec env failed for container '${container}' (exit code: $exit_code)" >&2
+    echo "       Partial output captured in: $bundle/exec-env.txt (private, do not share)" >&2
     exit 1
 fi
 

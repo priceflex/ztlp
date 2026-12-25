@@ -117,7 +117,16 @@ def run_n(n,size):
 def main():
     subprocess.run(['pkill', '-f', 'ztlp connect'], stderr=subprocess.DEVNULL)
     ap=argparse.ArgumentParser(); ap.add_argument('--size',type=int,default=10*1024*1024); ap.add_argument('--ns',default='1,4,8,16,32')
-    args=ap.parse_args(); LOG_DIR.mkdir(parents=True,exist_ok=True)
+    # SEC-29: allow the caller to redirect stream logs into a private
+    # per-run directory instead of the hard-coded shared LOG_DIR.
+    ap.add_argument('--outdir', default=None,
+                    help='private directory for connect/stream logs '
+                         '(default: /tmp/ztlp-fullstack)')
+    args=ap.parse_args()
+    global LOG_DIR
+    if args.outdir:
+        LOG_DIR=Path(args.outdir)
+    LOG_DIR.mkdir(parents=True,exist_ok=True)
     for p in LOG_DIR.glob('*'):
         if p.is_file(): p.unlink()
     ensure_identity(); lines=[]

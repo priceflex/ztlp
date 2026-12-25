@@ -16,7 +16,20 @@ OUTDIR="$WORK_ROOT/single-1m-${TS}"
 mkdir -p "$OUTDIR"
 SUMMARY="${OUTDIR}/summary.txt"
 
+# SEC-29: keep the capture in a durable private destination. The exit trap
+# removes WORK_ROOT (scratch), but on successful completion the results are
+# archived to ZTL…_ROOT (default: ~/ztlp-fullstack-debug/<ts>) so the
+# final message points at a directory that still exists.
+KEEP_ROOT="${ZTL…OOT:-${HOME}/ztlp-fullstack-debug/${TS}}"
+
 cleanup() {
+    # Archive finished capture before removing the scratch directory.
+    if [ -d "$OUTDIR" ] && [ "$(ls -A "$OUTDIR" 2>/dev/null)" ]; then
+        mkdir -p "$(dirname "$KEEP_ROOT")"
+        chmod 700 "$(dirname "$KEEP_ROOT")" 2>/dev/null || true
+        cp -r "$OUTDIR" "$KEEP_ROOT" 2>/dev/null || true
+        chmod -R go-rwx "$KEEP_ROOT" 2>/dev/null || true
+    fi
     rm -rf "$WORK_ROOT" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -39,7 +52,7 @@ ssh -o ConnectTimeout=5 ubuntu@54.190.82.255 'sudo docker logs ztlp-gateway --ta
 echo "Running client benchmark (expecting stalls if unfixed)..."
 BENCH_ROOT="${BENCH_ROOT:-$REPO_DIR/bench}"
 set +e
-python3 "$BENCH_ROOT/run_fullstack_multistream.py" --size "$SIZE" --ns 1 > "$OUTDIR/run.log" 2>&1
+python3 "$BENCH_ROOT/run_fullstack_multistream.py" --size "$SIZE" --ns 1 --outdir "$OUTDIR" > "$OUTDIR/run.log" 2>&1
 RC=$?
 set -e
 echo "Benchmark exit code: $RC" | tee -a "$SUMMARY"
@@ -49,7 +62,6 @@ echo "Benchmark exit code: $RC" | tee -a "$SUMMARY"
 # directory, not a predictable shared path another user could preplant.
 STREAM_LOG="${OUTDIR}/stream-0.log"
 if [ -f "$STREAM_LOG" ]; then
-    cp "$STREAM_LOG" "$OUTDIR/"
     GOT=$(grep 'got=' "$STREAM_LOG" | cut -d= -f2)
     ELAPSED=$(grep 'elapsed=' "$STREAM_LOG" | cut -d= -f2)
     MBPS=$(grep 'mbps=' "$STREAM_LOG" | cut -d= -f2)
@@ -133,4 +145,4 @@ compute_delta "relay"
 compute_delta "gateway"
 
 echo "--------------------------------" | tee -a "$SUMMARY"
-echo "Done. Results in $OUTDIR"
+echo "Done. Results in $KEEP_ROOT"

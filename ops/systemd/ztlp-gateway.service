@@ -15,8 +15,8 @@ Environment=RELEASE_NODE=ztlp_gateway@127.0.0.1
 Environment=RELEASE_DISTRIBUTION=sname
 Environment=RELEASE_COOKIE_FILE=/var/lib/ztlp/gateway/.cookie
 
-ExecStart=/usr/lib/ztlp/gateway/bin/ztlp_gateway start
-ExecStop=/usr/lib/ztlp/gateway/bin/ztlp_gateway stop
+ExecStart=/usr/lib/ztlp/gateway/bin/ztlp-start.sh start
+ExecStop=/usr/lib/ztlp/gateway/bin/ztlp-start.sh stop
 
 Restart=on-failure
 RestartSec=5

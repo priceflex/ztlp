@@ -25,6 +25,26 @@ RESULTS="$RUN_DIR/ztlp-stress-results.txt"
 : > "$LOG"
 : > "$RESULTS"
 
+# SEC-114: The reconnect checks below count "recv_loop started" lines in
+# $LOG, but nothing ever wrote to it — the running ZTLP app keeps its own
+# logs. Collect the app's current log contents into the private workspace
+# before each check (via `log stream` for the unified log, plus any debug
+# file the app may already write) so the counts reflect real reconnects.
+ZTLP_APP_LOG="${ZTL…G:-}"
+collect_app_log() {
+    # Snapshot the app's log output into $LOG without clobbering a
+    # concurrent writer. Prefer an explicit app log file when provided;
+    # otherwise fall back to the macOS unified log for the ZTLP process.
+    : > "$LOG"
+    if [ -n "$ZTLP_APP_LOG" ] && [ -r "$ZTLP_APP_LOG" ]; then
+        cp "$ZTLP_APP_LOG" "$LOG" 2>/dev/null || true
+    elif command -v log >/dev/null 2>&1 && [ -n "${ZTLP_PID:-}" ]; then
+        # Unified log: pull recent ZTLP subsystem/process messages once.
+        log show --last 5m --style compact --predicate "processID == $ZTLP_PID" \
+            >> "$LOG" 2>/dev/null || true
+    fi
+}
+
 GREEN='\033[0;32m'
 RED='\033[0;31m'
 YELLOW='\033[1;33m'
@@ -73,6 +93,7 @@ curl -s -o /dev/null --max-time 10 "$HOST" || true
 > "$RESULTS"
 
 # Record initial session count
+collect_app_log
 INITIAL_SESSIONS=$(grep -c "recv_loop started" "$LOG" 2>/dev/null || echo 0)
 
 echo ""
@@ -99,6 +120,7 @@ fi
 echo "$SUCCESSES/20 sequential" >> "$RESULTS"
 
 # Check for reconnects
+collect_app_log
 SESSIONS=$(grep -c "recv_loop started" "$LOG" 2>/dev/null || echo 0)
 RECONNECTS=$((SESSIONS - INITIAL_SESSIONS))
 if [ "$RECONNECTS" -gt 0 ]; then
@@ -219,6 +241,7 @@ echo ""
 
 # ── Summary ─────────────────────────────────────────────────────────────
 
+collect_app_log
 FINAL_SESSIONS=$(grep -c "recv_loop started" "$LOG" 2>/dev/null || echo 0)
 TOTAL_RECONNECTS=$((FINAL_SESSIONS - INITIAL_SESSIONS))
 

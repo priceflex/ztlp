@@ -19,6 +19,7 @@ exactly): all x-ztlp-* headers EXCEPT x-ztlp-signature, lowercased name,
 sorted by name, rendered "name:value", joined by "\n", no trailing newline.
 """
 from http.server import HTTPServer, BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
 import json, datetime, html, os, socket, hashlib, hmac
 
 HISTORY = []
@@ -35,6 +36,35 @@ MAX_NONCES = 5000
 
 # How much clock skew / travel time we tolerate on X-ZTLP-Timestamp.
 MAX_AGE_SECONDS = 300
+
+# SEC-XX: Bound concurrent worker threads to prevent connection-exhaustion DoS
+# where clients open connections faster than timeouts close them.
+MAX_WORKERS = 64
+_worker_semaphore = threading.Semaphore(MAX_WORKERS)
+
+
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with a hard cap on concurrent worker threads."""
+
+    def process_request(self, request, client_address):
+        """Cap live handler threads; reject with 503 when at capacity."""
+        # request is a socket from accept(); send 503 + close at capacity
+        if not _worker_semaphore.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n")  # pyright: ignore[reportAttributeAccessIssue]
+            except OSError:
+                pass
+            finally:
+                try:
+                    request.close()  # pyright: ignore[reportAttributeAccessIssue]
+                except OSError:
+                    pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            _worker_semaphore.release()
+            raise
 
 
 def get_flag():
@@ -257,8 +287,11 @@ class Handler(BaseHTTPRequestHandler):
 
 def make_server(addr, handler_cls=Handler):
     """SEC-44: bounded concurrent worker server (thread per connection) so one
-    idle/incomplete client cannot block other users."""
-    return ThreadingHTTPServer(addr, handler_cls)
+    idle/incomplete client cannot block other users. SEC-XX: the Bounded
+    variant also caps the number of simultaneous worker threads so a flood of
+    fast-cycling connections cannot exhaust the process's thread/memory budget
+    (socket timeouts alone do not bound the handler count)."""
+    return BoundedThreadingHTTPServer(addr, handler_cls)
 
 
 if __name__ == "__main__":

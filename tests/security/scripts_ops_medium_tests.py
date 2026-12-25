@@ -280,9 +280,13 @@ class Sec049FullstackStatsDeadlock(unittest.TestCase):
         found_stats_with_call = False
         for node in ast.walk(tree):
             if isinstance(node, ast.With):
+                # SEC-XX review: `with stats_lock:` produces an ast.Name,
+                # not an ast.Attribute. Match Name with id=="stats_lock".
                 held = any(
-                    isinstance(item.context_expr, ast.Attribute)
-                    and item.context_expr.attr == "stats_lock"
+                    (isinstance(item.context_expr, ast.Name)
+                     and item.context_expr.id == "stats_lock")
+                    or (isinstance(item.context_expr, ast.Attribute)
+                        and item.context_expr.attr == "stats_lock")
                     for item in node.items
                 )
                 if held:

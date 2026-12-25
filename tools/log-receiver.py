@@ -11,6 +11,7 @@ import os
 import socket
 import sys
 import json
+import threading
 from datetime import datetime
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 
@@ -23,6 +24,33 @@ from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 #   2. A per-connection socket read timeout (BODY_READ_TIMEOUT) — an incomplete
 #      upload is abandoned instead of pinning a thread indefinitely.
 BODY_READ_TIMEOUT = 30  # seconds of allowed stall per read
+
+# SEC-XX: Bound concurrent worker threads to prevent connection-exhaustion DoS.
+MAX_WORKERS = 64
+_worker_semaphore = threading.Semaphore(MAX_WORKERS)
+
+
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with a hard cap on concurrent worker threads."""
+
+    def process_request(self, request, client_address):
+        """Cap live handler threads; reject with 503 when at capacity."""
+        if not _worker_semaphore.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n")  # pyright: ignore[reportAttributeAccessIssue]
+            except OSError:
+                pass
+            finally:
+                try:
+                    request.close()  # pyright: ignore[reportAttributeAccessIssue]
+                except OSError:
+                    pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            _worker_semaphore.release()
+            raise
 
 LOG_DIR = os.path.expanduser("~/ztlp-logs")
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -200,8 +228,9 @@ class LogHandler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 9199
     # SEC-113: threaded server so one incomplete upload cannot block the
-    # diagnostic receiver for every other client.
-    server = ThreadingHTTPServer(("0.0.0.0", port), LogHandler)
+    # diagnostic receiver for every other client. SEC-XX: bounded variant
+    # also caps simultaneous worker threads.
+    server = BoundedThreadingHTTPServer(("0.0.0.0", port), LogHandler)
     server.daemon_threads = True
     print(f"ZTLP Log Receiver listening on port {port}")
     print(f"Storing logs in {LOG_DIR}")

@@ -34,7 +34,10 @@ if [ -f \"\$REMOTE_TMP/ztlp-phone.log\" ]; then
   cat \"\$REMOTE_TMP/ztlp-phone.log\"
 fi" > "$OUT/phone-copy.txt" 2>&1 || true
 # Split the phone log out of the capture for the summary step.
-if grep -q '-----BEGIN PHONE LOG-----' "$OUT/phone-copy.txt" 2>/dev/null; then
+# The marker starts with dashes, so `--` is required to stop grep treating
+# it as an option (SEC-XX review: without it the check always fails and the
+# phone log is never extracted).
+if grep -q -- '-----BEGIN PHONE LOG-----' "$OUT/phone-copy.txt" 2>/dev/null; then
   sed -n '/-----BEGIN PHONE LOG-----/,$p' "$OUT/phone-copy.txt" | sed '1d' > "$OUT/ztlp-phone.log"
 fi
 
@@ -46,22 +49,40 @@ if [[ "$TCPDUMP_SECONDS" != "0" ]]; then
   # SEC-104: tcpdump writes into a private remote directory created with
   # mktemp -d; the pcap is streamed back over the same session and the
   # directory removed by an exit trap. No predictable shared /tmp paths.
-  ssh "$GATEWAY" "set -eu
+  # SEC-XX: `timeout` exits 124 when the requested duration elapses — under
+  # remote `set -e` that aborted the shell before base64 ran, and `2>&1`
+  # mixed tcpdump diagnostics into the encoded payload. Handle 124 as the
+  # expected stop condition and keep diagnostics out of the encoded stream.
+  ssh "$GATEWAY" "set -u
 REMOTE_TMP=\$(mktemp -d)
 chmod 700 \"\$REMOTE_TMP\"
 trap 'rm -rf \"\$REMOTE_TMP\"' EXIT
-sudo timeout $TCPDUMP_SECONDS tcpdump -i any -n -tttt -s 200 udp port 23097 -w \"\$REMOTE_TMP/gw.pcap\"
-[ -f \"\$REMOTE_TMP/gw.pcap\" ] && cat \"\$REMOTE_TMP/gw.pcap\" | base64" > "$OUT/gateway-tcpdump.b64" 2>&1 || true
+sudo timeout $TCPDUMP_SECONDS tcpdump -i any -n -tttt -s 200 udp port 23097 -w \"\$REMOTE_TMP/gw.pcap\" 2>\"\$REMOTE_TMP/tcpdump.err\"
+rc=\$?
+if [ \"\$rc\" -ne 0 ] && [ \"\$rc\" -ne 124 ]; then
+  echo \"tcpdump failed rc=\$rc\" >&2
+  cat \"\$REMOTE_TMP/tcpdump.err\" >&2
+fi
+if [ -s \"\$REMOTE_TMP/gw.pcap\" ]; then
+  cat \"\$REMOTE_TMP/gw.pcap\" | base64
+fi" > "$OUT/gateway-tcpdump.b64" 2>"$OUT/gateway-tcpdump.err" || true
   if [[ -s "$OUT/gateway-tcpdump.b64" ]]; then
     base64 -d "$OUT/gateway-tcpdump.b64" > "$OUT/ztlp-gw-vault.pcap" 2>/dev/null || true
     rm -f "$OUT/gateway-tcpdump.b64"
   fi
-  ssh "$RELAY" "set -eu
+  ssh "$RELAY" "set -u
 REMOTE_TMP=\$(mktemp -d)
 chmod 700 \"\$REMOTE_TMP\"
 trap 'rm -rf \"\$REMOTE_TMP\"' EXIT
-sudo timeout $TCPDUMP_SECONDS tcpdump -i any -n -tttt -s 200 udp port 23095 -w \"\$REMOTE_TMP/relay.pcap\"
-[ -f \"\$REMOTE_TMP/relay.pcap\" ] && cat \"\$REMOTE_TMP/relay.pcap\" | base64" > "$OUT/relay-tcpdump.b64" 2>&1 || true
+sudo timeout $TCPDUMP_SECONDS tcpdump -i any -n -tttt -s 200 udp port 23095 -w \"\$REMOTE_TMP/relay.pcap\" 2>\"\$REMOTE_TMP/tcpdump.err\"
+rc=\$?
+if [ \"\$rc\" -ne 0 ] && [ \"\$rc\" -ne 124 ]; then
+  echo \"tcpdump failed rc=\$rc\" >&2
+  cat \"\$REMOTE_TMP/tcpdump.err\" >&2
+fi
+if [ -s \"\$REMOTE_TMP/relay.pcap\" ]; then
+  cat \"\$REMOTE_TMP/relay.pcap\" | base64
+fi" > "$OUT/relay-tcpdump.b64" 2>"$OUT/relay-tcpdump.err" || true
   if [[ -s "$OUT/relay-tcpdump.b64" ]]; then
     base64 -d "$OUT/relay-tcpdump.b64" > "$OUT/ztlp-relay-vault.pcap" 2>/dev/null || true
     rm -f "$OUT/relay-tcpdump.b64"

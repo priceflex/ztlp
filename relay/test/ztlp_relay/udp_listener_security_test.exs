@@ -317,7 +317,33 @@ defmodule ZtlpRelay.UdpListenerSecurityTest do
       scid_b = <<cid_prefix_a::binary, 9, 10, 11, 12>>
       quic_packet_b = <<1::1, 0::7, 0::32, dcid_len::8, dcid::binary, scid_len::8, scid_b::binary>>
       :gen_udp.send(client_b_sock, {127, 0, 0, 1}, port, quic_packet_b)
-      Process.sleep(200)
+
+      # Use a probe packet from client_b_sock with an unowned prefix to establish a deterministic
+      # synchronization barrier. Since packets from one socket to one listener port arrive in order
+      # over loopback, waiting for the probe's ETS entry proves quic_packet_b was already processed.
+      # The probe prefix (7,7,7,7) is different from client A's prefix (1,2,3,4), so it will not
+      # conflict with client A's ownership.
+      scid_probe = <<7, 7, 7, 7, 1, 2, 3, 4>>
+      quic_packet_probe = <<1::1, 0::7, 0::32, dcid_len::8, dcid::binary, scid_len::8, scid_probe::binary>>
+      :gen_udp.send(client_b_sock, {127, 0, 0, 1}, port, quic_packet_probe)
+
+      # Poll ETS until the probe CID appears (bounded wait loop)
+      cid_key_probe = {:cid, {{127, 0, 0, 1}, gw_port}, scid_probe}
+      max_wait_ms = 500
+      poll_interval_ms = 10
+
+      probe_appeared =
+        Enum.reduce_while(1..div(max_wait_ms, poll_interval_ms), false, fn _idx, _acc ->
+          case :ets.lookup(:ztlp_forwarded_quic_tuples, cid_key_probe) do
+            [] ->
+              Process.sleep(poll_interval_ms)
+              {:cont, false}
+            _ ->
+              {:halt, true}
+          end
+        end)
+
+      assert probe_appeared, "Probe CID did not appear in ETS within #{max_wait_ms}ms"
 
       # Assert that the prefix ownership is still with client A (not transferred to B)
       final_owner = :ets.lookup(:ztlp_forwarded_quic_tuples, prefix_key)

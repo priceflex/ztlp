@@ -535,6 +535,10 @@ defmodule ZtlpNs.Cluster do
     [{:attributes, [:id, :record]}, {:type, :set}, {storage_mode, [node()]}]
   end
 
+  defp table_opts(:ztlp_ns_pubkey_index, storage_mode) do
+    [{:attributes, [:pubkey_hex, :name]}, {:type, :set}, {storage_mode, [node()]}]
+  end
+
   defp table_opts(:ztlp_enrollment_token_usage, storage_mode) do
     [{:attributes, [:nonce, :remaining, :expires_at]}, {:type, :set}, {storage_mode, [node()]}]
   end

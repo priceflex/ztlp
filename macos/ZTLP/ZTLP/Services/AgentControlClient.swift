@@ -127,6 +127,15 @@ enum AgentControlClient {
     /// synchronous + dependency-free (no Network.framework) to match the
     /// same one-shot connect/write/read/close shape as the Rust CLI's
     /// `send_command`.
+    ///
+    /// SEC-54: This function connects to a loopback TCP address and sends
+    /// credentials. On TCP, we cannot use SO_PEERCRED/LOCAL_PEERCRED to verify
+    /// the peer's OS identity (those are Unix-domain-socket-only mechanisms).
+    /// The primary defense is the bearer-token authentication: the daemon
+    /// rejects commands with invalid tokens, so an impersonating listener that
+    /// doesn't know the token cannot trick the daemon into accepting our request.
+    /// Additionally, we verify the connection is to a loopback address before
+    /// sending credentials.
     private static func sendSync(
         requestData: Data,
         timeout: TimeInterval
@@ -146,6 +155,16 @@ enum AgentControlClient {
         addr.sin_port = defaultAddress.port.bigEndian
         guard inet_pton(AF_INET, defaultAddress.host, &addr.sin_addr) == 1 else {
             throw AgentControlError.daemonUnreachable("invalid control address")
+        }
+
+        // SEC-54: Verify we're connecting to a loopback address before sending
+        // credentials. This prevents accidentally sending tokens to a remote host
+        // if the address is misconfigured.
+        let addrBytes = withUnsafeBytes(of: addr.sin_addr) { Data($0) }
+        guard isInetLoopback(addrBytes) else {
+            throw AgentControlError.daemonUnreachable(
+                "SEC-54: Refusing to send credentials to non-loopback address"
+            )
         }
 
         let connectResult = withUnsafePointer(to: &addr) { ptr -> Int32 in
@@ -191,6 +210,14 @@ enum AgentControlClient {
             throw AgentControlError.malformedResponse(raw)
         }
         return decoded
+    }
+
+    /// SEC-54: Check if an IPv4 address (as 4 bytes) is in the loopback range
+    /// (127.0.0.0/8). Used to verify we're connecting to a local daemon before
+    /// sending credentials.
+    private static func isInetLoopback(_ bytes: Data) -> Bool {
+        guard bytes.count == 4 else { return false }
+        return bytes[0] == 127
     }
 }
 

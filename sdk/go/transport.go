@@ -163,6 +163,67 @@ func (t *TransportNode) RecvData(ctx context.Context) ([]byte, *net.UDPAddr, err
 	return plaintext, addr, nil
 }
 
+// RecvDataForSession receives and decrypts data, but only returns packets
+// belonging to the specified session. Packets for other sessions are skipped.
+// This prevents session mixing when multiple Clients share a Listener (SEC-109).
+// Returns (nil, nil) if the context expires without receiving a matching packet.
+func (t *TransportNode) RecvDataForSession(ctx context.Context, sessionID SessionID) ([]byte, *net.UDPAddr, error) {
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		default:
+		}
+
+		data, addr, err := t.RecvRaw(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		// Run through pipeline
+		result := t.pipeline.Process(data)
+		if result != AdmissionPass {
+			continue // Dropped packet, try next
+		}
+
+		// Parse as data packet
+		hdr, err := ParseDataHeader(data)
+		if err != nil {
+			continue // Not a data packet, skip
+		}
+
+		// SEC-109: Only return packets for OUR session
+		if hdr.SessionID != sessionID {
+			continue // Wrong session, skip
+		}
+
+		session := t.pipeline.GetSession(hdr.SessionID)
+		if session == nil {
+			continue // Session not found, skip
+		}
+
+		encryptedPayload := data[DataHeaderSize:]
+		if len(encryptedPayload) == 0 {
+			continue
+		}
+
+		aead, err := chacha20poly1305.New(session.RecvKey[:])
+		if err != nil {
+			continue
+		}
+
+		var nonceBytes [chacha20poly1305.NonceSize]byte
+		binary.BigEndian.PutUint64(nonceBytes[4:12], hdr.PacketSeq)
+
+		plaintext, err := aead.Open(nil, nonceBytes[:], encryptedPayload, nil)
+		if err != nil {
+			continue // Decryption failed, skip
+		}
+
+		return plaintext, addr, nil
+	}
+}
+
 // SetReadDeadline sets the read deadline on the underlying connection.
 func (t *TransportNode) SetReadDeadline(deadline time.Time) error {
 	return t.conn.SetReadDeadline(deadline)

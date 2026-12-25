@@ -257,20 +257,24 @@ func (c *Client) Recv() ([]byte, error) {
 }
 
 // RecvContext receives and decrypts data with context support.
+// SEC-109: Only returns plaintext belonging to this Client's session.
+// Uses RecvDataForSession to filter packets by SessionID so two accepted
+// Clients on the same Listener never receive each other's packets.
 func (c *Client) RecvContext(ctx context.Context) ([]byte, error) {
 	c.mu.RLock()
 	if c.closed {
 		c.mu.RUnlock()
 		return nil, ErrClosed
 	}
+	mySessionID := c.session.SessionID
 	c.mu.RUnlock()
 
-	plaintext, _, err := c.transport.RecvData(ctx)
+	plaintext, _, err := c.transport.RecvDataForSession(ctx, mySessionID)
 	if err != nil {
 		return nil, err
 	}
 	if plaintext == nil {
-		return nil, nil // Packet dropped by pipeline
+		return nil, nil // Context expired or no matching packet
 	}
 	return plaintext, nil
 }
@@ -430,6 +434,11 @@ func (l *Listener) AcceptContext(ctx context.Context) (*Client, error) {
 	}
 
 	// Read the Noise payload (initiator's NodeID — already verified above)
+	// SEC-110: Validate datagram length before slicing to prevent panic on short packets.
+	if len(data3) < HandshakeHeaderSize {
+		return nil, fmt.Errorf("%w: msg3 too short: got %d bytes, need at least %d",
+			ErrHandshakeFailed, len(data3), HandshakeHeaderSize)
+	}
 	payload3 := data3[HandshakeHeaderSize:]
 	if _, err := hsCtx.ReadMessage(payload3); err != nil {
 		return nil, fmt.Errorf("%w: read msg3: %v", ErrHandshakeFailed, err)

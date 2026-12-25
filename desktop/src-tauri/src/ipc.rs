@@ -99,6 +99,15 @@ pub fn ipc_enroll_at(
 
 /// Shared low-level send/receive over the control socket for any
 /// [`ControlCommand`].
+///
+/// SEC-48: This function connects to a loopback TCP address and sends
+/// credentials. On TCP, we cannot use SO_PEERCRED/LOCAL_PEERCRED to verify
+/// the peer's OS identity (those are Unix-domain-socket-only mechanisms).
+/// The primary defense is the bearer-token authentication: the daemon
+/// rejects commands with invalid tokens, so an impersonating listener that
+/// doesn't know the token cannot trick the daemon into accepting our request.
+/// Additionally, we verify the connection is to a loopback address before
+/// sending credentials.
 fn ipc_send(addr: &str, req: ControlCommand) -> Result<Value, String> {
     let io_timeout = io_timeout_for(&req.cmd);
     // Resolve first so we can use `connect_timeout` (which requires a
@@ -109,6 +118,16 @@ fn ipc_send(addr: &str, req: ControlCommand) -> Result<Value, String> {
         .map_err(|e| format!("Invalid daemon address {}: {}", addr, e))?
         .next()
         .ok_or_else(|| format!("No socket address resolved for {}", addr))?;
+
+    // SEC-48: Verify we're connecting to a loopback address before sending
+    // credentials. This prevents accidentally sending tokens to a remote host
+    // if the address is misconfigured.
+    if !socket_addr.ip().is_loopback() {
+        return Err(format!(
+            "SEC-48: Refusing to send credentials to non-loopback address {}",
+            socket_addr
+        ));
+    }
 
     let mut stream = TcpStream::connect_timeout(&socket_addr, IPC_CONNECT_TIMEOUT)
         .map_err(|e| format!("Failed to connect to daemon at {}: {}", addr, e))?;

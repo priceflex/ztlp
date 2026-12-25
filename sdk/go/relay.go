@@ -79,6 +79,10 @@ func NewRelayClient(
 	}
 
 	transport.Pipeline().RegisterSession(session)
+	// SEC-109 / PR #202: give this relay session its own receive queue on
+	// the shared transport so its packets are routed here instead of being
+	// consumed by any other receiver on the same socket.
+	transport.registerSessionQueue(session.SessionID)
 
 	return &RelayClient{
 		transport: transport,
@@ -106,6 +110,9 @@ func (r *RelayClient) Recv(ctx context.Context) ([]byte, error) {
 
 // Close closes the relay client's transport.
 func (r *RelayClient) Close() error {
+	if r.session != nil {
+		r.transport.unregisterSessionQueue(r.session.SessionID)
+	}
 	return r.transport.Close()
 }
 

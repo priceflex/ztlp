@@ -85,8 +85,8 @@ func TestTransportNodeEncryptedDataExchange(t *testing.T) {
 	}
 
 	// Register sessions in respective pipelines
-	node1.Pipeline().RegisterSession(result.InitiatorSession)
-	node2.Pipeline().RegisterSession(result.ResponderSession)
+	node1.RegisterSession(result.InitiatorSession)
+	node2.RegisterSession(result.ResponderSession)
 
 	sessionID := result.InitiatorSession.SessionID
 
@@ -160,8 +160,8 @@ func TestTransportNodeMultipleMessages(t *testing.T) {
 	resp, _ := GenerateIdentity()
 	result, _ := PerformHandshake(init, resp)
 
-	node1.Pipeline().RegisterSession(result.InitiatorSession)
-	node2.Pipeline().RegisterSession(result.ResponderSession)
+	node1.RegisterSession(result.InitiatorSession)
+	node2.RegisterSession(result.ResponderSession)
 
 	sessionID := result.InitiatorSession.SessionID
 

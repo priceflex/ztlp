@@ -227,6 +227,10 @@ func (c *Client) performHandshake(ctx context.Context) error {
 
 	c.session = session
 	c.transport.Pipeline().RegisterSession(session)
+	// SEC-109 / PR #202: give this session its own receive queue on the
+	// shared transport so the single socket reader routes its packets here
+	// instead of them being consumed (and lost) by another client's loop.
+	c.transport.registerSessionQueue(session.SessionID)
 
 	// Clear the read deadline
 	if err := c.transport.SetReadDeadline(time.Time{}); err != nil {
@@ -291,6 +295,7 @@ func (c *Client) Close() error {
 
 	if c.session != nil {
 		c.transport.Pipeline().RemoveSession(c.session.SessionID)
+		c.transport.unregisterSessionQueue(c.session.SessionID)
 	}
 	return c.transport.Close()
 }
@@ -451,6 +456,10 @@ func (l *Listener) AcceptContext(ctx context.Context) (*Client, error) {
 	}
 
 	l.transport.Pipeline().RegisterSession(session)
+	// SEC-109 / PR #202: the accepted client's packets must land in this
+	// session's queue on the shared transport, not be consumed by another
+	// accepted client's receive loop.
+	l.transport.registerSessionQueue(session.SessionID)
 
 	return &Client{
 		identity:  l.identity,
@@ -465,6 +474,9 @@ func (l *Listener) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.closed = true
+	// Close all session queues so any blocked RecvDataForSession wakes up
+	// with a clean error instead of hanging until its context expires.
+	l.transport.closeAllSessionQueues()
 	return l.transport.Close()
 }
 

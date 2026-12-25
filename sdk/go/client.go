@@ -230,7 +230,8 @@ func (c *Client) performHandshake(ctx context.Context) error {
 	// SEC-109 / PR #202: give this session its own receive queue on the
 	// shared transport so the single socket reader routes its packets here
 	// instead of them being consumed (and lost) by another client's loop.
-	c.transport.registerSessionQueue(session.SessionID)
+	// Ignore error: if transport closed during handshake, next Recv will fail cleanly.
+	c.transport.registerSessionQueue(session.SessionID) //nolint:errcheck
 
 	// Clear the read deadline
 	if err := c.transport.SetReadDeadline(time.Time{}); err != nil {
@@ -459,7 +460,12 @@ func (l *Listener) AcceptContext(ctx context.Context) (*Client, error) {
 	// SEC-109 / PR #202: the accepted client's packets must land in this
 	// session's queue on the shared transport, not be consumed by another
 	// accepted client's receive loop.
-	l.transport.registerSessionQueue(session.SessionID)
+	// PR #202 review #7 minor: if listener closed during handshake completion,
+	// registerSessionQueue returns an error; propagate it so AcceptContext
+	// doesn't return a Client on a closed transport.
+	if err := l.transport.registerSessionQueue(session.SessionID); err != nil {
+		return nil, err
+	}
 
 	return &Client{
 		identity:  l.identity,

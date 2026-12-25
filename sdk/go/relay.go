@@ -82,7 +82,8 @@ func NewRelayClient(
 	// SEC-109 / PR #202: give this relay session its own receive queue on
 	// the shared transport so its packets are routed here instead of being
 	// consumed by any other receiver on the same socket.
-	transport.registerSessionQueue(session.SessionID)
+	// Ignore error: if transport closed during handshake, next Recv will fail cleanly.
+	transport.registerSessionQueue(session.SessionID) //nolint:errcheck
 
 	return &RelayClient{
 		transport: transport,

@@ -16,6 +16,7 @@ import (
 type routedPacket struct {
 	data []byte
 	addr *net.UDPAddr
+	sid  SessionID // actual session ID for fallback routing
 }
 
 // sessionQueueDepth bounds a per-session queue. Overflow drops only that
@@ -40,8 +41,21 @@ type TransportNode struct {
 	readDone chan struct{}
 
 	// queues maps a session ID to its packet queue, filled by readLoop.
-	queuesMu sync.Mutex
-	queues   map[SessionID]chan *routedPacket
+	// queueClosed guards against send-on-closed-channel races.
+	queueClosed bool
+	queuesMu    sync.Mutex
+	queues      map[SessionID]chan *routedPacket
+
+	// pending holds packets received before their session queue is registered.
+	// Bounded to prevent memory growth from abandoned sessions.
+	pendingMu    sync.Mutex
+	pending      map[SessionID][]*routedPacket
+	pendingLimit int
+
+	// sessionSetChanged signals waitAnyPacket when the session set changes
+	// (register/remove). Closed and replaced to wake all waiters.
+	sessionSetChanged chan struct{}
+	sessionSetMu      sync.Mutex
 
 	// handshakeCh carries datagrams that are not routable session data —
 	// handshake messages (HELLO / HELLO_ACK / msg3) or data for a session
@@ -64,12 +78,15 @@ func NewTransportNode(bindAddr string) (*TransportNode, error) {
 	}
 
 	t := &TransportNode{
-		conn:        conn,
-		addr:        addr,
-		pipeline:    NewPipeline(),
-		readDone:    make(chan struct{}),
-		queues:      make(map[SessionID]chan *routedPacket),
-		handshakeCh: make(chan *routedPacket, 1),
+		conn:              conn,
+		addr:              addr,
+		pipeline:          NewPipeline(),
+		readDone:          make(chan struct{}),
+		queues:            make(map[SessionID]chan *routedPacket),
+		pending:           make(map[SessionID][]*routedPacket),
+		pendingLimit:      1024, // max 1024 pending packets total
+		sessionSetChanged: make(chan struct{}),
+		handshakeCh:       make(chan *routedPacket, 1),
 	}
 	go t.readLoop()
 	return t, nil
@@ -87,6 +104,16 @@ func (t *TransportNode) readLoop() {
 	for {
 		n, addr, err := t.conn.ReadFromUDP(buf)
 		if err != nil {
+			// Distinguish timeout (recoverable) from socket close (fatal).
+			// A read deadline (SetReadDeadline) must NOT permanently stop the
+			// shared reader (PR #202 review #6/#8): continue reading so
+			// reception resumes once the deadline is cleared or extended.
+			// Sleep briefly on timeout to avoid a busy loop while the
+			// expired deadline remains set.
+			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+				time.Sleep(time.Millisecond)
+				continue
+			}
 			return // socket closed or fatal read error
 		}
 		data := make([]byte, n)
@@ -95,25 +122,55 @@ func (t *TransportNode) readLoop() {
 		// Route admitted data packets whose session has a registered queue
 		// to that queue. Pipeline admission runs HERE (once per packet, at
 		// receipt) so a packet is never consumed twice by two receivers.
-		// Sessions WITHOUT a queue (e.g. transport-level tests that only
-		// call Pipeline().RegisterSession) fall through to the handshake
-		// channel so RecvData can still deliver them in order.
+		//
+		// Packets for a session WITHOUT a queue yet (e.g. the first data
+		// packet arriving before AcceptContext registers the queue) are
+		// staged in a bounded pending buffer and drained into the queue at
+		// registration (PR #202 review #4/#7: first requests must not
+		// vanish). Packets for sessions the pipeline never admitted fall
+		// through to the handshake channel.
+		//
+		// NOTE: Only route DATA packets (HdrLen=DataHdrLen). Handshake
+		// packets (HdrLen=HandshakeHdrLen) must go to handshakeCh even
+		// though the pipeline admits HELLO/HELLO_ACK (PR #202 review:
+		// handshake messages were being misrouted to the pending buffer).
 		if t.pipeline.Process(data) == AdmissionPass {
-			if hdr, err := ParseDataHeader(data); err == nil {
-				if q := t.queueFor(hdr.SessionID); q != nil {
-					select {
-					case q <- &routedPacket{data: data, addr: addr}:
-						continue
-					default:
-						// Queue full: drop this session's packet only.
-						continue
+			isHandshake, err := DetectPacketType(data)
+			if err == nil && !isHandshake {
+				// This is a data packet: try to route it.
+				if hdr, err := ParseDataHeader(data); err == nil {
+					pkt := &routedPacket{data: data, addr: addr, sid: hdr.SessionID}
+
+					// Try to route to session queue under lock. Lookup and
+					// non-blocking send happen under queuesMu so a concurrent
+					// unregister/close cannot race us into send-on-closed-channel
+					// (PR #202 review #1/#9).
+					t.queuesMu.Lock()
+					if q, ok := t.queues[hdr.SessionID]; ok && !t.queueClosed {
+						select {
+						case q <- pkt:
+							t.queuesMu.Unlock()
+							continue
+						default:
+							// Queue full: drop this session's packet only.
+							t.queuesMu.Unlock()
+							continue
+						}
 					}
+					t.queuesMu.Unlock()
+
+					// No queue yet: stage in pending buffer until registered.
+					// Do NOT also offer to handshakeCh: a subsequent
+					// AcceptContext would consume this data packet as a
+					// handshake message.
+					t.stagePendingPacket(hdr.SessionID, pkt)
+					continue
 				}
 			}
 		}
 
 		// Not routed: offer to a handshake / RecvData waiter (HELLO /
-		// HELLO_ACK / msg3, or data for a session without a queue).
+		// HELLO_ACK / msg3, or data for an unadmitted session).
 		pkt := &routedPacket{data: data, addr: addr}
 		select {
 		case t.handshakeCh <- pkt:
@@ -123,42 +180,125 @@ func (t *TransportNode) readLoop() {
 	}
 }
 
+// stagePendingPacket buffers a packet received before its session queue is
+// registered. Bounded to prevent memory exhaustion from abandoned sessions.
+func (t *TransportNode) stagePendingPacket(sid SessionID, pkt *routedPacket) {
+	t.pendingMu.Lock()
+	defer t.pendingMu.Unlock()
+
+	// Check total limit
+	total := 0
+	for _, pkts := range t.pending {
+		total += len(pkts)
+	}
+	if total >= t.pendingLimit {
+		return // drop oldest to make room? No, just drop
+	}
+
+	if t.pending[sid] == nil {
+		t.pending[sid] = make([]*routedPacket, 0, 4)
+	}
+	t.pending[sid] = append(t.pending[sid], pkt)
+}
+
+// drainPendingForSession moves all pending packets for a session into its
+// newly registered queue. Called by registerSessionQueue.
+func (t *TransportNode) drainPendingForSession(sid SessionID, q chan *routedPacket) {
+	t.pendingMu.Lock()
+	pkts := t.pending[sid]
+	delete(t.pending, sid)
+	t.pendingMu.Unlock()
+
+	// Send to queue (non-blocking, queue has depth 256)
+	for _, pkt := range pkts {
+		select {
+		case q <- pkt:
+		default:
+			// Queue full: drop (shouldn't happen with depth 256)
+		}
+	}
+}
+
 // queueFor returns the queue for a session, or nil if none is registered.
 func (t *TransportNode) queueFor(sid SessionID) chan *routedPacket {
 	t.queuesMu.Lock()
 	defer t.queuesMu.Unlock()
+	if t.queueClosed {
+		return nil
+	}
 	return t.queues[sid]
 }
 
 // registerSessionQueue creates the per-session packet queue. Called when a
 // session is registered in the pipeline (handshake completion, either side).
-func (t *TransportNode) registerSessionQueue(sid SessionID) {
+// Returns an error if the transport has been closed (listener closed during
+// handshake completion, PR #202 review #7 minor).
+func (t *TransportNode) registerSessionQueue(sid SessionID) error {
 	t.queuesMu.Lock()
 	defer t.queuesMu.Unlock()
-	if _, ok := t.queues[sid]; !ok {
-		t.queues[sid] = make(chan *routedPacket, sessionQueueDepth)
+
+	if t.queueClosed {
+		return errors.New("ztlp: transport closed")
 	}
+
+	if _, ok := t.queues[sid]; !ok {
+		q := make(chan *routedPacket, sessionQueueDepth)
+		t.queues[sid] = q
+
+		// Drain any pending packets that arrived before queue registration
+		t.drainPendingForSession(sid, q)
+
+		// Signal session set change to wake waitAnyPacket
+		t.sessionSetMu.Lock()
+		close(t.sessionSetChanged)
+		t.sessionSetChanged = make(chan struct{})
+		t.sessionSetMu.Unlock()
+	}
+	return nil
 }
 
 // unregisterSessionQueue removes and closes the per-session packet queue.
 func (t *TransportNode) unregisterSessionQueue(sid SessionID) {
 	t.queuesMu.Lock()
-	defer t.queuesMu.Unlock()
 	if q, ok := t.queues[sid]; ok {
 		delete(t.queues, sid)
 		close(q)
 	}
+	t.queuesMu.Unlock()
+
+	// Signal session set change to wake waitAnyPacket
+	t.sessionSetMu.Lock()
+	close(t.sessionSetChanged)
+	t.sessionSetChanged = make(chan struct{})
+	t.sessionSetMu.Unlock()
+
+	// Remove any pending packets for this session
+	t.pendingMu.Lock()
+	delete(t.pending, sid)
+	t.pendingMu.Unlock()
 }
 
 // closeAllSessionQueues closes every session queue (listener shutdown), so
 // blocked RecvDataForSession calls wake with a clean error.
 func (t *TransportNode) closeAllSessionQueues() {
 	t.queuesMu.Lock()
-	defer t.queuesMu.Unlock()
+	t.queueClosed = true // mark closed so registerSessionQueue rejects
 	for sid, q := range t.queues {
 		close(q)
 		delete(t.queues, sid)
 	}
+	t.queuesMu.Unlock()
+
+	// Clear all pending packets
+	t.pendingMu.Lock()
+	t.pending = make(map[SessionID][]*routedPacket)
+	t.pendingMu.Unlock()
+
+	// Signal session set change to wake waitAnyPacket
+	t.sessionSetMu.Lock()
+	close(t.sessionSetChanged)
+	t.sessionSetChanged = make(chan struct{})
+	t.sessionSetMu.Unlock()
 }
 
 // waitHandshake waits for the next datagram offered by the shared reader
@@ -189,9 +329,9 @@ func (t *TransportNode) Pipeline() *Pipeline {
 // data packets for this session are routed to it instead of being offered
 // to handshake waiters (PR #202 review: clients sharing one Listener used
 // to consume and drop each other's packets).
-func (t *TransportNode) RegisterSession(session *SessionState) {
+func (t *TransportNode) RegisterSession(session *SessionState) error {
 	t.pipeline.RegisterSession(session)
-	t.registerSessionQueue(session.SessionID)
+	return t.registerSessionQueue(session.SessionID)
 }
 
 // RemoveSession removes a session from the pipeline and closes its queue.
@@ -203,11 +343,17 @@ func (t *TransportNode) RemoveSession(sessionID SessionID) {
 // Close closes the transport and stops the shared reader.
 func (t *TransportNode) Close() error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.closed {
+		t.mu.Unlock()
 		return nil
 	}
 	t.closed = true
+
+	// Close all session queues so blocked receivers wake (PR #202 #5/#13)
+	t.closeAllSessionQueues()
+
+	t.mu.Unlock()
+
 	err := t.conn.Close()
 	<-t.readDone
 	return err
@@ -320,7 +466,12 @@ func (t *TransportNode) RecvData(ctx context.Context) ([]byte, *net.UDPAddr, err
 
 // waitAnyPacket blocks until any session queue or the handshake channel
 // delivers a packet, or the context is done / transport closes. The sid is
-// the session the packet was routed for (zero for handshake-channel packets).
+// the session the packet was routed for.
+//
+// PR #202 review #2/#10/#12: waits on EVERY queue in the snapshot (not just
+// queues[0]) and wakes when the session set changes (register/remove), so
+// packets arriving in any queue — including queues created after this call
+// started — always wake the receiver.
 func (t *TransportNode) waitAnyPacket(ctx context.Context) (*routedPacket, SessionID, bool) {
 	for {
 		// Snapshot current queues (they can change as sessions register).
@@ -333,19 +484,21 @@ func (t *TransportNode) waitAnyPacket(ctx context.Context) (*routedPacket, Sessi
 		}
 		t.queuesMu.Unlock()
 
-		// Build a select over handshakeCh + all queues + ctx + readDone.
+		// Snapshot the session-set-change signal for this iteration.
+		t.sessionSetMu.Lock()
+		sessionSetChanged := t.sessionSetChanged
+		t.sessionSetMu.Unlock()
+
+		// Non-blocking pass over handshakeCh first.
 		select {
 		case pkt := <-t.handshakeCh:
-			return pkt, SessionID{}, true
-		case <-ctx.Done():
-			return nil, SessionID{}, false
-		case <-t.readDone:
-			return nil, SessionID{}, false
+			// Preserve the packet's session ID for fallback routing
+			// (PR #202 review #3/#11).
+			return pkt, pkt.sid, true
 		default:
 		}
 
-		// Non-blocking pass over queues (they may have gotten packets
-		// between the snapshot and now).
+		// Non-blocking pass over all queues.
 		for i, q := range queues {
 			select {
 			case pkt := <-q:
@@ -356,32 +509,81 @@ func (t *TransportNode) waitAnyPacket(ctx context.Context) (*routedPacket, Sessi
 			}
 		}
 
-		// Block on whichever channel fires first.
+		// Block until any channel fires. Build the select cases for all
+		// snapshot queues plus handshakeCh, ctx, readDone, and the
+		// session-set signal.
 		if len(queues) == 0 {
 			select {
 			case pkt := <-t.handshakeCh:
-				return pkt, SessionID{}, true
+				return pkt, pkt.sid, true
 			case <-ctx.Done():
 				return nil, SessionID{}, false
 			case <-t.readDone:
 				return nil, SessionID{}, false
+			case <-sessionSetChanged:
+				// Session set changed: re-snapshot and retry.
+				continue
 			}
 		}
 
-		// Select over handshakeCh and the first queue; loop re-snapshots.
+		// Select over handshakeCh + every queue + ctx + readDone + session-set.
+		// Since Go select cases must be static, fan the queues in via a
+		// temporary multiplexer channel driven by short-lived goroutines
+		// that exit when doneCh closes.
+		mux := make(chan muxResult, len(queues)+1)
+		doneCh := make(chan struct{})
+		var wg sync.WaitGroup
+
+		for i, q := range queues {
+			wg.Add(1)
+			go func(i int, q chan *routedPacket) {
+				defer wg.Done()
+				select {
+				case pkt := <-q:
+					select {
+					case mux <- muxResult{pkt: pkt, sid: sids[i]}:
+					case <-doneCh:
+					}
+				case <-doneCh:
+				}
+			}(i, q)
+		}
+
 		select {
 		case pkt := <-t.handshakeCh:
-			return pkt, SessionID{}, true
-		case pkt := <-queues[0]:
-			if pkt != nil {
-				return pkt, sids[0], true
-			}
+			close(doneCh)
+			wg.Wait()
+			return pkt, pkt.sid, true
 		case <-ctx.Done():
+			close(doneCh)
+			wg.Wait()
 			return nil, SessionID{}, false
 		case <-t.readDone:
+			close(doneCh)
+			wg.Wait()
 			return nil, SessionID{}, false
+		case <-sessionSetChanged:
+			close(doneCh)
+			wg.Wait()
+			// Drain any result the mux goroutines may have queued, then
+			// re-snapshot (the set changed; stale queue snapshots are wrong).
+			continue
+		case res := <-mux:
+			close(doneCh)
+			wg.Wait()
+			if res.pkt != nil {
+				return res.pkt, res.sid, true
+			}
+			// nil packet from a closed queue: keep waiting.
+			continue
 		}
 	}
+}
+
+// muxResult carries one queue delivery from the waitAnyPacket multiplexer.
+type muxResult struct {
+	pkt *routedPacket
+	sid SessionID
 }
 
 
@@ -460,6 +662,10 @@ func (t *TransportNode) RecvDataForSession(ctx context.Context, sessionID Sessio
 		select {
 		case <-ctx.Done():
 			return nil, nil, ctx.Err()
+
+		case <-t.readDone:
+			// Transport closed: return error so receivers don't hang (PR #202 #5/#13)
+			return nil, nil, errors.New("ztlp: transport closed")
 
 		case pkt, ok := <-q:
 			if !ok {

@@ -2536,6 +2536,42 @@ class LaunchApp:
     def download_url(self, filename: str) -> str:
         return f"{RELEASE_BASE_URL.rstrip('/')}/{filename}"
 
+    def _parse_forwarded_hop(self, value: str) -> str:
+        """Parse one X-Forwarded-For hop into a bare IP string, or "" on failure.
+
+        Trusted proxies are not uniform about the hop shape they emit. Plain
+        nginx/HAProxy usually emit a bare IP, but load balancers that preserve
+        client source ports emit ``IP:port`` (and some emit bracketed IPv6
+        ``[IP]:port``). Accept those forms before checking whether the hop is a
+        trusted proxy. Returns "" when the hop cannot be parsed into an IP — the
+        caller must then STOP traversal rather than crossing a malformed hop.
+        """
+        if not value:
+            return ""
+        hop = value.strip()
+        if not hop:
+            return ""
+        import ipaddress
+        # Bracketed IPv6 with optional port: [2001:db8::1]:443 or [2001:db8::1]
+        if hop.startswith("["):
+            end = hop.find("]")
+            if end != -1:
+                try:
+                    return str(ipaddress.ip_address(hop[1:end]))
+                except ValueError:
+                    return ""
+        # Bare IPv4/IPv6, or IPv4:port. Try the literal first (a bare IPv6 has
+        # many colons, so an rsplit would corrupt it), then the port form.
+        candidates = [hop]
+        if hop.count(":") == 1:
+            candidates.append(hop.rsplit(":", 1)[0])
+        for candidate in candidates:
+            try:
+                return str(ipaddress.ip_address(candidate.strip()))
+            except ValueError:
+                continue
+        return ""
+
     def client_ip(self, environ: dict) -> str:
         """Resolve the client IP, preferring X-Forwarded-For when behind a trusted reverse proxy.
 
@@ -2546,6 +2582,14 @@ class LaunchApp:
         SEC-225 review (P1): Walk X-Forwarded-For from right to left, skipping
         only trusted proxies, to find the first untrusted client address. This
         prevents attackers from forging the first XFF value to bypass quotas.
+
+        Hops may carry an ``IP:port`` (or bracketed ``[IP]:port``) shape emitted
+        by proxies that preserve the client source port; those are normalized to
+        the bare IP before the trust check. A hop that still cannot be parsed is
+        a HARD STOP — traversal halts and falls back to REMOTE_ADDR rather than
+        continuing to an earlier, attacker-influenceable entry. REMOTE_ADDR is
+        the conservative fallback: affected clients share the proxy's quota
+        bucket instead of a spoofable per-request key.
 
         Production runs behind a reverse proxy that sets HTTP_X_FORWARDED_FOR.
         The rightmost untrusted value in the list is the original client. Fall
@@ -2560,29 +2604,38 @@ class LaunchApp:
             # trusted proxies, to find the first untrusted client address.
             xff = environ.get("HTTP_X_FORWARDED_FOR", "")
             if xff:
-                # Split into individual addresses and walk from right to left
-                addresses = [addr.strip() for addr in xff.split(",")]
+                # Split into individual hops and walk from right to left.
+                raw_hops = [addr.strip() for addr in xff.split(",")]
                 
                 # Walk backwards through the chain
-                for addr in reversed(addresses):
-                    if not addr:
+                for raw_hop in reversed(raw_hops):
+                    if not raw_hop:
+                        # Empty hop (e.g. trailing comma) carries no claim; skip.
                         continue
                     
-                    # Check if this address is a trusted proxy
-                    is_addr_trusted = self._is_trusted_proxy(addr)
+                    # Normalize the hop (strip a proxy's optional port suffix)
+                    # BEFORE the trust check so a trusted LB's ``IP:port`` form
+                    # is not misread as an untrusted hop.
+                    addr = self._parse_forwarded_hop(raw_hop)
                     
-                    if not is_addr_trusted:
-                        # This is the first untrusted address — it's the real client
-                        # Validate it's a proper IP address before returning
-                        import ipaddress
-                        try:
-                            ipaddress.ip_address(addr)
-                            return addr
-                        except ValueError:
-                            # Invalid IP in XFF, skip it
-                            continue
-                
-                # All addresses in XFF are trusted or invalid — fall through to REMOTE_ADDR
+                    # A hop we could not parse is a hard stop: returning an
+                    # earlier entry would honor an attacker-controlled value.
+                    # Fall through to REMOTE_ADDR instead.
+                    if not addr:
+                        break
+                    
+                    # Check if this address is a trusted proxy
+                    if self._is_trusted_proxy(addr):
+                        # Trusted proxy in the chain — keep walking leftward.
+                        continue
+                    
+                    # This is the first untrusted address — it's the real client.
+                    # _parse_forwarded_hop already guarantees a bare IP here (or
+                    # we would have broken out above), so it is safe to return.
+                    return addr
+                    
+                # All addresses in XFF were trusted proxies — fall through to
+                # REMOTE_ADDR (no untrusted client to attribute the request to).
         
         # Peer is NOT trusted, or no XFF header — use direct connection address.
         return remote_addr or "unknown"

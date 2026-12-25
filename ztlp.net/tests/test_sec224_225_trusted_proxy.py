@@ -215,7 +215,7 @@ class TestSEC225TrustedProxyClientIP(unittest.TestCase):
         preventing quota bypass via X-Forwarded-For spoofing.
         """
         now = dt.datetime.now(dt.timezone.utc)
-        
+
         # Simulate multiple requests from the same actual IP but different
         # spoofed X-Forwarded-For values
         for i in range(25):  # Exceed typical IP rate limit (20/hour)
@@ -223,23 +223,80 @@ class TestSEC225TrustedProxyClientIP(unittest.TestCase):
                 'REMOTE_ADDR': '203.0.113.42',  # Same actual attacker
                 'HTTP_X_FORWARDED_FOR': f'198.51.100.{i}',  # Different spoofed IPs
             }
-            
+
             client_ip = self.app.client_ip(environ)
             self.app.record_rate_attempt("ip", client_ip, now)
-        
+
         # Check if the attacker's real IP is rate limited
         test_environ = {
             'REMOTE_ADDR': '203.0.113.42',
         }
         test_ip = self.app.client_ip(test_environ)
-        
+
         is_limited = self.app.rate_limit_exceeded(
             "ip", test_ip, now, limit=20, window=dt.timedelta(hours=1)
         )
-        
+
         # Should be rate limited because all attempts map to the same real IP
         self.assertTrue(is_limited,
                        "Rate limit should catch quota bypass via X-Forwarded-For spoofing")
+
+    def test_client_ip_stops_at_unparseable_hop(self):
+        """
+        SEC-225 (CodeRabbit PR #207): an unparseable hop must STOP the XFF walk,
+        not be skipped. A trusted LB that preserves source ports emits hops like
+        ``198.51.100.99, 203.0.113.42:54321``. Before the fix the rightmost hop
+        failed ``ip_address()`` and was ``continue``d, returning the attacker-
+        supplied earlier entry (198.51.100.99) as the onboarding quota key —
+        letting callers rotate that key. The walk must now halt at the
+        unparseable hop and fall back to REMOTE_ADDR.
+        """
+        environ = {
+            'REMOTE_ADDR': '127.0.0.1',  # trusted proxy
+            'HTTP_X_FORWARDED_FOR': '198.51.100.99, not-an-ip:54321',
+        }
+        client_ip = self.app.client_ip(environ)
+        # Hard stop at the unparseable hop -> REMOTE_ADDR, never the earlier entry.
+        self.assertEqual(client_ip, '127.0.0.1',
+                         f"Expected hard stop at unparseable hop -> REMOTE_ADDR, got: {client_ip}")
+
+    def test_client_ip_accepts_ip_with_port(self):
+        """
+        SEC-225: a trusted LB that preserves the client source port emits
+        ``IP:port`` hops. Those must be normalized to the bare IP and honored as
+        the client address (rightmost untrusted hop wins).
+        """
+        environ = {
+            'REMOTE_ADDR': '127.0.0.1',  # trusted proxy
+            'HTTP_X_FORWARDED_FOR': '198.51.100.99:54321, 203.0.113.7:41234',
+        }
+        client_ip = self.app.client_ip(environ)
+        # Rightmost hop is the real client; its port is stripped.
+        self.assertEqual(client_ip, '203.0.113.7',
+                         f"Expected port-stripped client IP, got: {client_ip}")
+
+    def test_client_ip_skips_trusted_proxy_with_port(self):
+        """
+        SEC-225: an intermediate TRUSTED proxy emitted as ``IP:port`` must be
+        recognized (port stripped) and skipped, so the walk continues to the
+        untrusted client to its left.
+        """
+        # Trust the intermediate LB 10.0.0.5 in addition to loopback.
+        app = launch_app.LaunchApp(
+            db_path=self.db_path,
+            token_secret="***",
+            environment="test",
+            public_host="example.ztlp",
+            trusted_proxies="127.0.0.1/32,10.0.0.5/32",
+        )
+        environ = {
+            'REMOTE_ADDR': '127.0.0.1',  # trusted proxy
+            'HTTP_X_FORWARDED_FOR': '198.51.100.99, 10.0.0.5:8080',
+        }
+        client_ip = app.client_ip(environ)
+        # 10.0.0.5:8080 normalizes to trusted 10.0.0.5 and is skipped.
+        self.assertEqual(client_ip, '198.51.100.99',
+                         f"Expected trusted-with-port hop skipped, got: {client_ip}")
 
 
 if __name__ == '__main__':

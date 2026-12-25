@@ -228,8 +228,18 @@ defmodule ZtlpNs.Store do
               [{@records_table, _key, existing}] when existing.serial >= record.serial ->
                 :mnesia.abort(:stale_serial)
 
-              [{@records_table, _key, _existing}] ->
-                acc
+              [{@records_table, _key, existing}] ->
+                # SEC-56: Check ownership before allowing replacement
+                # If existing record has a different public key, reject the write
+                existing_pubkey = Map.get(existing.data, :public_key) || Map.get(existing.data, "public_key")
+                new_pubkey = Map.get(record.data, :public_key) || Map.get(record.data, "public_key")
+                
+                if existing_pubkey && new_pubkey && existing_pubkey != new_pubkey do
+                  # Different keys trying to claim the same name - reject
+                  :mnesia.abort(:ownership_conflict)
+                else
+                  acc
+                end
 
               [] ->
                 MapSet.put(acc, key)
@@ -335,7 +345,13 @@ defmodule ZtlpNs.Store do
             :mnesia.dirty_delete(@records_table, key)
             :not_found
           else
-            {:ok, record}
+            # SEC-64: Check NodeID revocation for KEY and DEVICE records
+            node_id = Map.get(record.data, :node_id) || Map.get(record.data, "node_id")
+            if node_id && type in [:key, :device] && revoked?(node_id) do
+              {:error, :revoked}
+            else
+              {:ok, record}
+            end
           end
 
         [] ->

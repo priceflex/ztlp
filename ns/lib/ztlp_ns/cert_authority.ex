@@ -399,7 +399,10 @@ defmodule ZtlpNs.CertAuthority do
   defp save_root_key(ca_dir, private_key, passphrase) do
     key_pem = ZtlpNs.X509.private_key_to_pem(private_key)
     encrypted = encrypt_key(key_pem, passphrase)
-    File.write!(Path.join(ca_dir, "root.key.enc"), encrypted)
+    path = Path.join(ca_dir, "root.key.enc")
+    File.write!(path, encrypted)
+    # SEC-55: Set restrictive permissions on root key file (owner read/write only)
+    File.chmod(path, 0o600)
   end
 
   defp load_root_key(ca_dir, passphrase) do

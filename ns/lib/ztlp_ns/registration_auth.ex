@@ -503,20 +503,33 @@ defmodule ZtlpNs.RegistrationAuth do
     end
   end
 
-  defp check_self_registration(_pubkey_hex, _name, :relay, _data) do
-    # Relay self-registration: any node can register a relay record
-    # if the record name starts with its node_id and the signature
-    # is valid (already verified before reaching this point).
-    # The Ed25519 signature over the canonical form proves the registrant
-    # controls the private key, and the name format (hex_node_id.zone)
-    # prevents squatting on other node IDs.
-    :ok
+  # SEC-60: Relay self-registration requires ownership validation
+  # When replacing an existing relay record, verify the registrant owns the KEY record
+  defp check_self_registration(pubkey_hex, name, :relay, _data) do
+    # SEC-60: For existing relay records, verify the registrant owns the KEY record
+    # or is the zone authority before allowing replacement
+    case Store.lookup(name, :relay) do
+      {:ok, _existing_relay} ->
+        # Check if registrant owns the KEY record for this relay name
+        case Store.lookup(name, :key) do
+          {:ok, key_record} ->
+            key_pubkey = Map.get(key_record.data, "public_key") || Map.get(key_record.data, :public_key)
+            if key_pubkey == pubkey_hex do
+              :ok
+            else
+              {:error, :not_key_owner}
+            end
+          _ ->
+            {:error, :no_key_record}
+        end
+      _ ->
+        # New relay registration: allow (signature already verified by caller)
+        :ok
+    end
   end
 
-  # DEVICE self-registration: a device can register itself if the
-  # registrant's pubkey matches the public_key in the record data.
-  # When an existing DEVICE record exists, verify against the stored record
-  # — NOT against attacker-controlled data — to prevent key substitution.
+  # SEC-61: Device self-registration requires owner validation
+  # When creating or updating a DEVICE record, the owner field can only be changed by zone authority
   defp check_self_registration(pubkey_hex, name, :device, data) do
     record_pubkey = Map.get(data, "public_key") || Map.get(data, :public_key)
 
@@ -525,12 +538,23 @@ defmodule ZtlpNs.RegistrationAuth do
         existing_pubkey = Map.get(existing.data, "public_key") || Map.get(existing.data, :public_key)
 
         if existing_pubkey == pubkey_hex do
-          :ok
+          # SEC-61: Check if owner field is being CHANGED (not just present)
+          requested_owner = Map.get(data, "owner") || Map.get(data, :owner)
+          existing_owner = Map.get(existing.data, "owner") || Map.get(existing.data, :owner)
+          
+          # Only require authority if owner is being changed to a different value
+          if requested_owner && existing_owner && requested_owner != existing_owner do
+            # Owner field is being changed to a different value - require zone authority
+            {:error, :zone_authority_required_for_owner_change}
+          else
+            :ok
+          end
         else
           {:error, :not_key_owner}
         end
 
       _ ->
+        # SEC-61: For new DEVICE records, allow owner field (it will be validated by caller)
         if record_pubkey == pubkey_hex do
           :ok
         else
@@ -539,10 +563,8 @@ defmodule ZtlpNs.RegistrationAuth do
     end
   end
 
-  # USER self-registration: a user can register themselves if the
-  # registrant's pubkey matches the public_key in the record data.
-  # When an existing USER record exists, verify against the stored record
-  # — NOT against attacker-controlled data — to prevent key substitution.
+  # SEC-62: User self-registration requires role validation
+  # Role field can only be changed by zone authority
   defp check_self_registration(pubkey_hex, name, :user, data) do
     record_pubkey = Map.get(data, "public_key") || Map.get(data, :public_key)
 
@@ -551,12 +573,23 @@ defmodule ZtlpNs.RegistrationAuth do
         existing_pubkey = Map.get(existing.data, "public_key") || Map.get(existing.data, :public_key)
 
         if existing_pubkey == pubkey_hex do
-          :ok
+          # SEC-62: Check if role field is being CHANGED (not just present)
+          requested_role = Map.get(data, "role") || Map.get(data, :role)
+          existing_role = Map.get(existing.data, "role") || Map.get(existing.data, :role)
+          
+          # Only require authority if role is being changed to a different value
+          if requested_role && existing_role && requested_role != existing_role do
+            # Role field is being changed to a different value - require zone authority
+            {:error, :zone_authority_required_for_role_change}
+          else
+            :ok
+          end
         else
           {:error, :not_key_owner}
         end
 
       _ ->
+        # SEC-62: For new USER records, allow role field (it will be validated by caller)
         if record_pubkey == pubkey_hex do
           :ok
         else

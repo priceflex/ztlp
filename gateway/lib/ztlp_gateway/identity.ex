@@ -33,6 +33,16 @@ defmodule ZtlpGateway.Identity do
   @generation_table :ztlp_gateway_identity_generation
   @default_ttl 3600  # 1 hour default TTL for cached identities
 
+  # Per-pubkey serialization of cache writes vs. invalidation. The lock
+  # rows live in a dedicated ETS table so concurrent writers to DIFFERENT
+  # pubkeys never contend. The lock is a plain ETS row (no process
+  # ownership) released in an `after` block; if a lock holder crashes
+  # mid-critical-section the row would leak, so acquisition also reclaims
+  # lock rows older than @lock_stale_ms (a crashed holder's row is
+  # presumed stale — the critical sections are microseconds).
+  @lock_table :ztlp_gateway_identity_lock
+  @lock_stale_ms 60_000
+
   # ---------------------------------------------------------------------------
   # Client API
   # ---------------------------------------------------------------------------
@@ -51,6 +61,16 @@ defmodule ZtlpGateway.Identity do
 
     if :ets.whereis(@generation_table) == :undefined do
       :ets.new(@generation_table, [:named_table, :set, :public, read_concurrency: true])
+    end
+
+    # SEC-GW fix: Create the lock table during application startup under the
+    # calling process (which is the application controller, a long-lived owner),
+    # not lazily inside whichever session first writes an identity. This prevents
+    # the table from being deleted when a transient connection closes, and avoids
+    # the race where concurrent first-writers both pass `whereis/1` and one
+    # `:ets.new/2` fails.
+    if :ets.whereis(@lock_table) == :undefined do
+      :ets.new(@lock_table, [:named_table, :set, :public, write_concurrency: true])
     end
 
     :ok
@@ -131,12 +151,19 @@ defmodule ZtlpGateway.Identity do
         # insert_until_if_generation_current/4, so the revoked identity
         # cannot be resurrected by a race between NS lookup and
         # invalidation.
-        with_lock(pubkey, fn ->
-          :ets.insert(@generation_table, {pubkey, next_generation(pubkey)})
-          :ets.delete(@table, pubkey)
-        end)
+        case with_lock(pubkey, fn ->
+               :ets.insert(@generation_table, {pubkey, next_generation(pubkey)})
+               :ets.delete(@table, pubkey)
+             end) do
+          {:error, :lock_timeout} ->
+            # Lock acquisition timed out — do NOT return :ok. The generation
+            # was NOT bumped and the row was NOT deleted, so NS-based resolution
+            # stays blocked until eviction succeeds on a retry.
+            {:error, {:lock_timeout, :invalidation_failed}}
 
-        :ok
+          _ ->
+            :ok
+        end
 
       {:error, reason} ->
         {:error, {:ns_eviction_failed, reason}}
@@ -335,32 +362,20 @@ defmodule ZtlpGateway.Identity do
     end)
   end
 
-  # Per-pubkey serialization of cache writes vs. invalidation. The lock
-  # rows live in a dedicated ETS table so concurrent writers to DIFFERENT
-  # pubkeys never contend. The lock is a plain ETS row (no process
-  # ownership) released in an `after` block; if a lock holder crashes
-  # mid-critical-section the row would leak, so acquisition also reclaims
-  # lock rows older than @lock_stale_ms (a crashed holder's row is
-  # presumed stale — the critical sections are microseconds).
-  @lock_table :ztlp_gateway_identity_lock
-  @lock_stale_ms 60_000
-
-  defp ensure_lock_table do
-    if :ets.whereis(@lock_table) == :undefined do
-      :ets.new(@lock_table, [:named_table, :set, :public, write_concurrency: true])
-    end
-  end
-
   defp with_lock(pubkey, fun) do
-    ensure_lock_table()
     lock? = acquire_lock(pubkey, 5_000)
 
-    try do
-      fun.()
-    after
-      if lock? do
+    if lock? do
+      try do
+        fun.()
+      after
         :ets.delete(@lock_table, {pubkey, :lock})
       end
+    else
+      # Lock acquisition timed out after 5 seconds — do NOT run the protected
+      # operation. For invalidation this means fail-closed (revoke stays blocked);
+      # for cache insert this means a benign cache miss on next resolve.
+      {:error, :lock_timeout}
     end
   end
 

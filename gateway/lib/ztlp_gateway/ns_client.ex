@@ -72,6 +72,7 @@ defmodule ZtlpGateway.NsClient do
   - `{:error, :invalid_response}` — couldn't parse the response
   - `{:error, :invalid_signature}` — record signature verification failed
   - `{:error, :untrusted_signer}` — signer is not a trust anchor
+  - `{:error, :subject_key_mismatch}` — [SEC-52] record's subject key doesn't match requested key
   """
   @spec query_key(binary()) :: {:ok, map()} | {:error, atom()}
   def query_key(pubkey, timeout \\ 10_000) when byte_size(pubkey) == 32 do
@@ -80,7 +81,7 @@ defmodule ZtlpGateway.NsClient do
     # Check local NS cache first
     case cache_lookup(pubkey_hex) do
       {:ok, _} = hit -> hit
-      :miss -> GenServer.call(__MODULE__, {:query_key, pubkey_hex}, timeout)
+      :miss -> GenServer.call(__MODULE__, {:query_key, pubkey_hex, pubkey}, timeout)
     end
   end
 
@@ -275,19 +276,19 @@ defmodule ZtlpGateway.NsClient do
   end
 
   @impl true
-  def handle_call({:query_key, _pubkey_hex}, _from, %{socket: nil} = state) do
+  def handle_call({:query_key, _pubkey_hex, _pubkey}, _from, %{socket: nil} = state) do
     # No socket available — can't query
     {:reply, {:error, :no_socket}, state}
   end
 
-  def handle_call({:query_key, pubkey_hex}, _from, state) do
+  def handle_call({:query_key, pubkey_hex, pubkey}, _from, state) do
     # Check cache again (in case another caller cached it while we waited)
     case cache_lookup(pubkey_hex) do
       {:ok, _} = hit ->
         {:reply, hit, state}
 
       :miss ->
-        result = do_query(state.socket, pubkey_hex, state.trust_anchors)
+        result = do_query(state.socket, pubkey_hex, state.trust_anchors, pubkey)
 
         # Cache successful results
         case result do
@@ -496,7 +497,9 @@ defmodule ZtlpGateway.NsClient do
 
     case :gen_udp.recv(socket, 0, timeout) do
       {:ok, {_ip, _port, response}} ->
-        parse_response(response, trust_anchors)
+        # Name-based queries (0x01) don't have a subject key to bind against,
+        # so pass :no_binding to parse_response to skip the SEC-52 check.
+        parse_response(response, trust_anchors, :no_binding)
 
       {:error, :timeout} ->
         {:error, :timeout}
@@ -520,7 +523,7 @@ defmodule ZtlpGateway.NsClient do
 
   # ── Private: Pubkey Query Execution (0x05) ─────────────────────────
 
-  defp do_query(socket, pubkey_hex, trust_anchors) do
+  defp do_query(socket, pubkey_hex, trust_anchors, requested_pubkey) do
     host = Config.get(:ns_server_host)
     port = Config.get(:ns_server_port)
     timeout = Config.get(:ns_query_timeout_ms)
@@ -534,7 +537,7 @@ defmodule ZtlpGateway.NsClient do
 
     case :gen_udp.recv(socket, 0, timeout) do
       {:ok, {_ip, _port, response}} ->
-        parse_response(response, trust_anchors)
+        parse_response(response, trust_anchors, requested_pubkey)
 
       {:error, :timeout} ->
         {:error, :timeout}
@@ -546,21 +549,71 @@ defmodule ZtlpGateway.NsClient do
 
   # ── Private: Response Parsing ──────────────────────────────────────
 
-  defp parse_response(<<0x02, record_bin::binary>>, trust_anchors) do
+  @doc false
+  # Public for testing (SEC-52): parse_response/3 enforces subject-key binding
+  def parse_response(<<0x02, record_bin::binary>>, trust_anchors, requested_pubkey) do
     # Record found — decode the wire format
     case decode_record(record_bin) do
       {:ok, record_map} ->
-        # Verify the signature
-        case verify_record(record_map) do
-          true ->
-            # Check trust anchor
-            case verify_trust(record_map, trust_anchors) do
-              :ok -> {:ok, record_map}
-              {:error, _} = err -> err
+        # SEC-52 fix: verify the record's subject key matches the requested key
+        # BEFORE returning or caching. This prevents a substituted legitimate
+        # record from changing the identity used for service authorization.
+        #
+        # Name-based queries (do_name_query) pass :no_binding to skip this check.
+        case requested_pubkey do
+          :no_binding ->
+            # Name-based query — no subject key binding required
+            case verify_record(record_map) do
+              true ->
+                case verify_trust(record_map, trust_anchors) do
+                  :ok -> {:ok, record_map}
+                  {:error, _} = err -> err
+                end
+
+              false ->
+                {:error, :invalid_signature}
             end
 
-          false ->
-            {:error, :invalid_signature}
+          _ when is_binary(requested_pubkey) ->
+            # Pubkey query — enforce subject-key binding
+            case record_map.type do
+              :key ->
+                # Extract the subject public key from the record's data payload
+                subject_key_hex =
+                  case record_map.data do
+                    %{"public_key" => pk} when is_binary(pk) -> pk
+                    %{public_key: pk} when is_binary(pk) -> pk
+                    _ -> nil
+                  end
+
+                if subject_key_hex do
+                  requested_hex = Base.encode16(requested_pubkey, case: :lower)
+
+                  if String.downcase(subject_key_hex) == requested_hex do
+                    # Subject key matches — verify signature and trust anchor
+                    case verify_record(record_map) do
+                      true ->
+                        case verify_trust(record_map, trust_anchors) do
+                          :ok -> {:ok, record_map}
+                          {:error, _} = err -> err
+                        end
+
+                      false ->
+                        {:error, :invalid_signature}
+                    end
+                  else
+                    # SEC-52 violation: record's subject key doesn't match requested key
+                    {:error, :subject_key_mismatch}
+                  end
+                else
+                  # No public key in record data — can't verify binding
+                  {:error, :invalid_response}
+                end
+
+              _ ->
+                # Not a :key record — reject (pubkey queries must return :key records)
+                {:error, :invalid_response}
+            end
         end
 
       {:error, _} = err ->
@@ -568,10 +621,10 @@ defmodule ZtlpGateway.NsClient do
     end
   end
 
-  defp parse_response(<<0x03, _rest::binary>>, _trust_anchors), do: {:error, :not_found}
-  defp parse_response(<<0x04, _rest::binary>>, _trust_anchors), do: {:error, :revoked}
-  defp parse_response(<<0xFF>>, _trust_anchors), do: {:error, :invalid_query}
-  defp parse_response(_, _trust_anchors), do: {:error, :invalid_response}
+  def parse_response(<<0x03, _rest::binary>>, _trust_anchors, _requested_pubkey), do: {:error, :not_found}
+  def parse_response(<<0x04, _rest::binary>>, _trust_anchors, _requested_pubkey), do: {:error, :revoked}
+  def parse_response(<<0xFF>>, _trust_anchors, _requested_pubkey), do: {:error, :invalid_query}
+  def parse_response(_, _trust_anchors, _requested_pubkey), do: {:error, :invalid_response}
 
   # ── Private: Record Wire Format Decoding ───────────────────────────
   # Mirrors ZtlpNs.Record.decode/1 — we can't reference it directly

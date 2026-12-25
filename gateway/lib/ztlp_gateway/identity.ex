@@ -23,6 +23,7 @@ defmodule ZtlpGateway.Identity do
   """
 
   @table :ztlp_gateway_identity_cache
+  @default_ttl 3600  # 1 hour default TTL for cached identities
 
   # ---------------------------------------------------------------------------
   # Client API
@@ -49,29 +50,53 @@ defmodule ZtlpGateway.Identity do
   ## Parameters
   - `pubkey` — X25519 static public key (32 bytes)
   - `identity` — zone name or identity string (e.g., "node1.example.ztlp")
+  - `ttl_seconds` — time-to-live in seconds (default: 3600)
   """
-  @spec register(binary(), String.t()) :: :ok
-  def register(pubkey, identity) when byte_size(pubkey) == 32 do
-    :ets.insert(@table, {pubkey, identity})
+  @spec register(binary(), String.t(), pos_integer()) :: :ok
+  def register(pubkey, identity, ttl_seconds \\ @default_ttl) when byte_size(pubkey) == 32 do
+    expires_at = System.system_time(:second) + ttl_seconds
+    :ets.insert(@table, {pubkey, identity, expires_at})
+    :ok
+  end
+
+  @doc """
+  Invalidate a cached identity binding.
+
+  Use this when a binding is revoked or removed. The next resolve/1 call
+  will treat it as a cache miss and query NS again.
+
+  ## Parameters
+  - `pubkey` — X25519 static public key (32 bytes)
+  """
+  @spec invalidate(binary()) :: :ok
+  def invalidate(pubkey) when byte_size(pubkey) == 32 do
+    :ets.delete(@table, pubkey)
     :ok
   end
 
   @doc """
   Resolve a public key to an identity string.
 
-  Returns `{:ok, identity}` if the key is known, `:unknown` otherwise.
+  Returns `{:ok, identity}` if the key is known and not expired, `:unknown` otherwise.
 
   Resolution flow:
-  1. Check local ETS cache
-  2. On cache miss, query ZTLP-NS via `NsClient` (if running)
+  1. Check local ETS cache (respecting expiration)
+  2. On cache miss or expiration, query ZTLP-NS via `NsClient` (if running)
   3. On NS hit, cache the identity locally and return it
   4. If NS is unreachable or returns not-found, return `:unknown`
   """
   @spec resolve(binary()) :: {:ok, String.t()} | :unknown
   def resolve(pubkey) when byte_size(pubkey) == 32 do
     case :ets.lookup(@table, pubkey) do
-      [{^pubkey, identity}] ->
-        {:ok, identity}
+      [{^pubkey, identity, expires_at}] ->
+        now = System.system_time(:second)
+        if now < expires_at do
+          {:ok, identity}
+        else
+          # Expired — remove and fall through to NS lookup
+          :ets.delete(@table, pubkey)
+          resolve_via_ns(pubkey)
+        end
 
       [] ->
         # Cache miss — try NS lookup
@@ -114,7 +139,9 @@ defmodule ZtlpGateway.Identity do
           case ZtlpGateway.NsClient.query_key(pubkey, 2_000) do
             {:ok, record_map} ->
               identity = record_map.name
-              :ets.insert(@table, {pubkey, identity})
+              # Cache with default TTL (1 hour) — NS records have their own TTL
+              # but we use a bounded lifetime here to limit revocation window
+              register(pubkey, identity, @default_ttl)
               {:ok, identity}
 
             {:error, _reason} ->

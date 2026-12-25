@@ -50,6 +50,7 @@ defmodule ZtlpGateway.TlsSession do
           backend_socket: port() | nil,
           sni: String.t() | nil,
           service: String.t() | nil,
+          route_security: map() | nil,
           identity: map() | nil,
           source: {tuple(), non_neg_integer()} | nil,
           started_at: integer(),
@@ -81,6 +82,7 @@ defmodule ZtlpGateway.TlsSession do
       |> check_revocation()
       |> extract_connection_info()
       |> resolve_backend()
+      |> resolve_route_security_state()
       |> check_policy()
       |> check_assurance()
       |> audit_connection_established()
@@ -138,6 +140,7 @@ defmodule ZtlpGateway.TlsSession do
       backend_socket: nil,
       sni: nil,
       service: nil,
+      route_security: nil,
       identity: nil,
       source: source,
       started_at: System.monotonic_time(:millisecond),
@@ -270,9 +273,62 @@ defmodule ZtlpGateway.TlsSession do
     %{state | service: service}
   end
 
+  @doc """
+  Resolve security settings for a service, following alias resolution.
+
+  SEC-53 fix: when SniRouter.resolve/1 rewrites a hostname to a service alias,
+  the route security settings (auth_mode, min_assurance) must be recovered from
+  the ORIGINAL route that produced the alias, not by looking up the alias as if
+  it were a hostname (which fails and defaults to passthrough).
+
+  This function walks the route table to find which hostname maps to the given
+  service, then returns that route's security settings. If no route is found,
+  returns %{auth_mode: nil} to fail closed (session will be rejected).
+
+  ## Parameters
+  - `service` — the service name (possibly an alias from SNI resolution)
+
+  ## Returns
+  - `%{auth_mode: atom(), min_assurance: atom()}` — the resolved security settings
+  """
+  @spec resolve_route_security(String.t() | nil) :: map()
+  def resolve_route_security(nil), do: %{auth_mode: nil, min_assurance: nil}
+
+  def resolve_route_security(service) when is_binary(service) do
+    # First try exact match (service is the hostname itself)
+    case SniRouter.get_route(service) do
+      {:ok, route} ->
+        %{
+          auth_mode: Map.get(route, :auth_mode),
+          min_assurance: Map.get(route, :min_assurance)
+        }
+
+      {:error, :not_found} ->
+        # Service is an alias — walk all routes to find which hostname maps to it
+        routes = SniRouter.list_routes()
+
+        case Enum.find(routes, fn {_hostname, route} -> Map.get(route, :service) == service end) do
+          {_hostname, route} ->
+            %{
+              auth_mode: Map.get(route, :auth_mode),
+              min_assurance: Map.get(route, :min_assurance)
+            }
+
+          nil ->
+            # No route found for this service — fail closed
+            %{auth_mode: nil, min_assurance: nil}
+        end
+    end
+  end
+
+  defp resolve_route_security_state(state) do
+    security = resolve_route_security(state.service)
+    %{state | route_security: security}
+  end
+
   defp check_policy(state) do
     identity_str = identity_string(state.identity)
-    auth_mode = get_auth_mode(state.service, state.config)
+    auth_mode = get_auth_mode(state.route_security, state.config)
 
     if identity_str do
       unless PolicyEngine.authorize?(identity_str, state.service || "") do
@@ -292,8 +348,8 @@ defmodule ZtlpGateway.TlsSession do
   end
 
   defp check_assurance(state) do
-    min_assurance = get_min_assurance(state.service, state.config)
-    auth_mode = get_auth_mode(state.service, state.config)
+    min_assurance = get_min_assurance(state.route_security, state.config)
+    auth_mode = get_auth_mode(state.route_security, state.config)
 
     # In enforce mode, mTLS is required
     if auth_mode == :enforce and !identity_authenticated?(state.identity) do
@@ -548,7 +604,7 @@ defmodule ZtlpGateway.TlsSession do
           )
 
         :insufficient_assurance ->
-          min = get_min_assurance(state.service, state.config)
+          min = get_min_assurance(state.route_security, state.config)
           actual = state.identity && Map.get(state.identity, :assurance, :unknown)
           build_assurance_error_response(min, actual)
 
@@ -620,39 +676,52 @@ defmodule ZtlpGateway.TlsSession do
 
   defp to_assurance_atom(_), do: :unknown
 
-  defp get_min_assurance(service, config) when is_map(config) do
+  # SEC-53 fix: these helpers now take route_security (resolved settings)
+  # instead of service (which may be an alias that fails exact lookup).
+  # If route_security is nil, fall back to the service lookup (which may
+  # be nil/unknown for truly unknown services — fails closed).
+
+  defp get_min_assurance(route_security, config) when is_map(config) do
     case Map.get(config, :min_assurance) do
-      nil -> get_route_min_assurance(service)
-      val -> val
+      nil ->
+        if route_security do
+          Map.get(route_security, :min_assurance)
+        else
+          nil
+        end
+
+      val ->
+        val
     end
   end
 
-  defp get_min_assurance(service, _config), do: get_route_min_assurance(service)
-
-  defp get_route_min_assurance(nil), do: nil
-
-  defp get_route_min_assurance(service) do
-    case SniRouter.get_route(service) do
-      {:ok, route} -> Map.get(route, :min_assurance)
-      _ -> nil
+  defp get_min_assurance(route_security, _config) do
+    if route_security do
+      Map.get(route_security, :min_assurance)
+    else
+      nil
     end
   end
 
-  defp get_auth_mode(service, config) when is_map(config) do
+  defp get_auth_mode(route_security, config) when is_map(config) do
     case Map.get(config, :auth_mode) do
-      nil -> get_route_auth_mode(service)
-      val -> val
+      nil ->
+        if route_security do
+          Map.get(route_security, :auth_mode, :passthrough)
+        else
+          :passthrough
+        end
+
+      val ->
+        val
     end
   end
 
-  defp get_auth_mode(service, _config), do: get_route_auth_mode(service)
-
-  defp get_route_auth_mode(nil), do: :passthrough
-
-  defp get_route_auth_mode(service) do
-    case SniRouter.get_route(service) do
-      {:ok, route} -> Map.get(route, :auth_mode, :passthrough)
-      _ -> :passthrough
+  defp get_auth_mode(route_security, _config) do
+    if route_security do
+      Map.get(route_security, :auth_mode, :passthrough)
+    else
+      :passthrough
     end
   end
 

@@ -81,8 +81,11 @@ defmodule ZtlpGateway.NsIntegrationTest do
       assert {:ok, "node1.ztlp"} == result
 
       # Second resolve should hit the local cache (no NS query needed)
-      # We can verify by checking the ETS table directly
-      assert [{^x25519_pub, "node1.ztlp"}] = :ets.lookup(:ztlp_gateway_identity_cache, x25519_pub)
+      # We can verify by checking the ETS table directly.
+      # SEC-50: cache entries now carry a TTL (expires_at) so the row is
+      # {pubkey, identity, expires_at}.
+      assert [{^x25519_pub, "node1.ztlp", _expires_at}] =
+               :ets.lookup(:ztlp_gateway_identity_cache, x25519_pub)
       assert {:ok, "node1.ztlp"} == Identity.resolve(x25519_pub)
     end
 

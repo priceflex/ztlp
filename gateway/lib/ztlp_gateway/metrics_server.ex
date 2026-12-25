@@ -185,12 +185,16 @@ defmodule ZtlpGateway.MetricsServer do
                 untrack_conn()
             end
           else
-            # Per-IP rate limited — close the socket, no process spawned
+            # Per-IP rate limited — close the socket, no process spawned.
+            # [SEC-51 fix] Release the global reservation we acquired in
+            # maybe_bump_conn_count/0 before closing, so burst rejections
+            # cannot leak global capacity and eventually block all clients.
             :inet.setopts(client, [packet: :raw])
             :gen_tcp.send(client,
               "HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n"
             )
             :gen_tcp.close(client)
+            untrack_conn()
           end
         else
           # Global cap hit — close immediately, no process spawned

@@ -6941,15 +6941,15 @@ fn harden_token_file_before_publish(
         LocalFree(sd_ptr);
         CloseHandle(h_tmp);
 
-        if ok != 0 {
-            // ERROR_SUCCESS
+        if ok == 0 {
+            // ERROR_SUCCESS (0)
             info!(
                 "Windows: {} hardened to service DACL (Administrators + SYSTEM only)",
                 tmp_path.display()
             );
             Ok(())
         } else {
-            let err = std::io::Error::last_os_error();
+            let err = std::io::Error::from_raw_os_error(ok as i32);
             warn!(
                 "Windows: SetSecurityInfo failed for {} (error {}); \
                  refusing to publish an unhardened token",

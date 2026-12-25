@@ -514,11 +514,18 @@ defmodule ZtlpGateway.TlsSession do
 
   # Parse a route's "host:port" backend string into {:ok, {ip, port}}.
   # Mirrors SniRouter's private parse_backend/1 without depending on it.
+  #
+  # CodeRabbit follow-up: an unparseable host is REJECTED (:invalid_backend)
+  # instead of silently falling back to 127.0.0.1. The loopback default
+  # made a misconfigured backend like "db.internal:5432" connect to a local
+  # service on that port, applying the route's policy to a destination the
+  # operator never configured.
   defp parse_backend_address(backend) when is_binary(backend) do
     case String.split(backend, ":", parts: 2) do
       [host, port_str] ->
-        with {port, ""} <- Integer.parse(port_str) do
-          {:ok, {parse_host_address(host), port}}
+        with {port, ""} <- Integer.parse(port_str),
+             {:ok, addr} <- parse_host_address(host) do
+          {:ok, {addr, port}}
         else
           _ -> {:error, :invalid_backend}
         end
@@ -532,8 +539,8 @@ defmodule ZtlpGateway.TlsSession do
 
   defp parse_host_address(host) do
     case :inet.parse_address(to_charlist(host)) do
-      {:ok, addr} -> addr
-      _ -> {127, 0, 0, 1}
+      {:ok, addr} -> {:ok, addr}
+      _ -> :error
     end
   end
 

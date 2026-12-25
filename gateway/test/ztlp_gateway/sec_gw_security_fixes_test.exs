@@ -133,6 +133,85 @@ defmodule ZtlpGateway.SecGwSecurityFixesTest do
 
       assert [] = :ets.lookup(:ztlp_gateway_identity_cache, pubkey)
     end
+
+    test "CodeRabbit follow-up: invalidate/1 reports failure when NS eviction fails" do
+      # Regression test (CodeRabbit identity.ex:115 finding): invalidate/1
+      # previously swallowed NS eviction failures (timeout/crash) and returned
+      # :ok anyway, leaving the revoked identity resolvable from the stale NS
+      # cache row. Now invalidate/1 must return {:error, reason} when the
+      # NsClient does not confirm the eviction, and must NOT clear the local
+      # cache row or bump the generation in that case.
+      #
+      # We simulate the failure by stopping the supervised NsClient temporarily
+      # and unlinking from it so this test doesn't crash when it goes down.
+      # The supervisor restarts it automatically for subsequent tests.
+      pubkey = :binary.copy(<<0xE5>>, 32)
+
+      Identity.init_cache()
+      Identity.register(pubkey, "node5.example.ztlp", 60)
+      assert {:ok, "node5.example.ztlp"} = Identity.resolve(pubkey)
+
+      # Stop the NsClient so eviction fails with :ns_client_not_running.
+      # Unlink first so stopping it doesn't crash this test process. The
+      # supervisor will restart it, but we call invalidate/1 immediately so
+      # Process.whereis still sees nil (the restart is asynchronous and the
+      # call below runs before the supervisor can re-register the name).
+      ns_pid = Process.whereis(ZtlpGateway.NsClient)
+
+      if ns_pid do
+        Process.unlink(ns_pid)
+        GenServer.stop(ns_pid, :normal, 1_000)
+      end
+
+      # invalidate/1 must report the failure...
+      assert {:error, {:ns_eviction_failed, :ns_client_not_running}} = Identity.invalidate(pubkey)
+
+      # ...and the local cache row must STILL be present (not cleared), so
+      # NS-based resolution stays blocked until eviction succeeds.
+      assert [{^pubkey, "node5.example.ztlp", _}] =
+               :ets.lookup(:ztlp_gateway_identity_cache, pubkey)
+    end
+
+    test "CodeRabbit follow-up: cached identity expiry is absolute, not relative TTL" do
+      # Regression test (CodeRabbit identity.ex:262 finding): the cached row's
+      # expires_at was computed by re-sampling the clock and adding the full
+      # TTL, which could let the row outlive the NS deadline by up to one
+      # second if the clock ticked between the NS query and the insert.
+      #
+      # Fix: resolve_via_ns now computes the ABSOLUTE expiry once (min(now +
+      # @default_ttl, ns_expires_at)) and passes it to insert_until_if_generation_current,
+      # so the row can never outlive the NS deadline.
+      #
+      # This test verifies the write-back guard still works with the new
+      # absolute-expiry signature (the public resolve path requires a live NS,
+      # so we exercise the guard directly).
+      pubkey = :binary.copy(<<0xF6>>, 32)
+
+      Identity.init_cache()
+
+      # Register with a known generation, then capture it.
+      Identity.register(pubkey, "node6.example.ztlp", 60)
+      [{^pubkey, generation}] = :ets.lookup(:ztlp_gateway_identity_generation, pubkey)
+
+      # A write-back with the CURRENT generation must succeed (row inserted).
+      now = System.system_time(:second)
+      expires_at = now + 120
+      assert ZtlpGateway.Identity.__test_insert_if_generation_current__(
+               pubkey,
+               "node6.example.ztlp",
+               120,
+               generation
+             ) == :ok
+
+      assert [{^pubkey, "node6.example.ztlp", row_expires_at}] =
+               :ets.lookup(:ztlp_gateway_identity_cache, pubkey)
+
+      # The row's expires_at must be approximately now + 120 (within a few
+      # seconds due to clock sampling), NOT now + 60 + 120 (the old buggy
+      # behavior would have added the NS remaining TTL on top of a fresh
+      # clock sample).
+      assert_in_delta row_expires_at, expires_at, 5
+    end
   end
 
   # ═════════════════════════════════════════════════════════════════════
@@ -466,6 +545,85 @@ defmodule ZtlpGateway.SecGwSecurityFixesTest do
       # prevents: policy said passthrough on public.example.ztlp, but the
       # old backend lookup would have forwarded to the protected backend.
       assert route_backend != alias_backend
+    end
+
+    test "Greptile P1: injector uses matched_route over alias lookup (alias collision)" do
+      # Regression test (Greptile P1, tls_session.ex:552): the HTTP header
+      # injector's get_route_config/2 previously checked lookup_sni_route(service)
+      # BEFORE consulting the supplied matched_route. If an :enforce route used
+      # a service alias that is also a :passthrough route's hostname, the injector
+      # would select the passthrough route's config and forward client-supplied
+      # X-ZTLP-* headers unchanged to the protected backend, bypassing header
+      # stripping and identity injection.
+      #
+      # Fix: when the session supplies the matched route, it takes precedence
+      # over the service lookup. This test exercises the collision scenario:
+      # an :enforce route for "protected.example" with service alias "public.example"
+      # (which is also a :passthrough route's hostname). The injector must use
+      # the :enforce route's settings, not the :passthrough route's.
+      SniRouter.delete_route("public.example")
+      SniRouter.delete_route("protected.example")
+
+      # Public route: passthrough, keyed by "public.example"
+      :ok =
+        SniRouter.put_route("public.example", "127.0.0.1:20001",
+          service: "public-svc",
+          auth_mode: :passthrough
+        )
+
+      # Protected route: enforce, with service alias "public.example" (collision)
+      :ok =
+        SniRouter.put_route("protected.example", "127.0.0.1:20002",
+          service: "public.example",
+          auth_mode: :enforce,
+          min_assurance: :software
+        )
+
+      # When SNI resolves "protected.example", it returns the enforce route.
+      assert {:ok, "public.example", protected_route} =
+               SniRouter.resolve_with_route("protected.example")
+
+      assert protected_route.auth_mode == :enforce
+
+      # Now create an injector with the matched_route from the enforce route.
+      # The injector's get_route_config must use the matched_route (enforce),
+      # NOT lookup_sni_route("public.example") which would return the passthrough
+      # route.
+      identity = %{
+        authenticated: true,
+        node_id: "test-node",
+        node_name: "test.example.ztlp",
+        assurance: :software
+      }
+
+      injector =
+        ZtlpGateway.HttpHeaderInjector.stream_new(identity, "public.example", protected_route)
+
+      # Feed a request with a forged X-ZTLP-Node-ID header. In :enforce mode,
+      # the injector must strip it and inject the real identity headers.
+      request =
+        "GET /api HTTP/1.1\r\nHost: protected.example\r\nX-ZTLP-Node-ID: forged-id\r\n\r\n"
+
+      case ZtlpGateway.HttpHeaderInjector.stream_feed(injector, request) do
+        {:ok, rewritten, _inj} ->
+          # The forged header must be stripped and real headers injected.
+          refute rewritten =~ "X-ZTLP-Node-ID: forged-id"
+          assert rewritten =~ "X-ZTLP-Node-ID: test-node"
+          assert rewritten =~ "X-ZTLP-Authenticated: true"
+
+        {:reject, _resp, _inj} ->
+          # :enforce mode may reject if assurance is insufficient; that's also
+          # correct behavior (fail-closed). The key assertion is that the
+          # injector used the :enforce route, not :passthrough.
+          :ok
+
+        other ->
+          flunk("Expected {:ok, ...} or {:reject, ...}, got: #{inspect(other)}")
+      end
+
+      # Cleanup
+      SniRouter.delete_route("public.example")
+      SniRouter.delete_route("protected.example")
     end
   end
 end

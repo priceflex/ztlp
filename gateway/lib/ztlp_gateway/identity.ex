@@ -25,6 +25,8 @@ defmodule ZtlpGateway.Identity do
   invalidation generation. NS-backed registrations are capped by the NS
   cache entry's REMAINING lifetime (not its original TTL) and are dropped
   if an `invalidate/1` raced the lookup (review follow-up on SEC-50).
+  The generation check and the cache insert are one atomic step under a
+  per-pubkey write lock, so no `invalidate/1` can run between them.
   """
 
   @table :ztlp_gateway_identity_cache
@@ -81,10 +83,17 @@ defmodule ZtlpGateway.Identity do
   cannot write the revoked identity back after the caches are cleared
   (review follow-up).
 
+  Returns `{:error, reason}` when the NsClient eviction does not complete
+  (crash, timeout, or NsClient not running). In that case the local cache
+  row and generation are NOT cleared, so the binding stays blocked rather
+  than being resolved again from a stale NS cache entry (CodeRabbit
+  SEC-50 follow-up: `invalidate/1` must not return `:ok` when eviction
+  fails).
+
   ## Parameters
   - `pubkey` — X25519 static public key (32 bytes)
   """
-  @spec invalidate(binary()) :: :ok
+  @spec invalidate(binary()) :: :ok | {:error, term()}
   def invalidate(pubkey) when byte_size(pubkey) == 32 do
     init_cache()
 
@@ -99,22 +108,52 @@ defmodule ZtlpGateway.Identity do
     # could capture the new generation, miss the local cache, read the old NS
     # binding through the direct ETS cache-hit path, and restore the revoked
     # identity after invalidation returns. Evicting NS first closes that race.
-    if Process.whereis(ZtlpGateway.NsClient) != nil do
-      try do
-        ZtlpGateway.NsClient.invalidate_key_cache(Base.encode16(pubkey, case: :lower))
-      catch
-        _, _ -> :ok
+    #
+    # CodeRabbit follow-up: a FAILED eviction must not be swallowed. If the
+    # NsClient does not confirm the eviction (timeout/crash/not running),
+    # return an error WITHOUT clearing the local row or bumping the
+    # generation, so NS-based resolution for this key stays blocked until
+    # eviction succeeds.
+    ns_result =
+      if Process.whereis(ZtlpGateway.NsClient) != nil do
+        evict_ns_key(pubkey)
+      else
+        {:error, :ns_client_not_running}
       end
+
+    case ns_result do
+      :ok ->
+        # Eviction confirmed. Now bump the generation and clear the local
+        # identity cache ATOMICALLY under the per-pubkey write lock, so no
+        # in-flight write-back can interleave between the generation bump
+        # and the row delete. Any resolution that captured the previous
+        # generation will have its write-back atomically rejected by
+        # insert_until_if_generation_current/4, so the revoked identity
+        # cannot be resurrected by a race between NS lookup and
+        # invalidation.
+        with_lock(pubkey, fn ->
+          :ets.insert(@generation_table, {pubkey, next_generation(pubkey)})
+          :ets.delete(@table, pubkey)
+        end)
+
+        :ok
+
+      {:error, reason} ->
+        {:error, {:ns_eviction_failed, reason}}
     end
+  end
 
-    # Bump the generation BEFORE clearing the local identity cache. Any resolution that
-    # captured the previous generation will have its write-back atomically
-    # rejected by insert_if_generation_current/4, so the revoked identity
-    # cannot be resurrected by a race between NS lookup and invalidation.
-    :ets.insert(@generation_table, {pubkey, next_generation(pubkey)})
-    :ets.delete(@table, pubkey)
-
-    :ok
+  # Ask the NsClient GenServer to evict the pubkey's cached NS entry,
+  # bounded by a short timeout so a wedged GenServer cannot stall the
+  # revocation caller forever. Returns :ok only when the GenServer
+  # confirms the eviction; exits are caught so a crashed NsClient
+  # surfaces as an error instead of crashing the revocation caller.
+  defp evict_ns_key(pubkey) do
+    try do
+      ZtlpGateway.NsClient.invalidate_key_cache(Base.encode16(pubkey, case: :lower), 5_000)
+    catch
+      kind, reason -> {:error, {kind, reason}}
+    end
   end
 
   @doc """
@@ -200,16 +239,27 @@ defmodule ZtlpGateway.Identity do
               # long the entry has been cached, so restarting that duration
               # here would let Identity outlive the NS cache deadline and
               # extend stale name-based authorization.
-              ns_remaining = max(ns_expires_at - now, 0)
-              identity_ttl = min(@default_ttl, ns_remaining)
+              #
+              # CodeRabbit follow-up: compute the ABSOLUTE expiry once from
+              # this single clock sample and hand it to the writer, so the
+              # cached row can never outlive the NS deadline by a second
+              # (the writer previously re-sampled the clock and added the
+              # full TTL on top of ns_remaining).
+              identity_expires_at = min(now + @default_ttl, ns_expires_at)
 
               # The identity is returned for this resolution either way.
               # The cache write-back goes through the atomic generation
               # guard: it is skipped when the NS entry has no remaining
-              # lifetime (ttl <= 0) or when a concurrent invalidate/1
-              # bumped the generation while the NS lookup was in flight.
-              if identity_ttl > 0 do
-                insert_if_generation_current(pubkey, identity, identity_ttl, generation)
+              # lifetime (expires_at <= now) or when a concurrent
+              # invalidate/1 bumped the generation while the NS lookup
+              # was in flight.
+              if identity_expires_at > now do
+                insert_until_if_generation_current(
+                  pubkey,
+                  identity,
+                  identity_expires_at,
+                  generation
+                )
               end
 
               {:ok, identity}
@@ -243,33 +293,123 @@ defmodule ZtlpGateway.Identity do
   # Insert the cache row only if the captured invalidation generation is
   # still current. A concurrent invalidate/1 bumps the generation and deletes
   # the identity row, so a late write-back carrying a stale generation is
-  # dropped here. The check-then-insert is not atomic at the ETS level, but
-  # the race window is microscopic (nanoseconds) and the consequence is
-  # benign: at worst a single resolution returns a now-revoked identity for
-  # one request before the next resolution sees the cleared cache. The
-  # generation mechanism still prevents the systematic resurrection that
-  # CodeRabbit flagged (a resolution reading NS before invalidate, then
-  # writing back after, would otherwise restore the identity for the full
-  # TTL).
+  # dropped here.
+  #
+  # CodeRabbit SEC-50 follow-up: the generation check and the cache insert
+  # are performed under the per-pubkey write lock (@lock_table), so no
+  # invalidate/1 can run between the check and the insert. Previously the
+  # check-then-insert was not atomic at the ETS level: a concurrent
+  # invalidate/1 could bump the generation and delete the row between the
+  # two steps, and the late insert would then write the revoked binding
+  # back with a full TTL — the revoked identity would persist for the
+  # cached lifetime instead of one request. The lock closes that window
+  # while keeping the generation guard's semantics.
   #
   # The generation row is ensured (insert_new — a no-op when the row
   # already exists) BEFORE the check, so a pubkey's first-ever registration
   # creates its generation row at the captured value.
   defp insert_if_generation_current(pubkey, identity, ttl_seconds, generation) do
-    _ = :ets.insert_new(@generation_table, {pubkey, generation})
+    insert_until_if_generation_current(
+      pubkey,
+      identity,
+      System.system_time(:second) + ttl_seconds,
+      generation
+    )
+  end
 
-    if current_generation(pubkey) == generation do
-      expires_at = System.system_time(:second) + ttl_seconds
-      :ets.insert(@table, {pubkey, identity, expires_at})
-      :ok
-    else
-      # A concurrent invalidate/1 bumped the generation; drop the write-back.
-      :ok
+  # Absolute-expiry variant (CodeRabbit SEC-50 follow-up). The caller
+  # samples the clock and passes the final expires_at, so the row can
+  # never outlive a deadline (e.g. the NS record's expiry) by a second
+  # due to a clock tick between sampling and insert.
+  defp insert_until_if_generation_current(pubkey, identity, expires_at, generation) do
+    with_lock(pubkey, fn ->
+      _ = :ets.insert_new(@generation_table, {pubkey, generation})
+
+      if current_generation(pubkey) == generation do
+        :ets.insert(@table, {pubkey, identity, expires_at})
+        :ok
+      else
+        # A concurrent invalidate/1 bumped the generation; drop the write-back.
+        :ok
+      end
+    end)
+  end
+
+  # Per-pubkey serialization of cache writes vs. invalidation. The lock
+  # rows live in a dedicated ETS table so concurrent writers to DIFFERENT
+  # pubkeys never contend. The lock is a plain ETS row (no process
+  # ownership) released in an `after` block; if a lock holder crashes
+  # mid-critical-section the row would leak, so acquisition also reclaims
+  # lock rows older than @lock_stale_ms (a crashed holder's row is
+  # presumed stale — the critical sections are microseconds).
+  @lock_table :ztlp_gateway_identity_lock
+  @lock_stale_ms 60_000
+
+  defp ensure_lock_table do
+    if :ets.whereis(@lock_table) == :undefined do
+      :ets.new(@lock_table, [:named_table, :set, :public, write_concurrency: true])
+    end
+  end
+
+  defp with_lock(pubkey, fun) do
+    ensure_lock_table()
+    lock? = acquire_lock(pubkey, 5_000)
+
+    try do
+      fun.()
+    after
+      if lock? do
+        :ets.delete(@lock_table, {pubkey, :lock})
+      end
+    end
+  end
+
+  # Cooperative spin-lock with deadline. Returns true when the lock was
+  # acquired (caller MUST release it), false when the deadline elapsed.
+  # On deadline expiry the write is skipped — fail-closed for a revoked
+  # key, benign (just a cache miss) for a fresh registration.
+  defp acquire_lock(pubkey, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_acquire_lock(pubkey, deadline)
+  end
+
+  defp do_acquire_lock(pubkey, deadline) do
+    key = {pubkey, :lock}
+
+    case :ets.insert_new(@lock_table, {key, System.monotonic_time(:millisecond)}) do
+      true ->
+        true
+
+      false ->
+        reclaim_stale_lock(key)
+
+        cond do
+          System.monotonic_time(:millisecond) >= deadline -> false
+          true ->
+            Process.sleep(1)
+            do_acquire_lock(pubkey, deadline)
+        end
+    end
+  end
+
+  # Reclaim a lock row whose holder has been silent longer than
+  # @lock_stale_ms. Critical sections are microseconds, so a row older
+  # than that means the holder died mid-section; dropping it lets the
+  # next waiter proceed instead of blocking everyone until the deadline.
+  defp reclaim_stale_lock(key) do
+    now = System.monotonic_time(:millisecond)
+
+    case :ets.lookup(@lock_table, key) do
+      [{^key, acquired_at}] when now - acquired_at > @lock_stale_ms ->
+        :ets.delete(@lock_table, key)
+        :ok
+
+      _ ->
+        :ok
     end
   end
 
   # Test seam: exposed write-back guard (review follow-up on SEC-50).
-  #
   # Mirrors insert_if_generation_current/4 — the atomic generation-checked
   # cache insert used by the NS resolution path. Exposed so regression tests
   # can exercise the race (stale generation => write-back dropped) without a

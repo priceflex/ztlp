@@ -118,10 +118,16 @@ defmodule ZtlpGateway.NsClient do
   SEC-50 fix: called by Identity.invalidate/1 when a binding is revoked,
   so the next resolution checks the current NS binding instead of returning
   a stale cached record.
+
+  CodeRabbit SEC-50 follow-up: the `:ok` return is now a confirmation that
+  the GenServer actually evicted the row. Identity.invalidate/1 treats a
+  crash or timeout as a failed eviction and reports `{:error, reason}`
+  instead of `:ok`. The timeout is caller-configurable so a wedged NS
+  lookup cannot stall a revocation caller forever.
   """
-  @spec invalidate_key_cache(String.t()) :: :ok
-  def invalidate_key_cache(pubkey_hex) when is_binary(pubkey_hex) do
-    GenServer.call(__MODULE__, {:invalidate_key_cache, pubkey_hex})
+  @spec invalidate_key_cache(String.t(), pos_integer()) :: :ok
+  def invalidate_key_cache(pubkey_hex, timeout \\ 5_000) when is_binary(pubkey_hex) do
+    GenServer.call(__MODULE__, {:invalidate_key_cache, pubkey_hex}, timeout)
   end
 
   @doc "Clear all trust anchors."

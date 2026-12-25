@@ -154,18 +154,12 @@ pub fn inspect_identity_file(path: &Path) -> Result<Option<IdentityInspection>, 
 
     // Check for ZTLPID2 envelope magic.
     if bytes.len() >= MAGIC_V2.len() && &bytes[..MAGIC_V2.len()] == MAGIC_V2 {
-        // Parse envelope to get sealer info.
-        if bytes.len() < HEADER_FIXED_LEN {
-            return Err(IdentityError::InvalidKey(format!(
-                "envelope too short: {} bytes (minimum {})",
-                bytes.len(),
-                HEADER_FIXED_LEN
-            )));
-        }
-
-        let version = bytes[MAGIC_V2.len()];
-        let sealer_byte = bytes[MAGIC_V2.len() + 1];
-        let sealer = Sealer::from_u8(sealer_byte)?;
+        // Validate the full envelope (version, sealer, wrapped-key length)
+        // exactly like the load path does, so the inspector can never report
+        // a sealing tier for a file the loader would reject.
+        let (env, _aad) = Envelope::parse(&bytes)?;
+        let version = env.version;
+        let sealer = env.sealer;
 
         let is_hardware_sealed = matches!(sealer, Sealer::WindowsTpmCng | Sealer::LinuxTpm2);
 
@@ -302,7 +296,10 @@ impl Envelope {
         let mut nonce = [0u8; NONCE_LEN];
         rand::thread_rng().fill_bytes(&mut nonce);
 
-        let (key, wrapped_key) = os_seal::wrap_key(&salt)?;
+        // wrap_key tries TPM CNG first and falls back to DPAPI; record the
+        // backend actually used so the envelope sealer byte always matches
+        // the wrapped-key format (PR #208 Greptile P2 / CodeRabbit Major).
+        let (key, wrapped_key, sealer) = os_seal::wrap_key(&salt)?;
 
         let cipher = ChaCha20Poly1305::new_from_slice(key.as_slice())
             .map_err(|e| IdentityError::InvalidKey(format!("cipher init: {e}")))?;
@@ -310,7 +307,7 @@ impl Envelope {
         let mut aad = Vec::with_capacity(HEADER_FIXED_LEN);
         aad.extend_from_slice(MAGIC_V2);
         aad.push(VERSION_V2);
-        aad.push(PLATFORM_SEALER as u8);
+        aad.push(sealer as u8);
         aad.extend_from_slice(&salt);
         aad.extend_from_slice(&nonce);
         aad.extend_from_slice(&(wrapped_key.len() as u32).to_be_bytes());
@@ -328,7 +325,7 @@ impl Envelope {
 
         let env = Envelope {
             version: VERSION_V2,
-            sealer: PLATFORM_SEALER,
+            sealer,
             salt,
             nonce,
             wrapped_key,
@@ -388,23 +385,13 @@ impl Envelope {
         let mut nonce = [0u8; NONCE_LEN];
         rand::thread_rng().fill_bytes(&mut nonce);
 
-        // Try TPM 2.0 first (Linux only), fall back to machine-HKDF.
-        let (key, wrapped_key, sealer) = if os_seal::tpm2_available() {
-            match os_seal::wrap_key(&salt) {
-                Ok((k, blob)) => (k, blob, Sealer::LinuxTpm2),
-                Err(_) => (
-                    os_seal::derive_key(&salt)?,
-                    Vec::new(),
-                    Sealer::UnixMachineHkdf,
-                ),
-            }
-        } else {
-            (
-                os_seal::derive_key(&salt)?,
-                Vec::new(),
-                Sealer::UnixMachineHkdf,
-            )
-        };
+        // The Linux TPM 2.0 backend (sealer = 5) is disabled until real
+        // sealing is implemented; always seal with machine-HKDF (sealer = 1)
+        // so the envelope backend is deterministic (PR #208 Greptile P2 /
+        // CodeRabbit Critical + Major).
+        let key = os_seal::derive_key(&salt)?;
+        let wrapped_key: Vec<u8> = Vec::new();
+        let sealer = Sealer::UnixMachineHkdf;
 
         let cipher = ChaCha20Poly1305::new_from_slice(key.as_slice())
             .map_err(|e| IdentityError::InvalidKey(format!("cipher init: {e}")))?;
@@ -485,7 +472,15 @@ impl Envelope {
                 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                 Sealer::UnixMachineHkdf => os_seal::derive_key(&self.salt),
                 #[cfg(target_os = "linux")]
-                Sealer::LinuxTpm2 => os_seal::tpm2_unwrap(&self.wrapped_key),
+                Sealer::LinuxTpm2 => {
+                    // Reserved sealer value: the Linux TPM 2.0 backend is
+                    // disabled until real TPM sealing is implemented (see
+                    // os_seal::tpm2_protect), so no envelope with sealer = 5
+                    // is ever written; fail closed if one appears.
+                    Err(IdentityError::InvalidKey(
+                        "Linux TPM 2.0 sealing is not implemented yet".to_string(),
+                    ))
+                }
                 other => Err(IdentityError::InvalidKey(format!(
                     "envelope sealer {other:?} cannot be opened on this platform"
                 ))),
@@ -698,89 +693,59 @@ mod os_seal {
     }
 
     // --------------------------------------------------------------------
-    // Linux TPM 2.0 sealing via /dev/tpmrm0 — sealer = 5
+    // Linux TPM 2.0 sealing via /dev/tpmrm0 — sealer = 5 (NOT YET ENABLED)
     // --------------------------------------------------------------------
-
-    /// Generate a fresh random AEAD key and wrap it with TPM 2.0.
-    /// Falls back to machine-HKDF if TPM is unavailable.
-    /// Returns (key, wrapped_blob).
-    pub fn wrap_key(_salt: &[u8]) -> Result<(Zeroizing<[u8; KEY_LEN]>, Vec<u8>), IdentityError> {
-        let mut key = Zeroizing::new([0u8; KEY_LEN]);
-        rand::thread_rng().fill_bytes(key.as_mut());
-
-        // Try TPM 2.0 first, fall back to machine-HKDF if unavailable.
-        match tpm2_protect(key.as_slice()) {
-            Ok(blob) => Ok((key, blob)),
-            Err(_) => {
-                // Fallback to machine-HKDF (no wrapped key).
-                Ok((key, Vec::new()))
-            }
-        }
-    }
-
+    //
+    // Real TPM 2.0 sealing/unsealing (TPM2_CreatePrimary + TPM2_Create/
+    // TPM2_Unseal with proper command marshaling and response parsing over
+    // /dev/tpmrm0) is not implemented yet. Until it is, the Linux backend
+    // always seals with machine-HKDF (sealer = 1). Storing the raw AEAD key
+    // in `wrapped_key` would put the encryption key next to its own
+    // ciphertext, so the placeholder protect/unprotect below MUST stay
+    // disabled (PR #208 CodeRabbit Critical).
+    //
     /// Check if /dev/tpmrm0 is available.
+    #[allow(dead_code)] // Reserved for the future real TPM 2.0 backend.
     pub fn tpm2_available() -> bool {
         std::path::Path::new("/dev/tpmrm0").exists()
     }
 
+    /// Seal a fresh random AEAD key under the platform sealer.
+    ///
+    /// The Linux TPM 2.0 backend is intentionally unavailable until real
+    /// sealing is implemented (see the note above): this always seals with
+    /// machine-HKDF and an empty wrapped key, and the caller records
+    /// `Sealer::UnixMachineHkdf` accordingly.
+    #[allow(dead_code)] // Reserved: the Linux seal() path derives the key directly.
+    pub fn wrap_key(_salt: &[u8]) -> Result<(Zeroizing<[u8; KEY_LEN]>, Vec<u8>), IdentityError> {
+        let key = derive_key(_salt)?;
+        Ok((key, Vec::new()))
+    }
+
     /// TPM 2.0-protect the 32-byte key using a sealed data object.
+    ///
+    /// Disabled until real TPM sealing is implemented: returning the key
+    /// unchanged would store the plaintext AEAD key inside the "sealed"
+    /// blob, defeating the seal entirely (PR #208 CodeRabbit Critical).
+    #[allow(dead_code)]
     fn tpm2_protect(data: &[u8]) -> Result<Vec<u8>, IdentityError> {
-        if !tpm2_available() {
-            return Err(IdentityError::InvalidKey(
-                "TPM 2.0 not available (/dev/tpmrm0 not found)".to_string(),
-            ));
-        }
-
-        use std::fs::OpenOptions;
-        use std::io::{Read, Write};
-
-        let mut tpm = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/tpmrm0")
-            .map_err(|e| IdentityError::InvalidKey(format!("failed to open /dev/tpmrm0: {e}")))?;
-
-        // TPM 2.0 command: TPM2_CreatePrimary to establish SRK at 0x40000001.
-        // This is a simplified implementation; real TPM commands require
-        // proper marshaling and response parsing.
-        // For now, we'll use a placeholder that simulates the sealed blob.
-
-        // In a real implementation, this would:
-        // 1. Send TPM2_CreatePrimary with SRK handle 0x40000001
-        // 2. Send TPM2_Create with the data to seal
-        // 3. Send TPM2_Load to load the sealed object
-        // 4. Return the sealed blob (private + public areas)
-
-        // Placeholder: return the data as-is (NOT SECURE - just for structure)
-        // Real implementation would return a properly sealed TPM blob.
-        Ok(data.to_vec())
+        let _ = data;
+        Err(IdentityError::InvalidKey(
+            "Linux TPM 2.0 sealing is not implemented yet; using machine-HKDF".to_string(),
+        ))
     }
 
     /// TPM 2.0-unprotect the wrapped key blob back to the 32-byte AEAD key.
+    ///
+    /// Disabled for the same reason as [`tpm2_protect`]: the placeholder
+    /// copied the stored bytes verbatim, so any file copy would carry the
+    /// key alongside its ciphertext.
+    #[allow(dead_code)]
     pub fn tpm2_unwrap(wrapped: &[u8]) -> Result<Zeroizing<[u8; KEY_LEN]>, IdentityError> {
-        if !tpm2_available() {
-            return Err(IdentityError::InvalidKey(
-                "TPM 2.0 not available (/dev/tpmrm0 not found)".to_string(),
-            ));
-        }
-
-        if wrapped.len() != KEY_LEN {
-            return Err(IdentityError::InvalidKey(format!(
-                "TPM wrapped key has unexpected length: {} (expected {})",
-                wrapped.len(),
-                KEY_LEN
-            )));
-        }
-
-        // In a real implementation, this would:
-        // 1. Send TPM2_Unseal with the sealed blob
-        // 2. Parse the response to extract the unsealed data
-        // 3. Verify the data length and return it
-
-        // Placeholder: return the data as-is (NOT SECURE - just for structure)
-        let mut key = Zeroizing::new([0u8; KEY_LEN]);
-        key.copy_from_slice(wrapped);
-        Ok(key)
+        let _ = wrapped;
+        Err(IdentityError::InvalidKey(
+            "Linux TPM 2.0 unsealing is not implemented yet; using machine-HKDF".to_string(),
+        ))
     }
 }
 
@@ -1130,19 +1095,21 @@ mod os_seal {
     const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x2;
     const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x1;
 
-    /// Generate a fresh random AEAD key and wrap it with TPM CNG (preferred) or DPAPI (fallback).
-    /// Returns (key, wrapped_blob).
-    pub fn wrap_key(_salt: &[u8]) -> Result<(Zeroizing<[u8; KEY_LEN]>, Vec<u8>), IdentityError> {
+    /// Generate a fresh random AEAD key and wrap it with TPM CNG (preferred)
+    /// or DPAPI (fallback). Returns (key, wrapped_blob, sealer_used).
+    pub fn wrap_key(
+        _salt: &[u8],
+    ) -> Result<(Zeroizing<[u8; KEY_LEN]>, Vec<u8>, Sealer), IdentityError> {
         let mut key = Zeroizing::new([0u8; KEY_LEN]);
         rand::thread_rng().fill_bytes(key.as_mut());
 
         // Try TPM CNG first, fall back to DPAPI if unavailable.
         match tpm_cng_protect(key.as_slice()) {
-            Ok(blob) => Ok((key, blob)),
+            Ok(blob) => Ok((key, blob, Sealer::WindowsTpmCng)),
             Err(_) => {
                 // Fallback to DPAPI.
                 let blob = dpapi_protect(key.as_slice())?;
-                Ok((key, blob))
+                Ok((key, blob, Sealer::WindowsDpapi))
             }
         }
     }
@@ -1312,7 +1279,7 @@ mod os_seal {
             key: *mut *mut std::ffi::c_void,
             alg_id: *const u16,
             key_name: *const u16,
-            reserved: u32,
+            legacy_key_spec: u32,
             flags: u32,
         ) -> i32;
         fn NCryptSetProperty(
@@ -1327,7 +1294,7 @@ mod os_seal {
             key: *mut std::ffi::c_void,
             plain: *const u8,
             plain_length: u32,
-            auth: *const u8,
+            padding_info: *const std::ffi::c_void,
             cipher: *mut u8,
             cipher_length: u32,
             result_length: *mut u32,
@@ -1337,7 +1304,7 @@ mod os_seal {
             key: *mut std::ffi::c_void,
             cipher: *const u8,
             cipher_length: u32,
-            auth: *const u8,
+            padding_info: *const std::ffi::c_void,
             plain: *mut u8,
             plain_length: u32,
             result_length: *mut u32,
@@ -1357,13 +1324,46 @@ mod os_seal {
         0x0074, 0x0079, 0x002E, 0x0074, 0x0070, 0x006D, 0x002E, 0x0076, 0x0032,
         0x0000, // "ztlp.identity.tpm.v2\0"
     ];
-    const NCRYPT_ALLOW_DECRYPT_FLAG: u32 = 0x00000002;
-    const NCRYPT_LENGTH_PROPERTY: u32 = 1; // simplified; real value is a GUID, but we use numeric for this demo
-    const BCRYPT_PAD_OAEP: u32 = 0x00000028;
-    const NCRYPT_PROP_PAD_INFO: u32 = 3; // simplified
-    const BCRYPT_RSA_ALG_HANDLE: &[u16] = &[
-        0x0052, 0x0073, 0x0061, 0x0000, // "RSA\0"
-    ];
+    /// BCRYPT_RSA_ALG_ID (bcrypt.h): "RSA" algorithm identifier for
+    /// NCryptCreatePersistedKey.
+    const BCRYPT_RSA_ALG_ID: &[u16] = &[0x0052, 0x0073, 0x0061, 0x0000];
+    /// dwLegacyKeySpec for an AT_KEYEXCHANGE RSA key (ncrypt.h): must match
+    /// the key spec passed to NCryptOpenKey.
+    const NCRYPT_RSA_LEGACY_KEY_SPEC: u32 = 1;
+    /// NCRYPT_PAD_OAEP_FLAG (ncrypt.h). The previous value 0x28 was wrong
+    /// (PR #208 CodeRabbit Major).
+    const NCRYPT_PAD_OAEP_FLAG: u32 = 0x00000004;
+    /// NCRYPT_KEY_SPEC_FLAGS: creation flags combining key usage and
+    /// export policy for the sealing key (ncrypt.h).
+    const NCRYPT_KEY_SPEC_FLAGS: u32 = 0x00000002 | 0x00000004; // NCRYPT_EXPORT_POLICY_FLAG | NCRYPT_ALLOW_PLAINTEXT_DECRYPTION_FLAG
+    /// NCRYPT_MACHINE_KEY_FLAG: the sealing key is bound to the machine so
+    /// any process running as the same user can unseal (ncrypt.h).
+    const NCRYPT_MACHINE_KEY_FLAG: u32 = 0x00004000;
+    /// NCRYPT_LENGTH_PROPERTY (ncrypt.h): sets the RSA key length in bits
+    /// via NCryptSetProperty before finalization. UTF-16 "Length".
+    const NCRYPT_LENGTH_PROPERTY: &[u16] =
+        &[0x004C, 0x0065, 0x006E, 0x0067, 0x0074, 0x0068, 0x0000];
+    /// BCRYPT_OAEP_PADDING_INFO (bcrypt.h): required padding descriptor for
+    /// NCRYPT_PAD_OAEP_FLAG. SHA-1 hash + MGF1 + empty label, matching the
+    /// Windows default OAEP parameters.
+    #[repr(C)]
+    struct BcryptOaepPaddingInfo {
+        psz_alg: *const u16, // BCRYPT_SHA1_ALGORITHM
+        pb_label: *const u8,
+        cb_label: u32,
+    }
+
+    /// BCRYPT_SHA1_ALGORITHM (bcrypt.h): "SHA1" as UTF-16.
+    const BCRYPT_SHA1_ALGORITHM: &[u16] = &[0x0053, 0x0048, 0x0041, 0x0031, 0x0000];
+
+    /// Build the OAEP padding descriptor used by all four NCrypt calls.
+    fn oaep_padding_info() -> BcryptOaepPaddingInfo {
+        BcryptOaepPaddingInfo {
+            psz_alg: BCRYPT_SHA1_ALGORITHM.as_ptr(),
+            pb_label: std::ptr::null(),
+            cb_label: 0,
+        }
+    }
 
     /// TPM CNG-protect the 32-byte key using RSA-OAEP.
     fn tpm_cng_protect(data: &[u8]) -> Result<Vec<u8>, IdentityError> {
@@ -1381,29 +1381,49 @@ mod os_seal {
                 )));
             }
 
-            // Try to open an existing TPM key.
+            // Try to open an existing TPM key (AT_KEYEXCHANGE, key spec 1).
             let hr = NCryptOpenKey(
                 provider,
                 &mut key,
                 ZTLP_TPM_KEY_NAME.as_ptr(),
-                1, // NCRYPT_RSA_KEY_SPEC
+                NCRYPT_RSA_LEGACY_KEY_SPEC,
                 0,
             );
 
             if hr != 0 {
-                // Key doesn't exist; create it.
+                // Key doesn't exist; create it. dwLegacyKeySpec must match
+                // the NCryptOpenKey key spec; creation flags carry usage
+                // (PR #208 CodeRabbit Major). Key length is set via the
+                // NCRYPT_LENGTH_PROPERTY named property before finalization.
                 let hr = NCryptCreatePersistedKey(
                     provider,
                     &mut key,
-                    BCRYPT_RSA_ALG_HANDLE.as_ptr(),
+                    BCRYPT_RSA_ALG_ID.as_ptr(),
                     ZTLP_TPM_KEY_NAME.as_ptr(),
-                    2048, // key size
-                    NCRYPT_ALLOW_DECRYPT_FLAG,
+                    NCRYPT_RSA_LEGACY_KEY_SPEC,
+                    NCRYPT_KEY_SPEC_FLAGS | NCRYPT_MACHINE_KEY_FLAG,
                 );
                 if hr != 0 {
                     NCryptFreeObject(provider);
                     return Err(IdentityError::InvalidKey(format!(
                         "NCryptCreatePersistedKey failed: {hr}"
+                    )));
+                }
+
+                // Set the RSA key length to 2048 bits via the named property.
+                let key_length: u32 = 2048;
+                let hr = NCryptSetProperty(
+                    key,
+                    NCRYPT_LENGTH_PROPERTY.as_ptr(),
+                    &key_length as *const u32 as *const std::ffi::c_void,
+                    std::mem::size_of::<u32>() as u32,
+                    0,
+                );
+                if hr != 0 {
+                    NCryptFreeObject(key);
+                    NCryptFreeObject(provider);
+                    return Err(IdentityError::InvalidKey(format!(
+                        "NCryptSetProperty (length) failed: {hr}"
                     )));
                 }
 
@@ -1418,17 +1438,18 @@ mod os_seal {
                 }
             }
 
-            // Encrypt the key with OAEP padding.
+            // Encrypt the key with OAEP padding (SHA-1 + MGF1, empty label).
+            let pad_info = oaep_padding_info();
             let mut cipher_length: u32 = 0;
             let hr = NCryptEncrypt(
                 key,
                 data.as_ptr(),
                 data.len() as u32,
-                std::ptr::null(),
+                &pad_info as *const BcryptOaepPaddingInfo as *const std::ffi::c_void,
                 std::ptr::null_mut(),
                 0,
                 &mut cipher_length,
-                BCRYPT_PAD_OAEP,
+                NCRYPT_PAD_OAEP_FLAG,
             );
 
             if hr != 0 && hr != (0x80090027u32 as i32)
@@ -1446,11 +1467,11 @@ mod os_seal {
                 key,
                 data.as_ptr(),
                 data.len() as u32,
-                std::ptr::null(),
+                &pad_info as *const BcryptOaepPaddingInfo as *const std::ffi::c_void,
                 cipher.as_mut_ptr(),
                 cipher_length,
                 &mut cipher_length,
-                BCRYPT_PAD_OAEP,
+                NCRYPT_PAD_OAEP_FLAG,
             );
 
             NCryptFreeObject(key);
@@ -1494,7 +1515,7 @@ mod os_seal {
                 provider,
                 &mut key,
                 ZTLP_TPM_KEY_NAME.as_ptr(),
-                1, // NCRYPT_RSA_KEY_SPEC
+                NCRYPT_RSA_LEGACY_KEY_SPEC,
                 0,
             );
             if hr != 0 {
@@ -1504,17 +1525,18 @@ mod os_seal {
                 )));
             }
 
-            // Decrypt the key.
+            // Decrypt the key (OAEP padding, SHA-1 + MGF1, empty label).
+            let pad_info = oaep_padding_info();
             let mut plain_length: u32 = 0;
             let hr = NCryptDecrypt(
                 key,
                 wrapped.as_ptr(),
                 wrapped.len() as u32,
-                std::ptr::null(),
+                &pad_info as *const BcryptOaepPaddingInfo as *const std::ffi::c_void,
                 std::ptr::null_mut(),
                 0,
                 &mut plain_length,
-                BCRYPT_PAD_OAEP,
+                NCRYPT_PAD_OAEP_FLAG,
             );
 
             if hr != 0 && hr != (0x80090027u32 as i32)
@@ -1540,11 +1562,11 @@ mod os_seal {
                 key,
                 wrapped.as_ptr(),
                 wrapped.len() as u32,
-                std::ptr::null(),
+                &pad_info as *const BcryptOaepPaddingInfo as *const std::ffi::c_void,
                 plain.as_mut_ptr(),
                 plain_length,
                 &mut plain_length,
-                BCRYPT_PAD_OAEP,
+                NCRYPT_PAD_OAEP_FLAG,
             );
 
             NCryptFreeObject(key);
@@ -2085,7 +2107,7 @@ mod tests {
         let path = dir.path().join("identity.json");
         let identity_json = r#"{"node_id":"abc123","static_private_key":"deadbeef"}"#;
 
-        // Save encrypted (uses PLATFORM_SEALER).
+        // Save encrypted (uses the platform sealer).
         IdentityStore::save_encrypted(&path, identity_json).unwrap();
 
         let inspection = inspect_identity_file(&path).unwrap().unwrap();
@@ -2093,14 +2115,73 @@ mod tests {
         assert!(inspection.sealer.is_some());
         assert!(inspection.is_encrypted);
 
-        // On Unix, should be linux-machine-hkdf (not hardware-sealed).
-        // On macOS, should be macos-keychain (hardware-sealed).
-        // On Windows, should be windows-dpapi or windows-tpm-cng.
+        // Expectations follow the sealer actually recorded in the envelope
+        // (PR #208 Greptile P2 / CodeRabbit Major): on Unix the Linux TPM 2.0
+        // backend is disabled until real sealing lands, so the writer always
+        // selects machine-HKDF; on Windows the CNG backend may fall back to
+        // DPAPI. Compare against the envelope's own sealer byte instead of
+        // hard-coding one backend.
+        let bytes = std::fs::read(&path).unwrap();
+        let (env, _aad) = Envelope::parse(&bytes).unwrap();
+        assert_eq!(inspection.sealer, Some(env.sealer));
+        assert_eq!(
+            inspection.sealer_name,
+            env.sealer.name(),
+            "inspected sealer must match the envelope's recorded sealer"
+        );
+        assert_eq!(
+            inspection.is_hardware_sealed,
+            matches!(env.sealer, Sealer::WindowsTpmCng | Sealer::LinuxTpm2),
+            "hardware-sealed flag must follow the recorded sealer"
+        );
+
+        // On Unix (TPM backend disabled), the machine-HKDF fallback result
+        // stays valid: software-sealed, not hardware-sealed.
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
+            assert_eq!(env.sealer, Sealer::UnixMachineHkdf);
             assert_eq!(inspection.sealer_name, "linux-machine-hkdf");
             assert!(!inspection.is_hardware_sealed);
         }
+    }
+
+    #[test]
+    fn inspect_identity_file_rejects_invalid_envelope_metadata() {
+        // The inspector validates the envelope exactly like the loader
+        // (PR #208 CodeRabbit Minor): unsupported version or a
+        // wrapped_key_len larger than the file must be rejected instead of
+        // reported as a usable sealing tier.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.json");
+
+        let env = Envelope {
+            version: VERSION_V2,
+            sealer: Sealer::UnixMachineHkdf,
+            salt: [7u8; SALT_LEN],
+            nonce: [9u8; NONCE_LEN],
+            wrapped_key: vec![1, 2, 3, 4],
+            ciphertext: vec![0u8; 48],
+        };
+        let mut bytes = env.to_bytes();
+
+        // Version byte 3: loader rejects, inspector must too.
+        let mut bad = bytes.clone();
+        bad[MAGIC_V2.len()] = 3;
+        std::fs::write(&path, &bad).unwrap();
+        assert!(inspect_identity_file(&path).is_err());
+
+        // wrapped_key_len larger than the file: loader rejects, inspector too.
+        let mut bad = bytes.clone();
+        let wk_len_off = MAGIC_V2.len() + 2 + SALT_LEN + NONCE_LEN;
+        bad[wk_len_off..wk_len_off + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        std::fs::write(&path, &bad).unwrap();
+        assert!(inspect_identity_file(&path).is_err());
+
+        // Untouched envelope still inspects cleanly.
+        std::fs::write(&path, &bytes).unwrap();
+        let inspection = inspect_identity_file(&path).unwrap().unwrap();
+        assert_eq!(inspection.sealer, Some(Sealer::UnixMachineHkdf));
+        assert!(!inspection.is_hardware_sealed);
     }
 
     #[test]

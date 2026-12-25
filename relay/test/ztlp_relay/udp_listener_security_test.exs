@@ -242,15 +242,16 @@ defmodule ZtlpRelay.UdpListenerSecurityTest do
       timestamp = System.system_time(:second)
       hmac = <<0::256>>
 
-      # Register a gateway for service "gw-test-cid" that both clients will use
-      {:ok, gw_sock} = :gen_udp.open(0, [:binary])
-      {:ok, gw_addr} = :inet.sockname(gw_sock)
-      gw_ip = elem(gw_addr, 0)
-      gw_port = elem(gw_addr, 1)
+      # Register a gateway for service "gw-test-cid" that both clients will use.
+      # Bind to loopback and declare ":port" so the relay records the observed
+      # source IP (127.0.0.1) with the declared port — otherwise sockname on a
+      # wildcard socket returns 0.0.0.0 and the gateway tuple would not match.
+      {:ok, gw_sock} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+      {:ok, gw_port} = :inet.port(gw_sock)
 
       # Send GATEWAY_REGISTER_ADDR from gateway socket with explicit service
       service_name = "gw-test-cid"
-      gw_addr_str = "#{gw_ip |> Tuple.to_list() |> Enum.join(".")}:#{gw_port}"
+      gw_addr_str = ":#{gw_port}"
       gw_addr_len = byte_size(gw_addr_str)
 
       # Service name must be null-padded to 16 bytes
@@ -263,8 +264,11 @@ defmodule ZtlpRelay.UdpListenerSecurityTest do
       :gen_udp.send(gw_sock, {127, 0, 0, 1}, port, gw_frame)
       Process.sleep(150)
 
-      # Client A sends CLIENT_ROUTE to establish {:client_map, sender}
-      {:ok, client_a_sock} = :gen_udp.open(0, [:binary])
+      # Client A sends CLIENT_ROUTE to establish {:client_map, sender}.
+      # Bind to loopback so the relay's observed source tuple ({127,0,0,1},
+      # port) matches the local sockname; a wildcard-bound socket reports
+      # {0,0,0,0} locally while the listener sees 127.0.0.1.
+      {:ok, client_a_sock} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
       {:ok, client_a_addr} = :inet.sockname(client_a_sock)
       client_a = {elem(client_a_addr, 0), elem(client_a_addr, 1)}
 
@@ -288,15 +292,19 @@ defmodule ZtlpRelay.UdpListenerSecurityTest do
       :gen_udp.send(client_a_sock, {127, 0, 0, 1}, port, quic_packet)
       Process.sleep(200)
 
-      # Assert that client A now owns the CID prefix
-      prefix_key = {:cidp, gw_ip, cid_prefix_a}
+      # Assert that client A now owns the CID prefix.
+      # The relay keys the prefix claim as {:cidp, {ip, port}, prefix} where
+      # {ip, port} is the gateway's registered address (observed source IP +
+      # declared port from the ":port" GATEWAY_REGISTER_ADDR form).
+      prefix_key = {:cidp, {{127, 0, 0, 1}, gw_port}, cid_prefix_a}
       initial_owner = :ets.lookup(:ztlp_forwarded_quic_tuples, prefix_key)
       assert length(initial_owner) > 0, "Client A should have claimed the CID prefix"
       [{_, {owner_a, _}}] = initial_owner
       assert owner_a == client_a, "Initial owner should be client A"
 
       # Client B sends CLIENT_ROUTE to establish {:client_map, sender}
-      {:ok, client_b_sock} = :gen_udp.open(0, [:binary])
+      # (loopback-bound so its observed source tuple matches its sockname).
+      {:ok, client_b_sock} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
 
       client_route_b = <<0x5A, 0x37, 0x0B, node_id::binary-size(16), svc_len::8,
                         service_name::binary, ts::64-signed, hmac::binary-size(32)>>

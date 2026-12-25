@@ -167,6 +167,11 @@ pub async fn enroll_with_token(
     // Level 1 = software fallback encrypted at rest (SEC-19). Stored as the
     // canonical wire string (the typed enum lives behind `tokio-runtime`).
     identity.key_assurance = Some(key_selection.assurance.as_wire_str().to_string());
+    // PR #195 review fix MAJ[4]: persist the provisioned hardware key id so
+    // the enrolled identity is actually BOUND to the key that was provisioned
+    // (the binding survives reload; `None` on software fallback). The
+    // hardware public key is recorded alongside for verification.
+    identity.hardware_key_id = provision.hardware_key_id.clone();
 
     // D3.T1: --bind-user records the current OS user's SID/UID so the daemon
     // refuses to operate under any other user. We resolve eagerly here so an

@@ -5960,6 +5960,12 @@ async fn resolve_identity_bundle(
             ),
             None => (String::new(), String::new(), "unknown".to_string()),
         };
+        // PR #195 review fix OTH[11]: normalize the assurance to the
+        // canonical wire vocabulary BEFORE the bundle is built (and before
+        // the eight-field HMAC signature is computed downstream). A device
+        // record carrying "2" or "secure-enclave" now injects the canonical
+        // "tpm" / "secure_enclave" value instead of the raw spelling.
+        let assurance = ztlp_proto::http_injector::normalize_assurance_wire(&assurance);
         let resolver = UdpNsResolver::with_trust(&ns, Some(t));
         let group = policy.matched_group_for(&owner, audience, &resolver).await;
         return ztlp_proto::http_injector::IdentityBundle {
@@ -5988,6 +5994,10 @@ async fn resolve_identity_bundle(
         }
         _ => (String::new(), String::new(), "unknown".to_string()),
     };
+    // PR #195 review fix OTH[11]: normalize the assurance to the canonical
+    // wire vocabulary (same as the trust branch above) so every production
+    // bundle carries one clean assurance spelling into the eight-field HMAC.
+    let assurance = ztlp_proto::http_injector::normalize_assurance_wire(&assurance);
 
     // 3. owner + this service's policy rules -> which group: pattern (if
     // any) actually authorized access, so we can surface it without

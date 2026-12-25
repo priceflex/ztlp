@@ -464,15 +464,60 @@ pub fn build_enrollment_status_for_identity(
 /// HW-6: Report the active enrolled identity's assurance level if an
 /// identity is already on disk, or the auto-selected hardware probe
 /// recommendation before enrollment. Never panics.
+///
+/// PR #195 review fix OTH[3]: distinguish three states instead of two:
+/// 1. Identity loaded WITH a recorded `key_assurance` → report it.
+/// 2. Identity loaded but `key_assurance` is `None` (a pre-HW-6 identity)
+///    → report "unrecorded" (Level 1 software, NOT hardware-backed). The
+///    hardware probe is a RECOMMENDATION for the next enrollment, not
+///    proof that this existing identity is hardware-bound.
+/// 3. No identity file at all → the hardware probe recommendation is the
+///    only honest answer (nothing is enrolled yet).
+///
+/// Identity-load ERRORS never produce a hardware-backed status either:
+/// an unreadable identity file is not evidence of hardware backing.
 pub fn current_enrollment_status() -> EnrollmentKeyStatusUi {
-    let probed = hardware_key::resolve_enrollment_selection(false);
     let id_path = ztlp_proto::agent::config::ztlp_state_dir()
         .join(".ztlp")
         .join("identity.json");
-    let enrolled_assurance = ztlp_proto::identity::NodeIdentity::load(&id_path)
-        .ok()
-        .and_then(|id| id.key_assurance);
-    build_enrollment_status_for_identity(enrolled_assurance.as_deref(), &probed)
+
+    // Try to load the identity. Three outcomes matter:
+    // - Ok(identity) with Some(assurance) → enrolled, recorded level.
+    // - Ok(identity) with None → enrolled, pre-HW-6, unrecorded.
+    // - Err(_) or file missing → not enrolled (or unreadable).
+    match ztlp_proto::identity::NodeIdentity::load(&id_path) {
+        Ok(identity) => {
+            // An identity EXISTS on disk. Its assurance is whatever was
+            // recorded at enrollment — never the fresh probe result.
+            match identity.key_assurance {
+                Some(wire) => {
+                    // Recorded assurance: report it directly.
+                    let probed = hardware_key::resolve_enrollment_selection(false);
+                    build_enrollment_status_for_identity(Some(wire.as_str()), &probed)
+                }
+                None => {
+                    // Pre-HW-6 identity: loaded successfully but no
+                    // assurance recorded. Report as unrecorded (Level 1
+                    // software) — the hardware probe must NOT turn this
+                    // into a hardware-backed status (OTH[3]).
+                    EnrollmentKeyStatusUi {
+                        backend: "software".to_string(),
+                        level: 1,
+                        hardware_backed: false,
+                        identity_line: "Identity: software key (assurance unrecorded — enrolled before hardware-key tracking)".to_string(),
+                        summary: "Software key (assurance unrecorded)".to_string(),
+                        detail: "This identity was enrolled before hardware-key assurance tracking existed. The key is software-held (encrypted at rest). Re-enroll with `ztlp setup --force` to record a hardware-bound key if one is available.".to_string(),
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            // No identity file (or unreadable): not enrolled yet. The
+            // hardware probe recommendation is the honest answer.
+            let probed = hardware_key::resolve_enrollment_selection(false);
+            build_enrollment_status_for_identity(None, &probed)
+        }
+    }
 }
 
 // ── Enrollment ─────────────────────────────────────────────────────────

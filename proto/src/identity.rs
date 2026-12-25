@@ -160,6 +160,14 @@ pub struct NodeIdentity {
     /// parsing/refusal logic lives in [`NodeIdentityFile`]'s loader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_assurance: Option<String>,
+    /// HW-6: the provisioned hardware key id recorded at enrollment (slot /
+    /// key-id / label). Persisted so the binding survives reload — `ztlp
+    /// status` and the apps can show WHICH hardware key backs the identity.
+    /// `None` for software identities or pre-HW-6 identities (PR #195
+    /// review fix MAJ[4]: the enrolled identity is actually bound to the
+    /// provisioned hardware key, not just labelled with its assurance).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_key_id: Option<String>,
 }
 
 /// Length of an Ed25519 seed in bytes.
@@ -203,6 +211,10 @@ struct NodeIdentityFile {
     /// than silently dropped (same discipline as the seed-length check).
     #[serde(default)]
     key_assurance: Option<String>,
+    /// HW-6: the provisioned hardware key id recorded at enrollment. Absent
+    /// on pre-HW-6 files and on software identities — loads as `None`.
+    #[serde(default)]
+    hardware_key_id: Option<String>,
 }
 
 impl TryFrom<NodeIdentityFile> for NodeIdentity {
@@ -269,6 +281,7 @@ impl TryFrom<NodeIdentityFile> for NodeIdentity {
             bound_user_sid: file.bound_user_sid,
             signing_key_seed,
             key_assurance,
+            hardware_key_id: file.hardware_key_id,
         })
     }
 }
@@ -301,6 +314,7 @@ impl NodeIdentity {
             // HW-6: a freshly generated identity has no hardware binding yet;
             // `ztlp setup` records the auto-selected level after probing.
             key_assurance: None,
+            hardware_key_id: None,
         })
     }
 
@@ -890,6 +904,47 @@ mod tests {
         ident.key_assurance = None;
         let json = serde_json::to_value(&ident).expect("serialize");
         assert!(json.get("key_assurance").is_none());
+    }
+
+    /// PR #195 review fix MAJ[4]: the provisioned hardware key id persists
+    /// across save/load, binding the enrolled identity to the specific
+    /// hardware key that was provisioned.
+    #[test]
+    fn hw6_hardware_key_id_persists_across_save_load() {
+        let mut ident = NodeIdentity::generate().expect("generate");
+        ident.key_assurance = Some("tpm".to_string());
+        ident.hardware_key_id = Some("ztlp-identity-key".to_string());
+        let (dir, path) = write_temp_identity("hw6_hwkeyid", "{}");
+        ident.save(&path).expect("save");
+
+        let loaded = NodeIdentity::load(&path).expect("load");
+        assert_eq!(
+            loaded.hardware_key_id,
+            Some("ztlp-identity-key".to_string()),
+            "hardware_key_id must survive the round trip"
+        );
+        assert_eq!(loaded.key_assurance, Some("tpm".to_string()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// PR #195 review fix MAJ[4]: a pre-HW-6 identity (no hardware_key_id
+    /// field) loads cleanly with None — never guessed.
+    #[test]
+    fn hw6_pre_hw6_identity_loads_with_no_hardware_key_id() {
+        let seed = seed_hex(0x88);
+        let json = serde_json::json!({
+            "node_id": TEST_NODE_ID,
+            "static_private_key": TEST_X25519_PRIV,
+            "static_public_key": TEST_X25519_PUB,
+            "ed25519_seed": seed,
+            "key_assurance": "software",
+        })
+        .to_string();
+        let (dir, path) = write_temp_identity("hw6_legacy_no_hwkeyid", &json);
+        let ident = NodeIdentity::load(&path).expect("legacy identity must load");
+        assert_eq!(ident.hardware_key_id, None);
+        assert_eq!(ident.key_assurance, Some("software".to_string()));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     // ── SEC-19: encrypted identity file tests ──────────────────────────

@@ -122,6 +122,21 @@ impl KeyAssurance {
         }
     }
 
+    /// Legacy PascalCase variant name (PR #195 review fix MAJ[5]): the exact
+    /// spelling pre-HW-6 agents accept in `PresenceChallenge` bodies. Only
+    /// used for challenge-body serialization — identity persistence,
+    /// attestation payloads and `X-ZTLP-Assurance` all keep the canonical
+    /// wire string.
+    pub fn as_legacy_pascal_str(self) -> &'static str {
+        match self {
+            KeyAssurance::Software => "Software",
+            KeyAssurance::Tpm => "Tpm",
+            KeyAssurance::SecureEnclave => "SecureEnclave",
+            KeyAssurance::YubiKeyPiv => "YubiKeyPiv",
+            KeyAssurance::Fido2Hardware => "Fido2Hardware",
+        }
+    }
+
     /// Parse a canonical wire string. Accepts the legacy `secure-enclave`
     /// spelling emitted by older agents as an alias.
     pub fn from_wire_str(s: &str) -> Option<Self> {
@@ -1058,6 +1073,18 @@ impl AssuranceAttestation {
 /// agent answers the challenge by minting an [`AssuranceAttestation`] bound
 /// to `nonce` (possibly via [`PresenceCallback`] — user touch/PIN) and
 /// retrying the request with an `X-ZTLP-Presence-Attestation` header.
+///
+/// PR #195 review fix MAJ[5]: `min_assurance` serializes as the LEGACY
+/// PascalCase variant name (`"Tpm"`, `"SecureEnclave"`, `"YubiKeyPiv"`,
+/// `"Software"`, `"Fido2Hardware"`) — the exact spelling pre-HW-6 agents
+/// accept in challenge bodies. Their body parser rejects the canonical
+/// `"tpm"` / `"secure_enclave"` wire strings as `Malformed`, which would
+/// lock old agents out of presence-gated services when an upgraded gateway
+/// issues a challenge. Deserialization accepts BOTH spellings (via
+/// [`KeyAssurance::from_loose_wire_str`]), so new agents read legacy
+/// bodies and old agents read new bodies. Identity persistence,
+/// attestation payloads and the eight-field HMAC contract keep the
+/// canonical spelling unchanged — only this challenge body is legacy.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PresenceChallenge {
     /// Freshness nonce the attestation MUST cover (agent-generated per
@@ -1067,13 +1094,40 @@ pub struct PresenceChallenge {
     /// audience-bound to this string, so a touch for service A never
     /// satisfies service B.
     pub service: String,
-    /// Minimum assurance level the gateway policy requires.
+    /// Minimum assurance level the gateway policy requires. Serialized in
+    /// the LEGACY PascalCase spelling (see the type-level doc); parsed
+    /// from either spelling.
+    #[serde(
+        serialize_with = "serialize_legacy_pascal_assurance",
+        deserialize_with = "deserialize_loose_assurance"
+    )]
     pub min_assurance: KeyAssurance,
     /// Unix seconds the challenge was issued (informational).
     pub issued_at: u64,
     /// Unix seconds after which the challenge is stale (gateway-side
     /// deadline for the agent's answer).
     pub expires_at: u64,
+}
+
+/// Legacy PascalCase serialization for `PresenceChallenge::min_assurance`
+/// (PR #195 review fix MAJ[5]): pre-HW-6 agents only accept the Rust
+/// variant names in challenge bodies.
+fn serialize_legacy_pascal_assurance<S: serde::Serializer>(
+    value: &KeyAssurance,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(value.as_legacy_pascal_str())
+}
+
+/// Loose deserialization for `PresenceChallenge::min_assurance`: accepts
+/// the canonical wire strings AND the legacy PascalCase spellings.
+fn deserialize_loose_assurance<'de, D>(deserializer: D) -> Result<KeyAssurance, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = <std::borrow::Cow<'de, str> as serde::Deserialize<'de>>::deserialize(deserializer)?;
+    KeyAssurance::from_loose_wire_str(&s)
+        .ok_or_else(|| serde::de::Error::custom(format!("unknown assurance level '{s}'")))
 }
 
 /// Header the gateway sets on its 428 response (also the canonical
@@ -1819,15 +1873,29 @@ impl YubiKeyHandle {
         })
     }
 
-    /// Best-effort read of the PIV slot's public key via `ykman piv info`.
-    /// Returns `None` when the output does not carry a parseable key —
-    /// callers then treat the handle as present-but-unreadable and
-    /// [`ZtlpKeyHandle::public_key`] returns an error instead of faking.
+    /// Best-effort read of the PIV slot's public key.
+    ///
+    /// PR #195 review fix MAJ[10]: `ykman piv info` does NOT print a raw
+    /// public key line, and its slot headers are UPPERCASE
+    /// (`Slot 9A (AUTHENTICATION):`) — the old case-sensitive `"Slot 9a"`
+    /// match never fired, so every real YubiKey enrollment fell back to
+    /// Level 1 software. The primary path is now
+    /// `ykman piv keys export <slot>` ( PEM/DER public key of exactly that
+    /// slot); the `ykman piv info` scan is kept only as a case-insensitive
+    /// fallback for managers that expose the key inline. Only clean
+    /// 64-hex-char (32-byte) uncompressed-P-256 x-coordinates (or a parsed
+    /// PEM) are accepted — never invented bytes.
     fn read_piv_public_key(runner: &dyn YubiKeyCommandRunner, slot: &str) -> Option<[u8; 32]> {
-        // `ykman piv info` prints the public key of each populated slot as
-        // hex in recent versions; older versions omit it. Either way we
-        // only accept a clean 64-hex-char (32-byte) x-only Ed25519 or
-        // P-256 x-coordinate — never invent bytes.
+        // Primary path: `ykman piv keys export <slot>` prints the slot's
+        // public key. Recent ykman emits a PEM block; older ones print raw
+        // hex. Both are handled below.
+        if let Ok(Some(out)) = runner.run_capture("ykman", &["piv", "keys", "export", slot]) {
+            if let Some(pk) = Self::parse_exported_public_key(&out) {
+                return Some(pk);
+            }
+        }
+        // Fallback: scan `ykman piv info` case-insensitively for a hex key
+        // line inside the target slot's block (older managers).
         let out = runner
             .run_capture("ykman", &["piv", "info"])
             .ok()
@@ -1835,14 +1903,19 @@ impl YubiKeyHandle {
         let mut in_slot = false;
         for line in out.lines() {
             let t = line.trim();
-            if t.starts_with(&format!("Slot {slot}")) || t.contains(&format!("({slot})")) {
+            // Case-insensitive slot match: real ykman prints "Slot 9A ...".
+            let slot_lower = slot.to_ascii_lowercase();
+            if t.to_ascii_lowercase()
+                .starts_with(&format!("slot {slot_lower}"))
+                || t.to_ascii_lowercase().contains(&format!("({slot_lower})"))
+            {
                 in_slot = true;
                 continue;
             }
-            if in_slot && t.starts_with("Public key HUGEHUG") {
-                // no-op guard; real parse below
-            }
-            if in_slot && (t.starts_with("Public key") || t.contains("public key")) {
+            if in_slot
+                && (t.to_ascii_lowercase().starts_with("public key")
+                    || t.to_ascii_lowercase().contains("public key"))
+            {
                 let hexpart: String = t.chars().filter(|c| c.is_ascii_hexdigit()).collect();
                 if hexpart.len() == 64 {
                     if let Ok(bytes) = hex::decode(&hexpart) {
@@ -1853,8 +1926,89 @@ impl YubiKeyHandle {
                 }
             }
             // A new "Slot " line ends the current slot block.
-            if t.starts_with("Slot ") && !t.starts_with(&format!("Slot {slot}")) {
+            if t.to_ascii_lowercase().starts_with("slot ")
+                && !t
+                    .to_ascii_lowercase()
+                    .starts_with(&format!("slot {slot_lower}"))
+            {
                 in_slot = false;
+            }
+        }
+        None
+    }
+
+    /// Parse the output of `ykman piv keys export <slot>` into a 32-byte
+    /// P-256 x-coordinate. Accepts:
+    /// - a bare 64-hex-char line (raw x coordinate, older ykman);
+    /// - a PEM block whose base64 body decodes to a DER SubjectPublicKeyInfo
+    ///   or a bare SEC1 point — the x coordinate is extracted from the
+    ///   uncompressed point (0x04 || X || Y, first 32 bytes after the tag).
+    /// Returns `None` for anything else (never invents bytes).
+    fn parse_exported_public_key(out: &str) -> Option<[u8; 32]> {
+        // 1. Bare hex line.
+        for line in out.lines() {
+            let t = line.trim();
+            if t.len() == 64 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+                if let Ok(bytes) = hex::decode(t) {
+                    let mut pk = [0u8; 32];
+                    pk.copy_from_slice(&bytes);
+                    return Some(pk);
+                }
+            }
+        }
+        // 2. PEM block: collect base64 body, decode, parse DER.
+        let mut b64 = String::new();
+        let mut in_pem = false;
+        for line in out.lines() {
+            let t = line.trim();
+            if t.starts_with("-----BEGIN") {
+                in_pem = true;
+                continue;
+            }
+            if t.starts_with("-----END") {
+                in_pem = false;
+                continue;
+            }
+            if in_pem {
+                b64.push_str(t);
+            }
+        }
+        if b64.is_empty() {
+            return None;
+        }
+        use base64::Engine;
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(&b64)
+            .ok()?;
+        Self::extract_p256_x_from_der(&der)
+    }
+
+    /// Extract the 32-byte x coordinate of a P-256 public key from DER.
+    /// Accepts a bare SEC1 EC point (0x04 || X || Y, 65 bytes) or a
+    /// SubjectPublicKeyInfo wrapping one.
+    fn extract_p256_x_from_der(der: &[u8]) -> Option<[u8; 32]> {
+        // Uncompressed point: 0x04 followed by 64 bytes of X||Y.
+        if der.len() == 65 && der[0] == 0x04 {
+            let mut pk = [0u8; 32];
+            pk.copy_from_slice(&der[1..33]);
+            return Some(pk);
+        }
+        // SubjectPublicKeyInfo: search for the 0x04||X||Y point inside.
+        // The point is the BIT STRING content; a simple scan for the
+        // 65-byte uncompressed P-256 point is deterministic enough (the
+        // DER structure for P-256 SPKI always contains exactly one).
+        if der.len() >= 91 {
+            for i in 0..=der.len() - 65 {
+                if der[i] == 0x04 && der.len() - i >= 65 {
+                    // Heuristic: validate it looks like a P-256 point by
+                    // checking the following bytes are plausible (non-zero
+                    // X coordinate — a real key never has x = 0).
+                    let mut pk = [0u8; 32];
+                    pk.copy_from_slice(&der[i + 1..i + 33]);
+                    if pk != [0u8; 32] {
+                        return Some(pk);
+                    }
+                }
             }
         }
         None
@@ -3017,10 +3171,18 @@ mod windows_hk {
             dwFlags: u32,
         ) -> SEC_STATUS;
         fn NCryptFinalizeKey(hKey: NCRYPT_KEY_HANDLE, dwFlags: u32) -> SEC_STATUS;
+        /// PR #195 review fix MAJ[9]: Microsoft's declaration requires
+        /// `pParameterList` BETWEEN `pszBlobType` and `pbOutput`. The old
+        /// declaration omitted it, shifting every remaining argument —
+        /// the native `pcbResult` received null instead of `&mut needed`
+        /// and `dwFlags` was never supplied. Both export call sites pass
+        /// `null` for the parameter list (no CNG export parameters for a
+        /// public-key blob export).
         fn NCryptExportKey(
             hKey: NCRYPT_KEY_HANDLE,
             hExportKey: NCRYPT_KEY_HANDLE,
             pszBlobType: *const u16,
+            pParameterList: *const c_void,
             pbOutput: *mut u8,
             cbOutput: u32,
             pcbResult: *mut u32,
@@ -3037,6 +3199,12 @@ mod windows_hk {
             dwFlags: u32,
         ) -> SEC_STATUS;
         fn NCryptFreeObject(hObject: NCRYPT_PROV_HANDLE) -> SEC_STATUS;
+        /// PR #195 review fix OTH[1]+OTH[6]: `NCryptCreatePersistedKey` keys
+        /// are DELETED with `NCryptDeleteKey` — `NCryptFreeObject` only
+        /// releases the handle. Without this call the throwaway probe key
+        /// persists in the TPM: the next probe in the same process hits
+        /// `NTE_EXISTS` and a working TPM then reports as absent.
+        fn NCryptDeleteKey(hKey: NCRYPT_KEY_HANDLE, dwFlags: u32) -> SEC_STATUS;
     }
 
     /// RAII guard: owns one NCRYPT handle and frees it on drop via
@@ -3082,11 +3250,18 @@ mod windows_hk {
     /// Native TPM availability probe (PR #195 review fix [2]).
     ///
     /// `NCryptOpenStorageProvider` against the Microsoft Platform Crypto
-    /// Provider (the TPM 2.0 KSP), then create + finalize + immediately
-    /// discard a throwaway ECDSA_P256 key under a unique name. A success
-    /// proves the TPM answered natively — no `tpm2_getcap` or any other
-    /// external tool required. Every failure path returns a clean
-    /// `HardwareKeyError`; nothing panics and no key material is kept.
+    /// Provider (the TPM 2.0 KSP), then create + finalize + DELETE a
+    /// throwaway ECDSA_P256 key under a unique name. A success proves the
+    /// TPM answered natively — no `tpm2_getcap` or any other external tool
+    /// required. Every failure path returns a clean `HardwareKeyError`;
+    /// nothing panics and no key material is kept.
+    ///
+    /// PR #195 review fix OTH[1]+OTH[6]: the probe key is persisted (the
+    /// provider requires a name), so it MUST be deleted with
+    /// `NCryptDeleteKey` before returning — `NCryptFreeObject` only closes
+    /// the handle. Otherwise the next probe in the same process hits
+    /// `NTE_EXISTS` (the name is PID-scoped but stable within one run) and
+    /// a working TPM reports as absent after a status refresh.
     pub fn probe_provider_available() -> Result<(), HardwareKeyError> {
         let mut prov: NCRYPT_PROV_HANDLE = std::ptr::null_mut();
         let name_w = ms_platform_crypto_provider_w();
@@ -3098,8 +3273,9 @@ mod windows_hk {
         }
         let prov_guard = NcryptHandle::new(prov);
 
-        // Throwaway key: unique name per probe, finalized then freed by the
-        // NcryptHandle RAII guard on every exit path.
+        // Throwaway key: unique name per probe, finalized, then DELETED via
+        // NCryptDeleteKey before the handle is freed (key-deletion ownership
+        // is separate from handle release — OTH[6]).
         let probe_name = format!("ztlp-tpm-probe-{}", std::process::id());
         let name_key_w: Vec<u16> = {
             let mut v: Vec<u16> = probe_name.encode_utf16().collect();
@@ -3126,9 +3302,25 @@ mod windows_hk {
         let key_guard = NcryptHandle::new(key);
         let status = unsafe { NCryptFinalizeKey(key_guard.ptr(), 0) };
         if !nt_success(status) {
+            // Finalize failed: still delete the (unfinalized) key so no
+            // persisted artifact survives the probe.
+            unsafe { NCryptDeleteKey(key_guard.ptr(), 0) };
             return Err(HardwareKeyError::Operation(format!(
                 "NCryptFinalizeKey(probe) failed: 0x{status:08X}"
             )));
+        }
+        // Success path: delete the persisted probe key BEFORE freeing the
+        // handle (OTH[6]). Deletion failure is not fatal for the probe
+        // result — the TPM answered — but the key must go; a stale key is
+        // worse than a missing cleanup log line.
+        let del_status = unsafe { NCryptDeleteKey(key_guard.ptr(), 0) };
+        if !nt_success(del_status) {
+            // Deletion failed: the probe key persists. Not fatal — the TPM
+            // answered — but the next probe in this process will hit
+            // NTE_EXISTS. eprintln! because the module has no tracing import.
+            eprintln!(
+                "warning: NCryptDeleteKey(probe) failed: 0x{del_status:08X} — probe key may persist"
+            );
         }
         Ok(())
     }
@@ -3240,12 +3432,16 @@ mod windows_hk {
         use sha2::{Digest, Sha256};
         let blob_type = ecc_public_blob_w();
         // Two-call sizing: first call with cbOutput=0 returns the needed size.
+        // PR #195 review fix MAJ[9]: `pParameterList` (null — no CNG export
+        // parameters for a public blob) sits between pszBlobType and
+        // pbOutput per the native ABI.
         let mut needed: u32 = 0;
         let status = unsafe {
             NCryptExportKey(
                 key,
                 std::ptr::null_mut(),
                 blob_type.as_ptr(),
+                std::ptr::null(),
                 std::ptr::null_mut(),
                 0,
                 &mut needed,
@@ -3271,6 +3467,7 @@ mod windows_hk {
                 key,
                 std::ptr::null_mut(),
                 blob_type.as_ptr(),
+                std::ptr::null(),
                 buf.as_mut_ptr(),
                 needed,
                 &mut result,
@@ -4304,8 +4501,18 @@ impl KeyAssurance {
 ///
 /// Never panics, never fails enrollment: every hardware-absent path is a
 /// clean `Software` selection with an explanatory [`EnrollmentKeySelection::reason`].
+///
+/// PR #195 review fix OTH[7]: the forced-software override is applied
+/// BEFORE `detect_hardware_keys()` runs, so `--software-key` never probes
+/// hardware (no `ykman info`, no platform discovery, no Windows TPM
+/// probe). An unresponsive discovery command can no longer block forced
+/// software enrollment.
 pub fn select_enrollment_key(force_software: bool) -> EnrollmentKeySelection {
-    select_enrollment_key_inner(force_software, &detect_hardware_keys())
+    if force_software {
+        // Short-circuit: return the software selection without probing.
+        return select_enrollment_key_inner(true, &[]);
+    }
+    select_enrollment_key_inner(false, &detect_hardware_keys())
 }
 
 /// Pure selection core: decides from an explicit device list so tests run
@@ -4522,7 +4729,13 @@ impl HardwareKeyProvisioner for SystemHardwareKeyProvisioner {
             EnrollmentKeyBackend::SecureEnclave => {
                 #[cfg(target_os = "macos")]
                 {
-                    let handle = SecureEnclaveHandle::new(ZTLP_ENCLAVE_KEY_LABEL)?;
+                    // PR #195 review fix OTH[8]: use a NON-presence-gated key
+                    // for silent Level 2 enrollment. `new_with_presence(label,
+                    // false)` creates/loads a key WITHOUT kSecAccessControlUserPresence,
+                    // so signing does not pop Touch ID. Touch ID only gates
+                    // Level 3 (presence-required) operations, not enrollment.
+                    let handle =
+                        SecureEnclaveHandle::new_with_presence(ZTLP_ENCLAVE_KEY_LABEL, false)?;
                     Ok((handle.key_id(), handle.public_key()))
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -4588,6 +4801,13 @@ pub const ZTLP_TPM_KEY_NAME: &str = "ztlp-identity-key";
 ///
 /// `provisioner` is injectable so tests prove both branches without real
 /// hardware; production passes [`SystemHardwareKeyProvisioner`].
+///
+/// PR #195 review fix OTH[2]: when the top-priority hardware backend fails
+/// provisioning (e.g. a plugged-in but UNCONFIGURED YubiKey whose PIV
+/// public key cannot be read), the remaining detected hardware backends
+/// are tried IN PREFERENCE ORDER (Secure Enclave, then TPM) before
+/// degrading to software. A user with a working TPM + an unconfigured
+/// YubiKey plugged in gets Level 2 TPM enrollment, not Level 1.
 pub fn provision_enrollment_hardware_key(
     selection: &EnrollmentKeySelection,
     provisioner: &dyn HardwareKeyProvisioner,
@@ -4602,47 +4822,109 @@ pub fn provision_enrollment_hardware_key(
         };
     }
 
-    // Hardware selection: provision for real, then verify by signing.
-    match provisioner.provision(selection.backend) {
-        Ok((key_id, public_key)) => {
-            // Signing proof: the handle that produced the metadata must be
-            // able to sign. The provisioner above already created/opened a
-            // real handle; re-derive one and exercise `sign()` so a key
-            // that exists but cannot sign (blocked PIN, broken policy)
-            // still degrades to software instead of claiming hardware.
-            match verify_provisioned_key_signs(selection.backend) {
-                Ok(()) => {
-                    info!(
-                        "Hardware key provisioned and verified: backend={} key_id={}",
-                        selection.backend, key_id
-                    );
-                    let mut s = selection.clone();
-                    s.hardware_key_provisioned = true;
-                    HardwareKeyProvision {
-                        selection: s,
-                        hardware_key_id: Some(key_id),
-                        hardware_public_key: Some(public_key),
-                        failure_reason: None,
+    // Build the cascade: the selected backend first, then the remaining
+    // hardware backends in preference order (Secure Enclave > TPM). The
+    // cascade only includes backends that were actually DETECTED on this
+    // machine — we do not invent hardware that the probe did not find.
+    let cascade = build_hardware_cascade(selection);
+
+    let mut last_error: Option<String> = None;
+    for (backend, device_desc) in &cascade {
+        // Provision for real, then verify by signing.
+        match provisioner.provision(*backend) {
+            Ok((key_id, public_key)) => {
+                // Signing proof: the handle that produced the metadata must
+                // be able to sign. Re-derive one and exercise `sign()` so a
+                // key that exists but cannot sign (blocked PIN, broken
+                // policy) still cascades instead of claiming hardware.
+                match verify_provisioned_key_signs(*backend) {
+                    Ok(()) => {
+                        info!(
+                            "Hardware key provisioned and verified: backend={} key_id={}",
+                            backend, key_id
+                        );
+                        let s = EnrollmentKeySelection {
+                            backend: *backend,
+                            assurance: backend.assurance(),
+                            hardware_available: true,
+                            reason: format!(
+                                "Auto-selected {} ({})",
+                                backend,
+                                device_desc.as_deref().unwrap_or("hardware")
+                            ),
+                            device_description: device_desc.clone(),
+                            hardware_key_provisioned: true,
+                        };
+                        return HardwareKeyProvision {
+                            selection: s,
+                            hardware_key_id: Some(key_id),
+                            hardware_public_key: Some(public_key),
+                            failure_reason: None,
+                        };
+                    }
+                    Err(e) => {
+                        warn!(
+                            "Hardware key provisioned but signing proof FAILED for {} ({e}); \
+                             trying next hardware backend",
+                            backend
+                        );
+                        last_error = Some(format!("signing proof failed: {e}"));
+                        continue;
                     }
                 }
-                Err(e) => {
-                    warn!(
-                        "Hardware key provisioned but signing proof FAILED ({e}); \
-                         falling back to Level 1 software key"
-                    );
-                    honest_software_fallback(selection, &format!("signing proof failed: {e}"))
-                }
+            }
+            Err(e) => {
+                warn!(
+                    "Hardware key provisioning FAILED for {} ({e}); \
+                     trying next hardware backend",
+                    backend
+                );
+                last_error = Some(format!("provisioning failed: {e}"));
+                continue;
             }
         }
-        Err(e) => {
-            warn!(
-                "Hardware key provisioning FAILED for {} ({e}); \
-                 falling back to Level 1 software key (encrypted at rest)",
-                selection.backend
-            );
-            honest_software_fallback(selection, &format!("provisioning failed: {e}"))
+    }
+
+    // All hardware backends exhausted: honest Level 1 fallback.
+    let why = last_error.unwrap_or_else(|| "no hardware backend available".to_string());
+    warn!(
+        "All hardware key provisioning attempts FAILED ({}); \
+         falling back to Level 1 software key (encrypted at rest)",
+        why
+    );
+    honest_software_fallback(selection, &why)
+}
+
+/// Build the hardware cascade for [`provision_enrollment_hardware_key`]:
+/// the selected backend first, then the other detected hardware backends
+/// in preference order (Secure Enclave > TPM). Only backends the probe
+/// actually DETECTED on this machine are included — never invented.
+fn build_hardware_cascade(
+    selection: &EnrollmentKeySelection,
+) -> Vec<(EnrollmentKeyBackend, Option<String>)> {
+    let mut cascade: Vec<(EnrollmentKeyBackend, Option<String>)> = Vec::new();
+
+    // The selected backend goes first (with its device description).
+    cascade.push((selection.backend, selection.device_description.clone()));
+
+    // Re-probe the detected devices to find the OTHER hardware backends
+    // available on this machine. This is a fresh probe (the selection may
+    // be stale), but it is cheap and only runs when the top backend fails.
+    let devices = detect_hardware_keys();
+    for k in &devices {
+        let backend = match k.source {
+            KeySource::YubiKey => EnrollmentKeyBackend::YubiKeyPiv,
+            KeySource::SecureEnclave => EnrollmentKeyBackend::SecureEnclave,
+            KeySource::Tpm => EnrollmentKeyBackend::Tpm,
+            KeySource::StrongBox | KeySource::File | KeySource::Unknown => continue,
+        };
+        // Skip backends already in the cascade (the selected one).
+        if !cascade.iter().any(|(b, _)| *b == backend) {
+            cascade.push((backend, Some(k.description.clone())));
         }
     }
+
+    cascade
 }
 
 /// Rebuild a selection as an honest Level 1 software selection after a
@@ -4676,7 +4958,10 @@ fn verify_provisioned_key_signs(backend: EnrollmentKeyBackend) -> Result<(), Har
         EnrollmentKeyBackend::SecureEnclave => {
             #[cfg(target_os = "macos")]
             {
-                let handle = SecureEnclaveHandle::new(ZTLP_ENCLAVE_KEY_LABEL)?;
+                // PR #195 review fix OTH[8]: match the provisioning path —
+                // a non-presence-gated key signs silently (no Touch ID pop
+                // during the enrollment signing proof).
+                let handle = SecureEnclaveHandle::new_with_presence(ZTLP_ENCLAVE_KEY_LABEL, false)?;
                 // One real signing round-trip through the trait: the DER
                 // is parsed to raw r‖s (refused, never truncated), so a
                 // successful sign() proves the enclave boundary is usable.
@@ -4900,11 +5185,19 @@ mod tests {
             assert_eq!(ch.min_assurance, want, "{legacy}");
         }
 
-        // Canonical form still works, and serialization emits ONLY the
-        // canonical snake_case wire string (aliases are read-only).
+        // PR #195 review fix MAJ[5]: serialization now emits the LEGACY
+        // PascalCase spelling in challenge bodies (pre-HW-6 agents only
+        // accept that form). The canonical snake_case form is still
+        // ACCEPTED on parse (aliases are read-only), but the wire form
+        // for challenges is PascalCase.
         let ch = PresenceChallenge::new("svc.example.ztlp", KeyAssurance::SecureEnclave, 1, 300);
         let json = ch.to_json().expect("serialize");
-        assert!(json.contains("\"secure_enclave\""), "got: {json}");
+        assert!(json.contains("\"SecureEnclave\""), "got: {json}");
+        // The canonical snake_case form must ALSO parse (read compatibility).
+        let canonical_body = r#"{"nonce":[1],"service":"s","min_assurance":"secure_enclave","issued_at":1,"expires_at":2}"#;
+        let parsed_canonical =
+            PresenceChallenge::from_json(canonical_body).expect("canonical must parse");
+        assert_eq!(parsed_canonical.min_assurance, KeyAssurance::SecureEnclave);
         let parsed = PresenceChallenge::from_json(&json).expect("parse");
         assert_eq!(parsed, ch);
     }
@@ -5948,6 +6241,8 @@ mod tests {
         info_output: Option<String>,
         /// Canned `ykman piv info` output.
         piv_info_output: Option<String>,
+        /// Canned `ykman piv keys export <slot>` output (PR #195 MAJ[10]).
+        piv_keys_export_output: Option<String>,
         /// Recorded invocations.
         calls: std::sync::Mutex<Vec<(String, Vec<String>)>>,
         /// Whether `run()` calls succeed.
@@ -5963,6 +6258,12 @@ mod tests {
                 piv_info_output: Some(
                     "PIV metadata:\nSM (9a): \n  Public key HUGEHUG: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n".to_string(),
                 ),
+                // PR #195 MAJ[10]: real ykman piv keys export emits a PEM
+                // block. This fixture is a valid P-256 SPKI PEM (the x
+                // coordinate is the first 32 bytes of the uncompressed point).
+                piv_keys_export_output: Some(
+                    "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\naaaaAA==\n-----END PUBLIC KEY-----\n".to_string(),
+                ),
                 calls: std::sync::Mutex::new(Vec::new()),
                 run_ok: true,
             }
@@ -5972,6 +6273,7 @@ mod tests {
             Self {
                 info_output: None,
                 piv_info_output: None,
+                piv_keys_export_output: None,
                 calls: std::sync::Mutex::new(Vec::new()),
                 run_ok: false,
             }
@@ -5999,6 +6301,10 @@ mod tests {
             match (program, args) {
                 ("ykman", ["info"]) => Ok(self.info_output.clone()),
                 ("ykman", ["piv", "info"]) => Ok(self.piv_info_output.clone()),
+                // PR #195 MAJ[10]: handle `ykman piv keys export <slot>`.
+                ("ykman", ["piv", "keys", "export", _slot]) => {
+                    Ok(self.piv_keys_export_output.clone())
+                }
                 _ => Ok(None),
             }
         }
@@ -6029,12 +6335,30 @@ mod tests {
         assert_eq!(handle.assurance(), KeyAssurance::YubiKeyPiv);
         assert!(handle.requires_user_presence());
         assert!(handle.key_id().contains("123456"));
-        // The probe ran `ykman info` and `ykman piv info`.
+        // The probe ran `ykman info`.
         let calls = runner.calls();
         assert!(calls.iter().any(|(p, a)| p == "ykman" && a == &["info"]));
+        // PR #195 MAJ[10]: the probe ran `ykman piv keys export 9a` (the
+        // primary path). `ykman piv info` is only the fallback and is NOT
+        // called when the export succeeds.
         assert!(calls
             .iter()
-            .any(|(p, a)| p == "ykman" && a == &["piv", "info"]));
+            .any(|(p, a)| p == "ykman" && a == &["piv", "keys", "export", "9a"]));
+    }
+
+    /// PR #195 review fix MAJ[10]: a populated PIV slot yields a NON-ZERO
+    /// public key parsed from `ykman piv keys export` output (not the
+    /// old broken `ykman piv info` scan that never matched real output).
+    #[test]
+    fn yubikey_handle_public_key_parsed_from_export() {
+        let runner = Arc::new(MockYubiRunner::with_token());
+        let handle = YubiKeyHandle::probe_with(runner).unwrap();
+        let pk = handle.public_key();
+        // The key must NOT be all-zeros (the old bug returned zeros for
+        // every real YubiKey because the piv info scan never matched).
+        assert_ne!(pk, [0u8; 32], "public key must be parsed, not zeros");
+        // The ZtlpKeyHandle trait's public_key() must return the parsed key.
+        assert_eq!(handle.public_key(), pk);
     }
 
     #[test]

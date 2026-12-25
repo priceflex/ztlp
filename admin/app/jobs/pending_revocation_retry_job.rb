@@ -21,13 +21,14 @@ class PendingRevocationRetryJob < ApplicationJob
     zone = pr.zone
     return if zone.ns_publish_addr.blank?
 
-    # First: try a signed read-back (the revocation may have committed after all).
-    confirmed = verify_confirmed?(zone, pr.ns_name)
+    # SEC-26 fix: check every saved ID (ns_name + also_names), not just the primary name.
+    # If the name was already revoked by an earlier operation, devices/node IDs in
+    # pr.also_names can still be active. Check all before confirming.
+    ids_to_verify = [ pr.ns_name ] + Array(pr.also_names).map(&:to_s)
+    all_confirmed = ids_to_verify.all? { |name| verify_confirmed?(zone, name) }
 
-    # If not confirmed, re-submit the revocation.
-    unless confirmed
-      confirmed = resubmit!(zone, pr)
-    end
+    # If not all confirmed, re-submit the revocation.
+    confirmed = all_confirmed ? true : resubmit!(zone, pr)
 
     return unless confirmed
 
@@ -54,7 +55,11 @@ class PendingRevocationRetryJob < ApplicationJob
     seed = zone.authority_seed_ct
     return false if seed.blank?
 
-    receipt = ->(names) { Ztlp::Publisher.revoke_receipt_ok?(zone, Ztlp::NsClient, names) }
+    # SEC-26 fix: NsClient.register passes the raw reply string to the receipt callback.
+    # The callback must ignore this argument and pass data["revoked_ids"] (the list of
+    # revoked names), as Publisher.revoke! does. Passing the raw string would cause
+    # revoke_receipt_ok? to call .all? on a string, raising NoMethodError.
+    receipt = ->(_reply) { Ztlp::Publisher.revoke_receipt_ok?(zone, Ztlp::NsClient, data["revoked_ids"]) }
     Ztlp::NsClient.register(zone.ns_publish_addr, Ztlp::Publisher::NS_TIMEOUT,
                             name: "revoke.#{pr.ns_name}", type: "revoke",
                             data: data, seed: seed, receipt: receipt)

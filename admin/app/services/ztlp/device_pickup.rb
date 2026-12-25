@@ -398,11 +398,12 @@ module Ztlp
       key_source = Assurance::KEY_SOURCES.include?(data["key_source"].to_s) ? data["key_source"] : "unknown"
       if data.key?("assurance")
         claimed = Assurance.level(data["assurance"])
-        assurance = if claimed == 4 && !Assurance.attested?
-                      3 # cap hardware to device-bound unless attested
-                    else
-                      claimed
-                    end
+        assurance =
+          if claimed == 4 && !Assurance.attested?
+            3 # cap hardware to device-bound unless attested
+          else
+            claimed
+          end
       else
         assurance = Assurance::MIN_LEVEL
       end

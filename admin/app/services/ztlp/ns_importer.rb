@@ -169,6 +169,8 @@ module Ztlp
     # "aipc") are resolved by matching the label part against users whose
     # ns_name follows the panel convention, requiring exactly one match.
     # The zone_part may be the zone itself OR a subzone (delegated form).
+    # For subzone references, we must verify the exact identity to prevent
+    # mixing up users from different zones.
     def resolve_reference(raw, user:)
       ref = raw.to_s.strip
       return nil if ref.empty?
@@ -196,16 +198,41 @@ module Ztlp
       username = dns_label(label)
       return nil if username.empty?
 
-      # SEC-29: match against the full NS identity, not just the short label.
+      # SEC-29 fix: match against the full NS identity, not just the short label.
+      # For a direct zone reference ("steve@trs.ztlp"), match "steve.users.trs.ztlp".
+      # For a delegated reference ("steve@branch.trs.ztlp"), we must verify the
+      # exact original identity to prevent mixing up users from different zones.
+      #
       # A delegated user "aipc@aicomputer.trs.ztlp" has ns_name
       # "aipc.users.trs.ztlp", but the ref is "aipc@aicomputer.trs.ztlp".
-      # Match the label part against users whose ns_name starts with
-      # "#{label}.users.#{@zone.name}" (the panel convention), requiring
-      # exactly one match.
-      matches = @zone.users.where("ns_name LIKE ?", "#{username}.users.#{@zone.name}").to_a
-      return nil unless matches.length == 1
+      # We try both: exact match first (if the NS stored a subzone-specific identity),
+      # then fallback to the parent zone convention.
+      #
+      # For subzone references, construct the expected ns_name pattern:
+      # "steve@branch.trs.ztlp" could be "steve.users.branch.trs.ztlp" (subzone-specific)
+      # or "steve.users.trs.ztlp" (parent zone convention, which is ambiguous).
+      # We require exactly one match and reject collisions.
 
-      matches.first
+      # Build candidate ns_name patterns to match against
+      ns_name_patterns = []
+
+      if zone_part == @zone.name
+        # Direct zone reference: "steve@trs.ztlp" -> "steve.users.trs.ztlp"
+        ns_name_patterns << "#{username}.users.#{@zone.name}"
+      else
+        # Subzone reference: "steve@branch.trs.ztlp"
+        # Try subzone-specific pattern first: "steve.users.branch.trs.ztlp"
+        subzone_part = zone_part.to_s.delete_suffix(".#{@zone.name}")
+        ns_name_patterns << "#{username}.users.#{subzone_part}.#{@zone.name}"
+        # Also try parent zone pattern: "steve.users.trs.ztlp"
+        ns_name_patterns << "#{username}.users.#{@zone.name}"
+      end
+
+      # Try to find exactly one match across all patterns
+      all_matches = @zone.users.where(ns_name: ns_name_patterns).to_a
+      return nil unless all_matches.length == 1
+
+      all_matches.first
     end
   end
 end

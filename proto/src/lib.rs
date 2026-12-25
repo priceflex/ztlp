@@ -35,6 +35,63 @@
 // unsafe for C FFI interop. The ffi module uses #![allow(unsafe_code)] locally.
 #![deny(unsafe_code)]
 
+/// SEC-74 (CR-65): validate an enrollment callback URL before it is handed
+/// to a subprocess (or recorded for an app to POST).
+///
+/// The callback arrives percent-decoded from the enrollment URI's `callback`
+/// query parameter — attacker-influenceable text. `agent::enroll::confirm_enrollment`
+/// passes it to `curl` as the final argument; without validation, option-
+/// shaped text (`-o /path`, `--upload-file`, `-K -`) changes curl's
+/// operation instead of selecting the destination: a local input can be
+/// selected, a file written, or the request redirected entirely.
+///
+/// Rules:
+/// * non-empty, at most 2048 chars (URL sanity cap);
+/// * scheme is exactly `http` or `https` (case-insensitive);
+/// * has a non-empty host after `://`;
+/// * no CR, LF, NUL or space (no header/argument splitting);
+/// * no backtick, `$`, `;`, `|`, `&`, `>`, `<` or quote characters.
+///
+/// Lives at the crate root because the always-built `enrollment` module
+/// (URI parsing) must be able to validate too, and that module is NOT
+/// gated on `tokio-runtime` like `agent::enroll` is.
+pub fn validate_callback_url(url: &str) -> Result<(), String> {
+    if url.is_empty() {
+        return Err("callback URL must not be empty".into());
+    }
+    if url.len() > 2048 {
+        return Err(format!("callback URL too long ({} chars)", url.len()));
+    }
+    let lower = url.to_ascii_lowercase();
+    let scheme_len = if lower.starts_with("https://") {
+        8
+    } else if lower.starts_with("http://") {
+        7
+    } else {
+        return Err(format!("callback URL {url:?} is not an http(s) URL"));
+    };
+    let after_scheme = &url[scheme_len..];
+    let host_end = after_scheme
+        .find(|c: char| c == '/' || c == '?' || c == '#')
+        .unwrap_or(after_scheme.len());
+    if host_end == 0 {
+        return Err(format!("callback URL {url:?} has no host"));
+    }
+    for (i, c) in url.char_indices() {
+        match c {
+            '\r' | '\n' | '\0' | ' ' | '`' | '$' | ';' | '|' | '&' | '>' | '<' | '\'' | '"'
+            | '\\' => {
+                return Err(format!(
+                    "callback URL {url:?} contains forbidden character {:?} at offset {}",
+                    c, i
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 // ── Always-available modules (sync, no tokio) ─────────────────────────
 pub mod admin;
 pub mod admission;

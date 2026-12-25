@@ -331,7 +331,15 @@ pub struct AgentState {
     ///
     /// Held behind `Arc` because `AgentState` is shared across all the
     /// short-lived per-connection tasks the control socket spawns.
-    pub expected_token: Option<Arc<String>>,
+    ///
+    /// SEC-77 (CR-68): behind a shared Mutex (`Arc<Mutex<…>>`) so the Linux
+    /// token-share refresher can ROTATE the live bearer when the selected
+    /// graphical user changes or logs out. A rotated value invalidates every
+    /// copied bearer held by the former recipient immediately (the next
+    /// control request compares against the new value and rejects the old
+    /// one), which a file-only rotation could not do: the daemon
+    /// authenticates against this in-memory value, not the file.
+    pub expected_token: Arc<Mutex<Option<Arc<String>>>>,
     /// Cache for the process-spawning `setup_status` probes (ZT-11).
     pub setup_probes: Arc<SetupProbeCache>,
 }
@@ -490,7 +498,7 @@ pub async fn handle_request_line(state: &AgentState, line: &str) -> String {
         }
     };
 
-    if let Some(expected) = state.expected_token.as_ref() {
+    if let Some(expected) = state.expected_token.lock().await.as_ref() {
         let provided = cmd.token.as_deref().unwrap_or("");
         if !constant_time_eq(expected.as_bytes(), provided.as_bytes()) {
             return serde_json::to_string(&ControlResponse::err("unauthorized"))
@@ -512,8 +520,9 @@ pub async fn handle_request_line(state: &AgentState, line: &str) -> String {
 ///   enrolled:false, identity_enrolled:false, ...}}` so the GUI's
 ///   readiness checklist can show "Service: Running / Identity: Not
 ///   enrolled" instead of a connect timeout.
-/// * `enroll` → the real [`cmd_enroll`] (re-exec `ztlp setup --token …`
-///   under the daemon's own HOME). Once identity.json lands, the standby
+/// * `enroll` → the real [`cmd_enroll`] (re-exec `ztlp setup --token-file …`
+///   under the daemon's own HOME; SEC-69: the token rides in a 0600 file,
+///   never on argv). Once identity.json lands, the standby
 ///   loop in `daemon.rs` notices and hands over to the full daemon.
 /// * `shutdown` → honoured (returns `Some(())` to the caller).
 /// * anything else → a clear `not enrolled yet` error.
@@ -754,9 +763,10 @@ async fn cmd_shutdown(state: &AgentState) -> ControlResponse {
 // answer: the GUI sends the token to the daemon over the control API and
 // the DAEMON runs the enrollment." — ZTLP-MAC-PLAN-2026-09-19.md §3
 // UNCERTAIN. This is that answer: the daemon re-execs its OWN binary
-// (`std::env::current_exe()`) through the exact same `ztlp setup --token
-// ... --yes` path that session 2 already live-proved end-to-end (§5.7) —
-// no enrollment logic is duplicated here, we just trigger the proven CLI
+// (`std::env::current_exe()`) through the exact same `ztlp setup
+// --token-file ... --yes` path that session 2 already live-proved
+// end-to-end (§5.7) — no enrollment logic is duplicated here, we just
+// trigger the proven CLI
 // path from inside the process that owns the root-level HOME (`/Library/
 // Application Support/ZTLP` on macOS via the LaunchDaemon's
 // EnvironmentVariables), so identity.json/config.toml/agent.toml land in
@@ -770,6 +780,42 @@ async fn cmd_shutdown(state: &AgentState) -> ControlResponse {
 #[derive(Debug, PartialEq, Eq)]
 pub struct EnrollExecPlan {
     pub args: Vec<String>,
+}
+
+/// Write `content` to a fresh, unique file inside `dir` and return its path.
+///
+/// SEC-69 (CR-60): the enrollment token and relay secret must never ride on
+/// the child process's argv — argv is world-readable via `ps`/process
+/// listing on every platform we ship, so a secret on argv is a secret read
+/// by every local user for the lifetime of the setup child. The caller
+/// writes the secret to a file the child opens itself (`--token-file` /
+/// `--relay-secret-file`), and the file is created with mode 0600 so only
+/// the owning user can read it while the child runs.
+///
+/// The file name is randomised (`ztlp-enroll-<pid>-<nanos>`) so two enroll
+/// requests racing in the same directory never collide or clobber each
+/// other, and the token is never predictable. The file is created with
+/// `create_new(true)` so an attacker who somehow pre-created the path
+/// cannot get the write to land somewhere of theirs.
+fn write_secret_file(dir: &Path, prefix: &str, content: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = dir.join(format!("{prefix}-{}-{nanos}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path)?;
+    use std::io::Write;
+    file.write_all(content.as_bytes())?;
+    file.flush()?;
+    Ok(path)
 }
 
 /// Build the `ztlp setup ...` argv for a daemon-driven enroll request.
@@ -791,6 +837,11 @@ pub fn enroll_should_replace_identity(last_checkin_state: Option<&str>) -> bool 
 }
 
 /// [`build_enroll_exec_plan`] with `replace_existing` -> `--force`.
+///
+/// SEC-69 (CR-60): the enrollment URI and relay secret are written to
+/// 0600 files in the daemon's state directory and passed to the child as
+/// `--token-file` / `--relay-secret-file`. They never ride on argv, which
+/// is world-readable via `ps` on every platform we ship.
 pub fn build_enroll_exec_plan_with(
     cmd: &ControlCommand,
     replace_existing: bool,
@@ -801,10 +852,15 @@ pub fn build_enroll_exec_plan_with(
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "enroll requires \"enrollment_uri\"".to_string())?;
 
+    // Write the token to a 0600 file; pass the path to the child.
+    let state_dir = crate::agent::config::ztlp_state_dir();
+    let token_path = write_secret_file(&state_dir, "ztlp-enroll-token", uri)
+        .map_err(|e| format!("cannot stage enrollment token file: {e}"))?;
+
     let mut args = vec![
         "setup".to_string(),
-        "--token".to_string(),
-        uri.to_string(),
+        "--token-file".to_string(),
+        token_path.to_string_lossy().to_string(),
         "--yes".to_string(),
     ];
     if replace_existing {
@@ -817,8 +873,11 @@ pub fn build_enroll_exec_plan_with(
     }
 
     if let Some(secret) = cmd.relay_secret.as_deref().filter(|s| !s.trim().is_empty()) {
-        args.push("--relay-secret".to_string());
-        args.push(secret.to_string());
+        // Write the relay secret to a 0600 file; pass the path to the child.
+        let secret_path = write_secret_file(&state_dir, "ztlp-enroll-relay-secret", secret)
+            .map_err(|e| format!("cannot stage relay secret file: {e}"))?;
+        args.push("--relay-secret-file".to_string());
+        args.push(secret_path.to_string_lossy().to_string());
     }
 
     if let Some(relay) = cmd
@@ -881,8 +940,9 @@ pub fn resolve_enroll_exec_path(current_exe: &std::path::Path) -> std::path::Pat
 }
 
 /// `"enroll"` control command: have the daemon enroll ITSELF (its own
-/// identity, under its own HOME) by re-execing `ztlp setup --token ...
-/// --yes` via its own already-running binary.
+/// identity, under its own HOME) by re-execing `ztlp setup --token-file ...
+/// --yes` via its own already-running binary. SEC-69 (CR-60): the token
+/// rides in a 0600 file, never on argv.
 ///
 /// This intentionally does NOT touch `AgentState` — it shells out to a
 /// fresh subprocess rather than reimplementing `setup_join()`'s logic
@@ -925,6 +985,27 @@ async fn cmd_enroll(cmd: &ControlCommand) -> ControlResponse {
         .args(&plan.args)
         .output()
         .await;
+
+    // SEC-69 (CR-60): the staged token / relay-secret files held the
+    // secrets for the child's lifetime only. Remove them now that the child
+    // has exited (success OR failure — a failed setup must not leave the
+    // enrollment token readable on disk any longer than necessary).
+    for (i, arg) in plan.args.iter().enumerate() {
+        if (arg == "--token-file" || arg == "--relay-secret-file") && i + 1 < plan.args.len() {
+            let p = std::path::Path::new(&plan.args[i + 1]);
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("ztlp-enroll-token-")
+                || name.starts_with("ztlp-enroll-relay-secret-")
+            {
+                if let Err(e) = std::fs::remove_file(p) {
+                    warn!(
+                        "enroll: could not remove staged secret file {}: {e}",
+                        p.display()
+                    );
+                }
+            }
+        }
+    }
 
     match output {
         Ok(out) if out.status.success() => {
@@ -1650,7 +1731,7 @@ impl AgentState {
             start_time: Instant::now(),
             dns_listen: "127.0.0.53:53".to_string(),
             shutdown_tx,
-            expected_token,
+            expected_token: Arc::new(Mutex::new(expected_token)),
             setup_probes: Arc::new(SetupProbeCache::new()),
         }
     }
@@ -1937,6 +2018,12 @@ mod tests {
     // Pure argv-builder tests — no subprocess spawned. Mirrors `ztlp setup`'s
     // real flag names exactly so a human debugging a failed enroll can copy
     // the logged argv straight into a terminal.
+    //
+    // SEC-69 (CR-60): the token and relay secret are no longer argv values.
+    // `build_enroll_exec_plan` writes them to 0600 files under the state dir
+    // and passes `--token-file` / `--relay-secret-file`. These tests pin the
+    // NEW shape (flag + staged path) and assert the secret NEVER appears in
+    // argv.
 
     fn cmd(
         enrollment_uri: Option<&str>,
@@ -1953,132 +2040,256 @@ mod tests {
         }
     }
 
+    /// SEC-69: serialize enroll-plan tests so they don't race each other or
+    /// the live daemon over `ZTLP_HOME` (the builder writes staged secret
+    /// files into the state dir).
+    static ENROLL_PLAN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Run `f` with `ZTLP_HOME` pointed at a fresh temp dir, returning the
+    /// dir so the caller can inspect the staged files. Restores the previous
+    /// `ZTLP_HOME` afterwards (best-effort; the process is short-lived).
+    fn with_fake_state_dir<T>(f: impl FnOnce(&std::path::Path) -> T) -> T {
+        let _guard = ENROLL_PLAN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "ztlp-sec69-state-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var("ZTLP_HOME").ok();
+        std::env::set_var("ZTLP_HOME", &dir);
+        let out = f(&dir);
+        match prev {
+            Some(v) => std::env::set_var("ZTLP_HOME", v),
+            None => std::env::remove_var("ZTLP_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    /// SEC-69: assert `secret` does not appear anywhere in `args`.
+    fn assert_secret_not_in_argv(args: &[String], secret: &str) {
+        assert!(
+            !args.iter().any(|a| a == secret || a.contains(secret)),
+            "secret {secret:?} must never ride on argv; got {args:?}"
+        );
+    }
+
     #[test]
     fn enroll_plan_passes_relay_override_when_present() {
-        let mut c = cmd(Some("ztlp://enroll/abc"), None, None);
-        c.relay = Some(" 44.230.7.100:23095 ".into());
-        let plan = build_enroll_exec_plan(&c).unwrap();
-        let i = plan
-            .args
-            .iter()
-            .position(|a| a == "--relay")
-            .expect("--relay present");
-        assert_eq!(plan.args[i + 1], "44.230.7.100:23095");
+        with_fake_state_dir(|_dir| {
+            let mut c = cmd(Some("ztlp://enroll/abc"), None, None);
+            c.relay = Some(" 44.230.7.100:23095 ".into());
+            let plan = build_enroll_exec_plan(&c).unwrap();
+            let i = plan
+                .args
+                .iter()
+                .position(|a| a == "--relay")
+                .expect("--relay present");
+            assert_eq!(plan.args[i + 1], "44.230.7.100:23095");
+        });
     }
 
     #[test]
     fn enroll_plan_omits_blank_relay_override() {
-        let mut c = cmd(Some("ztlp://enroll/abc"), None, None);
-        c.relay = Some("  ".into());
-        let plan = build_enroll_exec_plan(&c).unwrap();
-        assert!(!plan.args.iter().any(|a| a == "--relay"));
+        with_fake_state_dir(|_dir| {
+            let mut c = cmd(Some("ztlp://enroll/abc"), None, None);
+            c.relay = Some("  ".into());
+            let plan = build_enroll_exec_plan(&c).unwrap();
+            assert!(!plan.args.iter().any(|a| a == "--relay"));
+        });
     }
 
     #[test]
     fn enroll_plan_requires_enrollment_uri() {
-        // Re-enroll over a dead identity: only a definite NS "unknown /
-        // revoked" adds --force (live on the Studio: identity.json existed
-        // but the NS had no record, and setup refused "already enrolled").
-        assert!(enroll_should_replace_identity(Some("not_registered")));
-        assert!(enroll_should_replace_identity(Some("revoked")));
-        for keep in [None, Some("ok"), Some("not_renewable"), Some("failed")] {
-            assert!(!enroll_should_replace_identity(keep), "{keep:?}");
-        }
-        let c = cmd(Some("ztlp://enroll/abc123"), None, None);
-        assert!(build_enroll_exec_plan_with(&c, true)
-            .unwrap()
-            .args
-            .contains(&"--force".to_string()));
-        assert!(!build_enroll_exec_plan_with(&c, false)
-            .unwrap()
-            .args
-            .contains(&"--force".to_string()));
-        let err = build_enroll_exec_plan(&cmd(None, None, None)).unwrap_err();
-        assert!(err.contains("enrollment_uri"));
+        with_fake_state_dir(|_dir| {
+            // Re-enroll over a dead identity: only a definite NS "unknown /
+            // revoked" adds --force (live on the Studio: identity.json existed
+            // but the NS had no record, and setup refused "already enrolled").
+            assert!(enroll_should_replace_identity(Some("not_registered")));
+            assert!(enroll_should_replace_identity(Some("revoked")));
+            for keep in [None, Some("ok"), Some("not_renewable"), Some("failed")] {
+                assert!(!enroll_should_replace_identity(keep), "{keep:?}");
+            }
+            let c = cmd(Some("ztlp://enroll/abc123"), None, None);
+            assert!(build_enroll_exec_plan_with(&c, true)
+                .unwrap()
+                .args
+                .contains(&"--force".to_string()));
+            assert!(!build_enroll_exec_plan_with(&c, false)
+                .unwrap()
+                .args
+                .contains(&"--force".to_string()));
+            let err = build_enroll_exec_plan(&cmd(None, None, None)).unwrap_err();
+            assert!(err.contains("enrollment_uri"));
+        });
     }
 
     #[test]
     fn enroll_plan_rejects_blank_enrollment_uri() {
-        let err = build_enroll_exec_plan(&cmd(Some("   "), None, None)).unwrap_err();
-        assert!(err.contains("enrollment_uri"));
+        with_fake_state_dir(|_dir| {
+            let err = build_enroll_exec_plan(&cmd(Some("   "), None, None)).unwrap_err();
+            assert!(err.contains("enrollment_uri"));
+        });
     }
 
     #[test]
     fn enroll_plan_minimal_uri_only() {
-        let plan = build_enroll_exec_plan(&cmd(Some("ztlp://enroll/abc123"), None, None)).unwrap();
-        assert_eq!(
-            plan.args,
-            vec!["setup", "--token", "ztlp://enroll/abc123", "--yes"]
-        );
+        with_fake_state_dir(|dir| {
+            let plan =
+                build_enroll_exec_plan(&cmd(Some("ztlp://enroll/abc123"), None, None)).unwrap();
+            // SEC-69: token goes to a --token-file, never onto argv.
+            assert_eq!(plan.args.len(), 4, "{:?}", plan.args);
+            assert_eq!(plan.args[0], "setup");
+            assert_eq!(plan.args[1], "--token-file");
+            let token_path = std::path::Path::new(&plan.args[2]);
+            assert_eq!(plan.args[3], "--yes");
+            assert!(
+                token_path.starts_with(dir),
+                "token file must live under the state dir: {:?}",
+                token_path
+            );
+            assert!(token_path.exists(), "staged token file must exist");
+            assert_eq!(
+                std::fs::read_to_string(token_path).unwrap(),
+                "ztlp://enroll/abc123"
+            );
+            assert_secret_not_in_argv(&plan.args, "ztlp://enroll/abc123");
+        });
     }
 
     #[test]
     fn enroll_plan_includes_name_when_present() {
-        let plan =
-            build_enroll_exec_plan(&cmd(Some("ztlp://enroll/abc123"), Some("mac-llm4"), None))
-                .unwrap();
-        assert_eq!(
-            plan.args,
-            vec![
-                "setup",
-                "--token",
-                "ztlp://enroll/abc123",
-                "--yes",
-                "--name",
-                "mac-llm4"
-            ]
-        );
+        with_fake_state_dir(|_dir| {
+            let plan =
+                build_enroll_exec_plan(&cmd(Some("ztlp://enroll/abc123"), Some("mac-llm4"), None))
+                    .unwrap();
+            assert_eq!(plan.args[0], "setup");
+            assert_eq!(plan.args[1], "--token-file");
+            assert_eq!(plan.args[3], "--yes");
+            let i = plan
+                .args
+                .iter()
+                .position(|a| a == "--name")
+                .expect("--name present");
+            assert_eq!(plan.args[i + 1], "mac-llm4");
+            assert_secret_not_in_argv(&plan.args, "ztlp://enroll/abc123");
+        });
     }
 
     #[test]
     fn enroll_plan_includes_relay_secret_when_present() {
-        let plan =
-            build_enroll_exec_plan(&cmd(Some("ztlp://enroll/abc123"), None, Some("deadbeef")))
-                .unwrap();
-        assert_eq!(
-            plan.args,
-            vec![
-                "setup",
-                "--token",
-                "ztlp://enroll/abc123",
-                "--yes",
-                "--relay-secret",
-                "deadbeef"
-            ]
-        );
+        with_fake_state_dir(|dir| {
+            let plan =
+                build_enroll_exec_plan(&cmd(Some("ztlp://enroll/abc123"), None, Some("deadbeef")))
+                    .unwrap();
+            assert_eq!(plan.args[1], "--token-file");
+            // SEC-69: relay secret goes to a --relay-secret-file, never argv.
+            let i = plan
+                .args
+                .iter()
+                .position(|a| a == "--relay-secret-file")
+                .expect("--relay-secret-file present");
+            let secret_path = std::path::Path::new(&plan.args[i + 1]);
+            assert!(
+                secret_path.starts_with(dir),
+                "secret file must live under the state dir: {:?}",
+                secret_path
+            );
+            assert_eq!(std::fs::read_to_string(secret_path).unwrap(), "deadbeef");
+            assert_secret_not_in_argv(&plan.args, "deadbeef");
+            assert_secret_not_in_argv(&plan.args, "ztlp://enroll/abc123");
+        });
     }
 
     #[test]
     fn enroll_plan_includes_name_and_relay_secret_together() {
-        let plan = build_enroll_exec_plan(&cmd(
-            Some("ztlp://enroll/abc123"),
-            Some("mac-llm4"),
-            Some("deadbeef"),
-        ))
-        .unwrap();
-        assert_eq!(
-            plan.args,
-            vec![
-                "setup",
-                "--token",
-                "ztlp://enroll/abc123",
-                "--yes",
-                "--name",
-                "mac-llm4",
-                "--relay-secret",
+        with_fake_state_dir(|dir| {
+            let plan = build_enroll_exec_plan(&cmd(
+                Some("ztlp://enroll/abc123"),
+                Some("mac-llm4"),
+                Some("deadbeef"),
+            ))
+            .unwrap();
+            assert_eq!(plan.args[1], "--token-file");
+            let ni = plan
+                .args
+                .iter()
+                .position(|a| a == "--name")
+                .expect("--name present");
+            assert_eq!(plan.args[ni + 1], "mac-llm4");
+            let si = plan
+                .args
+                .iter()
+                .position(|a| a == "--relay-secret-file")
+                .expect("--relay-secret-file present");
+            assert_eq!(
+                std::fs::read_to_string(&plan.args[si + 1]).unwrap(),
                 "deadbeef"
-            ]
-        );
+            );
+            assert_secret_not_in_argv(&plan.args, "deadbeef");
+            assert_secret_not_in_argv(&plan.args, "ztlp://enroll/abc123");
+            let _ = dir;
+        });
     }
 
     #[test]
     fn enroll_plan_ignores_blank_name_and_relay_secret() {
-        let plan = build_enroll_exec_plan(&cmd(Some("ztlp://enroll/abc123"), Some("  "), Some("")))
-            .unwrap();
-        assert_eq!(
-            plan.args,
-            vec!["setup", "--token", "ztlp://enroll/abc123", "--yes"]
-        );
+        with_fake_state_dir(|_dir| {
+            let plan =
+                build_enroll_exec_plan(&cmd(Some("ztlp://enroll/abc123"), Some("  "), Some("")))
+                    .unwrap();
+            assert_eq!(plan.args.len(), 4, "{:?}", plan.args);
+            assert_eq!(plan.args[1], "--token-file");
+            assert_eq!(plan.args[3], "--yes");
+            // Blank name/secret add no extra flags.
+            assert!(!plan.args.iter().any(|a| a == "--name"));
+            assert!(!plan
+                .args
+                .iter()
+                .any(|a| a == "--relay-secret-file" || a == "--relay-secret"));
+            assert_secret_not_in_argv(&plan.args, "ztlp://enroll/abc123");
+        });
+    }
+
+    /// SEC-69 (CR-60): the staged secret file must be 0600 on Unix so no
+    /// other local user can read the token while the child setup runs.
+    #[cfg(unix)]
+    #[test]
+    fn enroll_plan_staged_token_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        with_fake_state_dir(|_dir| {
+            let plan =
+                build_enroll_exec_plan(&cmd(Some("ztlp://enroll/abc123"), None, Some("deadbeef")))
+                    .unwrap();
+            let token_path = std::path::Path::new(&plan.args[2]);
+            let mode = std::fs::metadata(token_path).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o777,
+                0o600,
+                "staged token must be 0600, got {:o}",
+                mode & 0o777
+            );
+            let si = plan
+                .args
+                .iter()
+                .position(|a| a == "--relay-secret-file")
+                .unwrap();
+            let secret_path = std::path::Path::new(&plan.args[si + 1]);
+            let mode = std::fs::metadata(secret_path).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o777,
+                0o600,
+                "staged relay secret must be 0600, got {:o}",
+                mode & 0o777
+            );
+        });
     }
 
     #[test]

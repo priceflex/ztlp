@@ -33,6 +33,10 @@ use rand::RngCore;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// SEC-74 (CR-65): crate-root validator shared with the tokio-gated
+// `agent::enroll` module (see lib.rs).
+use crate::validate_callback_url;
+
 /// Current enrollment token version.
 const TOKEN_VERSION: u8 = 0x01;
 
@@ -512,7 +516,22 @@ impl EnrollmentToken {
                     // decoding here, `confirm_enrollment` curls a literal
                     // `https%3A//www.…` and gets curl exit 3 ("URL
                     // malformed"). v0.30.11 fix.
-                    callback_url = Some(percent_decode(val)?);
+                    //
+                    // SEC-74 (CR-65): the decoded value is attacker-
+                    // influenceable text that later rides into a curl
+                    // subprocess. Validate the http(s) scheme + character
+                    // set HERE, at the parse boundary, so a malformed or
+                    // option-shaped callback never becomes part of a
+                    // parsed token (and can never reach the curl argv,
+                    // the deferred-callback file, or the desktop app).
+                    // [`crate::validate_callback_url`] lives at the crate
+                    // root so both this always-built module and the
+                    // tokio-gated `agent::enroll` module can use it.
+                    let decoded = percent_decode(val)?;
+                    if let Err(e) = validate_callback_url(&decoded) {
+                        return Err(format!("invalid callback parameter: {}", e));
+                    }
+                    callback_url = Some(decoded);
                 }
                 "nonce" => nonce_hex = Some(val.to_string()),
                 "mac" => mac_hex = Some(val.to_string()),

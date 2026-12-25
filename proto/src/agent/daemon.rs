@@ -1414,10 +1414,24 @@ pub async fn run_unenrolled_standby(
     poll: Duration,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     let token = Arc::new(ensure_token_file(token_path).map_err(|e| format!("token file: {e}"))?);
+    // SEC-77 (CR-68): the live bearer the standby gate compares against,
+    // behind a shared Mutex so the Linux token-share refresher can ROTATE it
+    // when the selected graphical user changes or logs out. Without this, a
+    // file-only rotation would leave the standby accepting the OLD bearer
+    // forever (the gate reads this value, not the file), and the former
+    // recipient's copied token would keep working.
+    let live_token: Arc<Mutex<Option<Arc<String>>>> = Arc::new(Mutex::new(Some(token.clone())));
     // PR #112 review fix: let the Linux desktop GUI authenticate to the root
     // systemd service (no-op unless this IS that service).
     crate::agent::linux_daemon::share_token_with_gui_if_service(token_path);
-    crate::agent::linux_daemon::spawn_token_share_refresher(token_path.to_path_buf());
+    #[cfg(target_os = "linux")]
+    crate::agent::linux_daemon::spawn_token_share_refresher_with_hook(token_path.to_path_buf(), {
+        let live = live_token.clone();
+        move |new_token: String| {
+            let mut g = live.blocking_lock();
+            *g = Some(Arc::new(new_token));
+        }
+    });
     // macOS root: the control IP (127.100.255.1) is unbindable until lo0
     // is aliased, and the GUI must be able to READ agent.token to talk to
     // us — the same two startup actions the full daemon performs.
@@ -1498,7 +1512,7 @@ pub async fn run_unenrolled_standby(
                     Ok(r) => r,
                     Err(e) => { warn!("standby control socket accept error: {}", e); continue; }
                 };
-                let token = token.clone();
+                let live = live_token.clone();
                 let shutdown_tx = shutdown_tx.clone();
                 let in_flight = enroll_in_flight.clone();
                 tokio::spawn(async move {
@@ -1507,6 +1521,10 @@ pub async fn run_unenrolled_standby(
                     if tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(reader), &mut line).await.unwrap_or(0) == 0 {
                         return;
                     }
+                    // SEC-77 (CR-68): read the CURRENT live bearer per
+                    // connection, so a rotation by the token-share refresher
+                    // takes effect on the very next request.
+                    let token = live.lock().await.clone().unwrap_or_default();
                     let (json, shutdown) = control::handle_standby_request_line_tracked(&token, &line, Some(&in_flight)).await;
                     let _ = writer.write_all(json.as_bytes()).await;
                     let _ = writer.write_all(b"\n").await;
@@ -1835,6 +1853,23 @@ pub async fn run_daemon_with_hooks(
     let token_path = config::default_token_path();
     let token = ensure_token_file(&token_path).map_err(|e| format!("token file: {e}"))?;
     crate::agent::linux_daemon::share_token_with_gui_if_service(&token_path);
+    // SEC-77 (CR-68): the live bearer the control gate compares against,
+    // behind a shared Mutex so the Linux token-share refresher can ROTATE it
+    // when the selected graphical user changes or logs out (the gate reads
+    // this value, not the file — a file-only rotation would leave the old
+    // bearer accepted forever). The refresher's hook writes rotated values
+    // into this same Mutex; AgentState.expected_token holds it directly.
+    let live_token_expected: Arc<Mutex<Option<Arc<String>>>> =
+        Arc::new(Mutex::new(Some(Arc::new(token.clone()))));
+    #[cfg(target_os = "linux")]
+    crate::agent::linux_daemon::spawn_token_share_refresher_with_hook(token_path.clone(), {
+        let live = live_token_expected.clone();
+        move |new_token: String| {
+            let mut g = live.blocking_lock();
+            *g = Some(Arc::new(new_token));
+        }
+    });
+    #[cfg(not(target_os = "linux"))]
     crate::agent::linux_daemon::spawn_token_share_refresher(token_path.clone());
     info!(
         "control plane token at {} ({} chars)",
@@ -2039,7 +2074,10 @@ pub async fn run_daemon_with_hooks(
         dns_listen: effective_dns_listen,
         shutdown_tx: shutdown_tx.clone(),
         // D1.T3: real Bearer token wired in. The T2 gate is now live.
-        expected_token: Some(Arc::new(token)),
+        // SEC-77 (CR-68): the SAME Mutex the token-share refresher's hook
+        // writes rotated values into, so a rotation is visible to the gate
+        // on the very next request.
+        expected_token: live_token_expected,
         setup_probes: Arc::new(control::SetupProbeCache::new()),
     });
 
@@ -2690,9 +2728,149 @@ async fn run_tcp_proxy(
         })
         .collect();
     info!("VIP proxy ports: {}", log_parts.join(","));
-    // Track which VIPs we're already listening on
-    let active_listeners: Arc<Mutex<std::collections::HashSet<Ipv4Addr>>> =
-        Arc::new(Mutex::new(std::collections::HashSet::new()));
+    // Track which VIPs we're already listening on, together with the
+    // name+peer each listener task was started for.
+    //
+    // SEC-70 (CR-61): the address alone is NOT proof that the running
+    // listeners still serve the current allocation. When an entry is GC'd
+    // (TTL expiry) and its address is later re-allocated to a DIFFERENT
+    // service, the old listener tasks keep their originally captured
+    // name/peer and would forward the new allocation's connections to
+    // the previous service. The poll loop therefore compares the captured
+    // (name, peer) against the live pool entry every tick and aborts +
+    // rebuilds any listener whose allocation changed underneath it.
+    #[derive(Clone, PartialEq, Eq)]
+    struct ListenerTarget {
+        name: String,
+        peer: Option<SocketAddr>,
+        peer_node_id: Option<crate::identity::NodeId>,
+    }
+    // Per-address bookkeeping: the target the running listeners serve and
+    // the JoinHandles that must be aborted when the target changes.
+    let listener_targets: Arc<Mutex<std::collections::HashMap<Ipv4Addr, ListenerTarget>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let listener_handles: Arc<
+        Mutex<std::collections::HashMap<Ipv4Addr, Vec<tokio::task::JoinHandle<()>>>>,
+    > = Arc::new(Mutex::new(std::collections::HashMap::new()));
+
+    // Spawn one listener task for `vip:port` serving `target`. Returns the
+    // JoinHandle so the poll loop can abort it when the allocation changes.
+    let spawn_listener =
+        |vip: Ipv4Addr, port: u16, target: &ListenerTarget| -> tokio::task::JoinHandle<()> {
+            let addr = SocketAddr::new(vip.into(), port);
+            let identity = identity.clone();
+            let ns = ns_server.clone();
+            let name = target.name.clone();
+            let peer = target.peer;
+            let peer_node_id = target.peer_node_id;
+            let dns_st = dns_state.clone();
+            let bind = bind_addr.clone();
+            let tls = tls_acceptor.clone();
+            let relay = relay_addr.clone();
+            let fbt = first_byte_timeout.clone();
+            let policy = vip_policy.clone();
+
+            tokio::spawn(async move {
+                match bind_vip_listener(addr).await {
+                    Ok(listener) => {
+                        debug!(
+                            "TCP proxy listening on {} for {} (port {})",
+                            addr, name, port
+                        );
+                        loop {
+                            match listener.accept().await {
+                                Ok((tcp_stream, client_addr)) => {
+                                    // [CWE-284 egi-dcvj] Reject connections from a
+                                    // different local OS user before doing ANYTHING
+                                    // else with this stream — these VIP listeners are
+                                    // loopback-bound and previously trusted every
+                                    // local connection unconditionally, letting any
+                                    // local user/process ride the daemon owner's
+                                    // ZTLP identity.
+                                    if !verify_local_peer(&tcp_stream, peer_policy) {
+                                        continue;
+                                    }
+                                    // Session locked (`freeze`): no new
+                                    // connections; established ones keep
+                                    // running until they idle out.
+                                    if !super::peruser::accept_new_connection(
+                                        super::peruser::is_frozen(),
+                                    ) {
+                                        debug!(
+                                            "frozen: refusing new connection {} -> {}",
+                                            client_addr, name
+                                        );
+                                        continue;
+                                    }
+
+                                    info!(
+                                        "TCP connection {} → {} ({}:{})",
+                                        client_addr,
+                                        name,
+                                        addr.ip(),
+                                        port
+                                    );
+
+                                    // Increment connection count
+                                    {
+                                        let mut st = dns_st.lock().await;
+                                        st.vip_pool.inc_connections(&vip);
+                                    }
+
+                                    let name = name.clone();
+                                    let ns = ns.clone();
+                                    let identity = identity.clone();
+                                    let bind = bind.clone();
+                                    let dns_st = dns_st.clone();
+                                    let tls = tls.clone();
+                                    let relay = relay.clone();
+                                    let fbt = fbt.clone();
+                                    let policy = policy.clone();
+
+                                    tokio::spawn(async move {
+                                        carry_client_connection(
+                                            tcp_stream,
+                                            name,
+                                            port,
+                                            peer,
+                                            peer_node_id,
+                                            identity,
+                                            bind,
+                                            ns,
+                                            tls,
+                                            relay,
+                                            fbt,
+                                            policy,
+                                        )
+                                        .await;
+
+                                        // Decrement connection count
+                                        {
+                                            let mut st = dns_st.lock().await;
+                                            st.vip_pool.dec_connections(&vip);
+                                        }
+                                    });
+                                }
+                                Err(e) => {
+                                    debug!("TCP accept error on {}: {}", addr, e);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        // Port might already be in use — that's OK, but
+                        // promote to warn so operators notice a VIP that
+                        // failed to bind (the 2026-08-30 "silent dead VIP"
+                        // bug was invisible at debug level).
+                        warn!(
+                            "cannot bind VIP {}:{}: {} — seamless access to this \
+                         host will NOT work until the port is freed",
+                            vip, port, e
+                        );
+                    }
+                }
+            })
+        };
 
     let mut poll_interval = tokio::time::interval(Duration::from_millis(50));
 
@@ -2713,49 +2891,41 @@ async fn run_tcp_proxy(
                 .collect()
         };
 
-        for (vip, ztlp_name, peer_addr, peer_node_id) in entries {
-            let already = {
-                let listeners = active_listeners.lock().await;
-                listeners.contains(&vip)
+        for (vip, ztlp_name, peer_addr, peer_node_id) in entries.iter() {
+            let target = ListenerTarget {
+                name: ztlp_name.clone(),
+                peer: *peer_addr,
+                peer_node_id: *peer_node_id,
             };
-
-            if already {
+            let vip = *vip;
+            let needs_rebuild = {
+                let targets = listener_targets.lock().await;
+                match targets.get(&vip) {
+                    // Listeners already running for a DIFFERENT name/peer:
+                    // the address was reassigned underneath us (SEC-70).
+                    Some(prev) => *prev != target,
+                    // No listeners yet: first sighting, spawn fresh.
+                    None => true,
+                }
+            };
+            if !needs_rebuild {
                 continue;
             }
 
-            // Try to bind a TCP listener on this VIP
-            let _listen_addr = SocketAddr::new(vip.into(), 0);
-
-            // We listen on ALL ports by using port 0... but that's not what we want.
-            // We need to listen on specific well-known ports. However, the design says
-            // "accepts any TCP connection to the virtual IP on any port", which means
-            // we need one listener per VIP that handles all ports.
-            //
-            // The trick: we listen on a fixed set of common ports on each VIP.
-            // For the initial implementation, we start a single listener on port 0
-            // (ephemeral) and the DNS resolver returns the VIP. The app connects to
-            // the VIP on the desired port. But we can't easily listen on arbitrary
-            // ports without root.
-            //
-            // Practical approach: The TCP proxy listens on a single port per VIP
-            // and the target port is inferred from the original connection. On Linux,
-            // we can use SO_ORIGINAL_DST to get the original port, but that requires
-            // iptables REDIRECT. For simplicity, we use a different approach:
-            //
-            // Each VIP listener accepts connections on ANY port. This is done by
-            // spawning listeners on common ports (22, 80, 443, 5432, 3306, 3389, etc.)
-            // OR by using a wildcard approach.
-            //
-            // Simplest approach: listen on a high port (e.g., 23095) and use SSH
-            // ProxyCommand for SSH. For other apps, the DNS resolver will resolve to
-            // the VIP and the app connects to the VIP:port directly.
-
-            // For each VIP, we'll try to listen on the full range of ports that matter.
-            // The list is the startup-resolved `effective_ports` (built-in
-            // eight ∪ `[tunnel] vip_ports`, deduped) — see `run_tcp_proxy`.
+            // Abort any listeners the previous target left behind so a
+            // reassigned address never keeps forwarding to the previous
+            // service (SEC-70).
             {
-                let mut listeners = active_listeners.lock().await;
-                listeners.insert(vip);
+                let mut handles = listener_handles.lock().await;
+                if let Some(hs) = handles.remove(&vip) {
+                    for h in hs {
+                        h.abort();
+                    }
+                }
+            }
+            {
+                let mut targets = listener_targets.lock().await;
+                targets.insert(vip, target.clone());
             }
 
             // macOS: the VIP pool hands out 127.100.0.N lazily and lo0 has no
@@ -2766,120 +2936,36 @@ async fn run_tcp_proxy(
                 crate::agent::macos_daemon::ensure_vip_alias(vip);
             }
 
+            // For each VIP, listen on the full range of ports that matter:
+            // the startup-resolved `effective_ports` (built-in eight ∪
+            // `[tunnel] vip_ports`, deduped) — see `run_tcp_proxy`.
+            let mut handles = listener_handles.lock().await;
+            let mut hs = Vec::new();
             for &port in &effective_ports {
-                let addr = SocketAddr::new(vip.into(), port);
-                let identity = identity.clone();
-                let ns = ns_server.clone();
-                let name = ztlp_name.clone();
-                let peer = peer_addr;
-                let peer_node_id = peer_node_id;
-                let dns_st = dns_state.clone();
-                let bind = bind_addr.clone();
-                let tls = tls_acceptor.clone();
-                let relay = relay_addr.clone();
-                let fbt = first_byte_timeout.clone();
-                let policy = vip_policy.clone();
+                hs.push(spawn_listener(vip, port, &target));
+            }
+            handles.insert(vip, hs);
+        }
 
-                tokio::spawn(async move {
-                    match bind_vip_listener(addr).await {
-                        Ok(listener) => {
-                            debug!(
-                                "TCP proxy listening on {} for {} (port {})",
-                                addr, name, port
-                            );
-                            loop {
-                                match listener.accept().await {
-                                    Ok((tcp_stream, client_addr)) => {
-                                        // [CWE-284 egi-dcvj] Reject connections from a
-                                        // different local OS user before doing ANYTHING
-                                        // else with this stream — these VIP listeners are
-                                        // loopback-bound and previously trusted every
-                                        // local connection unconditionally, letting any
-                                        // local user/process ride the daemon owner's
-                                        // ZTLP identity.
-                                        if !verify_local_peer(&tcp_stream, peer_policy) {
-                                            continue;
-                                        }
-                                        // Session locked (`freeze`): no new
-                                        // connections; established ones keep
-                                        // running until they idle out.
-                                        if !super::peruser::accept_new_connection(
-                                            super::peruser::is_frozen(),
-                                        ) {
-                                            debug!(
-                                                "frozen: refusing new connection {} -> {}",
-                                                client_addr, name
-                                            );
-                                            continue;
-                                        }
-
-                                        info!(
-                                            "TCP connection {} → {} ({}:{})",
-                                            client_addr,
-                                            name,
-                                            addr.ip(),
-                                            port
-                                        );
-
-                                        // Increment connection count
-                                        {
-                                            let mut st = dns_st.lock().await;
-                                            st.vip_pool.inc_connections(&vip);
-                                        }
-
-                                        let name = name.clone();
-                                        let ns = ns.clone();
-                                        let identity = identity.clone();
-                                        let bind = bind.clone();
-                                        let dns_st = dns_st.clone();
-                                        let tls = tls.clone();
-                                        let relay = relay.clone();
-                                        let fbt = fbt.clone();
-                                        let policy = policy.clone();
-
-                                        tokio::spawn(async move {
-                                            carry_client_connection(
-                                                tcp_stream,
-                                                name,
-                                                port,
-                                                peer,
-                                                peer_node_id,
-                                                identity,
-                                                bind,
-                                                ns,
-                                                tls,
-                                                relay,
-                                                fbt,
-                                                policy,
-                                            )
-                                            .await;
-
-                                            // Decrement connection count
-                                            {
-                                                let mut st = dns_st.lock().await;
-                                                st.vip_pool.dec_connections(&vip);
-                                            }
-                                        });
-                                    }
-                                    Err(e) => {
-                                        debug!("TCP accept error on {}: {}", addr, e);
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            // Port might already be in use — that's OK, but
-                            // promote to warn so operators notice a VIP that
-                            // failed to bind (the 2026-08-30 "silent dead VIP"
-                            // bug was invisible at debug level).
-                            warn!(
-                                "cannot bind VIP {}:{}: {} — seamless access to this \
-                                 host will NOT work until the port is freed",
-                                vip, port, e
-                            );
-                        }
+        // SEC-70: drop bookkeeping for addresses that no longer exist in
+        // the pool (GC'd / released). Their listener tasks are aborted
+        // below so a later re-allocation of the address starts fresh.
+        {
+            let live: std::collections::HashSet<Ipv4Addr> = entries.iter().map(|e| e.0).collect();
+            let mut targets = listener_targets.lock().await;
+            let mut handles = listener_handles.lock().await;
+            targets.retain(|vip, _| live.contains(vip));
+            let dead: Vec<Ipv4Addr> = handles
+                .keys()
+                .filter(|vip| !live.contains(vip))
+                .copied()
+                .collect();
+            for vip in dead {
+                if let Some(hs) = handles.remove(&vip) {
+                    for h in hs {
+                        h.abort();
                     }
-                });
+                }
             }
         }
     }
@@ -6656,6 +6742,18 @@ pub fn ensure_token_file(path: &Path) -> std::io::Result<String> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
     }
+
+    // SEC-71 (CR-62): on Windows the fresh tmp file inherits the token
+    // directory's ACL, which may include local accounts the installer's
+    // hardened token DACL deliberately excludes. Hardening happens AFTER
+    // the secret bytes are written but BEFORE the rename publishes the
+    // file: the window in which the replacement credential exists at an
+    // unprotected path is the write-then-rename interval, and the DACL is
+    // in place before the final path ever carries bearer bytes. If the
+    // existing destination already carries a hardened DACL, preserve it
+    // instead (a previous hardening must not be lost on regeneration).
+    #[cfg(windows)]
+    crate::agent::windows_daemon::harden_token_file_before_publish(&tmp_path, path);
 
     std::fs::rename(&tmp_path, path)?;
 

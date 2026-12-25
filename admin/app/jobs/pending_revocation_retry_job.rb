@@ -32,9 +32,59 @@ class PendingRevocationRetryJob < ApplicationJob
 
     return unless confirmed
 
-    Ztlp::PendingRevocation.confirm!(zone, pr.ns_name)
-    AuditLog.record!("ns.publish_retry", admin: nil, target: zone, status: "ok",
-                                details: { name: pr.ns_name, type: "revoke", result: "confirmed" })
+    # SEC-26: condition confirmation on an unchanged ledger row. A later
+    # revoke! may have refreshed the same row (expanded also_names, or a
+    # re-submission in flight). If the row changed while we verified, we
+    # cannot confirm the expanded operation; leave it pending for the next
+    # cycle. We lock the row, re-check that the snapshot we verified is still
+    # the one on disk, and only then confirm + complete local state.
+    Ztlp::PendingRevocation.transaction do
+      locked = Ztlp::PendingRevocation.lock.find_by(id: pr.id)
+      next unless locked
+      next unless locked.ns_name == pr.ns_name
+      next unless Array(locked.also_names).map(&:to_s) == Array(pr.also_names).map(&:to_s)
+      next if locked.confirmed
+
+      Ztlp::PendingRevocation.confirm!(zone, locked.ns_name)
+      complete_local_state!(zone, locked)
+      AuditLog.record!("ns.publish_retry", admin: nil, target: zone, status: "ok",
+                                  details: { name: locked.ns_name, type: "revoke", result: "confirmed" })
+    end
+  end
+
+  # SEC-26: after the retry confirms a revocation, apply the local state
+  # changes that the controller would have made (UsersController#revoke or
+  # DevicesController#revoke). Idempotent: already-revoked rows are skipped.
+  def complete_local_state!(zone, pr)
+    # The primary name is a user ("steve.users.trs.ztlp") or a device ("stevens-macbook.trs.ztlp").
+    # We need to find the matching local row and apply the same status change
+    # the controller would have made.
+    #
+    # User revocation: set status to "revoked" and revoke all their enrolled devices.
+    if pr.ns_name.end_with?(".users.#{zone.name}")
+      user = zone.users.find_by(ns_name: pr.ns_name)
+      if user && !user.revoked?
+        devices = user.devices.where(status: "enrolled").to_a
+        User.transaction do
+          user.update!(status: "revoked")
+          devices.each { |d| d.update!(status: "revoked", revoked_at: Time.current) }
+        end
+      end
+    # Device revocation: set status to "revoked" and revoked_at.
+    elsif pr.ns_name.end_with?(".#{zone.name}")
+      device = zone.devices.find_by(ns_name: pr.ns_name)
+      if device && !device.revoked?
+        device.update!(status: "revoked", revoked_at: Time.current)
+        # Drop it from the owner's USER devices[] (the revocation already stands).
+        if device.user
+          begin
+            Ztlp::Publisher.publish_user!(device.user)
+          rescue Ztlp::NsClient::NsError
+            # Save-and-warn: the revocation stands; the republish will retry.
+          end
+        end
+      end
+    end
   end
 
   def verify_confirmed?(zone, ns_name)

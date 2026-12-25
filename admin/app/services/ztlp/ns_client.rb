@@ -258,6 +258,11 @@ module Ztlp
     # endpoint stays the documented plaintext default (127.0.0.1), an explicit
     # https configuration is NEVER downgraded to plaintext, and any other
     # scheme is refused.
+    #
+    # SEC-27 fix: URI.parse reports the scheme default port (80/443) even when
+    # the URL has no explicit port, so we cannot use uri.port to distinguish
+    # "no port in URL" from "port matches default". Instead, we check the raw
+    # URL string for an explicit port (://host:port or :port at the end).
     def self.admin_api_uri(base_url = ENV["ZTLP_NS_ADMIN_BASE_URL"], port = nil)
       raw = base_url.to_s.strip
       return URI::HTTP.build(host: "127.0.0.1", port: port.to_s) if raw.empty? # documented default
@@ -273,7 +278,15 @@ module Ztlp
 
       uri = uri.dup
       uri.host = uri.host.to_s.split(":").first.to_s # strip any stray port from the host part
-      uri.port ||= port # keep the URI's own port when present
+      # SEC-27 fix: URI.parse reports the scheme default port (80/443) even when
+      # the URL has no explicit port. To distinguish "explicit :443" from "no port",
+      # check if the raw URL string (after the host) has a :port before the first /.
+      # Example: "https://host:443/path" has explicit port, "https://host/path" does not.
+      after_scheme = raw.sub(/\A[a-z]+:\/\//i, "")
+      authority = after_scheme.split("/", 2).first
+      has_explicit_port = authority.match?(/:\d+\z/)
+      # Use the caller's port only when the URL had no explicit port.
+      uri.port = port if !has_explicit_port && port
       uri.fragment = nil
       uri.query = nil
       uri.user = uri.password = nil # credentials never belong on this endpoint
@@ -282,14 +295,11 @@ module Ztlp
 
     # SEC-27: https gets certificate- and hostname-verified TLS; http stays
     # plaintext (the documented container-network default). The port comes
-    # from the URI when it carries an EXPLICIT one, else the caller's argument.
-    # URI.parse("http://host") reports port 80 (the scheme default), so we
-    # compare against the scheme default to detect "no explicit port".
+    # from the URI (which admin_api_uri sets correctly: explicit port from the
+    # URL, or the caller's port when the URL has none).
     def self.build_admin_http(uri, port)
       host = uri.host.to_s
-      scheme_default = uri.scheme == "https" ? 443 : 80
-      # Use the caller's port when the URI has no explicit port (uri.port == scheme default)
-      actual_port = (uri.port && uri.port != scheme_default) ? uri.port : port
+      actual_port = uri.port || port
       if uri.scheme == "https"
         http = Net::HTTP.new(host, actual_port)
         http.use_ssl = true

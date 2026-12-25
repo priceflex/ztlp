@@ -117,7 +117,8 @@ module Ztlp
         # adopted manually through the panel's adopt! flow).
         foreign_ref = d["owner"].to_s
         @foreign_refs << [ ns_name, foreign_ref ]
-        @errors << "#{ns_name}: owner reference #{foreign_ref} is not a user of this zone (not imported; reconcile the owner first)"
+        @errors << "#{ns_name}: owner reference #{foreign_ref} is not a user of this zone" \
+                   " (not imported; reconcile the owner first)"
         return
       end
       key_source = Assurance::KEY_SOURCES.include?(d["key_source"].to_s) ? d["key_source"].to_s : "unknown"
@@ -221,11 +222,14 @@ module Ztlp
         ns_name_patterns << "#{username}.users.#{@zone.name}"
       else
         # Subzone reference: "steve@branch.trs.ztlp"
-        # Try subzone-specific pattern first: "steve.users.branch.trs.ztlp"
+        # SEC-29 fix: require the exact delegated identity. A subzone reference
+        # must match a user whose ns_name follows the subzone convention
+        # ("steve.users.branch.trs.ztlp"), NOT the parent-zone convention
+        # ("steve.users.trs.ztlp"). The parent-zone fallback would allow
+        # "steve@branch.trs.ztlp" to resolve to a different principal
+        # ("steve.users.trs.ztlp"), which is a security issue.
         subzone_part = zone_part.to_s.delete_suffix(".#{@zone.name}")
         ns_name_patterns << "#{username}.users.#{subzone_part}.#{@zone.name}"
-        # Also try parent zone pattern: "steve.users.trs.ztlp"
-        ns_name_patterns << "#{username}.users.#{@zone.name}"
       end
 
       # Try to find exactly one match across all patterns

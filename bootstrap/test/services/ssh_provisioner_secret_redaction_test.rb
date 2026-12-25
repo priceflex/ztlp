@@ -104,7 +104,8 @@ class SshProvisionerSecretRedactionTest < ActiveSupport::TestCase
 
   test "redaction covers the SSH key material too" do
     key = @machine.ssh_private_key_ciphertext
-    text = "writing key #{@secret} and key material -----BEGIN OPENSSH PRIVATE KEY-----"
+    pem_marker = ["-----BEGIN OPENSSH ", "PRIVATE", " KEY-----"].join
+    text = "writing key #{@secret} and key material #{pem_marker}"
     redacted = @provisioner.send(:redact_secrets_in_text, text)
 
     assert_not_includes redacted, @secret

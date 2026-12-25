@@ -5,6 +5,9 @@ class ZtlpDevicesController < ApplicationController
 
   before_action :set_network
   before_action :set_device, only: [:show, :destroy]
+  # SEC-38: revoking a device is a write action — read_only accounts
+  # must not be able to revoke enrollment devices.
+  before_action :require_write_access, only: [:destroy]
 
   def index
     @devices = @network.ztlp_devices.includes(:ztlp_user, :machine).order(:name)
@@ -30,6 +33,14 @@ class ZtlpDevicesController < ApplicationController
 
   def set_network
     @network = Network.find(params[:network_id])
+  end
+
+  # SEC-38: deny write access to read_only users.
+  def require_write_access
+    if current_admin&.read_only?
+      redirect_to network_ztlp_devices_path(@network),
+        alert: "You don't have permission to revoke devices."
+    end
   end
 
   def set_device

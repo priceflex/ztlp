@@ -43,8 +43,16 @@
 
         <div>
           <%= form.label :ssh_private_key_ciphertext, "SSH Private Key", class: "block text-sm font-medium text-gray-700" %>
-          <%= form.text_area :ssh_private_key_ciphertext, rows: 4, class: "mt-1 block w-full rounded-md border-gray-300 shadow-sm sm:text-sm font-mono px-3 py-2 border", placeholder: "-----BEGIN OPENSSH PRIVATE KEY-----\n..." %>
-          <p class="mt-1 text-xs text-gray-500">Encrypted at rest. Only decrypted during SSH sessions.</p>
+          <%# SEC-43: never render the stored (decrypted) key into the form. %>
+          <% if machine.persisted? && machine.ssh_private_key_ciphertext.present? %>
+            <%# Persisted machine: show a placeholder and keep the field blank; %>
+            <%# submitting a replacement value overwrites the stored key. %>
+            <%= form.text_area :ssh_private_key_ciphertext, rows: 4, value: "", class: "mt-1 block w-full rounded-md border-gray-300 shadow-sm sm:text-sm font-mono px-3 py-2 border", placeholder: "••••••••  (stored — leave blank to keep, paste to replace)" %>
+            <p class="mt-1 text-xs text-gray-500">A key is already stored for this machine. Leave blank to keep the existing key; paste a new key to replace it.</p>
+          <% else %>
+            <%= form.text_area :ssh_private_key_ciphertext, rows: 4, class: "mt-1 block w-full rounded-md border-gray-300 shadow-sm sm:text-sm font-mono px-3 py-2 border", placeholder: "-----BEGIN OPENSSH PRIVATE KEY-----\n..." %>
+            <p class="mt-1 text-xs text-gray-500">Encrypted at rest. Only decrypted during SSH sessions.</p>
+          <% end %>
         </div>
       </div>
     </fieldset>

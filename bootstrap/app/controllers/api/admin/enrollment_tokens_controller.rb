@@ -102,6 +102,13 @@ module Api
       # on failure, never an HTML redirect.
       skip_before_action :require_authentication
       before_action :require_gateway_auth!
+      # SEC-30: minting enrollment tokens is a privileged write. A
+      # read_only gateway admin (or any cookie-session admin that
+      # happens to be resolved through the gateway path) must not be
+      # able to mint credentials.
+      before_action :require_gateway_write_access!
+      # SEC-31: cross-origin state-change guard — see ApplicationController.
+      before_action :reject_cross_origin_state_changes!
 
       # RFC1035 DNS label shape. Matches the HMAC v1 controller exactly
       # so behavior is consistent across both API surfaces.
@@ -194,6 +201,19 @@ module Api
         return if admin
 
         render json: { error: "unauthorized" }, status: :unauthorized
+      end
+
+      # SEC-30: read_only accounts may view but not mutate. The
+      # gateway-auth path resolves an AdminUser; refuse write actions
+      # for accounts whose role is read_only.
+      def require_gateway_write_access!
+        admin = current_admin
+        return unless admin&.read_only?
+
+        render json: {
+          error: "forbidden",
+          message: "Read-only admins do not have write access to this endpoint."
+        }, status: :forbidden
       end
 
       # Find the Network row this token should belong to. Resolution:

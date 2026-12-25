@@ -366,7 +366,10 @@ class SshProvisioner
 
   def generate_and_upload_config(ssh, component)
     config = generate_config(component)
-    deployment&.update!(config_generated: config)
+    # SEC-40: never persist the enrollment secret in deployment history.
+    # Store a redacted snapshot — the real config still goes to the
+    # remote host below; only the stored copy is masked.
+    deployment&.update!(config_generated: redact_config_snapshot(config))
 
     remote_dir = "/etc/ztlp"
     config_path = "#{remote_dir}/#{component}.env"
@@ -385,23 +388,29 @@ class SshProvisioner
 
     config_output = case component
     when "ns"
+      # [SAST: wdx-svfn fix] Previously always generated `false` here,
+      # meaning every Bootstrap-provisioned NS defaulted to OPEN
+      # registration unless an operator manually fixed it post-deploy.
+      # SEC-41: fail CLOSED. An NS with no enrollment secret would
+      # accept unauthenticated registrations, so provisioning an NS
+      # without a configured secret is a hard error instead of
+      # silently emitting REQUIRE_REGISTRATION_AUTH=false.
+      secret = network.enrollment_secret
+      if secret.blank?
+        raise ProvisionError,
+          "Cannot provision NS for zone #{network.zone}: enrollment secret is missing. " \
+          "Generate one on the Network record first — registration auth is required " \
+          "and provisioning fails closed rather than allowing unauthenticated registration."
+      end
       lines = [
         "ZTLP_NS_ZONE=#{network.zone}",
         "ZTLP_NS_PORT=#{ZTLP_PORTS['ns'][:udp]}",
         "ZTLP_NS_STORAGE_MODE=ram_copies",
         "ZTLP_NS_LOG_FORMAT=json",
         "ZTLP_METRICS_PORT=#{ZTLP_PORTS['ns'][:metrics]}",
-        # [SAST: wdx-svfn fix] Previously always generated `false` here,
-        # meaning every Bootstrap-provisioned NS defaulted to OPEN
-        # registration unless an operator manually fixed it post-deploy.
-        # Default to secure (auth required); only fall back to `false`
-        # when the wizard has explicitly opted into dev/demo mode (no
-        # enrollment secret configured at all is the signal for that).
-        "ZTLP_NS_REQUIRE_REGISTRATION_AUTH=#{network.enrollment_secret_ciphertext.present? ? 'true' : 'false'}"
+        "ZTLP_NS_REQUIRE_REGISTRATION_AUTH=true"
       ]
-      if network.enrollment_secret_ciphertext.present?
-        lines << "ZTLP_ENROLLMENT_SECRET=#{network.enrollment_secret_ciphertext}"
-      end
+      lines << "ZTLP_ENROLLMENT_SECRET=#{secret}"
       peers = ns_machines.reject { |m| m.id == machine.id }
       if peers.any?
         peer_list = peers.map { |m| "ztlp_ns@#{m.ip_address}" }.join(",")
@@ -656,11 +665,54 @@ class SshProvisioner
   end
 
   def log(message)
-    safe_msg = message.to_s.encode("UTF-8", invalid: :replace, undef: :replace, replace: "?")
+    # SEC-40: redact secrets before anything is persisted to the
+    # deployment log or the Rails logger.
+    safe_msg = redact_secrets_in_text(message.to_s.encode("UTF-8", invalid: :replace, undef: :replace, replace: "?"))
     @log_lines << "[#{Time.current.strftime('%H:%M:%S')}] #{safe_msg}"
     deployment&.append_log(safe_msg)
     deployment&.save
     Rails.logger.info("[SshProvisioner] #{safe_msg}")
+  end
+
+  # SEC-40: enrollment secrets must never appear in deployment history
+  # (config_generated snapshots, deploy logs) — those are rendered to any
+  # authenticated viewer, including read_only accounts. Redact the
+  # network's enrollment secret (and SSH key material) wherever it shows
+  # up in text we store or log. The real secret still travels to the
+  # remote host inside the config upload; only the stored/logged copies
+  # are masked.
+  REDACTED_PLACEHOLDER = "[REDACTED]"
+
+  def redact_secrets_in_text(text)
+    return text if text.blank?
+
+    secrets = sensitive_values
+    secrets.each do |secret|
+      next if secret.nil? || secret.to_s.length < 8 # avoid masking short/common strings
+
+      text = text.gsub(secret.to_s, REDACTED_PLACEHOLDER)
+    end
+    text
+  end
+
+  def redact_config_snapshot(config)
+    return config if config.blank?
+
+    secret = machine.network&.enrollment_secret
+    return config if secret.blank?
+
+    config.gsub("ZTLP_ENROLLMENT_SECRET=#{secret}",
+                "ZTLP_ENROLLMENT_SECRET=#{REDACTED_PLACEHOLDER}")
+  end
+
+  # Values that must never be persisted in plaintext: the network's
+  # enrollment secret and this machine's SSH key/password material.
+  def sensitive_values
+    values = []
+    values << machine.network&.enrollment_secret
+    values << machine.ssh_private_key_ciphertext
+    values << machine.ssh_password_ciphertext
+    values.compact
   end
 
   def audit!(action, status: "success", details: nil)

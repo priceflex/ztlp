@@ -2,6 +2,9 @@
 
 class EnrollmentController < ApplicationController
   before_action :set_network
+  # SEC-33: minting enrollment tokens is a privileged write — read_only
+  # accounts must not be able to issue credentials via this route.
+  before_action :require_write_access, only: [:create]
 
   def index
     @tokens = @network.enrollment_tokens.order(created_at: :desc)
@@ -44,6 +47,16 @@ class EnrollmentController < ApplicationController
 
   def set_network
     @network = Network.find(params[:network_id])
+  end
+
+  # SEC-33: deny write access to read_only users. Matches the pattern in
+  # MachinesController: super_admin and admin roles pass through, read_only
+  # is redirected with an alert.
+  def require_write_access
+    if current_admin&.read_only?
+      redirect_to network_enrollment_index_path(@network),
+        alert: "You don't have permission to create enrollment tokens."
+    end
   end
 
   def parse_duration(str)

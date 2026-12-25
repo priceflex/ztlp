@@ -12,7 +12,15 @@ class ApplicationController < ActionController::Base
   end
 
   def current_admin
-    return @current_admin if @current_admin
+    # Request-scoped memoization only. Deliberately NOT cached on
+    # session[:admin_user_id]: `trusted_gateway_admin` writes the
+    # resolved gateway admin into the session so later requests in the
+    # same browser session reuse it — but gateway requests are stateless
+    # machine calls, and persisting that identity made later cookie-only
+    # requests in the same session inherit the gateway admin's role
+    # (e.g. a read_only gateway identity surviving into a subsequent
+    # cookie-session request).
+    return @current_admin if defined?(@current_admin) && !@current_admin.nil?
 
     @current_admin = AdminUser.find_by(id: session[:admin_user_id])
     @current_admin ||= trusted_gateway_admin
@@ -42,7 +50,10 @@ class ApplicationController < ActionController::Base
     admin = AdminUser.find_by("LOWER(email) = ?", email)
     return unless admin && !admin.locked?
 
-    session[:admin_user_id] = admin.id
+    # NOTE: intentionally NOT written to session[:admin_user_id].
+    # Gateway requests are stateless machine calls; persisting the
+    # resolved admin into the session let later cookie-only requests in
+    # the same session inherit the gateway admin's identity/role.
     admin.record_login!(request.remote_ip)
     AuditLog.record(
       action: "admin_gateway_login",
@@ -121,5 +132,33 @@ class ApplicationController < ActionController::Base
     unless current_admin&.super_admin?
       redirect_to root_path, alert: "Not authorized."
     end
+  end
+
+  # ── Cross-origin state-change guard (SEC-31) ────────────────────────
+  #
+  # The gateway-auth JSON APIs skip CSRF protection on the theory that
+  # the signed X-ZTLP-* headers are stronger than a CSRF token. That
+  # holds for pure machine clients, but a browser form on an attacker
+  # page can still reach a locally-forwarded Bootstrap listener and
+  # submit url-encoded params; the gateway then injects the victim's
+  # identity and Rails honors the request.
+  #
+  # Machine clients (curl, Z2LS) send no Origin header, so they are
+  # unaffected. Browser-originated requests must present an Origin that
+  # matches the Host we served them on; a foreign Origin is rejected
+  # with 403 before any state change happens.
+  def reject_cross_origin_state_changes!
+    origin = request.headers["Origin"].to_s.strip
+    return if origin.empty? # machine clients — no browser context
+
+    origin_host = begin
+      URI.parse(origin).host
+    rescue URI::InvalidURIError
+      nil
+    end
+
+    return if origin_host.present? && origin_host.casecmp(request.host.to_s).zero?
+
+    render json: { error: "forbidden_origin" }, status: :forbidden
   end
 end

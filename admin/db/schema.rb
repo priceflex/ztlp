@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[7.1].define(version: 2026_12_22_000002) do
+ActiveRecord::Schema[7.1].define(version: 2026_12_25_000001) do
   create_table "admins", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.string "username", null: false
     t.string "display_name", null: false
@@ -172,6 +172,20 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_22_000002) do
     t.datetime "updated_at", null: false
     t.index ["admin_id"], name: "idx_login_challenges_admin"
     t.index ["nonce"], name: "idx_login_challenges_nonce", unique: true
+  end
+
+  create_table "pending_revocations", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "zone_id", null: false
+    t.string "ns_name", null: false
+    t.text "reason"
+    t.text "also_names"
+    t.boolean "confirmed", default: false, null: false
+    t.datetime "confirmed_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["confirmed"], name: "idx_pending_revocations_confirmed"
+    t.index ["zone_id", "ns_name"], name: "idx_pending_revocations_zone_name", unique: true
+    t.index ["zone_id"], name: "idx_pending_revocations_zone"
   end
 
   create_table "policy_rules", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|

@@ -41,6 +41,9 @@ module Ztlp
       check_secret!(relay_secret, "relay secret")
       check_secret!(header_secret, "header secret") if gateway.inject_headers
       check_token!(gateway_token) unless gateway_token.nil?
+      # SEC-25: refuse to generate when a configured NS trust key would be
+      # silently dropped by an unrecognised (custom) image.
+      verify_ns_key_support!(gateway)
       env = [ "#{relay_env(gateway)}=#{relay_secret}" ]
       env << "GATEWAY_HEADER_SECRET=#{header_secret}" if gateway.inject_headers
       image = safe!(gateway.effective_image)
@@ -95,15 +98,52 @@ module Ztlp
     # it ("unexpected argument '--ns-key'"), so the first release carrying it is v0.38.0.
     NS_KEY_MIN_VERSION = "0.38.0"
 
-    # `--ns-key <hex>` when the zone has a well-formed NS key and the image is a release that knows the flag.
+    # `--ns-key <hex>` when the zone has a well-formed NS key and the image
+    # can be proven to know the flag: a release at/above NS_KEY_MIN_VERSION,
+    # or any image once the operator explicitly confirmed custom-build support
+    # (ZTLP_GATEWAY_CUSTOM_NS_KEY=1, SEC-25). A release BELOW the minimum
+    # never gets it: those builds reject the unknown flag and would not start.
     def self.ns_key_args(gateway)
       key = gateway.zone.ns_pubkey_hex.to_s.strip.downcase
       return [] unless key.match?(/\A\h{64}\z/)
 
       version = gateway.effective_image[RELEASE_IMAGE, 1]
-      return [] unless version && Gem::Version.new(version.delete_prefix("v")) >= Gem::Version.new(NS_KEY_MIN_VERSION)
+      return [] if version && Gem::Version.new(version.delete_prefix("v")) < Gem::Version.new(NS_KEY_MIN_VERSION)
+      return [] if version.nil? && !custom_ns_key_opted_in?
 
       [ "--ns-key", key ]
+    end
+
+    # SEC-25: a configured NS trust key must never be silently dropped. An
+    # image whose release pattern is unknown (a custom build) gets the key too
+    # ONLY when the panel is explicitly told the build knows --ns-key
+    # (ZTLP_GATEWAY_CUSTOM_NS_KEY=1); otherwise generation stops with a clear
+    # error instead of starting a legacy-mode gateway whose identity and
+    # admission decisions come from unverified NS records. A release image
+    # older than NS_KEY_MIN_VERSION keeps its documented behaviour (the flag
+    # would stop it from starting): it predates the flag by version.
+    def self.custom_ns_key_opted_in?
+      ENV["ZTLP_GATEWAY_CUSTOM_NS_KEY"].to_s == "1"
+    end
+
+    # Raises Unsafe when a configured NS key would be silently dropped:
+    # unknown (custom) image, no explicit capability opt-in.
+    def self.verify_ns_key_support!(gateway)
+      key = gateway.zone.ns_pubkey_hex.to_s.strip.downcase
+      return if key.blank? || !key.match?(/\A\h{64}\z/)
+      return unless ns_key_args(gateway).empty? # release at/above the minimum: the flag is emitted
+
+      version = gateway.effective_image[RELEASE_IMAGE, 1]
+      return if version # a known older release: it predates the flag (documented, unchanged)
+
+      # Unknown image (custom build): the panel cannot prove the build knows
+      # --ns-key. Never silently start it in legacy mode with a trust key set.
+      return if custom_ns_key_opted_in?
+
+      raise Unsafe, "the zone's name server key is configured but the gateway image " \
+                    "#{gateway.effective_image} is not a release at or above v#{NS_KEY_MIN_VERSION}, " \
+                    "so the panel cannot verify it accepts --ns-key. Use a release image, or set " \
+                    "ZTLP_GATEWAY_CUSTOM_NS_KEY=1 to confirm this custom build supports --ns-key."
     end
 
     # First ZTLP release that ships `ztlp gateway enroll` (docs/PLAN-gateway-tokens.md section 3). Older
@@ -247,6 +287,8 @@ module Ztlp
     # No secrets: values come from .env through compose interpolation.
     def self.compose(gateway)
       relay = gateway.effective_relay
+      # SEC-25: never render a command that silently drops a configured NS key.
+      verify_ns_key_support!(gateway)
       cmd = [ "listen", "--gateway", "--bind", "0.0.0.0:#{gateway.bind_port}", "--key", "/data/identity.json" ]
       gateway.services.where(enabled: true).order(:name).each do |s|
         cmd += [ "--forward", "#{s.name}:#{s.backend.to_s.sub(%r{\Ahttps?://}, '')}" ]

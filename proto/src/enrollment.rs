@@ -973,6 +973,11 @@ pub fn pin_gateway_key(
     // key/value line and before the first `[table]` header. Appending at the
     // end of the file (the pre-fix behaviour) would place the pins inside
     // whatever table the config ends with.
+    //
+    // PR #204 review: if a `pinned_gateway_keys` declaration already exists at
+    // root, REPLACE it with the combined array. Inserting a new declaration
+    // while retaining the old one produces duplicate TOML keys, and the reparse
+    // at line 1009 fails before saving.
     let new_contents = {
         let lines: Vec<&str> = contents.lines().collect();
         let first_table = lines.iter().position(|l| l.trim_start().starts_with('['));
@@ -990,15 +995,24 @@ pub fn pin_gateway_key(
             None => lines.len(),
         };
         let mut out = String::new();
+        let mut inserted = false;
         for (idx, line) in lines.iter().enumerate() {
-            if idx == insert_at {
+            // Replace any existing root-level pinned_gateway_keys line.
+            if !inserted && line.trim_start().starts_with("pinned_gateway_keys") {
                 out.push_str(&keys_toml);
                 out.push('\n');
+                inserted = true;
+                continue;
+            }
+            if idx == insert_at && !inserted {
+                out.push_str(&keys_toml);
+                out.push('\n');
+                inserted = true;
             }
             out.push_str(line);
             out.push('\n');
         }
-        if insert_at == lines.len() {
+        if !inserted {
             out.push_str(&keys_toml);
             out.push('\n');
         }

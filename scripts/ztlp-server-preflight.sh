@@ -73,11 +73,11 @@ fi
 
 if run_ssh "$NS_HOST" "docker inspect ztlp-ns --format '{{range .Config.Env}}{{println .}}{{end}}'" >"$WORK_DIR/ns_env.txt" 2>/dev/null; then
   grep -q 'ZTLP_NS_REQUIRE_REGISTRATION_AUTH=false' "$WORK_DIR/ns_env.txt" && pass "NS registration auth disabled for current bootstrap path" || fail "NS registration auth flag missing"
-  grep -q 'ZTLP_NS_RELAY_RECORDS=name=techrockstars,' "$WORK_DIR/ns_env.txt" && pass "NS relay record typo fixed" || fail "NS relay record still wrong"
+  grep -q "ZTLP_NS_RELAY_RECORDS=name=${RELAY_NAME:-example-relay}," "$WORK_DIR/ns_env.txt" && pass "NS relay record typo fixed" || fail "NS relay record still wrong"
 fi
 
 if run_ssh "$NS_HOST" "docker logs ztlp-ns --tail 20 2>&1" >"$WORK_DIR/ns_logs.txt" 2>/dev/null; then
-  grep -q 'Seeded relay: techrockstars' "$WORK_DIR/ns_logs.txt" && pass "NS seeded relay record on startup" || warn "Did not see relay seeding in recent NS logs"
+  grep -q "Seeded relay: ${RELAY_NAME:-example-relay}" "$WORK_DIR/ns_logs.txt" && pass "NS seeded relay record on startup" || warn "Did not see relay seeding in recent NS logs"
 fi
 
 section "Relay checks (${RELAY_HOST})"

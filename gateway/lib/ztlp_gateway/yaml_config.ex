@@ -34,8 +34,15 @@ defmodule ZtlpGateway.YamlConfig do
             :ok
 
           {:error, errors} ->
-            Logger.error("[ztlp-gateway] Config validation failed:\n" <>
-              Enum.map_join(errors, "\n", &("  - " <> &1)))
+            # [SEC-154 fix] Startup must STOP when an existing config file fails
+            # validation. Previously the error was logged but startup continued
+            # with compiled/default settings, leaving sample web/SSH routes and
+            # allowlists active instead of the intended (empty) configuration.
+            Logger.error(
+              "[ztlp-gateway] Config validation failed for #{path} — refusing to start:\n" <>
+                Enum.map_join(errors, "\n", &("  - " <> &1))
+            )
+
             {:error, errors}
         end
 

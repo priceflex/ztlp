@@ -36,6 +36,8 @@ defmodule ZtlpGateway.Quic.StreamProxy do
     :service,
     :session_id,
     :http_injector,
+    :parent,
+    :parent_ref,
     buf: <<>>,
     tcp_closed: false,
     quic_fin: false,
@@ -43,6 +45,21 @@ defmodule ZtlpGateway.Quic.StreamProxy do
   ]
 
   def start(args), do: GenServer.start(__MODULE__, args)
+
+  @doc """
+  Stop the StreamProxy process (and close its backend socket via terminate/2).
+  Used by the parent connection when a stream handoff fails (SEC-160).
+  """
+  @spec stop(pid()) :: :ok
+  def stop(pid) do
+    if Process.alive?(pid) do
+      GenServer.stop(pid, :normal, 1_000)
+    else
+      :ok
+    end
+  catch
+    :exit, _ -> :ok
+  end
 
   @impl true
   def init(args) do
@@ -52,10 +69,23 @@ defmodule ZtlpGateway.Quic.StreamProxy do
       identity: args.identity,
       service: args.service,
       session_id: args.session_id,
-      http_injector: HttpHeaderInjector.stream_new(args.identity, args.service, args.backend)
+      http_injector: HttpHeaderInjector.stream_new(args.identity, args.service, args.backend),
+      # [SEC-160 fix] Monitor the parent QUIC connection so this proxy stops
+      # (and closes its backend socket) when the connection ends — even if the
+      # stream handoff failed and no one else is tracking this process.
+      parent: Map.get(args, :parent),
+      parent_ref: safe_monitor(Map.get(args, :parent))
     }
 
     {:ok, state, {:continue, :connect}}
+  end
+
+  defp safe_monitor(nil), do: nil
+
+  defp safe_monitor(pid) when is_pid(pid) do
+    Process.monitor(pid)
+  rescue
+    _ -> nil
   end
 
   @impl true
@@ -122,6 +152,13 @@ defmodule ZtlpGateway.Quic.StreamProxy do
   end
 
   def handle_info({:quic, _evt, _h, _}, state), do: {:noreply, state}
+
+  # [SEC-160 fix] Parent QUIC connection died — stop this proxy and close the
+  # backend socket (terminate/2 handles the close). Without this, a proxy whose
+  # handoff failed would outlive its connection and leak the socket.
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{parent_ref: ref} = state) do
+    {:stop, :normal, %{state | sock: nil}}
+  end
 
   # --- TCP -> QUIC -------------------------------------------------------------
 

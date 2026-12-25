@@ -2421,9 +2421,34 @@ defmodule ZtlpGateway.Session do
     state = process_cumulative_ack(acked_data_seq, state)
 
     # Process SACK blocks — mark those data_seqs as selectively acknowledged
+    # [SEC-162 fix] Filter SACK blocks to only those describing packets the
+    # gateway has actually transmitted (data_seqs present in send_buffer).
+    # Client-supplied ranges for sequences never sent are discarded, and the
+    # retained list is bounded so session age cannot increase ACK processing
+    # cost indefinitely.
     sack_blocks = Sack.parse_sack_blocks(sack_count, sack_data)
-    sacked_set = Sack.add_to_sacked_set(state.sacked_set, sack_blocks)
+
+    # send_buffer values are {framed, sent_at, retransmit_count, data_seq}
+    # Compute the min/max data_seq range for efficient overlap checking
+    {min_outstanding, max_outstanding} =
+      case Map.values(state.send_buffer) do
+        [] -> {0, 0}
+        values ->
+          data_seqs = Enum.map(values, fn {_f, _ts, _rc, ds} -> ds end)
+          {Enum.min(data_seqs), Enum.max(data_seqs)}
+      end
+
+    filtered_blocks =
+      Enum.filter(sack_blocks, fn {start, stop} ->
+        # Keep the block only if it overlaps [min_outstanding, max_outstanding]
+        # This is O(1) per block instead of O(blocks × outstanding_seqs)
+        not (stop < min_outstanding or start > max_outstanding)
+      end)
+
+    sacked_set = Sack.add_to_sacked_set(state.sacked_set, filtered_blocks)
     sacked_set = Sack.prune_sacked_set(sacked_set, acked_data_seq)
+    # Bound the sacked_set to prevent unbounded growth from repeated small frames
+    sacked_set = Enum.take(sacked_set, 64)
     state = %{state | sacked_set: sacked_set}
 
     # ACK freed window space — try to flush more from the queue

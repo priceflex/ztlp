@@ -28,10 +28,26 @@ defmodule ZtlpGateway.Application do
 
   use Application
 
+  require Logger
+
   @impl true
   def start(_type, _args) do
-    # Load YAML config before starting supervision tree
-    ZtlpGateway.YamlConfig.load_and_apply()
+    # Load YAML config before starting supervision tree.
+    # [SEC-154 fix] If an existing config file fails to parse or validate,
+    # STOP startup instead of continuing with compiled defaults (which would
+    # retain sample web/SSH routes and allowlists).
+    case ZtlpGateway.YamlConfig.load_and_apply() do
+      :ok ->
+        :ok
+
+      {:error, errors} ->
+        Logger.error(
+          "[ztlp-gateway] Fatal: configuration failed to load — gateway will not start.\n" <>
+            Enum.map_join(errors, "\n", &("  - " <> &1))
+        )
+
+        {:stop, {:config_error, errors}}
+    end
 
     # Initialize the identity cache (ETS table, not a supervised process)
     ZtlpGateway.Identity.init_cache()

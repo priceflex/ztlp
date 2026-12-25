@@ -185,18 +185,20 @@ defmodule ZtlpGateway.Listener do
     max = Config.get(:max_sessions)
 
     if current < max do
-      # Session deduplication: if an existing session is already registered
-      # from this client address, terminate it before creating a new one.
-      # This prevents session accumulation when VPN extensions reconnect
-      # frequently (new handshake from same {ip, port}).
+      # [SEC-159 fix] Do NOT terminate an existing session solely because a
+      # HELLO prefix arrived from a matching source tuple. UDP source addresses
+      # are not authenticated, so an off-path attacker who spoofs a client's
+      # {ip, port} could destroy that client's active session (routing entry +
+      # process) before any authentication happens. The old session stays
+      # active; the new HELLO is treated as a fresh session attempt and the
+      # replacement decision is made by the new session once it authenticates
+      # and proves authority over the client address (see Session handshake).
       case SessionRegistry.lookup_by_addr(client_addr) do
-        {:ok, {old_sid, old_pid}} ->
-          Logger.info("[Listener] Replacing session #{Base.encode16(old_sid)} from #{inspect(client_addr)} — new HELLO received")
-          # Unregister first so stale routing/cleanup from the old session cannot poison
-          # the replacement session that is about to claim the same client_addr.
-          SessionRegistry.unregister(old_sid, old_pid)
-          # Use DynamicSupervisor.terminate_child for clean shutdown under supervision tree
-          DynamicSupervisor.terminate_child(ZtlpGateway.SessionSupervisor, old_pid)
+        {:ok, {old_sid, _old_pid}} ->
+          Logger.info(
+            "[Listener] HELLO from #{inspect(client_addr)} while session " <>
+              "#{Base.encode16(old_sid)} is active — keeping existing session (SEC-159)"
+          )
 
         :error ->
           :ok

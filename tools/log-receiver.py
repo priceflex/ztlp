@@ -52,6 +52,19 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             _worker_semaphore.release()
             raise
 
+    def process_request_thread(self, request, client_address):
+        # SEC-XX: release the worker permit when the handler finishes.
+        # process_request() above acquires one permit per connection;
+        # without this override the permit leaks on every completed or
+        # timed-out request, so after MAX_WORKERS *accepted* connections
+        # (not concurrent ones) the receiver rejects every later
+        # connection until restart.
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            _worker_semaphore.release()
+
+
 LOG_DIR = os.path.expanduser("~/ztlp-logs")
 os.makedirs(LOG_DIR, exist_ok=True)
 

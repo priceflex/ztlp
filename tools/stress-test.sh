@@ -30,7 +30,7 @@ RESULTS="$RUN_DIR/ztlp-stress-results.txt"
 # logs. Collect the app's current log contents into the private workspace
 # before each check (via `log stream` for the unified log, plus any debug
 # file the app may already write) so the counts reflect real reconnects.
-ZTLP_APP_LOG="${ZTL…G:-}"
+ZTLP_APP_LOG="${ZTLP_APP_LOG:-}"
 collect_app_log() {
     # Snapshot the app's log output into $LOG without clobbering a
     # concurrent writer. Prefer an explicit app log file when provided;

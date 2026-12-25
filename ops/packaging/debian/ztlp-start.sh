@@ -41,6 +41,13 @@ fi
 
 # Hand off to the real release startup script with the same arguments.
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# Load the sibling settings file written by packaging (build-deb.sh records
+# ZTLP_RELEASE_BIN=<component> here). Without it the wrapper falls through to
+# the generic `ztlp_start` / `$1` candidates below, which do not exist in a
+# packaged release, so every packaged service fails to start.
+if [ -f "$SCRIPT_DIR/ztlp-start.env" ]; then
+    . "$SCRIPT_DIR/ztlp-start.env"
+fi
 REAL="$SCRIPT_DIR/${ZTLP_RELEASE_BIN:-ztlp_start}"
 if [ ! -x "$REAL" ]; then
     # Mix release layout: bin/<app> is a wrapper around bin/<app>_start.

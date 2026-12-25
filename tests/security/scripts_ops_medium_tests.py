@@ -204,7 +204,7 @@ class Sec046TunnelDemoCleanup(unittest.TestCase):
         self.assertNotIn("rm -rf \"$HOME/.ztlp/users\"", src.replace("'", '"'))
         # Demonstration identities must live in a separate, script-created
         # state directory (the private workspace), not shared user state.
-        self.assertRegex(src, r"DEMO_STATE_DIR|ZTL…TAIL",
+        self.assertRegex(src, r"DEMO_STATE_DIR|ZTL_TAIL",
                          "demo identities need a separate state directory")
         self.assertNotRegex(src, r"create-user[^\n]*--state-dir[^\n]*\$HOME",
                             "create-user must not write identities into shared HOME state")

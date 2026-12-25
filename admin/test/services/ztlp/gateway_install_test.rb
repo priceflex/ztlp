@@ -183,8 +183,37 @@ class GatewayInstallTest < ActiveSupport::TestCase
     end
   end
 
-  test "no --ns-key for a custom image whose version is unknown" do
+  # SEC-25: a configured NS key must never be silently dropped. An unknown
+  # (custom) image without an explicit capability statement stops generation.
+  test "SEC-25: a custom image with an unknown version and a configured NS key stops generation" do
     @zone.update!(ns_pubkey_hex: NS_KEY)
+    @gw.update!(image_tag: "registry.example/gw:latest")
+    err = assert_raises(Ztlp::GatewayInstall::Unsafe) { compose_args }
+    assert_match(/ns-key/, err.message)
+    assert_match(/ZTLP_GATEWAY_CUSTOM_NS_KEY/, err.message)
+  end
+
+  test "SEC-25: an explicitly confirmed custom build gets --ns-key" do
+    @zone.update!(ns_pubkey_hex: NS_KEY)
+    @gw.update!(image_tag: "registry.example/gw:latest")
+    old = ENV["ZTLP_GATEWAY_CUSTOM_NS_KEY"]
+    ENV["ZTLP_GATEWAY_CUSTOM_NS_KEY"] = "1"
+    args = compose_args
+    i = args.index("--ns-key")
+    assert i, "expected --ns-key in #{args.inspect}"
+    assert_equal NS_KEY, args[i + 1]
+  ensure
+    old.nil? ? ENV.delete("ZTLP_GATEWAY_CUSTOM_NS_KEY") : ENV["ZTLP_GATEWAY_CUSTOM_NS_KEY"] = old
+  end
+
+  test "SEC-25: the same custom image still installs when the zone has no NS key" do
+    @zone.update!(ns_pubkey_hex: nil)
+    @gw.update!(image_tag: "registry.example/gw:latest")
+    refute_includes compose_args, "--ns-key"
+  end
+
+  test "no --ns-key for a custom image whose version is unknown" do
+    @zone.update!(ns_pubkey_hex: nil)
     @gw.update!(image_tag: "registry.example/gw:latest")
     refute_includes compose_args, "--ns-key"
   end

@@ -207,6 +207,17 @@ class DevicesControllerTest < ActionDispatch::IntegrationTest
     assert_equal "enrolled", @laptop.reload.status
   end
 
+  # SEC-26: an unconfirmed revocation (the ack was not proven by an
+  # authenticated read-back) must NOT change anything in the panel.
+  test "revoke is fail-closed: an unconfirmed ack changes nothing" do
+    Ztlp::Publisher.expects(:revoke!).raises(Ztlp::NsClient::UnconfirmedReceipt)
+    Ztlp::Publisher.expects(:publish_user!).never
+    post revoke_device_path(@laptop), params: { reason: "stolen" }
+    assert_equal "enrolled", @laptop.reload.status
+    follow_redirect!
+    assert_select "[data-toast]", /NOT revoked.*confirm/i
+  end
+
   test "revoke is fail-closed: an NS refusal changes nothing" do
     Ztlp::Publisher.expects(:revoke!).raises(Ztlp::NsClient::NsError.new(0x00, "no_authority"))
     Ztlp::Publisher.expects(:publish_user!).never

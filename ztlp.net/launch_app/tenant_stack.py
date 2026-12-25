@@ -250,6 +250,39 @@ def allocate_tenant_ports(
     return TenantPorts(slug=slug, ns_port=chosen[0], relay_port=chosen[1])
 
 
+def _decode_dotenv_double_quoted(inner: str) -> str:
+    """Decode escape sequences emitted by _quote_dotenv_literal (app.py).
+
+    The writer escapes backslash -> double-backslash,
+    double-quote -> backslash-quote, and
+    ``$`` -> ``$$`` inside double quotes.  Compose's env_file parser
+    decodes those back; our _parse_env_file must do the same so callers
+    get the original value, not the encoded one.  Unquoted and
+    single-quoted values are taken verbatim (no interpolation).
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch == "\\" and i + 1 < len(inner):
+            nxt = inner[i + 1]
+            if nxt == "\\":
+                out.append("\\")
+            elif nxt == '"':
+                out.append('"')
+            else:
+                out.append(ch)
+            i += 2
+            continue
+        if ch == "$" and i + 1 < len(inner) and inner[i + 1] == "$":
+            out.append("$")
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _parse_env_file(path: str) -> Dict[str, str]:
     parsed: Dict[str, str] = {}
     if not os.path.exists(path):
@@ -265,7 +298,14 @@ def _parse_env_file(path: str) -> Dict[str, str]:
             # double-quoted values are common. Compose env_file and
             # python-dotenv both honour this; our writer (_quote_dotenv_literal)
             # emits double-quoted values for user-supplied strings.
-            if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+            # Double-quoted values also decode the escape sequences the
+            # writer emits (CodeRabbit PR #198: doubled dollar -> dollar,
+            # doubled backslash -> backslash, backslash-quote -> quote) so
+            # callers receive the original value, not the encoded one.
+            # Single-quoted and unquoted values are literal.
+            if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+                v = _decode_dotenv_double_quoted(v[1:-1])
+            elif len(v) >= 2 and v[0] == "'" and v[-1] == "'":
                 v = v[1:-1]
             parsed[k.strip()] = v
     return parsed

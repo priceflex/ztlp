@@ -437,5 +437,70 @@ class SEC115DotenvRoundTripTest(unittest.TestCase):
         self.assertEqual(parsed, value)
 
 
+class SEC115ParseEnvFileDecodeTest(unittest.TestCase):
+    """CodeRabbit PR #198: _parse_env_file must decode the escape
+    sequences emitted by _quote_dotenv_literal for double-quoted values
+    so callers receive the original value, not the encoded one.
+    Unquoted and single-quoted values stay verbatim (no interpolation).
+    """
+
+    def _write_env(self, tmp, name, value, quote_style="double"):
+        """Write a single KEY=value line using the given quoting style."""
+        from launch_app.app import _quote_dotenv_literal
+        path = os.path.join(tmp, name)
+        if quote_style == "double":
+            line = f"TEST_KEY={_quote_dotenv_literal(value)}"
+        elif quote_style == "single":
+            line = f"TEST_KEY='{value}'"
+        else:
+            line = f"TEST_KEY={value}"
+        with open(path, "w") as fh:
+            fh.write(line + "\n")
+        return path
+
+    def test_dollar_sign_roundtrip(self):
+        from launch_app.tenant_stack import _parse_env_file
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_env(tmp, "secrets.env", "Alice$Bob")
+            result = _parse_env_file(path)
+            self.assertEqual(result["TEST_KEY"], "Alice$Bob")
+
+    def test_backslash_roundtrip(self):
+        from launch_app.tenant_stack import _parse_env_file
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_env(tmp, "secrets.env", "path\\")
+            result = _parse_env_file(path)
+            self.assertEqual(result["TEST_KEY"], "path\\")
+
+    def test_double_quote_roundtrip(self):
+        from launch_app.tenant_stack import _parse_env_file
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_env(tmp, "secrets.env", 'say "hi"')
+            result = _parse_env_file(path)
+            self.assertEqual(result["TEST_KEY"], 'say "hi"')
+
+    def test_combined_special_chars(self):
+        from launch_app.tenant_stack import _parse_env_file
+        with tempfile.TemporaryDirectory() as tmp:
+            value = "O'Brien $50 \\back quote\""
+            path = self._write_env(tmp, "secrets.env", value)
+            result = _parse_env_file(path)
+            self.assertEqual(result["TEST_KEY"], value)
+
+    def test_single_quoted_is_literal(self):
+        from launch_app.tenant_stack import _parse_env_file
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_env(tmp, "secrets.env", "literal\\value", quote_style="single")
+            result = _parse_env_file(path)
+            self.assertEqual(result["TEST_KEY"], "literal\\value")
+
+    def test_unquoted_is_literal_no_env_expansion(self):
+        from launch_app.tenant_stack import _parse_env_file
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_env(tmp, "secrets.env", "$LAUNCH_TOKEN_SECRET", quote_style="plain")
+            result = _parse_env_file(path)
+            self.assertEqual(result["TEST_KEY"], "$LAUNCH_TOKEN_SECRET")
+
+
 if __name__ == "__main__":
     unittest.main()

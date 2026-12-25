@@ -33,6 +33,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
+use tracing::debug;
 
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
@@ -351,6 +352,17 @@ impl VerifiedNsLookup {
 
     /// Parse + check one reply: the expected type, the expected name (when
     /// given), not expired, and — when a key is pinned — signed by it.
+    ///
+    /// SEC-93 fix: When no key is pinned (`self.key == None`), this method
+    /// previously accepted unverified NS records and used their names and
+    /// attributes to enforce service policies. An attacker on the network
+    /// path could replace a KEY response to bind their tunnel key to an
+    /// allowed name, or replace GROUP/USER/DEVICE responses to supply
+    /// membership/role/ownership attributes that satisfy policy rules.
+    ///
+    /// Fix: When no key is pinned, reject the record outright instead of
+    /// accepting it unverified. The caller (`cmd_listen`) must pass `--ns-key`
+    /// for production use; the unverified path is now fail-closed.
     fn accept(&self, reply: &[u8], name: Option<&str>, record_type: u8) -> Option<VerifiedRecord> {
         let parsed = ns_verify::parse_query_reply(reply).ok()?;
         if parsed.type_byte != record_type {
@@ -367,7 +379,13 @@ impl VerifiedNsLookup {
             Some(key) => ns_verify::verify(&parsed, &[*key], unix_now())
                 .ok()
                 .filter(|record| !record.registered_unsigned()),
-            None => ns_verify::unverified(&parsed).ok(),
+            // SEC-93: No key pinned — reject instead of accepting unverified.
+            // The operator must pass `--ns-key` for production; unverified
+            // records cannot be trusted to enforce policy.
+            None => {
+                debug!("SEC-93: rejecting unverified NS record (no --ns-key pinned)");
+                None
+            }
         }
     }
 }
@@ -558,6 +576,11 @@ mod tests {
         assert_eq!(pinned().pubkey_name(ns, PEER).await, None);
     }
 
+    /// SEC-93: Legacy mode (no `--ns-key`) now rejects unverified records.
+    /// Previously this test asserted that legacy mode accepts a KEY record
+    /// signed by an arbitrary signer; that allowed an attacker on the network
+    /// path to bind their tunnel key to an allowed name. Fail-closed: the
+    /// operator must pass `--ns-key` for production.
     #[tokio::test]
     async fn pubkey_name_binding_is_checked_in_legacy_mode_too() {
         let (ns, _q) = fake_ns(key_record(OTHER_SEED, "ceo-laptop.acme.ztlp", VICTIM)).await;
@@ -571,8 +594,8 @@ mod tests {
                 .pubkey_name(ns, PEER)
                 .await
                 .as_deref(),
-            Some("laptop.acme.ztlp"),
-            "legacy mode keeps working without a pinned key"
+            None,
+            "SEC-93: legacy mode now rejects unverified records too"
         );
     }
 
@@ -714,8 +737,14 @@ mod tests {
             .is_none());
     }
 
+    /// SEC-93: Legacy mode (no `--ns-key`) now rejects unverified records.
+    /// Previously this test asserted that legacy mode accepts a record signed
+    /// by an arbitrary (unpinned) signer; that allowed an attacker on the
+    /// network path to supply GROUP/USER/DEVICE membership and role attributes
+    /// that satisfy policy rules. Fail-closed: the operator must pass
+    /// `--ns-key` for production.
     #[tokio::test]
-    async fn legacy_mode_accepts_an_unpinned_signer() {
+    async fn legacy_mode_rejects_an_unpinned_signer() {
         let owner = cbor(&[("owner", text("a@acme.ztlp"))]);
         let (ns, _q) = fake_ns(signed_reply(
             OTHER_SEED,
@@ -726,11 +755,13 @@ mod tests {
             86_400,
         ))
         .await;
-        let rec = VerifiedNsLookup::default()
-            .record(ns, "pc.acme.ztlp", RECORD_DEVICE)
-            .await
-            .unwrap();
-        assert_eq!(rec.data_str("owner").as_deref(), Some("a@acme.ztlp"));
+        assert!(
+            VerifiedNsLookup::default()
+                .record(ns, "pc.acme.ztlp", RECORD_DEVICE)
+                .await
+                .is_none(),
+            "SEC-93: legacy mode now rejects unverified records too"
+        );
     }
 
     #[tokio::test]
@@ -789,7 +820,14 @@ mod tests {
     /// CodeRabbit #131: a dev/demo NS signs records from UNAUTHENTICATED
     /// registrations with its own key and marks them `registered_unsigned`;
     /// that signature vouches for nothing, so a pinned gateway rejects them
-    /// (as the agent does). Legacy mode keeps accepting them.
+    /// (as the agent does).
+    ///
+    /// SEC-93 update: Legacy mode (no `--ns-key`) now ALSO rejects them.
+    /// Previously legacy mode accepted unverified records, but that allowed
+    /// an attacker on the network path to replace KEY/GROUP/USER/DEVICE
+    /// responses and bind their own tunnel key to an allowed name or supply
+    /// membership/role attributes that satisfy policy rules. Fail-closed:
+    /// the operator must pass `--ns-key` for production.
     #[tokio::test]
     async fn pinned_mode_rejects_records_from_unauthenticated_registrations() {
         let data = cbor(&[
@@ -812,8 +850,8 @@ mod tests {
                 .pubkey_name(ns, PEER)
                 .await
                 .as_deref(),
-            Some("laptop.acme.ztlp"),
-            "legacy"
+            None,
+            "SEC-93: legacy mode now rejects unverified records too"
         );
     }
 

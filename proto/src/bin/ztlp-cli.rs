@@ -137,6 +137,61 @@ fn load_config() -> Config {
     Config::default()
 }
 
+/// SEC-87 fix: Load the configured gateway key pins (base64-encoded 32-byte
+/// X25519 static keys) from `~/.ztlp/config.toml`.
+///
+/// The public pinning API (`ztlp_pin_gateway_key`) promises that subsequent
+/// connections reject gateways whose static key does not match a pin. The
+/// legacy connection paths (serial + parallel) previously finalized sessions
+/// without comparing the responder's static key with these pins, so a
+/// redirected connection could authenticate the wrong gateway.
+///
+/// Returns the decoded pins (empty when none are configured — backward
+/// compatible: an empty pin list accepts any peer, matching
+/// `HandshakeContext::verify_gateway_pin` semantics).
+fn load_gateway_pins() -> Vec<[u8; 32]> {
+    use base64::Engine;
+
+    let cfg = load_config();
+    let mut pins = Vec::with_capacity(cfg.pinned_gateway_keys.len());
+    for key in &cfg.pinned_gateway_keys {
+        match base64::engine::general_purpose::STANDARD.decode(key.trim()) {
+            Ok(bytes) if bytes.len() == 32 => {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&bytes);
+                pins.push(arr);
+            }
+            Ok(bytes) => {
+                warn!(
+                    "config pinned_gateway_keys entry is {} bytes (expected 32); ignoring",
+                    bytes.len()
+                );
+            }
+            Err(e) => {
+                warn!("config pinned_gateway_keys entry is not valid base64: {e}; ignoring");
+            }
+        }
+    }
+    pins
+}
+
+/// SEC-87 fix: Verify the handshake responder's static key against the
+/// configured gateway pins BEFORE finalizing a legacy session.
+///
+/// Fail closed: when pins are configured and the responder's key is
+/// unavailable or mismatches, the session is rejected. When no pins are
+/// configured the handshake is accepted (backward compatible).
+fn verify_legacy_gateway_pin(
+    ctx: &ztlp_proto::handshake::HandshakeContext,
+    pins: &[[u8; 32]],
+) -> Result<(), String> {
+    if pins.is_empty() {
+        return Ok(());
+    }
+    ctx.verify_gateway_pin(pins)
+        .map_err(|e| format!("gateway pin verification failed: {e}"))
+}
+
 // ─── CLI Definition ─────────────────────────────────────────────────────────
 
 /// ztlp — Zero Trust Layer Protocol CLI
@@ -2462,6 +2517,77 @@ fn c_magenta(s: &str) -> String {
 
 // ─── Subcommand Implementations ─────────────────────────────────────────────
 
+/// SEC-86 fix: Write a credential file atomically with owner-only (0600)
+/// permissions AT CREATION TIME. The pre-fix pattern (fs::write then
+/// set_permissions) leaves a window where another local account with a
+/// traversable parent path can open the file before permissions tighten —
+/// and tightening afterwards does not revoke an already-open descriptor.
+///
+/// Strategy: create a sibling temp file with mode 0600 from the start
+/// (OpenOptions::mode on Unix applies at open), write the secret into it,
+/// then atomically rename over the destination. Failures to establish
+/// permissions propagate to the caller.
+#[cfg(unix)]
+fn write_secret_file_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let parent = path.parent().unwrap_or(Path::new("."));
+
+    // Ensure the parent directory exists and is private (0700) so a
+    // traversable parent cannot expose the temp file either.
+    std::fs::create_dir_all(parent)?;
+    let dir = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o700)
+        .open(parent);
+    // Opening an existing dir with mode is a no-op on permissions; only
+    // newly created dirs get 0700. Best-effort tighten for existing dirs
+    // created by older versions:
+    if let Ok(d) = dir {
+        drop(d);
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+
+    // Sibling temp file in the SAME directory (required for atomic rename).
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}-{:?}",
+        path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "ztlp".to_string()),
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0),
+    ));
+
+    // Open with 0600 AT CREATE TIME — the secret never exists on disk
+    // with looser permissions.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    // Enforce the mode even if the file already existed (create_new fails
+    // then, but be explicit) — and propagate any failure.
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    drop(file);
+
+    // Atomic replace: the destination is never observable half-written,
+    // and the temp file (already 0600) becomes the destination.
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_secret_file_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, contents)
+}
+
 /// `ztlp keygen` — Generate a new ZTLP identity
 fn cmd_keygen(
     output: &Option<PathBuf>,
@@ -2500,17 +2626,9 @@ fn cmd_keygen(
 
             match output {
                 Some(path) => {
-                    // Ensure parent directory exists
-                    if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::write(path, &json)?;
-                    // Set restrictive permissions on key file
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-                    }
+                    // SEC-86 fix: Create the file with 0600 at open time and
+                    // write atomically; permission failures propagate.
+                    write_secret_file_private(path, json.as_bytes())?;
                     eprintln!(
                         "\n{}",
                         c_green(&format!("✓ Identity saved to {}", path.display()))
@@ -2533,15 +2651,9 @@ fn cmd_keygen(
 
             match output {
                 Some(path) => {
-                    if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::write(path, &output_str)?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-                    }
+                    // SEC-86 fix: Create the file with 0600 at open time and
+                    // write atomically; permission failures propagate.
+                    write_secret_file_private(path, output_str.as_bytes())?;
                     eprintln!(
                         "\n{}",
                         c_green(&format!("✓ Identity saved to {}", path.display()))
@@ -4274,6 +4386,15 @@ Only enable for legacy NAT-traversal compatibility."
                 .report_handshake_success(attempt_addr, handshake_time);
         }
         let peer_node_id = NodeId::from_bytes(recv2_header.src_node_id);
+
+        // SEC-87 fix: Verify the responder's static key against the
+        // configured gateway pins BEFORE finalizing the legacy session.
+        // Fail closed on mismatch so a redirected connection cannot
+        // authenticate the wrong gateway.
+        let gateway_pins = load_gateway_pins();
+        verify_legacy_gateway_pin(&ctx, &gateway_pins)
+            .map_err(|e| format!("gateway pin verification failed: {e}"))?;
+
         let (_transport, session) =
             ctx.finalize_with_format(peer_node_id, session_id, data_format)?;
 
@@ -4836,7 +4957,11 @@ Only enable for legacy NAT-traversal compatibility."
         let ep = QuicClientEndpoint::new_with_socket(QuicEndpointConfig::default(), std_socket)
             .await
             .map_err(|e| format!("persistent endpoint init: {}", e))?;
-        ep.connect_peer(peer_addr, "localhost")
+        // SEC-88 fix: Pass the resolved certificate expectation into the
+        // persistent endpoint path so it enforces the same certificate
+        // decision as ordinary QUIC (the non-persistent path below passes
+        // `ns_expect.clone()` to `connect_with_socket_for_service`).
+        ep.connect_peer_with_expect(peer_addr, "localhost", ns_expect.clone())
             .await
             .map_err(|e| format!("persistent endpoint connect: {}", e))?
     } else {
@@ -5231,6 +5356,14 @@ async fn run_parallel_session_inner(
     }
 
     let peer_node_id = NodeId::from_bytes(recv2_header.src_node_id);
+
+    // SEC-87 fix: Verify the responder's static key against the
+    // configured gateway pins BEFORE finalizing the parallel legacy
+    // session. Fail closed on mismatch.
+    let gateway_pins = load_gateway_pins();
+    verify_legacy_gateway_pin(&ctx, &gateway_pins)
+        .map_err(|e| format!("gateway pin verification failed: {e}"))?;
+
     let (_transport, session) = ctx
         .finalize_with_format(peer_node_id, session_id, data_format)
         .map_err(|e| e.to_string())?;

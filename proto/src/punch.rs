@@ -587,6 +587,15 @@ pub async fn execute_punch(
                 let data = &buf[..len];
 
                 if is_punch_packet(data) {
+                    // SEC-96 fix: Validate that the punch response comes from
+                    // one of the expected peer endpoints BEFORE returning it.
+                    // Without this check, an attacker on the network can send
+                    // a single punch byte from any address and redirect the
+                    // tunnel to their own endpoint.
+                    if !target_addrs.contains(&from) {
+                        debug!("punch: ignoring punch from {} (not in target set)", from);
+                        continue;
+                    }
                     info!("punch: received punch from {} — NAT opened!", from);
                     return Ok::<SocketAddr, PunchError>(from);
                 }

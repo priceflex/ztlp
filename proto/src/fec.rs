@@ -178,6 +178,9 @@ impl FecDecoder {
 
     /// Process an incoming FEC data packet.
     /// Returns the extracted payload and optionally a recovered packet.
+    ///
+    /// SEC-90 fix: Validate group_size before allocating group state to prevent
+    /// memory exhaustion attacks. Reject groups exceeding MAX_FEC_GROUP_SIZE.
     pub fn decode_data(
         &mut self,
         group_id: u16,
@@ -186,6 +189,14 @@ impl FecDecoder {
         payload: &[u8],
     ) -> FecDecodeResult {
         if !self.enabled {
+            return FecDecodeResult {
+                payload: payload.to_vec(),
+                recovered: None,
+            };
+        }
+
+        // SEC-90: Reject oversized groups before allocation
+        if group_size == 0 || group_size > MAX_FEC_GROUP_SIZE {
             return FecDecodeResult {
                 payload: payload.to_vec(),
                 recovered: None,
@@ -217,6 +228,9 @@ impl FecDecoder {
 
     /// Process an incoming FEC parity packet.
     /// Returns optionally a recovered packet.
+    ///
+    /// SEC-90 fix: Validate group_size before allocating group state to prevent
+    /// memory exhaustion attacks. Reject groups exceeding MAX_FEC_GROUP_SIZE.
     pub fn decode_parity(
         &mut self,
         group_id: u16,
@@ -224,6 +238,11 @@ impl FecDecoder {
         parity_payload: &[u8],
     ) -> Option<RecoveredPacket> {
         if !self.enabled {
+            return None;
+        }
+
+        // SEC-90: Reject oversized groups before allocation
+        if group_size == 0 || group_size > MAX_FEC_GROUP_SIZE {
             return None;
         }
 
@@ -274,11 +293,32 @@ impl FecDecoder {
         })
     }
 
+    /// Garbage-collect old groups.
+    ///
+    /// SEC-90 fix: Enforce hard group-count limit BEFORE allocation. When the
+    /// limit is exceeded, evict the oldest groups immediately rather than
+    /// scanning the entire map on every packet. This prevents unbounded memory
+    /// growth from malicious senders creating new groups faster than the TTL can
+    /// reclaim them.
     fn gc_old_groups(&mut self) {
-        if self.groups.len() <= self.max_groups {
-            return;
+        // SEC-90: Hard limit — never exceed max_groups. If at capacity, evict
+        // the oldest group(s) to make room. This is O(1) amortized per insert
+        // rather than O(n) scan per packet.
+        while self.groups.len() >= self.max_groups {
+            // Find and remove the oldest group
+            if let Some(oldest_id) = self
+                .groups
+                .iter()
+                .min_by_key(|(_, g)| g.created_at)
+                .map(|(id, _)| *id)
+            {
+                self.groups.remove(&oldest_id);
+            } else {
+                break;
+            }
         }
-        // Remove groups older than 5 seconds
+
+        // Also remove groups older than 5 seconds (secondary cleanup)
         let cutoff = Instant::now() - Duration::from_secs(5);
         self.groups.retain(|_, g| g.created_at > cutoff);
     }

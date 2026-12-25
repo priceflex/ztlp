@@ -2045,11 +2045,29 @@ pub mod tokio_endpoint {
             remote: SocketAddr,
             server_name: &str,
         ) -> quinn::ClientConfig {
+            self.per_connection_client_config_with_expect(
+                remote,
+                server_name,
+                super::CertExpectation::default(),
+            )
+        }
+
+        /// SEC-88 fix: variant that accepts the resolved certificate expectation
+        /// from the caller instead of using `CertExpectation::default()`. The
+        /// persistent-endpoint path previously discarded the NS-resolved
+        /// certificate expectation, allowing a fresh persistent endpoint to
+        /// accept a different gateway certificate than the NS record named.
+        fn per_connection_client_config_with_expect(
+            &self,
+            remote: SocketAddr,
+            server_name: &str,
+            expect: super::CertExpectation,
+        ) -> quinn::ClientConfig {
             let verifier = TofuCertVerifier::for_dial(
                 &self.pin_key,
                 remote.to_string(),
                 server_name.to_string(),
-                super::CertExpectation::default(),
+                expect,
             );
             let mut client_crypto = rustls::ClientConfig::builder()
                 .dangerous()
@@ -2091,6 +2109,27 @@ pub mod tokio_endpoint {
             server_name: &str,
         ) -> Result<QuicConnection, QuicTransportError> {
             let client_config = self.per_connection_client_config(remote, server_name);
+            let conn = self
+                .inner
+                .connect_with(client_config, remote, server_name)?
+                .await?;
+            Ok(QuicConnection::from_connection(conn))
+        }
+
+        /// SEC-88 fix: variant that accepts the resolved certificate expectation
+        /// from the caller. The persistent-endpoint path previously used
+        /// `connect_peer` which always applied `CertExpectation::default()`,
+        /// discarding the NS-resolved certificate trust. This variant lets the
+        /// caller pass the resolved `ns_expect` so the persistent path enforces
+        /// the same certificate decision as ordinary QUIC.
+        pub async fn connect_peer_with_expect(
+            &self,
+            remote: SocketAddr,
+            server_name: &str,
+            expect: super::CertExpectation,
+        ) -> Result<QuicConnection, QuicTransportError> {
+            let client_config =
+                self.per_connection_client_config_with_expect(remote, server_name, expect);
             let conn = self
                 .inner
                 .connect_with(client_config, remote, server_name)?

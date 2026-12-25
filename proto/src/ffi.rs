@@ -380,7 +380,15 @@ pub extern "C" fn ztlp_identity_from_file(path: *const c_char) -> *mut ZtlpIdent
     };
     match NodeIdentity::load(Path::new(path_str)) {
         Ok(node_identity) => {
-            let provider = SoftwareIdentityProvider::new(node_identity);
+            // SEC-95 fix: Validate public key length before constructing provider.
+            // Return error instead of panicking if the key is malformed.
+            let provider = match SoftwareIdentityProvider::new(node_identity) {
+                Ok(p) => p,
+                Err(e) => {
+                    set_last_error(&format!("invalid identity file: {e}"));
+                    return std::ptr::null_mut();
+                }
+            };
             let node_id_hex = hex::encode(provider.node_id().as_bytes());
             let pubkey_hex = hex::encode(provider.public_key());
             let identity = ZtlpIdentity {
@@ -850,6 +858,63 @@ pub extern "C" fn ztlp_connect(
 
 /// Perform the actual Noise_XX handshake over UDP.
 #[cfg(feature = "tokio-runtime")]
+/// Load the configured gateway key pins (base64-encoded 32-byte X25519 static
+/// keys) from `~/.ztlp/config.toml` for FFI connection paths.
+///
+/// SEC-91/SEC-92 fix: The public pinning API (`ztlp_pin_gateway_key`) promises
+/// that subsequent connections reject gateways whose static key does not match a
+/// pin. The async and blocking connection paths (`do_connect`, `do_connect_sync`)
+/// previously finalized sessions without comparing the responder's static key
+/// with these pins, so a redirected connection could authenticate the wrong
+/// gateway.
+///
+/// Returns the decoded pins (empty when none are configured — backward compatible:
+/// an empty pin list accepts any peer, matching `HandshakeContext::verify_gateway_pin`
+/// semantics).
+fn load_gateway_pins_for_ffi() -> Vec<[u8; 32]> {
+    use base64::Engine;
+
+    let config_path = match dirs::home_dir() {
+        Some(h) => h.join(".ztlp").join("config.toml"),
+        None => return Vec::new(),
+    };
+
+    let contents = match std::fs::read_to_string(&config_path) {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut pins = Vec::new();
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("pinned_gateway_keys") {
+            // Parse the array value — handle simple cases
+            if let Some(arr_start) = trimmed.find('[') {
+                if let Some(arr_end) = trimmed.find(']') {
+                    let inner = &trimmed[arr_start + 1..arr_end];
+                    for item in inner.split(',') {
+                        let key_str = item.trim().trim_matches('"').trim();
+                        if !key_str.is_empty() {
+                            match base64::engine::general_purpose::STANDARD.decode(key_str) {
+                                Ok(bytes) if bytes.len() == 32 => {
+                                    let mut arr = [0u8; 32];
+                                    arr.copy_from_slice(&bytes);
+                                    pins.push(arr);
+                                }
+                                _ => {
+                                    // Skip invalid entries (wrong length or bad base64)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pins
+}
+
+#[cfg(feature = "tokio-runtime")]
 async fn do_connect(
     identity: &NodeIdentity,
     target: &str,
@@ -987,6 +1052,17 @@ async fn do_connect(
     // Verify handshake completed
     if !ctx.is_finished() {
         return Err("handshake did not complete after 3 messages".to_string());
+    }
+
+    // SEC-91 fix: Verify the responder's static key against the configured
+    // gateway pins BEFORE finalizing the session. The public pinning API
+    // (`ztlp_pin_gateway_key`) promises that subsequent connections reject
+    // gateways whose static key does not match a pin. Without this check,
+    // a redirected connection could authenticate the wrong gateway.
+    let gateway_pins = load_gateway_pins_for_ffi();
+    if !gateway_pins.is_empty() {
+        ctx.verify_gateway_pin(&gateway_pins)
+            .map_err(|e| format!("gateway pin verification failed: {e}"))?;
     }
 
     let peer_node_id = NodeId::from_bytes(recv2_header.src_node_id);
@@ -5962,6 +6038,13 @@ fn do_connect_sync(
 
     if !ctx.is_finished() {
         return Err("handshake did not complete after 3 messages".to_string());
+    }
+
+    // SEC-92 fix: Same gateway pin verification for the sync path.
+    let gateway_pins = load_gateway_pins_for_ffi();
+    if !gateway_pins.is_empty() {
+        ctx.verify_gateway_pin(&gateway_pins)
+            .map_err(|e| format!("gateway pin verification failed: {e}"))?;
     }
 
     let peer_node_id = crate::identity::NodeId::from_bytes(recv2_header.src_node_id);

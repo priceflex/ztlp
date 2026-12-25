@@ -6725,7 +6725,26 @@ mod option_a_tests {
     /// Run `proxy_dial_then_bridge` against a black-hole NS on the given
     /// port and return the bytes the CLIENT side of the socket received
     /// before it closed (bounded so the test can't hang).
+    ///
+    /// SEC test isolation: these tests exercise the deadline/stall path,
+    /// not NS trust. Point `ZTLP_HOME` at an empty temp dir so a stale or
+    /// malformed `ns_trust.toml` on the test host can't abort the dial at
+    /// resolution ("refusing unverified answers") before the black-hole NS
+    /// deadline ever fires. `ZTLP_HOME_TEST_LOCK` serializes the env mutation
+    /// against every other test that touches it.
     async fn dial_against_blackhole(port: u16, deadline: Duration) -> (Vec<u8>, Option<BoxErr>) {
+        let _home_guard = crate::agent::config::ZTLP_HOME_TEST_LOCK.lock().unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "ztlp-sec-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&home).ok();
+        std::env::set_var("ZTLP_HOME", &home);
+
         let (ns_addr, _ns_task) = start_blackhole_ns().await;
 
         let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8505,6 +8524,20 @@ mod single_address_tests {
         // (not while another test has shared connections and a network
         // change in progress: this one counts on the sites' cached routes)
         let _mode = SHARED_MODE_TEST_LOCK.lock().await;
+        // SEC test isolation: this test counts on the sites' cached routes,
+        // not on NS trust. Point ZTLP_HOME at an empty temp dir so a stale or
+        // malformed ns_trust.toml on the test host cannot abort resolution.
+        let _home_guard = crate::agent::config::ZTLP_HOME_TEST_LOCK.lock().unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "ztlp-sec-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&home).ok();
+        std::env::set_var("ZTLP_HOME", &home);
         let ns = blackhole_ns().await;
         let wiki_gw = silent_gateway().await;
         let mail_gw = silent_gateway().await;
@@ -8594,6 +8627,22 @@ mod splash_wiring_tests {
     }
 
     async fn run(port: u16, request: &'static [u8]) -> Vec<u8> {
+        // SEC test isolation: these tests exercise the splash-gate path,
+        // not NS trust. Point ZTLP_HOME at an empty temp dir so a stale or
+        // malformed ns_trust.toml on the test host cannot abort the dial at
+        // resolution before the splash gate ever runs.
+        let _home_guard = crate::agent::config::ZTLP_HOME_TEST_LOCK.lock().unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "ztlp-sec-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&home).ok();
+        std::env::set_var("ZTLP_HOME", &home);
+
         let ns = blackhole_ns().await;
         let (mut browser, agent) = tokio::io::duplex(256 * 1024);
         browser.write_all(request).await.unwrap();

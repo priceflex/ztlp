@@ -1421,7 +1421,37 @@ defmodule ZtlpRelay.UdpListener do
     # prefix keeps routing after the gateway switches to a CID we never saw.
     if scid_len == @routable_cid_len do
       <<prefix::binary-size(@cid_prefix_len), _::binary>> = scid
-      :ets.insert(:ztlp_forwarded_quic_tuples, {{:cidp, gateway, prefix}, {client, now_ms}})
+      prefix_key = {:cidp, gateway, prefix}
+
+      # SEC-102 fix: Check if this prefix is already owned by another active client.
+      # If so, reject the prefix claim to prevent one client from hijacking another's route.
+      case :ets.lookup(:ztlp_forwarded_quic_tuples, prefix_key) do
+        [] ->
+          # No existing owner — safe to claim
+          :ets.insert(:ztlp_forwarded_quic_tuples, {prefix_key, {client, now_ms}})
+
+        [{^prefix_key, {existing_client, last_seen}}] ->
+          # Prefix already exists. Check if the existing owner is still active.
+          # If the entry is stale (older than TTL), allow the takeover.
+          # Otherwise, reject the prefix claim to prevent route hijacking.
+          age_ms = now_ms - last_seen
+
+          if age_ms > @client_route_ttl_ms do
+            # Entry is stale — allow takeover
+            Logger.debug(
+              "[UdpListener] SEC-102: Allowing prefix takeover (stale entry, age=#{age_ms}ms)"
+            )
+            :ets.insert(:ztlp_forwarded_quic_tuples, {prefix_key, {client, now_ms}})
+          else
+            # Entry is active and owned by another client — reject the prefix claim
+            if existing_client != client do
+              Logger.warning(
+                "[UdpListener] SEC-102: Rejected prefix claim from #{inspect(client)} " <>
+                  "for prefix owned by #{inspect(existing_client)} (age=#{age_ms}ms)"
+              )
+            end
+          end
+      end
     end
 
     :ok

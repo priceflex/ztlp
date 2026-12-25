@@ -196,22 +196,29 @@ defmodule ZtlpRelay.MetricsServer do
 
   defp maybe_bump_conn_count do
     max = max_connections()
-    current = :persistent_term.get({__MODULE__, :conns}, 0)
-    if current >= max do
+    ref = conn_counter_ref()
+    :counters.add(ref, 1, 1)
+    if :counters.get(ref, 1) > max do
+      :counters.sub(ref, 1, 1)
       false
     else
-      :persistent_term.put({__MODULE__, :conns}, current + 1)
       true
     end
   end
 
   defp untrack_conn do
-    # [SAST fix] :persistent_term.update/2 does not exist — would raise
-    # UndefinedFunctionError on every connection teardown. See gateway's
-    # metrics_server.ex for the full explanation (identical bug, fixed
-    # identically across all 3 apps).
-    current = :persistent_term.get({__MODULE__, :conns}, 0)
-    :persistent_term.put({__MODULE__, :conns}, max(0, current - 1))
+    :counters.sub(conn_counter_ref(), 1, 1)
+  end
+
+  defp conn_counter_ref do
+    case :persistent_term.get({__MODULE__, :conn_counter}, nil) do
+      nil ->
+        ref = :counters.new(1, [:atomics])
+        :persistent_term.put({__MODULE__, :conn_counter}, ref)
+        ref
+      ref ->
+        ref
+    end
   end
 
   # Fixed-window burst limiter keyed by IP tuple.

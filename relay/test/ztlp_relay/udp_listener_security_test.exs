@@ -224,6 +224,7 @@ defmodule ZtlpRelay.UdpListenerSecurityTest do
     test "CID prefix claims are isolated per client" do
       # Test that CID prefix ownership is properly isolated when clients claim it
       # via real packets (SEC-102 security property validation)
+      # This test verifies that client B cannot hijack client A's prefix route
 
       if :ets.info(:ztlp_forwarded_quic_tuples, :name) == :undefined do
         :ets.new(:ztlp_forwarded_quic_tuples, [
@@ -235,71 +236,88 @@ defmodule ZtlpRelay.UdpListenerSecurityTest do
         ])
       end
 
-      client_a = {{192, 168, 1, 100}, 5000}
-      client_b = {{192, 168, 1, 200}, 6000}
-      gateway = {{10, 0, 0, 1}, 9000}
-
-      # Client A uses a specific CID prefix (first 4 bytes of SCID)
-      cid_prefix_a = <<1, 2, 3, 4>>
-      scid_a = <<cid_prefix_a::binary, 5, 6, 7, 8>>  # 8-byte SCID starting with prefix
-
       port = UdpListener.get_port()
-      {:ok, client_a_sock} = :gen_udp.open(0, [:binary])
-
-      # Register client A
-      addr_a = "192.168.1.100:5000"
-      addr_len_a = byte_size(addr_a)
       node_id = <<0::128>>
-      service_padded = <<0::128>>
       ttl = 300
       timestamp = System.system_time(:second)
       hmac = <<0::256>>
 
-      frame_a = <<0x5A, 0x37, 0x0D, addr_len_a::8, addr_a::binary,
-                 node_id::binary-size(16), service_padded::binary-size(16),
-                 ttl::32, timestamp::64, hmac::binary-size(32)>>
+      # Register a gateway for service "gw-test-cid" that both clients will use
+      {:ok, gw_sock} = :gen_udp.open(0, [:binary])
+      {:ok, gw_addr} = :inet.sockname(gw_sock)
+      gw_ip = elem(gw_addr, 0)
+      gw_port = elem(gw_addr, 1)
 
-      :gen_udp.send(client_a_sock, {127, 0, 0, 1}, port, frame_a)
-      Process.sleep(50)
+      # Send GATEWAY_REGISTER_ADDR from gateway socket with explicit service
+      service_name = "gw-test-cid"
+      gw_addr_str = "#{gw_ip |> Tuple.to_list() |> Enum.join(".")}:#{gw_port}"
+      gw_addr_len = byte_size(gw_addr_str)
 
-      # Build and send QUIC packet with client A's CID prefix
-      dcid = <<1::1, 0::7, 0::32, 8, 0::64>>
-      quic_packet = <<dcid::binary, scid_a::binary, 0::64>>
+      # Service name must be null-padded to 16 bytes
+      service_field = service_name <> :binary.copy(<<0>>, 16 - byte_size(service_name))
+
+      gw_frame = <<0x5A, 0x37, 0x0D, gw_addr_len::8, gw_addr_str::binary,
+                   node_id::binary-size(16), service_field::binary-size(16),
+                   ttl::32, timestamp::64, hmac::binary-size(32)>>
+
+      :gen_udp.send(gw_sock, {127, 0, 0, 1}, port, gw_frame)
+      Process.sleep(150)
+
+      # Client A sends CLIENT_ROUTE to establish {:client_map, sender}
+      {:ok, client_a_sock} = :gen_udp.open(0, [:binary])
+      {:ok, client_a_addr} = :inet.sockname(client_a_sock)
+      client_a = {elem(client_a_addr, 0), elem(client_a_addr, 1)}
+
+      svc_len = byte_size(service_name)
+      ts = System.system_time(:second)
+
+      client_route_a = <<0x5A, 0x37, 0x0B, node_id::binary-size(16), svc_len::8,
+                        service_name::binary, ts::64-signed, hmac::binary-size(32)>>
+
+      :gen_udp.send(client_a_sock, {127, 0, 0, 1}, port, client_route_a)
+      Process.sleep(150)
+
+      # Client A sends QUIC packet with specific CID prefix
+      cid_prefix_a = <<1, 2, 3, 4>>
+      scid_a = <<cid_prefix_a::binary, 5, 6, 7, 8>>  # 8-byte SCID starting with prefix
+
+      dcid_len = 8
+      dcid = <<0::64>>  # 8-byte DCID
+      scid_len = 8
+      quic_packet = <<1::1, 0::7, 0::32, dcid_len::8, dcid::binary, scid_len::8, scid_a::binary>>
       :gen_udp.send(client_a_sock, {127, 0, 0, 1}, port, quic_packet)
-      Process.sleep(100)
+      Process.sleep(200)
 
-      # Verify client A owns the CID prefix
-      prefix_key = {:cidp, gateway, cid_prefix_a}
+      # Assert that client A now owns the CID prefix
+      prefix_key = {:cidp, gw_ip, cid_prefix_a}
       initial_owner = :ets.lookup(:ztlp_forwarded_quic_tuples, prefix_key)
+      assert length(initial_owner) > 0, "Client A should have claimed the CID prefix"
+      [{_, {owner_a, _}}] = initial_owner
+      assert owner_a == client_a, "Initial owner should be client A"
 
-      # Client B tries to claim the same prefix by sending a packet with same prefix
+      # Client B sends CLIENT_ROUTE to establish {:client_map, sender}
       {:ok, client_b_sock} = :gen_udp.open(0, [:binary])
-      addr_b = "192.168.1.200:6000"
-      addr_len_b = byte_size(addr_b)
 
-      frame_b = <<0x5A, 0x37, 0x0D, addr_len_b::8, addr_b::binary,
-                 node_id::binary-size(16), service_padded::binary-size(16),
-                 ttl::32, timestamp::64, hmac::binary-size(32)>>
+      client_route_b = <<0x5A, 0x37, 0x0B, node_id::binary-size(16), svc_len::8,
+                        service_name::binary, ts::64-signed, hmac::binary-size(32)>>
 
-      :gen_udp.send(client_b_sock, {127, 0, 0, 1}, port, frame_b)
-      Process.sleep(50)
+      :gen_udp.send(client_b_sock, {127, 0, 0, 1}, port, client_route_b)
+      Process.sleep(150)
 
       # Client B sends packet with same CID prefix but different full SCID
       scid_b = <<cid_prefix_a::binary, 9, 10, 11, 12>>
-      quic_packet_b = <<dcid::binary, scid_b::binary, 0::64>>
+      quic_packet_b = <<1::1, 0::7, 0::32, dcid_len::8, dcid::binary, scid_len::8, scid_b::binary>>
       :gen_udp.send(client_b_sock, {127, 0, 0, 1}, port, quic_packet_b)
-      Process.sleep(100)
+      Process.sleep(200)
 
-      # Verify that the prefix ownership is still with client A (or unchanged)
+      # Assert that the prefix ownership is still with client A (not transferred to B)
       final_owner = :ets.lookup(:ztlp_forwarded_quic_tuples, prefix_key)
-
-      # If client A was registered, ownership should not be transferred to B
-      if length(initial_owner) > 0 do
-        [{_, {orig_client, _}}] = initial_owner
-        assert orig_client == client_a, "CID prefix ownership should not be overwritten"
-      end
+      assert length(final_owner) > 0, "Prefix ownership should still exist"
+      [{_, {final_owner_client, _}}] = final_owner
+      assert final_owner_client == client_a, "CID prefix ownership should not be overwritten by client B"
 
       # Cleanup
+      :gen_udp.close(gw_sock)
       :gen_udp.close(client_a_sock)
       :gen_udp.close(client_b_sock)
       :ets.delete_all_objects(:ztlp_forwarded_quic_tuples)

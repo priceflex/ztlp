@@ -32,7 +32,12 @@ defmodule ZtlpNs.Cluster do
 
   require Logger
 
-  @ns_tables [:ztlp_ns_records, :ztlp_ns_revoked, :ztlp_enrollment_token_usage]
+  @ns_tables [
+      :ztlp_ns_records,
+      :ztlp_ns_revoked,
+      :ztlp_ns_pubkey_index,
+      :ztlp_enrollment_token_usage
+    ]
 
   # ── Public API ─────────────────────────────────────────────────────
 
@@ -240,6 +245,11 @@ defmodule ZtlpNs.Cluster do
          :ok <- copy_schema(storage_mode),
          :ok <- replicate_tables(storage_mode),
          :ok <- wait_for_tables() do
+      # Greptile #4: the pubkey/node_id indexes are not replicated across the
+      # cluster; rebuild them from the (now-joined) records table before any
+      # query is served, or pubkey lookups would return not-found.
+      :ok = rebuild_indexes()
+
       # Finding #3: reconciliation failure must not crash the join. Keep the
       # snapshot pending so a later join/leave retries restoration from it
       # instead of an (empty) re-snapshot of the replaced schema.
@@ -498,9 +508,18 @@ defmodule ZtlpNs.Cluster do
         # @mnesia_wait_timeout_ms and test/ztlp_ns/store_test.exs for the
         # rationale (cold-restart disc-IO crash-loop on v0.30.4 deploy).
         case :mnesia.wait_for_tables(@ns_tables, ZtlpNs.Store.mnesia_wait_timeout()) do
-          :ok -> :ok
-          {:timeout, tables} -> {:error, {:table_load_timeout, tables}}
-          {:error, reason} -> {:error, {:table_wait_failed, reason}}
+          :ok ->
+            # Greptile #4: rebuild the pubkey/node_id indexes from the records
+            # table after the standalone schema is recreated, so pubkey lookups
+            # work immediately after leaving a cluster.
+            _ = rebuild_indexes()
+            :ok
+
+          {:timeout, tables} ->
+            {:error, {:table_load_timeout, tables}}
+
+          {:error, reason} ->
+            {:error, {:table_wait_failed, reason}}
         end
 
       {:error, reason} ->
@@ -757,5 +776,15 @@ defmodule ZtlpNs.Cluster do
     rescue
       _ -> %{error: :table_not_found}
     end
+  end
+
+  # SEC-63 (Greptile #4): after a running node joins a cluster, the local
+  # schema is replaced and @ns_tables copies are restored — but the pubkey
+  # and node_id index tables (created lazily by Store at startup) are NOT
+  # part of @ns_tables, so a joining node loses them and pubkey/NodeID
+  # queries would return not-found for records the cluster still holds.
+  # Rebuild both indexes from the (now-replicated) records table.
+  defp rebuild_indexes do
+    ZtlpNs.Store.rebuild_indexes()
   end
 end

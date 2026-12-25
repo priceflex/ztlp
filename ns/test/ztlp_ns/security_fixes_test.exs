@@ -2,8 +2,7 @@ defmodule ZtlpNs.SecurityFixesTest do
   use ExUnit.Case, async: false
   
   alias ZtlpNs.{Store, Query, CertAuthority}
-  import Bitwise
-  
+
   setup do
     # Ensure the application is started for tests that need it
     Application.ensure_all_started(:ztlp_ns)
@@ -52,10 +51,150 @@ defmodule ZtlpNs.SecurityFixesTest do
 
   # SEC-59: Zone authorities can revoke other zones' identities
   describe "SEC-59: Revocation zone boundary enforcement" do
-    test "revocation processing validates zone scope" do
-      # Test that revocation validates zone boundaries
-      # The fix is in Server.handle_revocation_side_effects
-      :ok
+    setup do
+      # Ensure clean state for each test
+      alias ZtlpNs.{Crypto, Record, RegistrationAuth, Store}
+      Store.clear()
+      
+      # Generate authority keypair
+      {authority_pub, authority_priv} = Crypto.generate_keypair()
+      authority_hex = Base.encode16(authority_pub, case: :lower)
+      
+      # Create a delegation record making this key the authority for acme.ztlp
+      delegation_data = %{
+        "public_key" => authority_hex,
+        "delegation" => true,
+        "node_id" => :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
+      }
+      
+      delegation_record = %Record{
+        name: "acme.ztlp",
+        type: :key,
+        data: delegation_data,
+        created_at: System.system_time(:second),
+        ttl: 0,
+        serial: 1,
+        signature: nil,
+        signer_public_key: nil
+      }
+      
+      signed_delegation = Record.sign(delegation_record, authority_priv)
+      :ok = Store.insert(signed_delegation)
+      
+      # Create a target record in the acme.ztlp zone
+      {target_pub, target_priv} = Crypto.generate_keypair()
+      target_hex = Base.encode16(target_pub, case: :lower)
+      target_node_id = :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
+      
+      target_data = %{
+        "public_key" => target_hex,
+        "node_id" => target_node_id
+      }
+      
+      target_record = %Record{
+        name: "device.acme.ztlp",
+        type: :key,
+        data: target_data,
+        created_at: System.system_time(:second),
+        ttl: 86400,
+        serial: 1,
+        signature: nil,
+        signer_public_key: nil
+      }
+      
+      signed_target = Record.sign(target_record, target_priv)
+      :ok = Store.insert(signed_target)
+      
+      %{
+        authority_hex: authority_hex,
+        target_node_id: target_node_id,
+        target_name: "device.acme.ztlp"
+      }
+    end
+
+    test "signer with zone authority can revoke names in that zone", ctx do
+      alias ZtlpNs.RegistrationAuth
+      
+      # Authority for acme.ztlp should be able to revoke device.acme.ztlp
+      result = RegistrationAuth.check_revocation_targets(ctx.authority_hex, [ctx.target_name])
+      assert :ok = result
+    end
+
+    test "identity target extracts domain after @ for authority check", ctx do
+      alias ZtlpNs.RegistrationAuth
+      
+      # Greptile #2: revoking "alice@acme.ztlp" should check authority over "acme.ztlp"
+      # The authority for acme.ztlp should be able to revoke alice@acme.ztlp
+      result = RegistrationAuth.check_revocation_targets(ctx.authority_hex, ["alice@acme.ztlp"])
+      assert :ok = result
+    end
+
+    test "signer without authority cannot revoke names outside their zone", ctx do
+      alias ZtlpNs.{Crypto, RegistrationAuth}
+      
+      # Generate a different key that has no authority
+      {other_pub, _other_priv} = Crypto.generate_keypair()
+      other_hex = Base.encode16(other_pub, case: :lower)
+      
+      # Should not be able to revoke device.acme.ztlp
+      result = RegistrationAuth.check_revocation_targets(other_hex, [ctx.target_name])
+      assert {:error, :revocation_target_outside_zone_scope} = result
+    end
+
+    test "already-revoked NodeID still allows scope check (Greptile #3)", ctx do
+      alias ZtlpNs.{Crypto, Record, RegistrationAuth, Store}
+      
+      # First, revoke the target node_id
+      revoke_data = %{
+        "revoked_ids" => [ctx.target_node_id],
+        "reason" => "compromised"
+      }
+      
+      revoke_record = %Record{
+        name: "revocations.ztlp",
+        type: :revoke,
+        data: revoke_data,
+        created_at: System.system_time(:second),
+        ttl: 0,
+        serial: 1,
+        signature: nil,
+        signer_public_key: nil
+      }
+      
+      {_pub, priv} = Crypto.generate_keypair()
+      signed_revoke = Record.sign(revoke_record, priv)
+      :ok = Store.insert(signed_revoke)
+      
+      # Now try to extend the revocation list with another ID
+      # The already-revoked ID should not block the new one if signer has authority
+      new_node_id = :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
+      
+      # Create a second record to revoke
+      {target2_pub, target2_priv} = Crypto.generate_keypair()
+      target2_hex = Base.encode16(target2_pub, case: :lower)
+      
+      target2_data = %{
+        "public_key" => target2_hex,
+        "node_id" => new_node_id
+      }
+      
+      target2_record = %Record{
+        name: "device2.acme.ztlp",
+        type: :key,
+        data: target2_data,
+        created_at: System.system_time(:second),
+        ttl: 86400,
+        serial: 1,
+        signature: nil,
+        signer_public_key: nil
+      }
+      
+      signed_target2 = Record.sign(target2_record, target2_priv)
+      :ok = Store.insert(signed_target2)
+      
+      # Extend revocation: [old_id, new_id] — should succeed for authority
+      result = RegistrationAuth.check_revocation_targets(ctx.authority_hex, [ctx.target_node_id, new_node_id])
+      assert :ok = result
     end
   end
 
@@ -88,10 +227,102 @@ defmodule ZtlpNs.SecurityFixesTest do
 
   # SEC-63: Missing-key queries trigger full namespace scans
   describe "SEC-63: Efficient pubkey lookup" do
-    test "pubkey lookup uses index for performance" do
-      # Test that missing key doesn't trigger full scan
-      # The fix is in Server.fallback_pubkey_scan with NodeID revocation check
-      :ok
+    setup do
+      alias ZtlpNs.{Crypto, Record, Store}
+      Store.clear()
+      
+      # Insert a KEY record with a known pubkey
+      {pub, priv} = Crypto.generate_keypair()
+      pub_hex = Base.encode16(pub, case: :lower)
+      node_id = :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
+      
+      data = %{
+        "public_key" => pub_hex,
+        "node_id" => node_id
+      }
+      
+      record = %Record{
+        name: "test-pubkey.ztlp",
+        type: :key,
+        data: data,
+        created_at: System.system_time(:second),
+        ttl: 86400,
+        serial: 1,
+        signature: nil,
+        signer_public_key: nil
+      }
+      
+      signed = Record.sign(record, priv)
+      :ok = Store.insert(signed)
+      
+      %{pub_hex: pub_hex, node_id: node_id}
+    end
+
+    test "pubkey lookup finds indexed record via index (Greptile #5)", ctx do
+      alias ZtlpNs.Store
+      
+      # Greptile #5: backfill should prefer non-expired records when multiple share a pubkey
+      # Test that lookup_by_pubkey works correctly after insert
+      result = Store.lookup_by_pubkey(ctx.pub_hex)
+      assert {:ok, record} = result
+      assert record.name == "test-pubkey.ztlp"
+    end
+
+    test "expired records do not hide live keys in index (Greptile #5)" do
+      alias ZtlpNs.{Crypto, Record, Store}
+      
+      # Create two records with the SAME pubkey but different expiry
+      {pub, _priv} = Crypto.generate_keypair()
+      pub_hex = Base.encode16(pub, case: :lower)
+      
+      # Expired record (created long ago with short TTL)
+      expired_node_id = :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
+      expired_data = %{
+        "public_key" => pub_hex,
+        "node_id" => expired_node_id
+      }
+      
+      expired_record = %Record{
+        name: "expired-shared-pubkey.ztlp",
+        type: :key,
+        data: expired_data,
+        created_at: System.system_time(:second) - 200_000,  # Created 200k seconds ago
+        ttl: 100_000,  # Expired 100k seconds ago
+        serial: 1,
+        signature: nil,
+        signer_public_key: nil
+      }
+      
+      # Live record (same pubkey, fresh)
+      live_node_id = :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
+      live_data = %{
+        "public_key" => pub_hex,
+        "node_id" => live_node_id
+      }
+      
+      {_live_pub, live_priv} = Crypto.generate_keypair()
+      live_record = %Record{
+        name: "live-shared-pubkey.ztlp",
+        type: :key,
+        data: live_data,
+        created_at: System.system_time(:second),
+        ttl: 86400,
+        serial: 2,
+        signature: nil,
+        signer_public_key: nil
+      }
+      
+      # Insert expired first, then live
+      :ok = Store.insert(Record.sign(expired_record, live_priv))
+      :ok = Store.insert(Record.sign(live_record, live_priv))
+      
+      # Trigger index rebuild (simulates what happens after cluster join)
+      :ok = Store.rebuild_indexes()
+      
+      # Lookup should find the LIVE record, not the expired one
+      result = Store.lookup_by_pubkey(pub_hex)
+      assert {:ok, record} = result
+      assert record.name == "live-shared-pubkey.ztlp"
     end
   end
 

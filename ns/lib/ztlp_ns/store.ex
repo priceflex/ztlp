@@ -63,6 +63,19 @@ defmodule ZtlpNs.Store do
   @spec mnesia_wait_timeout() :: pos_integer()
   def mnesia_wait_timeout, do: @mnesia_wait_timeout_ms
 
+  @doc """
+  Rebuild the pubkey and node_id indexes from the records table.
+
+  Called after cluster transitions (join/leave) that replace the local
+  schema, since the index tables are not part of the cluster's replicated
+  tables and must be re-derived from the records. See Greptile #4.
+  """
+  @spec rebuild_indexes() :: :ok
+  def rebuild_indexes do
+    backfill_pubkey_index()
+    backfill_node_id_index()
+  end
+
   @spec start_link(any()) :: GenServer.on_start()
   def start_link(_args) do
     GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
@@ -834,6 +847,9 @@ defmodule ZtlpNs.Store do
   # complete before any pubkey query (0x05) is served. The query path has no
   # full-table fallback scan anymore, so a missing index entry would be a
   # false :not_found.
+  #
+  # When multiple records share a pubkey, prefer non-expired records to ensure
+  # lookups don't accidentally point at stale/expired data.
   defp backfill_pubkey_index do
     records =
       :mnesia.dirty_match_object({@records_table, :_, :_})
@@ -841,12 +857,23 @@ defmodule ZtlpNs.Store do
       # Only KEY records carry a public_key to index.
       |> Enum.filter(fn %Record{type: t} -> t == :key end)
 
-    Enum.each(records, fn %Record{name: name, data: data} ->
+    # Group by pubkey, then for each pubkey pick a non-expired record if available
+    records
+    |> Enum.group_by(fn %Record{data: data} ->
       pubkey = Map.get(data, :public_key) || Map.get(data, "public_key")
+      is_binary(pubkey) && pubkey != "" && String.downcase(pubkey)
+    end)
+    |> Enum.each(fn {pk_lower, pk_records} ->
+      if pk_lower do
+        # Prefer non-expired; fall back to first record if all expired
+        record_to_index =
+          Enum.find(pk_records, fn %Record{} = r -> not Record.expired?(r) end) ||
+            hd(pk_records)
 
-      if is_binary(pubkey) and pubkey != "" do
+        name = record_to_index.name
+
         try do
-          :mnesia.dirty_write({@pubkey_index_table, String.downcase(pubkey), name})
+          :mnesia.dirty_write({@pubkey_index_table, pk_lower, name})
         rescue
           _ -> :ok
         catch

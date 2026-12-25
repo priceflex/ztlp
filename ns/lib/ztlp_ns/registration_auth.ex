@@ -473,20 +473,53 @@ defmodule ZtlpNs.RegistrationAuth do
     target = canonical(target_id)
 
     cond do
+      # Identity target (user@host or host.zone): extract domain after '@' if present
+      String.contains?(target, "@") ->
+        # Extract domain part (everything after @) and check authority over it
+        [_user, domain] = String.split(target, "@", parts: 2)
+        signer_zone_scope?(pubkey_hex, domain)
+
       String.contains?(target, ".") ->
         signer_zone_scope?(pubkey_hex, target)
 
+      # NodeID target (no dot): resolve via node_id index to registered record.
+      # The index may return :revoked for already-revoked IDs; in that case we
+      # still need to check if the signer has authority over the record's name.
+      # Read the index directly to get the name even for revoked IDs.
       true ->
-        # NodeID target: resolve via the node_id index to the registered
-        # record, then require the signer to be authoritative for that name.
         case Store.lookup_by_node_id(target) do
           {:ok, _type, record} -> signer_zone_scope?(pubkey_hex, record.name)
+          {:error, :revoked} ->
+            # Already revoked — resolve the name from the index directly
+            # (bypassing the revocation gate) to check signer authority.
+            case resolve_revoked_node_id_name(target) do
+              {:ok, name} -> signer_zone_scope?(pubkey_hex, name)
+              :error -> false
+            end
           _ -> false
         end
     end
   end
 
   defp revoke_target_in_scope?(_pubkey_hex, _target_id), do: false
+
+  # Resolve a revoked NodeID to its registered record name by reading the
+  # node_id index directly, bypassing the revocation gate in Store.lookup_by_node_id/1.
+  # Used by check_revocation_targets to verify signer authority over already-revoked IDs.
+  defp resolve_revoked_node_id_name(node_id_hex) do
+    node_id_lower = String.downcase(node_id_hex)
+
+    try do
+      case :mnesia.dirty_read(:ztlp_ns_node_id_index, node_id_lower) do
+        [{:ztlp_ns_node_id_index, _node_id, name}] -> {:ok, name}
+        [] -> :error
+      end
+    rescue
+      ArgumentError -> :error
+    catch
+      :exit, {:aborted, {:no_exists, _}} -> :error
+    end
+  end
 
   # Does the signer hold authority over `name`'s zone — either a pinned
   # authority (ZTLP_NS_ZONE_AUTHORITY) or a registered delegation anchor
@@ -500,6 +533,8 @@ defmodule ZtlpNs.RegistrationAuth do
 
   # Check if pubkey_hex is a zone authority for the name's zone.
   # Walk up the zone hierarchy checking for delegation records.
+  # Also checks the name itself (for cases like revoking alice@acme.ztlp where
+  # the authority record is stored at acme.ztlp).
   defp check_zone_authority(pubkey_hex, name) do
     name = canonical(name)
     # Pinned authorities (ZTLP_NS_ZONE_AUTHORITY) own their zone and every name
@@ -509,8 +544,10 @@ defmodule ZtlpNs.RegistrationAuth do
         key == pubkey_hex and (name == zone or String.ends_with?(name, "." <> zone))
       end)
 
-    # Try each zone level from the name's immediate zone up to root
-    zone_names = zone_hierarchy(name)
+    # Try each zone level from the name itself up to root.
+    # Include the name itself so that a delegation record stored at "acme.ztlp"
+    # can authorize actions on "acme.ztlp" (e.g., revoking alice@acme.ztlp).
+    zone_names = [name | zone_hierarchy(name)]
 
     found =
       pinned or

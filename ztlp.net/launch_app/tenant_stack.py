@@ -353,8 +353,7 @@ def ensure_tenant_secrets(instance_dir: str, zone: str) -> Dict[str, str]:
     # Preserve exact on-disk serialization for every existing KEY=value line,
     # while also building the decoded lookup dict via the shared parser.
     existing: Dict[str, str] = _parse_env_file(secrets_path)
-    existing_lines: List[str] = []
-    seen_keys: set = set()
+    existing_lines_by_key: Dict[str, str] = {}
     if os.path.exists(secrets_path):
         with open(secrets_path, "r", encoding="utf-8") as fh:
             for raw in fh:
@@ -363,10 +362,9 @@ def ensure_tenant_secrets(instance_dir: str, zone: str) -> Dict[str, str]:
                 if not stripped or stripped.startswith("#") or "=" not in line:
                     continue
                 key = line.split("=", 1)[0].strip()
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
-                existing_lines.append(line)
+                # Match _parse_env_file last-wins semantics for duplicate keys.
+                existing_lines_by_key[key] = line
+    existing_lines: List[str] = list(existing_lines_by_key.values())
 
     zslug = zone_env_slug(zone)
     hmac_key = f"ZTLP_HMAC_SECRET_{zslug}"

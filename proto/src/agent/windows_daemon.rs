@@ -256,24 +256,24 @@ impl WindowsAction {
 #[cfg(windows)]
 fn acl_token_for_console_user(path: &std::path::Path) {
     use tracing::{info, warn};
+    let path_str = path.to_string_lossy().into_owned();
     match console_user_name() {
         Some(user) => {
-            info!("Windows: restricting agent.token to console user `{user}` via icacls");
-            let path_str = path.to_string_lossy().into_owned();
-            let output = std::process::Command::new("icacls")
-                .args([
-                    path_str.as_str(),
-                    "/inheritance:r",
-                    "/grant:r",
-                    "Administrators:F",
-                    "/grant:r",
-                    &format!("{user}:R"),
-                ])
-                .output();
-            match output {
-                Ok(out) if out.status.success() => {
-                    info!("Windows: agent.token ACL applied for `{user}`");
-                }
+            // SEC-83: prefer the account SID over the printed name.
+            let sid = console_user_sid(&user);
+            let Some(cmd) = token_acl_grant_argv(&path_str, sid.as_deref(), Some(user.as_str()))
+            else {
+                return;
+            };
+            let argv: Vec<&str> = cmd.iter().map(String::as_str).collect();
+            match std::process::Command::new(argv[0])
+                .args(&argv[1..])
+                .output()
+            {
+                Ok(out) if out.status.success() => match &sid {
+                    Some(s) => info!("Windows: agent.token ACL applied for `{user}` (SID {s})"),
+                    None => info!("Windows: agent.token ACL applied for `{user}` (name fallback)"),
+                },
                 Ok(out) => warn!(
                     "Windows: icacls on {} exited {:?} (continuing): {}",
                     path.display(),
@@ -292,6 +292,76 @@ fn acl_token_for_console_user(path: &std::path::Path) {
                  default ACL (Administrators/LocalSystem, still not world-readable)"
             );
         }
+    }
+}
+
+/// SEC-83 (CR-74): resolve the console session's account SID via
+/// PowerShell `NTAccount.Translate` from the session's `DOMAIN\User`
+/// name, for an SID-based `icacls` grant. The textual `query user` name
+/// parse is kept as a fallback, but the grant prefers the SID: an account
+/// NAME printed by `query user` can be spoofed (crafted session rows /
+/// names that look like other accounts), while the resolved SID cannot —
+/// `icacls`'s `*SID` form grants the real principal the name maps to.
+///
+/// Returns `None` when the SID cannot be resolved (caller falls back to
+/// the name-based grant, which is at least as good as the pre-SEC-83
+/// behavior).
+#[cfg(windows)]
+fn console_user_sid(name: &str) -> Option<String> {
+    // PR #205 review fix #10 (CodeRabbit security, CWE-77): pass the account
+    // name to PowerShell as DATA via an environment variable, never as
+    // interpolated script text. The old single-quote escaping was
+    // insufficient — PowerShell also accepts U+2018/U+2019/U+201A/U+201B as
+    // quote delimiters, and a name containing one of those would end the
+    // literal early and run the rest as code in the LocalSystem service.
+    // With the env-var form the name cannot change script syntax: a name
+    // containing a quote character simply fails translation (exit != 0 or
+    // non-SID output) and the caller falls back to the name-based grant.
+    let script = "(New-Object System.Security.Principal.NTAccount($env:ZTLP_CONSOLE_USER)).Translate([System.Security.Principal.SecurityIdentifier]).Value";
+    let out = std::process::Command::new("powershell")
+        .env("ZTLP_CONSOLE_USER", name)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sid.is_empty() || !sid.starts_with("S-1-") {
+        return None;
+    }
+    Some(sid)
+}
+
+/// SEC-83 (CR-74): the `icacls` argv granting the token to the console
+/// user. Prefers the account SID (`*SID` form — unspoofable); falls back
+/// to the account name only when the SID cannot be resolved (e.g. no
+/// PowerShell). Administrators keep full control either way.
+#[cfg(windows)]
+fn token_acl_grant_argv(
+    path_str: &str,
+    sid: Option<&str>,
+    name: Option<&str>,
+) -> Option<Vec<String>> {
+    let mut cmd = vec![
+        "icacls".to_string(),
+        path_str.to_string(),
+        "/inheritance:r".to_string(),
+        "/grant:r".to_string(),
+        "Administrators:F".to_string(),
+    ];
+    match (sid, name) {
+        (Some(sid), _) => {
+            cmd.push("/grant:r".to_string());
+            cmd.push(format!("*{sid}:R"));
+            Some(cmd)
+        }
+        (None, Some(name)) => {
+            cmd.push("/grant:r".to_string());
+            cmd.push(format!("{name}:R"));
+            Some(cmd)
+        }
+        (None, None) => None,
     }
 }
 
@@ -314,21 +384,63 @@ fn console_user_name() -> Option<String> {
     parse_query_user_active(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// Pure parser for `query user` output: username of the first Active
-/// session (leading `>` current-session marker stripped). Platform-
-/// independent so it is unit-tested in Linux CI.
+/// Pure parser for `query user` output: username of the first session
+/// whose STATE column is exactly `Active` (leading `>` current-session
+/// marker stripped). Platform-independent so it is unit-tested in Linux CI.
+///
+/// SEC-83 (CR-74): the old parser matched the substring "Active" ANYWHERE
+/// in the row — a disconnected (`Disc`) session owned by an account whose
+/// USERNAME contains "Active" would be selected and the agent.token ACL
+/// granted to the wrong account. The row is now split into columns
+/// (USERNAME SESSIONNAME ID STATE IDLE TIME LOGON TIME) and the STATE
+/// column specifically is checked — a row is only a candidate when its
+/// state is exactly `Active`. Username-embedded keywords can no longer
+/// influence selection.
 pub fn parse_query_user_active(stdout: &str) -> Option<String> {
     stdout
         .lines()
         .skip(1)
-        .find(|line| line.contains("Active"))
-        .and_then(|line| {
-            line.trim()
+        .filter_map(|line| {
+            let cols: Vec<&str> = line
+                .trim()
                 .trim_start_matches('>')
                 .split_whitespace()
-                .next()
-                .map(str::to_string)
+                .collect();
+            // Layout: [>]USERNAME SESSIONNAME ID STATE [IDLE TIME] [LOGON TIME...]
+            // SESSIONNAME may be missing for some session types, so locate
+            // the state column structurally: it is the 3rd or 4th column
+            // (after an optional session name) and one of the known state
+            // words.
+            if cols.len() < 3 {
+                return None;
+            }
+            let (username, state) = match cols.len() {
+                // USERNAME SESSIONNAME ID STATE
+                n if n >= 4 && is_session_state(cols[3]) => (cols[0], cols[3]),
+                // USERNAME ID STATE (no session name column) — also accept
+                // rows with trailing IDLE TIME / LOGON TIME columns.
+                // PR #205 review fix #11: the old `3` arm matched only
+                // exactly three fields, so a row like
+                // `realuser 1 Active . 12/25/2026 1:30 AM` (7 fields) fell
+                // to `_ => None` and the GUI user never got the token grant.
+                // cols[2] is checked for a known state word, so a username
+                // containing "Active" (cols[0]) is never misread.
+                n if n >= 3 && is_session_state(cols[2]) => (cols[0], cols[2]),
+                _ => return None,
+            };
+            // Only an ACTIVE session identifies the console user; Disc,
+            // Down, Conn, Idle and anything else do not.
+            (state.eq_ignore_ascii_case("Active")).then(|| username.to_string())
         })
+        .next()
+}
+
+/// Is `s` one of the session-state words `query user` can print?
+fn is_session_state(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "active" | "disc" | "down" | "conn" | "idle" | "closed"
+    )
 }
 
 /// Pure parser for `icacls <file>` output: does `user` hold a read-capable
@@ -460,6 +572,96 @@ mod tests {
         let none = " USERNAME  SESSIONNAME  ID  STATE\n bob  rdp-tcp#1  2  Disc\n";
         assert_eq!(parse_query_user_active(none), None);
         assert_eq!(parse_query_user_active(""), None);
+    }
+
+    /// SEC-83 (CR-74): the token ACL grant prefers the account SID
+    /// (`*SID` icacls form — unspoofable) and only falls back to the
+    /// printed account name when the SID cannot be resolved.
+    #[test]
+    #[cfg(windows)]
+    fn sec83_token_acl_grant_prefers_sid_over_name() {
+        // SID resolvable -> *SID form, name never used.
+        let cmd = token_acl_grant_argv(
+            r"C:\ProgramData\ZTLP\.ztlp\agent.token",
+            Some("S-1-5-21-1234567890-1234567890-1234567890-1001"),
+            Some("CORP\\realuser"),
+        )
+        .unwrap();
+        let joined = cmd.join(" ");
+        assert!(
+            joined.contains("*S-1-5-21-1234567890-1234567890-1234567890-1001:R"),
+            "{joined}"
+        );
+        assert!(
+            !joined.contains("realuser"),
+            "name must not be used when SID resolved: {joined}"
+        );
+        assert!(joined.contains("Administrators:F"), "{joined}");
+        // SID unresolvable -> name fallback (still better than nothing).
+        let cmd = token_acl_grant_argv(
+            r"C:\ProgramData\ZTLP\.ztlp\agent.token",
+            None,
+            Some("CORP\\realuser"),
+        )
+        .unwrap();
+        let joined = cmd.join(" ");
+        assert!(joined.contains("CORP\\realuser:R"), "{joined}");
+        // Neither -> None (no ACL change at all).
+        assert!(token_acl_grant_argv(r"C:\x", None, None).is_none());
+    }
+
+    /// SEC-83 (CR-74): a DISCONNECTED session whose username contains
+    /// "Active" must NOT be selected — the old substring parser matched
+    /// the state keyword anywhere in the line and granted the token to the
+    /// wrong (inactive) account. Only the STATE column counts now.
+    #[test]
+    fn sec83_username_containing_active_does_not_match_a_disconnected_session() {
+        // Attacker account named "Active" sitting in a Disc session, with a
+        // genuine active session later in the list.
+        let out = " USERNAME              SESSIONNAME        ID  STATE   IDLE TIME  LOGON TIME\r\n Active                rdp-tcp#0         2  Disc              7/7/2026 1:30 AM\r\n realuser              console             1  Active   19+19:22  7/7/2026 1:30 AM\r\n";
+        assert_eq!(
+            parse_query_user_active(out).as_deref(),
+            Some("realuser"),
+            "a Disc row with 'Active' in the username must never be chosen"
+        );
+        // The spoof row ALONE: no genuine active session -> None, never the
+        // attacker's name.
+        let spoof_only = " USERNAME  SESSIONNAME  ID  STATE\n Active  rdp-tcp#0  2  Disc\n";
+        assert_eq!(parse_query_user_active(spoof_only), None);
+        // A row whose username contains "Active" AND state is Disc in the
+        // 3-column layout (no session name): still not selected.
+        let short = " USERNAME  ID  STATE\n ActiveUser  2  Disc\n";
+        assert_eq!(parse_query_user_active(short), None);
+        // ...but the same layout with a genuinely Active state IS selected.
+        let short_active = " USERNAME  ID  STATE\n realuser  1  Active\n";
+        assert_eq!(
+            parse_query_user_active(short_active).as_deref(),
+            Some("realuser")
+        );
+    }
+
+    /// PR #205 review fix #11: a no-session-name row with trailing IDLE
+    /// TIME / LOGON TIME columns must still be accepted. The old `3`-field
+    /// arm rejected `realuser 1 Active . 12/25/2026 1:30 AM` (7 fields),
+    /// so `console_user_name` returned None and the GUI user never got the
+    /// token grant. The state column is still checked structurally (cols[2]),
+    /// so a username containing "Active" is never misread.
+    #[test]
+    fn sec83_no_session_name_row_with_trailing_columns_is_accepted() {
+        // 7 fields: USERNAME ID STATE IDLE LOGON (no SESSIONNAME).
+        let trailing = " USERNAME  ID  STATE   IDLE TIME  LOGON TIME\n realuser  1  Active   .          12/25/2026 1:30 AM\n";
+        assert_eq!(
+            parse_query_user_active(trailing).as_deref(),
+            Some("realuser"),
+            "a no-session-name row with trailing idle/logon columns must be accepted"
+        );
+        // Same layout, Disc state -> not selected.
+        let trailing_disc = " USERNAME  ID  STATE\n ActiveUser  2  Disc  12/25/2026\n";
+        assert_eq!(parse_query_user_active(trailing_disc), None);
+        // A username containing "Active" with a Disc state in the 3-col
+        // layout must never be chosen.
+        let spoof = " USERNAME  ID  STATE\n Active  2  Disc\n";
+        assert_eq!(parse_query_user_active(spoof), None);
     }
 
     #[test]

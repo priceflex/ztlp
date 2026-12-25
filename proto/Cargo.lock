@@ -2946,6 +2946,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "windows-service",
+ "x509-parser",
  "zeroize",
  "ztlp-crypto",
 ]

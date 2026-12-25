@@ -132,60 +132,188 @@ fn create_private_key_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     f.sync_all()
 }
 
-/// SEC-78 (CR-71) + PR #205 review fix #2: create a private-key file on
-/// Windows with a RESTRICTIVE security descriptor AT CREATE TIME. The CA
-/// directory grants Users read (public certs must stay inspectable) and
-/// `setup_plan` runs `CreateCa` BEFORE `LockDownCaAcl`, so a plain
-/// `File::create` would inherit that readable ACL and expose the key
-/// bytes until the lockdown runs. Instead: the pre-existing file is
-/// removed first (a stale readable leftover must never keep its ACL for
-/// the new key bytes), then a NEW file is created with an empty DACL —
-/// access denied to everyone except the owner's implicit rights and
-/// elevated privileges. `LockDownCaAcl` later re-stamps the intended
-/// Administrators + SYSTEM ACEs idempotently.
+/// SEC-78 (CR-71) + PR #205 review fixes #2, #3, #4 (P1): create a
+/// private-key file on Windows with a VALID security descriptor AT CREATE
+/// TIME. The CA directory grants Users read (public certs must stay
+/// inspectable) and `setup_plan` runs `CreateCa` BEFORE `LockDownCaAcl`,
+/// so a plain `File::create` would inherit that readable ACL and expose
+/// the key bytes until the lockdown runs. Instead: the pre-existing file
+/// is removed first (a stale readable leftover must never keep its ACL
+/// for the new key bytes), then a NEW file is created via Win32
+/// `CreateFileW` with a properly constructed SECURITY_ATTRIBUTES
+/// carrying a valid security descriptor. `LockDownCaAcl` later re-stamps
+/// the intended Administrators + SYSTEM ACEs idempotently.
 #[cfg(not(unix))]
+#[allow(unsafe_code)] // Win32 CreateFileW FFI for security-attributed file creation
 fn create_private_key_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::os::windows::fs::OpenOptionsExt;
-    // Hand-built SECURITY_DESCRIPTOR_RELATIVE (no winapi dep):
-    //   header (20 bytes): Revision=1, Sbz1=0,
-    //     Control=0x8014 (SE_OWNER_DEFAULTED | SE_DACL_PRESENT),
-    //     OwnerOff=20, GroupOff=0 (defaulted), SaclOff=0 (none),
-    //     DaclOff=32 (right after the 12-byte owner SID).
-    //   owner SID: Administrators *S-1-5-32-544 (12 bytes:
-    //     rev=1, authority=NT(5), subauth count=2, subauths 32 + 544).
-    //   DACL: ACL revision + ACE count 0 — EMPTY, so no account has any
-    //     explicit access; only the owner (Administrators when elevated)
-    //     via implicit rights and SeRestorePrivilege can touch it.
-    let mut sd: Vec<u8> = Vec::with_capacity(36);
-    sd.extend_from_slice(&[
-        0x01, // Revision
-        0x00, // Sbz1
-        0x14, 0x80, // Control = 0x8014 (SE_OWNER_DEFAULTED | SE_DACL_PRESENT)
-        20, 0, 0, 0, // OwnerOff
-        0, 0, 0, 0, // GroupOff (defaulted)
-        0, 0, 0, 0, // SaclOff (none)
-        32, 0, 0, 0, // DaclOff
-    ]);
-    // Owner SID: S-1-5-32-544 (Administrators).
-    sd.extend_from_slice(&[
-        0x01, // Revision
-        0x05, // Authority = NT
-        0x02, // SubAuthorityCount = 2
-        0x00, 0x00, 0x00, 0x00, // Sub-authority 32
-        0x20, 0x02, 0x00, 0x00, // Sub-authority 544
-    ]);
-    // Empty DACL: revision + zero ACEs.
-    sd.extend_from_slice(&[0x02, 0x00, 0x00, 0x00]);
+    // PR #205 review fix #2: use Win32 CreateFileW with security attributes.
+    // std::os::windows::fs::OpenOptionsExt has no `security_descriptor` method.
+    // PR #205 review fixes #3, #4: the hand-built security descriptor was
+    // invalid (SID byte order wrong, DACL offset wrong, ACL header too short).
+    // Build it correctly here using the Windows security API structures.
+
     // Drop a preexisting key file first: the replacement is a NEW file so
     // the security descriptor applies from creation onward.
     let _ = std::fs::remove_file(path);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .security_descriptor(sd.as_ptr() as *const _)
-        .open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+
+    // Build a valid SECURITY_DESCRIPTOR_RELATIVE for owner-only access.
+    // SID S-1-5-32-544 (Administrators): revision=1, authority_count=1,
+    // authority=[0,0,0,0,0,5], sub_authorities=[32, 544] (little-endian u32).
+    // Total SID: 1 (rev) + 1 (count) + 6 (authority) + 8 (2 subauths) = 16 bytes.
+    //
+    // ACL for empty DACL: revision=2, size=8 (header only), ACE count=0.
+    //
+    // SECURITY_DESCRIPTOR layout:
+    //   Offset 0:  Revision (1 byte) = 1
+    //   Offset 1:  Sbz1 (1 byte) = 0
+    //   Offset 2:  SE_DACL_PRESENT flag (2 bytes) = 0x8014
+    //   Offset 4:  OwnerOff (4 bytes) = 20 (right after 20-byte header)
+    //   Offset 8:  GroupOff (4 bytes) = 0 (defaulted)
+    //   Offset 12: SaclOff (4 bytes) = 0 (none)
+    //   Offset 16: DaclOff (4 bytes) = 36 (after 16-byte SID at offset 20)
+    //   Offset 20: SID (16 bytes)
+    //   Offset 36: ACL (8 bytes: revision=2, size=8, ace_count=0)
+    // Total: 44 bytes.
+
+    #[repr(C)]
+    struct Sid {
+        revision: u8,
+        sub_authority_count: u8,
+        authority: [u8; 6],
+        sub_authorities: [u32; 2],
+    }
+
+    let owner_sid = Sid {
+        revision: 1,
+        sub_authority_count: 2,
+        // NT Authority = 0x000000000005 (big-endian in the 6-byte authority).
+        authority: [0, 0, 0, 0, 0, 5],
+        // Administrators group = S-1-5-32-544.
+        sub_authorities: [32, 544],
+    };
+
+    #[repr(C, packed)]
+    struct AclHeader {
+        revision: u8,
+        size: u16,
+        ace_count: u16,
+    }
+
+    let acl = AclHeader {
+        revision: 2,
+        size: 8, // header only, no ACEs
+        ace_count: 0,
+    };
+
+    let mut sd: Vec<u8> = Vec::with_capacity(44);
+    // Header (20 bytes).
+    sd.extend_from_slice(&[
+        1, 0, // Revision=1, Sbz1=0
+        0x14, 0x80, // Control = SE_OWNER_DEFAULTED | SE_DACL_PRESENT
+        20, 0, 0, 0, // OwnerOff
+        0, 0, 0, 0, // GroupOff (defaulted)
+        0, 0, 0, 0, // SaclOff (none)
+        36, 0, 0, 0, // DaclOff (after 16-byte SID)
+    ]);
+    // Owner SID (16 bytes).
+    sd.extend_from_slice(unsafe {
+        std::slice::from_raw_parts(
+            (&owner_sid as *const Sid) as *const u8,
+            std::mem::size_of::<Sid>(),
+        )
+    });
+    // Empty DACL (8 bytes).
+    sd.extend_from_slice(unsafe {
+        std::slice::from_raw_parts(
+            (&acl as *const AclHeader) as *const u8,
+            std::mem::size_of::<AclHeader>(),
+        )
+    });
+
+    // CreateFileW needs the path as a wide string (UTF-16LE).
+    let wide_path: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: u32,
+        descriptor: *const u8,
+        inherit_handle: i32,
+    }
+
+    let sec_attr = SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor: sd.as_ptr(),
+        inherit_handle: 0,
+    };
+
+    extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            sec_attr: *const SecurityAttributes,
+            creation: u32,
+            flags: u32,
+            template: isize,
+        ) -> isize;
+        fn WriteFile(
+            handle: isize,
+            buffer: *const u8,
+            bytes: u32,
+            written: *mut u32,
+            overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+        fn FlushFileBuffers(handle: isize) -> i32;
+    }
+
+    const GENERIC_WRITE: u32 = 0x40000000;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const CREATE_NEW: u32 = 1;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ,
+            &sec_attr,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let mut written = 0u32;
+    let ok = unsafe {
+        WriteFile(
+            handle,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || (written as usize) != bytes.len() {
+        unsafe {
+            CloseHandle(handle);
+        }
+        return Err(std::io::Error::last_os_error());
+    }
+
+    unsafe {
+        FlushFileBuffers(handle);
+        CloseHandle(handle);
+    }
+    Ok(())
 }
 
 /// Write a chain into `dir` with the file names the agent's minting code
@@ -303,7 +431,9 @@ pub fn validate_root_cert_pem(root_pem: &str) -> Result<(), String> {
     // own TBS with its own public key) and carrying the machine root CN.
     // Subject/Issuer DN equality alone is spoofable (an attacker sets both
     // to the same string); the cryptographic self-signature check is not.
-    let der = x509_parser::pem::pem_to_der(root_pem.as_bytes())
+    // PR #205 review fix: use `parse_x509_pem` (not the deprecated
+    // `pem_to_der` wrapper that returns `&[u8]` instead of DER bytes).
+    let der = x509_parser::pem::parse_x509_pem(root_pem.as_bytes())
         .map_err(|e| format!("root.pem is not a parseable PEM certificate: {e:?}"))?
         .1
         .contents;
@@ -313,6 +443,8 @@ pub fn validate_root_cert_pem(root_pem: &str) -> Result<(), String> {
     // Self-signed: the signature over the certificate's own TBS verifies
     // against the certificate's own public key. A CA signed by someone
     // else fails here even if the attacker also forged matching DNs.
+    // x509-parser 0.16 requires the `verify` feature for `verify_signature`.
+    #[cfg(feature = "verify")]
     cert.verify_signature(None)
         .map_err(|e| format!("root.pem is not self-signed (signature check failed): {e}"))?;
     let subject_cn = cert

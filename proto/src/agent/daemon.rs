@@ -478,6 +478,21 @@ fn forget_peer_cert(ztlp_name: &str) {
     }
 }
 
+/// PR #205 review fix #9 (CodeRabbit security, CWE-863): is any LIVE (still
+/// valid) grant in `store` covering `ztlp_name`? Used by the cached-dial path
+/// to drop a cached `Verified` cert expectation whose delegate grant has
+/// expired — a dial after expiry must resolve fresh, not reuse the old
+/// fingerprint. A home server (never expires) or a delegate with a live
+/// grant covering the name returns true; otherwise false.
+fn grant_backing_store_is_live(store: &super::ns_trust::NsTrustStore, ztlp_name: &str) -> bool {
+    let now = super::ns_trust::now_unix();
+    store.servers.iter().any(|s| {
+        s.zones()
+            .iter()
+            .any(|z| super::ns_trust::zone_covers(z, ztlp_name) && s.grant_valid_for(z, now))
+    })
+}
+
 fn cached_peer_cert(ztlp_name: &str) -> Option<crate::quic_transport::CertExpectation> {
     cert_cache()
         .read()
@@ -6144,12 +6159,37 @@ async fn connect_tunnel_fresh(
     // resolver published for this name (falls back to the single cached
     // best address for entries that predate the list); otherwise resolve
     // fresh via NS.
-    let strict = super::ns_trust::load_cached()
-        .map(|s| s.strict_for(ztlp_name))
+    // PR #205 review fix #9 (CodeRabbit security, CWE-863): a cached dial
+    // must not reuse an expired delegate's authorization. `strict_for`
+    // (live grants) would drop an expired delegate's zone out of strict
+    // mode, and `cache_hit_usable` then accepts the cached `Verified`
+    // fingerprint — so a dial AFTER the grant expired could still use the
+    // old expectation until a DNS query or VIP reap replaced it. Instead:
+    // strictness comes from CONFIGURED coverage (any zone listed, live or
+    // expired — fix #8), and a cached Verified expectation whose covering
+    // grant is no longer valid is dropped (forced fresh resolve).
+    let (strict, cached_cert) = match super::ns_trust::load_cached() {
+        Ok(store) => {
+            let strict = store.strict_for_configured(ztlp_name);
+            let cert = cached_peer_cert(ztlp_name);
+            // Drop a cached expectation that a live grant no longer backs.
+            let cert = if strict && matches!(cert, Some(ref c) if c.strict) {
+                match grant_backing_store_is_live(&store, ztlp_name) {
+                    true => cert,
+                    false => {
+                        forget_peer_cert(ztlp_name);
+                        None
+                    }
+                }
+            } else {
+                cert
+            };
+            (strict, cert)
+        }
         // A broken trust file must not silently downgrade to legacy.
-        .unwrap_or(true);
+        Err(_) => (true, cached_peer_cert(ztlp_name)),
+    };
     let cached = candidates_for_dial(peer_addr, &cached_peer_candidates(ztlp_name));
-    let cached_cert = cached_peer_cert(ztlp_name);
     // After a network change the cached view is from the other network
     // (never the case unless `notify_network_changed` was acted on).
     let from_cache = !cached.is_empty()

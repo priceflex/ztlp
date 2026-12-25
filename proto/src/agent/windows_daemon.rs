@@ -308,15 +308,19 @@ fn acl_token_for_console_user(path: &std::path::Path) {
 /// behavior).
 #[cfg(windows)]
 fn console_user_sid(name: &str) -> Option<String> {
-    // Escape single quotes for the PowerShell single-quoted literal.
-    let escaped = name.replace('\'', "''");
-    // Translate the account to its SecurityIdentifier and print the SID.
-    let script = format!(
-        "(New-Object System.Security.Principal.NTAccount('{}')).Translate([System.Security.Principal.SecurityIdentifier]).Value",
-        escaped
-    );
+    // PR #205 review fix #10 (CodeRabbit security, CWE-77): pass the account
+    // name to PowerShell as DATA via an environment variable, never as
+    // interpolated script text. The old single-quote escaping was
+    // insufficient — PowerShell also accepts U+2018/U+2019/U+201A/U+201B as
+    // quote delimiters, and a name containing one of those would end the
+    // literal early and run the rest as code in the LocalSystem service.
+    // With the env-var form the name cannot change script syntax: a name
+    // containing a quote character simply fails translation (exit != 0 or
+    // non-SID output) and the caller falls back to the name-based grant.
+    let script = "(New-Object System.Security.Principal.NTAccount($env:ZTLP_CONSOLE_USER)).Translate([System.Security.Principal.SecurityIdentifier]).Value";
     let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .env("ZTLP_CONSOLE_USER", name)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -413,8 +417,15 @@ pub fn parse_query_user_active(stdout: &str) -> Option<String> {
             let (username, state) = match cols.len() {
                 // USERNAME SESSIONNAME ID STATE
                 n if n >= 4 && is_session_state(cols[3]) => (cols[0], cols[3]),
-                // USERNAME ID STATE (no session name column)
-                3 if is_session_state(cols[2]) => (cols[0], cols[2]),
+                // USERNAME ID STATE (no session name column) — also accept
+                // rows with trailing IDLE TIME / LOGON TIME columns.
+                // PR #205 review fix #11: the old `3` arm matched only
+                // exactly three fields, so a row like
+                // `realuser 1 Active . 12/25/2026 1:30 AM` (7 fields) fell
+                // to `_ => None` and the GUI user never got the token grant.
+                // cols[2] is checked for a known state word, so a username
+                // containing "Active" (cols[0]) is never misread.
+                n if n >= 3 && is_session_state(cols[2]) => (cols[0], cols[2]),
                 _ => return None,
             };
             // Only an ACTIVE session identifies the console user; Disc,
@@ -627,6 +638,30 @@ mod tests {
             parse_query_user_active(short_active).as_deref(),
             Some("realuser")
         );
+    }
+
+    /// PR #205 review fix #11: a no-session-name row with trailing IDLE
+    /// TIME / LOGON TIME columns must still be accepted. The old `3`-field
+    /// arm rejected `realuser 1 Active . 12/25/2026 1:30 AM` (7 fields),
+    /// so `console_user_name` returned None and the GUI user never got the
+    /// token grant. The state column is still checked structurally (cols[2]),
+    /// so a username containing "Active" is never misread.
+    #[test]
+    fn sec83_no_session_name_row_with_trailing_columns_is_accepted() {
+        // 7 fields: USERNAME ID STATE IDLE LOGON (no SESSIONNAME).
+        let trailing = " USERNAME  ID  STATE   IDLE TIME  LOGON TIME\n realuser  1  Active   .          12/25/2026 1:30 AM\n";
+        assert_eq!(
+            parse_query_user_active(trailing).as_deref(),
+            Some("realuser"),
+            "a no-session-name row with trailing idle/logon columns must be accepted"
+        );
+        // Same layout, Disc state -> not selected.
+        let trailing_disc = " USERNAME  ID  STATE\n ActiveUser  2  Disc  12/25/2026\n";
+        assert_eq!(parse_query_user_active(trailing_disc), None);
+        // A username containing "Active" with a Disc state in the 3-col
+        // layout must never be chosen.
+        let spoof = " USERNAME  ID  STATE\n Active  2  Disc\n";
+        assert_eq!(parse_query_user_active(spoof), None);
     }
 
     #[test]

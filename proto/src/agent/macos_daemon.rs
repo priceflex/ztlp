@@ -483,10 +483,26 @@ pub fn spawn_token_acl_refresher(token_path: PathBuf) {
                 loop {
                     let now = console_user_name();
                     if now != last {
-                        if now.is_some() {
+                        if let Some(user) = &now {
+                            // PR #205 review fix #6: apply the grant to the SAME
+                            // resolved user as this lookup and record `last` only
+                            // after the grant succeeds. A transient `scutil`
+                            // failure inside the action (its own lookup returning
+                            // None -> root:wheel fallback) previously still
+                            // recorded `last = Some(A)`, so later polls skipped
+                            // the action and the GUI never got its grant back.
+                            // Failed grants stay eligible for retry.
+                            let ok = token_grant_applied_to(token_path.as_path(), user);
+                            if ok {
+                                last = now;
+                            }
+                        } else {
+                            // No console user: root-only 0600 fallback, and it is
+                            // recorded (nothing to retry — the refresher will
+                            // re-run when a user logs in and `now` changes).
                             MacosAction::TokenGuiReadable(token_path.clone()).execute();
+                            last = now;
                         }
-                        last = now;
                     }
                     std::thread::sleep(std::time::Duration::from_secs(30));
                 }
@@ -543,6 +559,49 @@ fn run_cmd(argv: &[&str]) {
             String::from_utf8_lossy(&o.stderr).trim()
         ),
         Err(e) => warn!("macOS: could not run `{}`: {e}", argv.join(" ")),
+    }
+}
+
+/// PR #205 review fix #6: apply the token grant to a specific resolved user
+/// and return whether it succeeded. Used by the refresher loop so `last` is
+/// recorded only after success (prevents transient `scutil` failures from
+/// suppressing retries). The grant is `chown <user>:staff` + `chmod 0600`;
+/// it counts as applied only when BOTH commands succeed.
+#[cfg(target_os = "macos")]
+fn token_grant_applied_to(path: &std::path::Path, user: &str) -> bool {
+    let cmds = token_owner_commands(Some(user), path);
+    let mut all_ok = !cmds.is_empty();
+    for cmd in &cmds {
+        let argv: Vec<&str> = cmd.iter().map(String::as_str).collect();
+        if !run_cmd_checked(&argv) {
+            all_ok = false;
+        }
+    }
+    all_ok
+}
+
+/// PR #205 review fix #6: variant of `run_cmd` that returns success/failure
+/// so the token-grant refresher can record `last` ONLY after a successful
+/// grant (prevents a transient `scutil` failure from suppressing retries).
+fn run_cmd_checked(argv: &[&str]) -> bool {
+    match Command::new(argv[0]).args(&argv[1..]).output() {
+        Ok(o) if o.status.success() => {
+            info!("macOS: ran `{}`", argv.join(" "));
+            true
+        }
+        Ok(o) => {
+            warn!(
+                "macOS: `{}` exited {} (continuing): {}",
+                argv.join(" "),
+                o.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            false
+        }
+        Err(e) => {
+            warn!("macOS: could not run `{}`: {e}", argv.join(" "));
+            false
+        }
     }
 }
 

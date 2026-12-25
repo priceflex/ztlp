@@ -190,7 +190,16 @@ pub async fn ns_resolve_with_trust(
 ) -> Result<NsResolution, Box<dyn std::error::Error + Send + Sync>> {
     use crate::quic_transport::{CertExpectation, RecordState};
 
-    if !store.strict_for(ztlp_name) {
+    // PR #205 review fix #8 (CodeRabbit security): keep strict mode when a
+    // configured delegate EXPIRES. `strict_for` derives strictness from LIVE
+    // grants only, so an expired (or never-stored) delegate's zone would
+    // silently drop the device out of strict mode — `ns_resolve` would then
+    // select the unsigned resolver and return `Unverified { strict: false }`,
+    // and without a cert pin the TOFU policy would accept an attacker's
+    // address. `strict_for_configured` derives strictness from CONFIGURED
+    // zone coverage (any zone listed by any server, live or expired), so an
+    // expired delegate's zone stays strict and an unsigned answer is REFUSED.
+    if !store.strict_for_configured(ztlp_name) {
         let mut r = ns_resolve_legacy(ztlp_name, ns_server).await?;
         r.cert = CertExpectation {
             record: RecordState::Unverified,

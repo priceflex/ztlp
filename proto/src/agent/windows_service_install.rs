@@ -180,12 +180,83 @@ pub fn windows_service_stop(service_name: &str) -> Result<(), Box<dyn std::error
     for _ in 0..60 {
         match service.query_status()?.current_state {
             ServiceState::Stopped => return Ok(()),
-            ServiceState::Running => std::thread::sleep(std::time::Duration::from_millis(250)),
+            // PR #205 review fix #12: if the service transitions to
+            // RUNNING while we are waiting (it was StartPending when the
+            // first query reported it, then completed startup), send STOP
+            // so we do not leave a running service against an unsecured
+            // tree. The old code only slept, so after 15s it returned an
+            // error WITHOUT sending STOP — the service stayed running.
+            ServiceState::Running => {
+                // Best-effort stop; ignore the "not active" race.
+                if let Err(windows_service::Error::Winapi(e)) = service.stop() {
+                    if e.raw_os_error() != Some(1062) {
+                        // Surface a real stop failure but keep polling —
+                        // the service may still reach STOPPED on its own.
+                        tracing::warn!(
+                            "windows_service_stop: stop() failed while waiting for RUNNING -> STOPPED: {e}"
+                        );
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
             // Start-pending / pause-pending etc.: keep waiting for STOPPED.
             _ => std::thread::sleep(std::time::Duration::from_millis(250)),
         }
     }
     Err(format!("{service_name} did not reach STOPPED within 15s").into())
+}
+
+/// PR #205 review fix #16 (CodeRabbit security, CWE-693): when the ProgramData
+/// ACL check FAILS during install, disable automatic start so the service does
+/// not come back at boot against the unsecured tree. The old code stopped the
+/// service but left it registered as AutoStart, so a reboot would restart it
+/// against the same unprotected state dir. A later successful ACL check
+/// restores the intended AutoStart setting via [`windows_service_install`].
+///
+/// Queries the current service config, changes `start_type` to OnDemand
+/// (manual start), and writes it back via `change_config`. Best-effort — if
+/// the change fails, the caller still returns the ACL error (the more
+/// important failure), but the service may still auto-start.
+#[cfg(windows)]
+pub fn windows_service_disable_autostart(
+    service_name: &str,
+    binary_path: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use windows_service::service::{ServiceAccess, ServiceInfo, ServiceStartType};
+    use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = manager.open_service(
+        service_name,
+        ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_STATUS,
+    )?;
+    // Build a ServiceInfo with OnDemand start type, preserving the other
+    // fields from the current config. The service name and binary path are
+    // known; everything else is reconstructed from the queried config.
+    let cfg = service.query_config()?;
+    let info = ServiceInfo {
+        name: std::ffi::OsString::from(service_name),
+        display_name: cfg.display_name,
+        service_type: cfg.service_type,
+        start_type: ServiceStartType::OnDemand,
+        error_control: cfg.error_control,
+        executable_path: cfg.executable_path,
+        launch_arguments: Vec::new(),
+        dependencies: cfg.dependencies,
+        account_name: cfg.account_name,
+        account_password: None,
+    };
+    service.change_config(&info)?;
+    Ok(())
+}
+
+/// No-op off Windows — mirrors the rest of this module's `cfg(windows)` gating.
+#[cfg(not(windows))]
+pub fn windows_service_disable_autostart(
+    _service_name: &str,
+    _binary_path: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Ok(())
 }
 
 /// Unregister the service from the SCM (real, not unit-tested).
@@ -319,8 +390,17 @@ pub fn programdata_acl_grant_commands() -> Vec<Vec<String>> {
 ///
 /// Read-capable accounts are any non-well-known principal holding `F`,
 /// `M`, `RX`, `R`, `GR` or `RD`. Well-known principals that may keep
-/// access: Administrators (`*S-1-5-32-544` / `BUILTIN\Administrators`),
-/// SYSTEM / LocalSystem (`*S-1-5-18` / `NT AUTHORITY\SYSTEM`).
+/// access: Administrators (`*S-1-5-32-544` / `BUILTIN\*`), SYSTEM /
+/// LocalSystem (`*S-1-5-18` / `NT AUTHORITY\*`).
+///
+/// PR #205 review fix #13: identify trusted principals by their NUMERIC
+/// SID (`*S-1-5-32-544`, `*S-1-5-18`), not English display names. A French
+/// listing can contain `BUILTIN\Administrateurs` and `AUTORITE NT\Système`,
+/// which neither match the English `ends_with` checks nor the SID prefix —
+/// so the old parser reported foreign access and failed the install even
+/// when only Administrators and SYSTEM had access. The SID form is
+/// locale-independent and is what the lockdown commands emit, so comparing
+/// numeric SIDs is the robust check.
 pub fn icacls_output_has_foreign_read(output: &str) -> bool {
     output.lines().any(|line| {
         // Find the LAST "account:(perms)" token on the line — the first
@@ -331,6 +411,11 @@ pub fn icacls_output_has_foreign_read(output: &str) -> bool {
         let (lhs, perms) = line.split_at(idx);
         let account = lhs.rsplit(char::is_whitespace).next().unwrap_or(lhs);
         let account_lc = account.to_ascii_lowercase();
+        // Trusted principals, matched by numeric SID (locale-independent):
+        //   S-1-5-32-544 = BUILTIN\Administrators
+        //   S-1-5-18     = NT AUTHORITY\SYSTEM (LocalSystem)
+        // The `*` prefix is icacls's numeric-SID marker. Also accept the
+        // English display-name fallback for listings that omit SIDs.
         let well_known = account_lc.starts_with("*s-1-5-32-544")
             || account_lc.starts_with("*s-1-5-18")
             || account_lc.ends_with("\\administrators")
@@ -339,10 +424,22 @@ pub fn icacls_output_has_foreign_read(output: &str) -> bool {
         if well_known {
             return false;
         }
+        // PR #205 review fix #14: reject retained permission-control
+        // grants, not just read grants. An explicit ACE for a foreign
+        // principal with WRITE, WRITE_DAC, WRITE_OWNER, or CHANGE
+        // PERMISSIONS (or the full-control `F`) lets that principal rewrite
+        // the DACL to grant itself read access after verification succeeds.
+        // Write-only grants (`W`, `WO`) also escape a read-only check but
+        // are still a retained foreign grant — reject them too. Only a
+        // narrow, intentional exception (the console-user read grant on
+        // agent.token) is allowed, and that is file-scoped elsewhere, not
+        // across the whole state tree.
         let perms = perms.to_ascii_uppercase();
-        ["(F)", "(M)", "(RX)", "(R)", "GR", "RD"]
-            .iter()
-            .any(|p| perms.contains(p))
+        const FOREIGN_PERMS: &[&str] = &[
+            "(F)", "(M)", "(RX)", "(R)", "GR", "RD", // read-capable
+            "WDAC", "WO", "W", "D", "DC", "OW", "CC", // write / control
+        ];
+        FOREIGN_PERMS.iter().any(|p| perms.contains(p))
     })
 }
 
@@ -560,9 +657,16 @@ mod tests {
         let sid_clean = "C:\\ProgramData\\ZTLP *S-1-5-32-544:(F)\n\
                          \x20   *S-1-5-18:(F)\n";
         assert!(!icacls_output_has_foreign_read(sid_clean));
-        // Write-only foreign ACE is not a read grant.
+        // PR #205 review fix #14: write-only foreign ACE is also rejected.
+        // An explicit `W` or `WO` grant lets a foreign principal write data
+        // that could be exploited (e.g., a creator writing a malicious config
+        // file). Only Admins + SYSTEM may retain any access.
         let write_only = "C:\\ProgramData\\ZTLP CORP\\mallory:(W)\n";
-        assert!(!icacls_output_has_foreign_read(write_only));
+        assert!(icacls_output_has_foreign_read(write_only));
+        // Same for WDAC (write DAC) — the principal can rewrite the ACL to
+        // grant itself read access after verification succeeds.
+        let wdac = "C:\\ProgramData\\ZTLP CORP\\creator:(WDAC)\n";
+        assert!(icacls_output_has_foreign_read(wdac));
     }
 
     #[test]

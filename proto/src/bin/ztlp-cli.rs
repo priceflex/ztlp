@@ -14910,6 +14910,23 @@ async fn cmd_agent_install_windows(
                             def.service_name
                         );
                     }
+                    // PR #205 review fix #16 (CWE-693): disable auto-start so
+                    // the service does not come back at boot against the
+                    // unsecured tree. Best-effort; the ACL error is still
+                    // returned (the more important failure).
+                    if let Err(de) = ztlp_proto::agent::windows_service_install::windows_service_disable_autostart(
+                        &def.service_name,
+                        &def.binary_path,
+                    ) {
+                        eprintln!(
+                            "{} Could not disable auto-start: {de}",
+                            c_red("✗")
+                        );
+                        eprintln!(
+                            "  Run: sc config {} start= demand",
+                            def.service_name
+                        );
+                    }
                     return Err(format!("ProgramData state dir not secured: {e}").into());
                 }
                 // Start it now (it is AutoStart, so it also starts at boot).

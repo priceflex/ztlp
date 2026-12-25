@@ -137,7 +137,10 @@ fn normalize_zone(z: &str) -> String {
 }
 
 /// `name` is `zone` or a label-aligned subdomain of it.
-fn zone_covers(zone: &str, name: &str) -> bool {
+///
+/// PR #205 review fix #9: made `pub` so `daemon.rs`'s cached-dial grant-
+/// liveness check can reuse the same covering-zone logic.
+pub fn zone_covers(zone: &str, name: &str) -> bool {
     let name = normalize_zone(name);
     name == zone
         || name
@@ -213,6 +216,21 @@ impl NsTrustStore {
                     })
                     .collect()
             };
+            // PR #205 review fix #7: the guard above checks the RAW arrays,
+            // but normalization can remove every entry (e.g. `grants =
+            // [{ zone = "." }]` — "." normalizes to "" and is dropped,
+            // leaving an empty vector while the raw array was nonempty).
+            // A server whose CONSTRUCTED grants are empty would save as
+            // empty zones+grants and then fail this very guard on reload,
+            // breaking the load/save round trip. Reject at parse time
+            // instead: a server with no usable zone is not usable.
+            if grants.is_empty() {
+                return Err(NsTrustError::Parse(format!(
+                    "server {} ({}): no usable zone grants after normalization",
+                    i + 1,
+                    r.addr
+                )));
+            }
             servers.push(NsServerTrust {
                 addr: r.addr,
                 key,
@@ -276,9 +294,8 @@ impl NsTrustStore {
     }
 
     /// True iff some trusted server lists a zone covering `name` AND its
-    /// home-issued delegation has not expired at this instant (SEC-82:
-    /// an expired delegate must not keep the device in strict mode for
-    /// its zones either — strictness is derived from LIVE grants only).
+    /// home-issued delegation for the covering zone is still valid at this
+    /// instant (SEC-82: strictness is derived from LIVE grants only).
     pub fn strict_for(&self, name: &str) -> bool {
         self.strict_for_at(name, now_unix())
     }
@@ -290,6 +307,47 @@ impl NsTrustStore {
                 .iter()
                 .any(|z| zone_covers(z, name) && s.grant_valid_for(z, now))
         })
+    }
+
+    /// PR #205 review fix #8 (CodeRabbit security): keep strict mode when a
+    /// configured delegate EXPIRES. The old `strict_for` derived strictness
+    /// from LIVE grants only, so an expired (or never-stored) delegate's
+    /// zone would silently drop the device out of strict mode for names it
+    /// once covered — `ns_resolve` would then select the unsigned resolver
+    /// and return `RecordState::Unverified { strict: false }`, and without a
+    /// cert pin the TOFU policy would accept an attacker-supplied address.
+    ///
+    /// This variant derives strictness from CONFIGURED zone coverage (any
+    /// zone listed by any server, live or expired). Expired keys are still
+    /// filtered from `anchors_for` (a former delegate cannot keep authorizing
+    /// answers), but the namespace stays strict so an unsigned answer is
+    /// REFUSED rather than silently accepted. An empty legacy store keeps its
+    /// current (non-strict) behavior.
+    pub fn strict_for_configured(&self, name: &str) -> bool {
+        self.servers
+            .iter()
+            .any(|s| s.zones().iter().any(|z| zone_covers(z, name)))
+    }
+
+    /// PR #205 review fix #8 (CodeRabbit security): when a configured
+    /// delegate's grant EXPIRES (or was never stored), the namespace must
+    /// KEEP strict mode for that delegate's zones — an expired grant must
+    /// not silently downgrade the device to unverified/TOFU for names the
+    /// delegate once covered. An attacker controlling the NS reply could
+    /// then supply an unsigned address.
+    ///
+    /// This returns ALL configured zones (live or expired) so callers can
+    /// derive strictness from CONFIGURED coverage, not just live grants.
+    pub fn configured_zones(&self) -> Vec<String> {
+        let mut zones: Vec<String> = Vec::new();
+        for s in &self.servers {
+            for z in s.zones() {
+                if !zones.contains(&z) {
+                    zones.push(z);
+                }
+            }
+        }
+        zones
     }
 
     /// Keys trusted for `name` (every server whose zones cover it AND

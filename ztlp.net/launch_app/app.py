@@ -445,6 +445,15 @@ class LaunchApp:
             existing = {row[1] for row in conn.execute("PRAGMA table_info(onboarding_requests)")}
             if "enrollment_pubkey_bound" not in existing:
                 conn.execute("ALTER TABLE onboarding_requests ADD COLUMN enrollment_pubkey_bound TEXT")
+            # SEC-117 (CWE-863): persist the COMPLETE winning pubkey so a
+            # losing enrollment key can never replace the recorded winner.
+            # enrollment_pubkey_bound stores only the first 16 chars; two
+            # keys sharing that prefix are indistinguishable, so the
+            # race-refused branch could hand the loser's key to the file
+            # updater. The full key is the authoritative winner record used
+            # by every downstream binding decision.
+            if "enrollment_pubkey_full" not in existing:
+                conn.execute("ALTER TABLE onboarding_requests ADD COLUMN enrollment_pubkey_full TEXT")
             # v0.30.13: audit trail for every admin-pubkey bind attempt.
             # Tracks issue #55. Written by _apply_admin_pubkey on every
             # call — applied, refused-by-first-bind, error, anything.
@@ -1042,6 +1051,18 @@ class LaunchApp:
             admin_name = row["admin_name"] or "Admin"
             created_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
 
+            # SEC-115 (CWE-74): escape dollar signs in user-supplied values
+            # before writing them into the compose file's `environment:` block.
+            # Docker Compose interpolates $VAR and ${VAR} in the compose YAML
+            # from the launcher's environment; without escaping, a name like
+            # "$LAUNCH_TOKEN_SECRET" would leak the launcher's private value
+            # into the tenant's container. NOTE: instance.env / secrets.env are
+            # loaded via env_file: and are NOT subject to Compose
+            # interpolation, so they keep the raw values.
+            compose_org_name = _escape_compose_dollars(org_name)
+            compose_admin_name = _escape_compose_dollars(admin_name)
+            compose_admin_email = _escape_compose_dollars(admin_email)
+
             # Each bootstrap instance gets a stable, randomly-generated set of
             # Rails secrets so sessions survive container restarts and ActiveRecord
             # encrypted columns can be decrypted across restarts. We store them
@@ -1182,9 +1203,9 @@ class LaunchApp:
                 "      RAILS_ENV: \"production\"\n"
                 "      DATABASE_PATH: \"/data/production.sqlite3\"\n"
                 f"      ZTLP_INSTANCE_SLUG: \"{slug}\"\n"
-                f"      ORG_NAME: \"{org_name}\"\n"
-                f"      ADMIN_EMAIL: \"{admin_email}\"\n"
-                f"      ADMIN_NAME: \"{admin_name}\"\n"
+                f"      ORG_NAME: \"{compose_org_name}\"\n"
+                f"      ADMIN_EMAIL: \"{compose_admin_email}\"\n"
+                f"      ADMIN_NAME: \"{compose_admin_name}\"\n"
                 f"      ZONE: \"{zone}\"\n"
                 # BS-PR-4: tell the bootstrap container where to find
                 # the NS so its boot-time UDP reachability diagnostic
@@ -1217,8 +1238,8 @@ class LaunchApp:
                 "      # to auto-promote the registering admin to super_admin on\n"
                 "      # first start. The matching ZTLP_BOOTSTRAP_ADMIN_PASSWORD is\n"
                 "      # NOT set here — admin sets it during ZTLP-native enrollment.\n"
-                "      ZTLP_BOOTSTRAP_ADMIN_EMAIL: \"" + admin_email + "\"\n"
-                f"      ZTLP_BOOTSTRAP_ADMIN_NAME: \"{admin_name}\"\n"
+                "      ZTLP_BOOTSTRAP_ADMIN_EMAIL: \"" + compose_admin_email + "\"\n"
+                f"      ZTLP_BOOTSTRAP_ADMIN_NAME: \"{compose_admin_name}\"\n"
                 "      # Trust X-ZTLP-Authenticated + X-ZTLP-Admin-Email headers\n"
                 "      # injected by an upstream ZTLP gateway, so users authenticate\n"
                 "      # via their ZTLP identity instead of passwords. The variable\n"
@@ -1799,15 +1820,19 @@ class LaunchApp:
                 # concurrent request wins.
                 pubkey_short = pubkey_hex[:16]
                 bound_before = row["enrollment_pubkey_bound"] if "enrollment_pubkey_bound" in row.keys() else None
+                # SEC-117 (CWE-863): read the FULL winner key so the
+                # race-refused branch can enforce it instead of handing the
+                # loser's key to the file updater.
+                full_before = row["enrollment_pubkey_full"] if "enrollment_pubkey_full" in row.keys() else None
                 if bound_before is None:
                     # Try to atomically claim the first-bind slot.
                     # If the UPDATE touches 0 rows, someone beat us.
                     with self.connect() as conn:
                         cur = conn.execute(
                             "UPDATE onboarding_requests "
-                            "SET enrollment_pubkey_bound = ?, updated_at = ? "
+                            "SET enrollment_pubkey_bound = ?, enrollment_pubkey_full = ?, updated_at = ? "
                             "WHERE id = ? AND enrollment_pubkey_bound IS NULL",
-                            (pubkey_short, now_iso, row["id"]),
+                            (pubkey_short, pubkey_hex, now_iso, row["id"]),
                         )
                         conn.commit()
                         won_race = cur.rowcount > 0
@@ -1824,20 +1849,53 @@ class LaunchApp:
                     else:
                         autobind_status = "already_bound"
                         autobind_detail = f"first-bind won by pubkey {bound_before or '(unknown)'}"
-                    # Still call _apply_admin_pubkey so instance.env is in
-                    # sync, but pass first_bind_only=True — the file-level
-                    # check will also refuse a different pubkey.
-                    slug = self._slug_for_row(row)
-                    if slug:
-                        instance_dir = self._instance_dir_for_slug(slug)
-                        if os.path.isfile(os.path.join(instance_dir, "instance.env")):
-                            _, detail = self._apply_admin_pubkey(
-                                instance_dir=instance_dir,
-                                pubkey_hex=pubkey_hex,
-                                first_bind_only=True,
-                            )
-                            if autobind_status == "applied" and detail:
-                                autobind_detail = detail
+                    # SEC-117 (CWE-863): enforce the RECORDED WINNER, never
+                    # the loser's key. A losing key must NEVER reach the
+                    # file updater. The only file mutation permitted on
+                    # this path is re-asserting the recorded winner when
+                    # provisioning left the file binding EMPTY (delayed
+                    # provisioning) — that repair is idempotent and skips
+                    # the gateway recreate when the file already matches.
+                    # If the full winner key is unknown (legacy row bound
+                    # before the enrollment_pubkey_full column existed),
+                    # refuse the file mutation entirely rather than risk
+                    # installing the loser's key.
+                    winner_key = full_before
+                    if winner_key:
+                        slug = self._slug_for_row(row)
+                        if slug:
+                            instance_dir = self._instance_dir_for_slug(slug)
+                            instance_env_path = os.path.join(instance_dir, "instance.env")
+                            if os.path.isfile(instance_env_path):
+                                try:
+                                    with open(instance_env_path, "r", encoding="utf-8") as fh:
+                                        _current_key = ""
+                                        for _line in fh:
+                                            if _line.startswith("ZTLP_ADMIN_PUBKEY_HEX="):
+                                                _current_key = _line.split("=", 1)[1].strip()
+                                                break
+                                except OSError:
+                                    _current_key = ""
+                                if _current_key and _current_key.lower() != winner_key.lower():
+                                    # File already carries a DIFFERENT key:
+                                    # refuse. Never let this loser (or any
+                                    # other confirmed key) replace it here.
+                                    autobind_status = "already_bound"
+                                    autobind_detail = (
+                                        f"first-bind won by pubkey {bound_before or '(unknown)'}; "
+                                        "instance.env already carries a different key"
+                                    )
+                                elif not _current_key:
+                                    # File binding is empty (delayed
+                                    # provisioning): repair with the
+                                    # recorded winner.
+                                    _, detail = self._apply_admin_pubkey(
+                                        instance_dir=instance_dir,
+                                        pubkey_hex=winner_key,
+                                        first_bind_only=True,
+                                    )
+                                    if autobind_status == "applied" and detail:
+                                        autobind_detail = detail
                 else:
                     # We won the DB-level race — proceed with the file bind.
                     slug = self._slug_for_row(row)
@@ -2533,6 +2591,12 @@ class LaunchApp:
             length = int(environ.get("CONTENT_LENGTH") or "0")
         except ValueError as exc:
             raise ValueError("Invalid content length.") from exc
+        # SEC-119 (CWE-400): reject negative content lengths BEFORE reading.
+        # A negative length makes wsgi.input.read(-1) block until EOF; on the
+        # shipped single-worker synchronous server an unauthenticated
+        # incomplete request could occupy the only worker indefinitely.
+        if length < 0:
+            raise ValueError("Invalid content length.")
         if length > MAX_FORM_BYTES:
             raise RequestTooLarge("The request body is too large.")
         raw = environ["wsgi.input"].read(length).decode("utf-8")
@@ -2839,8 +2903,48 @@ def clean(value: str) -> str:
     return " ".join((value or "").strip().split())
 
 
+def _escape_compose_dollars(value: str) -> str:
+    """SEC-115 (CWE-74): escape dollar signs for Docker Compose interpolation.
+
+    Docker Compose performs variable substitution on ``$VAR`` and ``${VAR}``
+    expressions found in the compose file. If a user-supplied value (admin
+    name, org name) contains ``$LAUNCH_TOKEN_SECRET`` or ``${SECRET_KEY}``,
+    Compose substitutes the launcher's environment value, and the tenant
+    receives it. Doubling every ``$`` makes Compose treat the value as
+    literal text: ``Alice$Bob`` → ``Alice$$Bob`` renders as ``Alice$Bob``.
+    """
+    return value.replace("$", "$$")
+
+
 def normalize_zone(value: str) -> str:
     return clean(value).lower().strip(".")
+
+
+EMAIL_SHAPE_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
+
+
+def validate_email(value: str) -> Optional[str]:
+    """SEC-116 (CWE-88): strict admin-email validation.
+
+    The email flows into the generated docker-compose gateway command via
+    ``--admin-pubkey-email HEX=$$ZTLP_ADMIN_EMAIL``. Internal spaces or
+    shell metacharacters would split the mapping into separate listener
+    arguments at the container shell boundary, letting a tenant creator add
+    forwarding destinations outside their allocated Bootstrap backend.
+    Require a conservative single-token shape: no whitespace, no shell
+    metacharacters, no quotes, no control characters, no ``$`` (which would
+    also be a Compose interpolation vector).
+    """
+    if not value:
+        return "A valid admin email is required."
+    if len(value) > 320:
+        return "Admin email is too long (must be 320 characters or fewer)."
+    if not EMAIL_SHAPE_RE.match(value):
+        return (
+            "Admin email must be a simple address (letters, digits, and . _ % + - only) "
+            "with no spaces or special characters."
+        )
+    return None
 
 
 def validate_start(values: dict) -> list[str]:
@@ -2849,8 +2953,9 @@ def validate_start(values: dict) -> list[str]:
         errors.append("Organization name is required.")
     if not values["admin_name"]:
         errors.append("Admin name is required.")
-    if "@" not in values["admin_email"] or values["admin_email"].startswith("@") or values["admin_email"].endswith("@"):
-        errors.append("A valid admin email is required.")
+    email_error = validate_email(values["admin_email"])
+    if email_error:
+        errors.append(email_error)
     zone = values["zone"]
     zone_errors = validate_zone(zone)
     if zone_errors:

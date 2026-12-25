@@ -40,7 +40,18 @@ services:
       ZTLP_NS_PORT: "23096"
       ZTLP_NS_MAX_RECORDS: "10000"
       ZTLP_NS_STORAGE_MODE: "ram_copies"
-      ZTLP_NS_REQUIRE_REGISTRATION_AUTH: "false"
+      # SEC-45: require Ed25519-authenticated registrations. Unsigned legacy
+      # registration lets any unauthenticated peer write caller-selected
+      # KEY/SVC records; authenticated registration later trusts those as
+      # ownership/delegation evidence, so unsigned writes must not be able
+      # to seed trusted authorization state.
+      ZTLP_NS_REQUIRE_REGISTRATION_AUTH: "true"
+      # SEC-45: closed registration — no one may create delegation records
+      # or claim zone authority without being an authority for a parent
+      # zone, and unsigned requests are rejected when closed registration
+      # is enabled. Without this, unauthenticated registration can still
+      # establish ownership/delegation that authenticated writes trust.
+      ZTLP_NS_CLOSED_REGISTRATION: "true"
       # SEC-4: enrollment secret comes from the environment (required —
       # compose refuses to start without it). Generate once per deployment:
       #   openssl rand -hex 32

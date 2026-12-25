@@ -18,11 +18,16 @@ Canonical string format (must match gateway/lib/ztlp_gateway/header_signer.ex
 exactly): all x-ztlp-* headers EXCEPT x-ztlp-signature, lowercased name,
 sorted by name, rendered "name:value", joined by "\n", no trailing newline.
 """
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import HTTPServer, BaseHTTPRequestHandler, ThreadingHTTPServer
 import json, datetime, html, os, socket, hashlib, hmac
 
 HISTORY = []
 MAX_HISTORY = 50
+
+# SEC-44: bound per-connection I/O so an idle or incomplete request cannot
+# monopolise request handling. Headers must arrive within this many seconds
+# and each socket read/write has the same deadline.
+CONN_READ_TIMEOUT = 10
 
 # Replay defence: remember nonces we've already honoured.
 SEEN_NONCES = set()
@@ -127,6 +132,14 @@ def verify_identity(ztlp_headers):
 
 
 class Handler(BaseHTTPRequestHandler):
+    # SEC-44: per-connection read deadline. BaseHTTPRequestHandler reads the
+    # request line/headers through self.rfile; setting a socket timeout means
+    # an idle or partial request raises instead of blocking the handler
+    # thread forever.
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(CONN_READ_TIMEOUT)
+
     def record_event(self, verified, reason):
         entry = {
             "time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -229,13 +242,28 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(h.encode())
 
+    def handle_one_request(self):
+        # SEC-44: a stalled/incomplete request must terminate this connection
+        # instead of holding a worker thread (and, on a single-threaded server,
+        # every other connection) indefinitely.
+        try:
+            super().handle_one_request()
+        except (socket.timeout, TimeoutError, ConnectionResetError, BrokenPipeError):
+            self.close_connection = True
+
     def log_message(self, format, *args):
         pass
+
+
+def make_server(addr, handler_cls=Handler):
+    """SEC-44: bounded concurrent worker server (thread per connection) so one
+    idle/incomplete client cannot block other users."""
+    return ThreadingHTTPServer(addr, handler_cls)
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8420"))
     mode = "HMAC-VERIFIED" if SIGNING_SECRET else "UNVERIFIED (no secret!)"
-    server = HTTPServer(("0.0.0.0", port), Handler)
+    server = make_server(("0.0.0.0", port))
     print(f"CTF Dashboard on 0.0.0.0:{port} [{mode}]", flush=True)
     server.serve_forever()

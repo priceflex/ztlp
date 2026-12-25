@@ -9,8 +9,21 @@ set -e
 
 HOST="http://beta.techrockstars.ztlp"
 DIRECT="http://127.0.55.1:8080"
-LOG="/tmp/ztlp-recv-debug.log"
-RESULTS="/tmp/ztlp-stress-results.txt"
+
+# SEC-114: results and the debug log used predictable shared /tmp filenames
+# opened with truncating redirection. Another local user could preplant a
+# symlink at either path and have this tool truncate a file writable by the
+# operator. All run artifacts now live in a private mktemp -d directory
+# (0700, created exclusively) removed by an exit trap.
+RUN_DIR=$(mktemp -d)
+chmod 700 "$RUN_DIR"
+cleanup() { rm -rf "$RUN_DIR" 2>/dev/null || true; }
+trap cleanup EXIT
+
+LOG="$RUN_DIR/ztlp-recv-debug.log"
+RESULTS="$RUN_DIR/ztlp-stress-results.txt"
+: > "$LOG"
+: > "$RESULTS"
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'

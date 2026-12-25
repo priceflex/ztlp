@@ -8,10 +8,21 @@ GET /logs/list returns all log files.
 """
 
 import os
+import socket
 import sys
 import json
 from datetime import datetime
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
+
+# SEC-113: this receiver used a single synchronous HTTPServer with no socket
+# deadlines: one POST /logs that declares a positive Content-Length and then
+# withholds its body blocked rfile.read() forever, occupying the only request
+# handler and stalling every other upload/download. Two mitigations:
+#   1. ThreadingHTTPServer — each connection gets its own worker thread, so a
+#      stalled client can at most consume one worker.
+#   2. A per-connection socket read timeout (BODY_READ_TIMEOUT) — an incomplete
+#      upload is abandoned instead of pinning a thread indefinitely.
+BODY_READ_TIMEOUT = 30  # seconds of allowed stall per read
 
 LOG_DIR = os.path.expanduser("~/ztlp-logs")
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -37,6 +48,18 @@ MAX_BODY_BYTES = 10 * 1024 * 1024  # 10 MiB
 READ_CHUNK_BYTES = 64 * 1024
 
 class LogHandler(BaseHTTPRequestHandler):
+    # SEC-113: per-connection read deadline so a withheld body byte cannot
+    # pin a worker thread forever.
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(BODY_READ_TIMEOUT)
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (socket.timeout, TimeoutError, ConnectionResetError, BrokenPipeError):
+            self.close_connection = True
+
     def do_POST(self):
         if self.path == "/logs":
             try:
@@ -61,15 +84,26 @@ class LogHandler(BaseHTTPRequestHandler):
             # Read in bounded chunks up to the (already-capped) declared
             # length -- avoids a single unbounded rfile.read() call and
             # matches the declared Content-Length exactly (no reading
-            # past it even if the client keeps streaming).
+            # past it even if the client keeps streaming). SEC-113: the
+            # socket deadline set in setup() bounds each chunk read, so a
+            # stalled upload is abandoned rather than blocking handlers.
             remaining = length
             chunks = []
-            while remaining > 0:
-                chunk = self.rfile.read(min(READ_CHUNK_BYTES, remaining))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                remaining -= len(chunk)
+            stalled = False
+            try:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(READ_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+            except (socket.timeout, TimeoutError):
+                stalled = True
+            if stalled:
+                self.send_response(408)  # Request Timeout
+                self.end_headers()
+                self.wfile.write(b"Incomplete upload timed out")
+                return
             body = b"".join(chunks).decode("utf-8", errors="replace")
 
             # Save with timestamp
@@ -165,7 +199,10 @@ class LogHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 9199
-    server = HTTPServer(("0.0.0.0", port), LogHandler)
+    # SEC-113: threaded server so one incomplete upload cannot block the
+    # diagnostic receiver for every other client.
+    server = ThreadingHTTPServer(("0.0.0.0", port), LogHandler)
+    server.daemon_threads = True
     print(f"ZTLP Log Receiver listening on port {port}")
     print(f"Storing logs in {LOG_DIR}")
     server.serve_forever()

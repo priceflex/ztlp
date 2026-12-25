@@ -19,6 +19,7 @@ import http.server
 import json
 import os
 import random
+import socket
 import time
 import threading
 
@@ -31,6 +32,20 @@ stats_lock = threading.Lock()
 
 class EchoHandler(http.server.BaseHTTPRequestHandler):
     """Minimal HTTP handler for benchmark endpoints."""
+
+    # SEC-49: per-connection socket deadline so a stalled client cannot pin a
+    # handler thread (and its stats_lock-adjacent state) indefinitely.
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(30)
+
+    def handle_one_request(self):
+        # SEC-49: a timed-out or reset connection must terminate this request
+        # instead of propagating an exception through the server loop.
+        try:
+            super().handle_one_request()
+        except (socket.timeout, TimeoutError, ConnectionResetError, BrokenPipeError):
+            self.close_connection = True
 
     def log_message(self, format, *args):
         # Suppress default logging for benchmarks
@@ -105,14 +120,19 @@ class EchoHandler(http.server.BaseHTTPRequestHandler):
                 stats["bytes_sent"] += total
 
         elif self.path == "/stats":
+            # SEC-49: snapshot the stats while holding the lock, then send
+            # the response OUTSIDE the lock. _send_json re-acquires
+            # stats_lock to bump bytes_sent; holding it here would
+            # self-deadlock this (and every later) handler.
             with stats_lock:
                 uptime = time.time() - stats["start_time"]
-                self._send_json({
+                snapshot = {
                     "requests": stats["requests"],
                     "bytes_sent": stats["bytes_sent"],
                     "bytes_received": stats["bytes_received"],
                     "uptime_s": round(uptime, 1),
-                })
+                }
+            self._send_json(snapshot)
 
         else:
             self._send_json({"error": "not found", "endpoints": [

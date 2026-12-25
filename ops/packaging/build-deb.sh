@@ -61,6 +61,26 @@ fi
 echo "Assembling package structure..."
 rm -rf "$BUILD_DIR"
 
+# SEC-65: installation-specific Erlang distribution cookie. Every packaged
+# startup template must consume the private cookie file generated at install
+# time (RELEASE_COOKIE_FILE, see ops/systemd/*.service) instead of the
+# build-time cookie baked into the release. ztlp-start.sh loads the file
+# into RELEASE_COOKIE and fails startup when it cannot be read.
+# The wrapper is shipped inside each package and sourced by the release's
+# own startup via the RELEASE_COOKIE_FILE contract.
+install_start_wrapper() {
+    local pkg_root="$1" component="$2" release_bin="$3"
+    local bin_dir="$pkg_root/usr/lib/ztlp/$component/bin"
+    mkdir -p "$bin_dir"
+    install -m 0755 "$SCRIPT_DIR/debian/ztlp-start.sh" "$bin_dir/ztlp-start.sh"
+    # Record which release binary the wrapper should exec.
+    printf 'ZTLP_RELEASE_BIN=%s\n' "$release_bin" > "$bin_dir/ztlp-start.env"
+    chmod 0644 "$bin_dir/ztlp-start.env"
+    # The systemd units already set RELEASE_COOKIE_FILE=/var/lib/ztlp/<component>/.cookie;
+    # the wrapper reads that file and exports RELEASE_COOKIE before exec'ing
+    # the real release startup, failing closed when the file is missing.
+}
+
 # --- ztlp-relay ---
 PKG="$BUILD_DIR/ztlp-relay_${VERSION}_${ARCH}"
 mkdir -p "$PKG/DEBIAN"
@@ -76,6 +96,7 @@ cp "$REPO_ROOT/config/examples/relay.yaml" "$PKG/usr/share/ztlp/examples/"
 cp "$SCRIPT_DIR/debian/ztlp-relay.postinst" "$PKG/DEBIAN/postinst"
 cp "$SCRIPT_DIR/debian/ztlp-relay.prerm" "$PKG/DEBIAN/prerm"
 chmod 755 "$PKG/DEBIAN/postinst" "$PKG/DEBIAN/prerm"
+install_start_wrapper "$PKG" "relay" "ztlp_relay"
 
 cat > "$PKG/DEBIAN/control" << EOF
 Package: ztlp-relay
@@ -107,6 +128,7 @@ cp "$REPO_ROOT/config/examples/gateway.yaml" "$PKG/usr/share/ztlp/examples/"
 cp "$SCRIPT_DIR/debian/ztlp-gateway.postinst" "$PKG/DEBIAN/postinst"
 cp "$SCRIPT_DIR/debian/ztlp-gateway.prerm" "$PKG/DEBIAN/prerm"
 chmod 755 "$PKG/DEBIAN/postinst" "$PKG/DEBIAN/prerm"
+install_start_wrapper "$PKG" "gateway" "ztlp_gateway"
 
 cat > "$PKG/DEBIAN/control" << EOF
 Package: ztlp-gateway
@@ -136,6 +158,7 @@ cp "$REPO_ROOT/config/examples/ns.yaml" "$PKG/usr/share/ztlp/examples/"
 cp "$SCRIPT_DIR/debian/ztlp-ns.postinst" "$PKG/DEBIAN/postinst"
 cp "$SCRIPT_DIR/debian/ztlp-ns.prerm" "$PKG/DEBIAN/prerm"
 chmod 755 "$PKG/DEBIAN/postinst" "$PKG/DEBIAN/prerm"
+install_start_wrapper "$PKG" "ns" "ztlp_ns"
 
 cat > "$PKG/DEBIAN/control" << EOF
 Package: ztlp-ns
@@ -199,7 +222,11 @@ mkdir -p "$OUTPUT_DIR"
 for pkg_dir in "$BUILD_DIR"/ztlp*; do
     pkg_name=$(basename "$pkg_dir")
     echo "  → ${pkg_name}.deb"
-    dpkg-deb --build "$pkg_dir" "$OUTPUT_DIR/${pkg_name}.deb"
+    # SEC-66: --root-owner-group forces root:root ownership for every path in
+    # the archive. Without it, a non-root builder's numeric UID/GID is stored
+    # in the package and restored on the destination host, letting an
+    # unrelated account that UID modify installed executables and units.
+    dpkg-deb --build --root-owner-group "$pkg_dir" "$OUTPUT_DIR/${pkg_name}.deb"
 done
 
 echo ""

@@ -541,7 +541,15 @@ defmodule ZtlpGateway.TlsSession do
     # Switch SSL socket to active mode for bidirectional streaming
     :ssl.setopts(state.ssl_socket, [{:active, true}])
 
-    injector = HttpHeaderInjector.stream_new(state.identity, state.service)
+    # SEC-53 fix: pass the matched_route into the injector so HTTP header
+    # injection follows the SAME route that supplied the backend and security
+    # settings. Previously the injector resolved config from state.service,
+    # which could be an alias pointing to a different route (e.g., an enforce
+    # route for protected.example using service alias public.example that also
+    # names a passthrough route). The injector would then select the passthrough
+    # route's config and forward requests unchanged, bypassing header stripping
+    # and identity injection on the protected backend path.
+    injector = HttpHeaderInjector.stream_new(state.identity, state.service, state.matched_route)
     # Enter the message receive loop
     proxy_receive_loop(Map.put(state, :http_injector, injector))
   end

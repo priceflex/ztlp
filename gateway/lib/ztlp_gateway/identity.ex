@@ -88,19 +88,17 @@ defmodule ZtlpGateway.Identity do
   def invalidate(pubkey) when byte_size(pubkey) == 32 do
     init_cache()
 
-    # Bump the generation BEFORE clearing the caches. Any resolution that
-    # captured the previous generation will have its write-back atomically
-    # rejected by insert_if_generation_current/4, so the revoked identity
-    # cannot be resurrected by a race between NS lookup and invalidation.
-    :ets.insert(@generation_table, {pubkey, next_generation(pubkey)})
-    :ets.delete(@table, pubkey)
-
-    # SEC-50 fix: also invalidate the NsClient cache entry for this key.
+    # SEC-50 fix: Evict the NsClient cache FIRST before bumping the generation.
     # Without this, the NsClient's separate cache (lifetime = record TTL,
     # up to 86400s) would restore the revoked identity immediately after
     # invalidate/1 removes it from the identity cache. NsClient needs no
     # generation check of its own — its cache writes and invalidations are
     # serialized by its GenServer.
+    #
+    # Order matters: if we bumped the generation first, a concurrent resolver
+    # could capture the new generation, miss the local cache, read the old NS
+    # binding through the direct ETS cache-hit path, and restore the revoked
+    # identity after invalidation returns. Evicting NS first closes that race.
     if Process.whereis(ZtlpGateway.NsClient) != nil do
       try do
         ZtlpGateway.NsClient.invalidate_key_cache(Base.encode16(pubkey, case: :lower))
@@ -108,6 +106,13 @@ defmodule ZtlpGateway.Identity do
         _, _ -> :ok
       end
     end
+
+    # Bump the generation BEFORE clearing the local identity cache. Any resolution that
+    # captured the previous generation will have its write-back atomically
+    # rejected by insert_if_generation_current/4, so the revoked identity
+    # cannot be resurrected by a race between NS lookup and invalidation.
+    :ets.insert(@generation_table, {pubkey, next_generation(pubkey)})
+    :ets.delete(@table, pubkey)
 
     :ok
   end

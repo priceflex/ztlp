@@ -122,6 +122,12 @@ defmodule ZtlpGateway.HttpHeaderInjector do
   `X-ZTLP-*` stripping & signing across keep-alive/pipelined requests
   (including `Content-Length` and `Transfer-Encoding: chunked` bodies),
   enforces `Connection: close`, and fails closed on malformed HTTP.
+
+  ## Parameters
+  - `identity` — identity map from TlsIdentity
+  - `service` — service name for route config lookup (fallback)
+  - `backend` — optional route map from SNI resolution; when present, its
+    security settings take precedence over service lookup (SEC-53 fix)
   """
   @spec stream_new(map() | String.t() | nil, String.t() | nil, map() | nil) :: map()
   def stream_new(identity, service, backend \\ nil) do

@@ -162,6 +162,11 @@ class WizardControllerWriteAccessTest < ActionDispatch::IntegrationTest
     group = ztlp_groups(:empty_group)
     user = ztlp_users(:charlie)
 
+    # PR201: the removal test previously ran with no membership because
+    # the add below is blocked — so it never proved an EXISTING
+    # membership is protected. Create one directly first.
+    membership = GroupMembership.create!(ztlp_group: group, ztlp_user: user)
+
     assert_no_difference "GroupMembership.count" do
       post add_member_network_ztlp_group_path(network, group), params: { user_id: user.id }
     end
@@ -170,11 +175,12 @@ class WizardControllerWriteAccessTest < ActionDispatch::IntegrationTest
     follow_redirect!
     assert_match(/permission/i, response.body)
 
-    membership = GroupMembership.find_by(ztlp_group: group, ztlp_user: user)
+    # PR201: query the membership AFTER the attempted delete, not the
+    # stale pre-request object.
     assert_no_difference "GroupMembership.count" do
       delete remove_member_network_ztlp_group_path(network, group), params: { user_id: user.id }
     end
-    assert_nil membership
+    assert membership.reload.persisted?, "existing membership must survive a blocked removal"
   end
 
   test "admin user can still mutate groups" do

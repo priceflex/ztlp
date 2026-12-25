@@ -656,9 +656,9 @@ class SshProvisioner
     stdout.force_encoding("UTF-8").scrub!("?")
     stderr.force_encoding("UTF-8").scrub!("?")
 
-    deployment&.append_log("$ #{command}")
-    deployment&.append_log(stdout) if stdout.present?
-    deployment&.append_log(stderr) if stderr.present?
+    deployment&.append_log("$ #{redact_secrets_in_text(command)}")
+    deployment&.append_log(redact_secrets_in_text(stdout)) if stdout.present?
+    deployment&.append_log(redact_secrets_in_text(stderr)) if stderr.present?
     deployment&.save
 
     { stdout: stdout, stderr: stderr, exit_status: exit_status || 0 }

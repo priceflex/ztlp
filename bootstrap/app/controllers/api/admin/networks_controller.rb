@@ -82,7 +82,7 @@ module Api
             network_id:  network.id,
             zone:        network.zone,
             name:        network.name,
-            admin_email: current_admin&.email
+            admin_email:   (@gateway_authenticated_admin || current_admin)&.email
           },
           ip_address: request.remote_ip
         )
@@ -93,14 +93,17 @@ module Api
       private
 
       def require_gateway_auth!
-        return if trusted_gateway_admin
+        admin = trusted_gateway_admin
+        @gateway_authenticated_admin = admin
+        return if admin
 
         render json: { error: "unauthorized" }, status: :unauthorized
       end
 
-      # SEC-30: read_only accounts may view but not mutate.
+      # SEC-30/PR201: check the gateway-authenticated admin, not
+      # `current_admin` (which prefers the cookie session).
       def require_gateway_write_access!
-        admin = current_admin
+        admin = @gateway_authenticated_admin || current_admin
         return unless admin&.read_only?
 
         render json: {

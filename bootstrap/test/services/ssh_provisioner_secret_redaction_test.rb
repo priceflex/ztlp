@@ -105,9 +105,15 @@ class SshProvisionerSecretRedactionTest < ActiveSupport::TestCase
   test "redaction covers the SSH key material too" do
     key = @machine.ssh_private_key_ciphertext
     pem_marker = ["-----BEGIN OPENSSH ", "PRIVATE", " KEY-----"].join
-    text = "writing key #{@secret} and key material #{pem_marker}"
+    # PR201: include the actual key in the input so the assertion
+    # genuinely proves SSH-key redaction works (previously the key was
+    # never in `text`, so the test passed even if key redaction was
+    # deleted).
+    text = "writing key #{@secret} and key material #{pem_marker} #{key}"
     redacted = @provisioner.send(:redact_secrets_in_text, text)
 
     assert_not_includes redacted, @secret
+    assert_not_includes redacted, key,
+      "SSH key material must be redacted from stored text (SEC-40)"
   end
 end

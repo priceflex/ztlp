@@ -144,21 +144,36 @@ class ApplicationController < ActionController::Base
   # identity and Rails honors the request.
   #
   # Machine clients (curl, Z2LS) send no Origin header, so they are
-  # unaffected. Browser-originated requests must present an Origin that
-  # matches the Host we served them on; a foreign Origin is rejected
-  # with 403 before any state change happens.
+  # unaffected. Browser-originated requests must present an Origin
+  # whose scheme, host, and effective port match the request's own
+  # scheme/host/port (i.e. the origin we served them on). A foreign
+  # Origin is rejected with 403 before any state change happens.
+  #
+  # PR201 (origin check ignored scheme/port): compare the FULL origin,
+  # not just the host. `http://127.0.0.1:9000` and `http://127.0.0.1:8000`
+  # are different browser origins and must not both pass. The trusted
+  # value is derived from the request itself — request.scheme accounts
+  # for the gateway's X-Forwarded-* scheme rewriting, request.host and
+  # request.port give the effective host/port Rails believes it is
+  # serving.
   def reject_cross_origin_state_changes!
     origin = request.headers["Origin"].to_s.strip
     return if origin.empty? # machine clients — no browser context
 
-    origin_host = begin
-      URI.parse(origin).host
-    rescue URI::InvalidURIError
+    trusted_origin = begin
+      "#{request.scheme}://#{request.host_with_port}"
+    rescue StandardError
       nil
     end
 
-    return if origin_host.present? && origin_host.casecmp(request.host.to_s).zero?
+    return if trusted_origin.present? && origin_caseless_eq?(origin, trusted_origin)
 
     render json: { error: "forbidden_origin" }, status: :forbidden
+  end
+
+  def origin_caseless_eq?(a, b)
+    a.to_s.casecmp(b.to_s).zero?
+  rescue ArgumentError
+    false
   end
 end

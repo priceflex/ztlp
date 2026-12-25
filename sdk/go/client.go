@@ -227,6 +227,11 @@ func (c *Client) performHandshake(ctx context.Context) error {
 
 	c.session = session
 	c.transport.Pipeline().RegisterSession(session)
+	// SEC-109 / PR #202: give this session its own receive queue on the
+	// shared transport so the single socket reader routes its packets here
+	// instead of them being consumed (and lost) by another client's loop.
+	// Ignore error: if transport closed during handshake, next Recv will fail cleanly.
+	c.transport.registerSessionQueue(session.SessionID) //nolint:errcheck
 
 	// Clear the read deadline
 	if err := c.transport.SetReadDeadline(time.Time{}); err != nil {
@@ -257,20 +262,24 @@ func (c *Client) Recv() ([]byte, error) {
 }
 
 // RecvContext receives and decrypts data with context support.
+// SEC-109: Only returns plaintext belonging to this Client's session.
+// Uses RecvDataForSession to filter packets by SessionID so two accepted
+// Clients on the same Listener never receive each other's packets.
 func (c *Client) RecvContext(ctx context.Context) ([]byte, error) {
 	c.mu.RLock()
 	if c.closed {
 		c.mu.RUnlock()
 		return nil, ErrClosed
 	}
+	mySessionID := c.session.SessionID
 	c.mu.RUnlock()
 
-	plaintext, _, err := c.transport.RecvData(ctx)
+	plaintext, _, err := c.transport.RecvDataForSession(ctx, mySessionID)
 	if err != nil {
 		return nil, err
 	}
 	if plaintext == nil {
-		return nil, nil // Packet dropped by pipeline
+		return nil, nil // Context expired or no matching packet
 	}
 	return plaintext, nil
 }
@@ -287,6 +296,7 @@ func (c *Client) Close() error {
 
 	if c.session != nil {
 		c.transport.Pipeline().RemoveSession(c.session.SessionID)
+		c.transport.unregisterSessionQueue(c.session.SessionID)
 	}
 	return c.transport.Close()
 }
@@ -430,6 +440,11 @@ func (l *Listener) AcceptContext(ctx context.Context) (*Client, error) {
 	}
 
 	// Read the Noise payload (initiator's NodeID — already verified above)
+	// SEC-110: Validate datagram length before slicing to prevent panic on short packets.
+	if len(data3) < HandshakeHeaderSize {
+		return nil, fmt.Errorf("%w: msg3 too short: got %d bytes, need at least %d",
+			ErrHandshakeFailed, len(data3), HandshakeHeaderSize)
+	}
 	payload3 := data3[HandshakeHeaderSize:]
 	if _, err := hsCtx.ReadMessage(payload3); err != nil {
 		return nil, fmt.Errorf("%w: read msg3: %v", ErrHandshakeFailed, err)
@@ -442,6 +457,15 @@ func (l *Listener) AcceptContext(ctx context.Context) (*Client, error) {
 	}
 
 	l.transport.Pipeline().RegisterSession(session)
+	// SEC-109 / PR #202: the accepted client's packets must land in this
+	// session's queue on the shared transport, not be consumed by another
+	// accepted client's receive loop.
+	// PR #202 review #7 minor: if listener closed during handshake completion,
+	// registerSessionQueue returns an error; propagate it so AcceptContext
+	// doesn't return a Client on a closed transport.
+	if err := l.transport.registerSessionQueue(session.SessionID); err != nil {
+		return nil, err
+	}
 
 	return &Client{
 		identity:  l.identity,
@@ -456,6 +480,9 @@ func (l *Listener) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.closed = true
+	// Close all session queues so any blocked RecvDataForSession wakes up
+	// with a clean error instead of hanging until its context expires.
+	l.transport.closeAllSessionQueues()
 	return l.transport.Close()
 }
 

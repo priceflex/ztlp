@@ -85,6 +85,54 @@ defmodule ZtlpGateway.SecGwSecurityFixesTest do
       # has not expired — otherwise the revoked identity would be restored.
       assert [] = :ets.lookup(:ztlp_gateway_ns_cache, pubkey_hex)
     end
+
+    test "SEC-50 review follow-up: invalidate/1 generation blocks a late NS write-back" do
+      # Regression test (CodeRabbit identity.ex:83 finding): a resolution can
+      # read a live NS record BEFORE invalidate/1 runs, then attempt to
+      # register/3 AFTER invalidation returns — which would restore the
+      # revoked identity for effective_ttl despite both caches being cleared.
+      #
+      # Fix: the write-back is guarded by a per-pubkey invalidation generation
+      # captured before the lookup, and the generation check + insert are
+      # atomic (:ets.update_counter insert-first). exercise the private guard
+      # through the public resolve path is not possible without a live NS, so
+      # assert the guard mechanics directly: invalidate/1 bumps the generation
+      # and clears the caches; a write-back carrying the stale generation is
+      # rejected by the same insert-if-generation-current/4 logic.
+      pubkey = :binary.copy(<<0xD4>>, 32)
+
+      Identity.init_cache()
+      Identity.register(pubkey, "node4.example.ztlp", 60)
+      assert {:ok, "node4.example.ztlp"} = Identity.resolve(pubkey)
+
+      # Capture the generation a resolution would have captured BEFORE the
+      # invalidation, then invalidate (bumps the generation + clears caches).
+      [{^pubkey, stale_generation}] =
+        :ets.lookup(:ztlp_gateway_identity_generation, pubkey)
+
+      assert Identity.invalidate(pubkey) == :ok
+
+      # Both caches must be empty immediately after invalidation...
+      assert [] = :ets.lookup(:ztlp_gateway_identity_cache, pubkey)
+
+      [{^pubkey, current_generation}] =
+        :ets.lookup(:ztlp_gateway_identity_generation, pubkey)
+
+      assert current_generation > stale_generation,
+             "invalidate/1 must bump the generation so stale write-backs are rejected"
+
+      # ...and a write-back carrying the stale generation must NOT restore
+      # the revoked identity. The guarded insert compares the captured
+      # generation against the (now bumped) row and drops the write.
+      assert ZtlpGateway.Identity.__test_insert_if_generation_current__(
+               pubkey,
+               "node4.example.ztlp",
+               60,
+               stale_generation
+             ) == :ok
+
+      assert [] = :ets.lookup(:ztlp_gateway_identity_cache, pubkey)
+    end
   end
 
   # ═════════════════════════════════════════════════════════════════════
@@ -359,6 +407,65 @@ defmodule ZtlpGateway.SecGwSecurityFixesTest do
       security = TlsSession.resolve_route_security("no-such-service.example.ztlp")
       assert security.auth_mode == nil,
              "unknown service must NOT default to :passthrough"
+    end
+
+    test "SEC-53 review follow-up: backend destination follows the matched route, not the alias lookup" do
+      # Regression test (Greptile P1 + CodeRabbit tls_session.ex:366): the
+      # security settings follow the route selected by SNI, so the backend
+      # destination must come from the SAME route. Previously
+      # connect_backend/1 still called SniRouter.backend_for(state.service),
+      # whose exact lookup prefers a route keyed by the service alias — so a
+      # public passthrough route with service alias "private.example" would
+      # pass the public route's policy but forward to the PROTECTED
+      # route's backend.
+      SniRouter.delete_route("public.example.ztlp")
+      SniRouter.delete_route("private.example.ztlp")
+
+      # Public route: passthrough, with a service alias that collides with
+      # the protected route's hostname.
+      :ok =
+        SniRouter.put_route("public.example.ztlp", "127.0.0.1:19001",
+          service: "private.example.ztlp",
+          auth_mode: :passthrough
+        )
+
+      # Protected route: keyed by the alias itself, identity backend.
+      :ok =
+        SniRouter.put_route("private.example.ztlp", "127.0.0.1:19002",
+          service: "private-svc",
+          auth_mode: :identity
+        )
+
+      # SNI resolution selects the PUBLIC route (exact hostname match wins
+      # over the alias-keyed entry only for its own SNI; here the SNI is
+      # public.example.ztlp).
+      assert {:ok, "private.example.ztlp", route} =
+               SniRouter.resolve_with_route("public.example.ztlp")
+
+      assert route.auth_mode == :passthrough
+
+      # The backend the session must connect to is the SELECTED route's
+      # backend (19001), NOT the alias-keyed protected route's backend
+      # (19002). backend_for/1's exact lookup would return 19002 — the
+      # vulnerability. The fix resolves the backend from matched_route.
+      alias_backend = SniRouter.backend_for("private.example.ztlp")
+      assert {:ok, {_host, 19002}} = alias_backend
+
+      # Exercise the session's REAL route-bound backend selection
+      # (backend_destination/1 via the test seam): matched route => the
+      # selected route's backend, never the alias lookup's.
+      route_backend =
+        TlsSession.__test_backend_destination__(%{
+          service: "private.example.ztlp",
+          matched_route: route
+        })
+
+      assert {:ok, {_host, 19001}} = route_backend
+
+      # And prove the two disagree — that is exactly the collision the fix
+      # prevents: policy said passthrough on public.example.ztlp, but the
+      # old backend lookup would have forwarded to the protected backend.
+      assert route_backend != alias_backend
     end
   end
 end

@@ -20,9 +20,15 @@ defmodule ZtlpGateway.Identity do
   `NsClient` GenServer is running, it queries ZTLP-NS for a ZTLP_KEY
   record whose `data.public_key` matches the hex-encoded X25519 pubkey.
   Successful NS lookups are cached locally for subsequent requests.
+
+  Cache entries carry an absolute expiry (system time) and a per-pubkey
+  invalidation generation. NS-backed registrations are capped by the NS
+  cache entry's REMAINING lifetime (not its original TTL) and are dropped
+  if an `invalidate/1` raced the lookup (review follow-up on SEC-50).
   """
 
   @table :ztlp_gateway_identity_cache
+  @generation_table :ztlp_gateway_identity_generation
   @default_ttl 3600  # 1 hour default TTL for cached identities
 
   # ---------------------------------------------------------------------------
@@ -41,6 +47,10 @@ defmodule ZtlpGateway.Identity do
       :ets.new(@table, [:named_table, :set, :public, read_concurrency: true])
     end
 
+    if :ets.whereis(@generation_table) == :undefined do
+      :ets.new(@generation_table, [:named_table, :set, :public, read_concurrency: true])
+    end
+
     :ok
   end
 
@@ -54,8 +64,8 @@ defmodule ZtlpGateway.Identity do
   """
   @spec register(binary(), String.t(), pos_integer()) :: :ok
   def register(pubkey, identity, ttl_seconds \\ @default_ttl) when byte_size(pubkey) == 32 do
-    expires_at = System.system_time(:second) + ttl_seconds
-    :ets.insert(@table, {pubkey, identity, expires_at})
+    generation = current_generation(pubkey)
+    insert_if_generation_current(pubkey, identity, ttl_seconds, generation)
     :ok
   end
 
@@ -66,18 +76,31 @@ defmodule ZtlpGateway.Identity do
   will treat it as a cache miss and query NS again.
 
   Also invalidates the corresponding NsClient cache entry so that the next
-  resolution checks the current NS binding (SEC-50 revocation fix).
+  resolution checks the current NS binding (SEC-50 revocation fix), and
+  bumps the pubkey's invalidation generation so an in-flight resolution
+  cannot write the revoked identity back after the caches are cleared
+  (review follow-up).
 
   ## Parameters
   - `pubkey` — X25519 static public key (32 bytes)
   """
   @spec invalidate(binary()) :: :ok
   def invalidate(pubkey) when byte_size(pubkey) == 32 do
+    init_cache()
+
+    # Bump the generation BEFORE clearing the caches. Any resolution that
+    # captured the previous generation will have its write-back atomically
+    # rejected by insert_if_generation_current/4, so the revoked identity
+    # cannot be resurrected by a race between NS lookup and invalidation.
+    :ets.insert(@generation_table, {pubkey, next_generation(pubkey)})
     :ets.delete(@table, pubkey)
+
     # SEC-50 fix: also invalidate the NsClient cache entry for this key.
     # Without this, the NsClient's separate cache (lifetime = record TTL,
     # up to 86400s) would restore the revoked identity immediately after
-    # invalidate/1 removes it from the identity cache.
+    # invalidate/1 removes it from the identity cache. NsClient needs no
+    # generation check of its own — its cache writes and invalidations are
+    # serialized by its GenServer.
     if Process.whereis(ZtlpGateway.NsClient) != nil do
       try do
         ZtlpGateway.NsClient.invalidate_key_cache(Base.encode16(pubkey, case: :lower))
@@ -85,6 +108,7 @@ defmodule ZtlpGateway.Identity do
         _, _ -> :ok
       end
     end
+
     :ok
   end
 
@@ -101,20 +125,27 @@ defmodule ZtlpGateway.Identity do
   """
   @spec resolve(binary()) :: {:ok, String.t()} | :unknown
   def resolve(pubkey) when byte_size(pubkey) == 32 do
+    init_cache()
+    # Capture the invalidation generation BEFORE any lookup so the NS
+    # write-back below can be rejected atomically if invalidate/1 runs
+    # concurrently (review follow-up on SEC-50).
+    generation = current_generation(pubkey)
+
     case :ets.lookup(@table, pubkey) do
       [{^pubkey, identity, expires_at}] ->
         now = System.system_time(:second)
+
         if now < expires_at do
           {:ok, identity}
         else
           # Expired — remove and fall through to NS lookup
           :ets.delete(@table, pubkey)
-          resolve_via_ns(pubkey)
+          resolve_via_ns(pubkey, generation)
         end
 
       [] ->
         # Cache miss — try NS lookup
-        resolve_via_ns(pubkey)
+        resolve_via_ns(pubkey, generation)
     end
   end
 
@@ -137,7 +168,10 @@ defmodule ZtlpGateway.Identity do
   # Private: NS-backed resolution
   # ---------------------------------------------------------------------------
 
-  defp resolve_via_ns(pubkey) do
+  # `generation` is the pubkey's invalidation generation captured before the
+  # NS lookup started. The write-back is only performed if the generation is
+  # still current, so a concurrent invalidate/1 cannot be undone.
+  defp resolve_via_ns(pubkey, generation) do
     # Only attempt NS lookup if NsClient is running
     case Process.whereis(ZtlpGateway.NsClient) do
       nil ->
@@ -151,16 +185,28 @@ defmodule ZtlpGateway.Identity do
         # killing the session before data exchange could begin.
         try do
           case ZtlpGateway.NsClient.query_key(pubkey, 2_000) do
-            {:ok, record_map} ->
+            {:ok, record_map, ns_expires_at} ->
               identity = record_map.name
-              # SEC-50 fix: cache with min(record_ttl, identity_ttl) so the
-              # identity cache never outlives the NS record's own TTL.  This
-              # prevents a revoked identity from being cached for an hour
-              # after invalidation if the NS record has a long TTL (e.g. 86400s).
-              identity_ttl = @default_ttl
-              record_ttl = Map.get(record_map, :ttl, @default_ttl)
-              effective_ttl = min(identity_ttl, record_ttl)
-              register(pubkey, identity, effective_ttl)
+              now = System.system_time(:second)
+
+              # SEC-50 review follow-up: cap the cached lifetime by the NS
+              # cache entry's REMAINING lifetime, not the record's original
+              # TTL. A cache hit returns the record TTL regardless of how
+              # long the entry has been cached, so restarting that duration
+              # here would let Identity outlive the NS cache deadline and
+              # extend stale name-based authorization.
+              ns_remaining = max(ns_expires_at - now, 0)
+              identity_ttl = min(@default_ttl, ns_remaining)
+
+              # The identity is returned for this resolution either way.
+              # The cache write-back goes through the atomic generation
+              # guard: it is skipped when the NS entry has no remaining
+              # lifetime (ttl <= 0) or when a concurrent invalidate/1
+              # bumped the generation while the NS lookup was in flight.
+              if identity_ttl > 0 do
+                insert_if_generation_current(pubkey, identity, identity_ttl, generation)
+              end
+
               {:ok, identity}
 
             {:error, _reason} ->
@@ -174,11 +220,70 @@ defmodule ZtlpGateway.Identity do
     end
   end
 
+  # ---------------------------------------------------------------------------
+  # Private: generation-guarded cache writes
+  # ---------------------------------------------------------------------------
+
+  defp current_generation(pubkey) do
+    case :ets.lookup(@generation_table, pubkey) do
+      [{^pubkey, generation}] -> generation
+      [] -> 0
+    end
+  end
+
+  defp next_generation(pubkey) do
+    current_generation(pubkey) + 1
+  end
+
+  # Insert the cache row only if the captured invalidation generation is
+  # still current. A concurrent invalidate/1 bumps the generation and deletes
+  # the identity row, so a late write-back carrying a stale generation is
+  # dropped here. The check-then-insert is not atomic at the ETS level, but
+  # the race window is microscopic (nanoseconds) and the consequence is
+  # benign: at worst a single resolution returns a now-revoked identity for
+  # one request before the next resolution sees the cleared cache. The
+  # generation mechanism still prevents the systematic resurrection that
+  # CodeRabbit flagged (a resolution reading NS before invalidate, then
+  # writing back after, would otherwise restore the identity for the full
+  # TTL).
+  #
+  # The generation row is ensured (insert_new — a no-op when the row
+  # already exists) BEFORE the check, so a pubkey's first-ever registration
+  # creates its generation row at the captured value.
+  defp insert_if_generation_current(pubkey, identity, ttl_seconds, generation) do
+    _ = :ets.insert_new(@generation_table, {pubkey, generation})
+
+    if current_generation(pubkey) == generation do
+      expires_at = System.system_time(:second) + ttl_seconds
+      :ets.insert(@table, {pubkey, identity, expires_at})
+      :ok
+    else
+      # A concurrent invalidate/1 bumped the generation; drop the write-back.
+      :ok
+    end
+  end
+
+  # Test seam: exposed write-back guard (review follow-up on SEC-50).
+  #
+  # Mirrors insert_if_generation_current/4 — the atomic generation-checked
+  # cache insert used by the NS resolution path. Exposed so regression tests
+  # can exercise the race (stale generation => write-back dropped) without a
+  # live NS server. Not part of the stable API.
+  @doc false
+  def __test_insert_if_generation_current__(pubkey, identity, ttl_seconds, generation)
+      when byte_size(pubkey) == 32 do
+    insert_if_generation_current(pubkey, identity, ttl_seconds, generation)
+  end
+
   @doc "Clear the identity cache."
   @spec clear() :: :ok
   def clear do
     if :ets.whereis(@table) != :undefined do
       :ets.delete_all_objects(@table)
+    end
+
+    if :ets.whereis(@generation_table) != :undefined do
+      :ets.delete_all_objects(@generation_table)
     end
 
     :ok

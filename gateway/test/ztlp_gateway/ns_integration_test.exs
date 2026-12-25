@@ -219,14 +219,14 @@ defmodule ZtlpGateway.NsIntegrationTest do
       :ok = Store.insert(signed)
 
       # First query — hits NS
-      assert {:ok, record1} = NsClient.query_key(x25519_pub)
+      assert {:ok, record1, _expires_at} = NsClient.query_key(x25519_pub)
       assert record1.name == "cached-node.ztlp"
 
       # Delete the record from NS store
       Store.clear()
 
       # Second query should return from NsClient's cache
-      assert {:ok, record2} = NsClient.query_key(x25519_pub)
+      assert {:ok, record2, _expires_at} = NsClient.query_key(x25519_pub)
       assert record2.name == "cached-node.ztlp"
     end
 
@@ -250,7 +250,7 @@ defmodule ZtlpGateway.NsIntegrationTest do
       :ok = Store.insert(signed)
 
       # Query — should succeed
-      assert {:ok, _} = NsClient.query_key(x25519_pub)
+      assert {:ok, _, _expires_at} = NsClient.query_key(x25519_pub)
 
       # Clear NS and wait for TTL to expire
       Store.clear()

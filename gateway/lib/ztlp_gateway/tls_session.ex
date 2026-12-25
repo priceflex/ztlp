@@ -369,6 +369,16 @@ defmodule ZtlpGateway.TlsSession do
     %{state | route_security: security}
   end
 
+  # Test seam: exposed route-bound backend selection (SEC-53 review
+  # follow-up). Mirrors the private backend_destination/1 used by
+  # connect_backend/1 so regression tests can verify that the backend
+  # destination follows the matched route rather than the alias lookup.
+  # Not part of the stable API.
+  @doc false
+  def __test_backend_destination__(state) do
+    backend_destination(state)
+  end
+
   defp check_policy(state) do
     identity_str = identity_string(state.identity)
     auth_mode = get_auth_mode(state.route_security, state.config)
@@ -427,7 +437,7 @@ defmodule ZtlpGateway.TlsSession do
   defp connect_backend(state) do
     backend_mode = get_backend_mode(state.service, state.config)
 
-    case SniRouter.backend_for(state.service) do
+    case backend_destination(state) do
       {:ok, {host, port}} ->
         case backend_mode do
           :tls ->
@@ -484,6 +494,46 @@ defmodule ZtlpGateway.TlsSession do
       {:error, _} = err ->
         Logger.warning("[TlsSession] No backend for service #{inspect(state.service)}")
         throw({:session_reject, {:no_backend, err}, state})
+    end
+  end
+
+  # SEC-53 fix (review follow-up): the backend destination must come from the
+  # SAME route that supplied the security settings. If a public route with
+  # `auth_mode: :passthrough` carries a service alias equal to a protected
+  # route's hostname, `SniRouter.backend_for/1`'s exact lookup would prefer
+  # the protected route's backend — letting an anonymous client reach it while
+  # the session only applied the public route's policy. When a matched route
+  # is available, resolve the backend from it directly; the alias-based
+  # lookup remains only as a legacy fallback for the `resolve/1` fallback path.
+  defp backend_destination(state) do
+    case Map.get(state, :matched_route) do
+      nil -> SniRouter.backend_for(state.service)
+      route -> parse_backend_address(Map.get(route, :backend))
+    end
+  end
+
+  # Parse a route's "host:port" backend string into {:ok, {ip, port}}.
+  # Mirrors SniRouter's private parse_backend/1 without depending on it.
+  defp parse_backend_address(backend) when is_binary(backend) do
+    case String.split(backend, ":", parts: 2) do
+      [host, port_str] ->
+        with {port, ""} <- Integer.parse(port_str) do
+          {:ok, {parse_host_address(host), port}}
+        else
+          _ -> {:error, :invalid_backend}
+        end
+
+      _ ->
+        {:error, :invalid_backend}
+    end
+  end
+
+  defp parse_backend_address(_), do: {:error, :invalid_backend}
+
+  defp parse_host_address(host) do
+    case :inet.parse_address(to_charlist(host)) do
+      {:ok, addr} -> addr
+      _ -> {127, 0, 0, 1}
     end
   end
 

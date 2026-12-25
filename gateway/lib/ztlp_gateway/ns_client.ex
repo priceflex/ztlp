@@ -65,7 +65,12 @@ defmodule ZtlpGateway.NsClient do
   sent to NS via the `0x05` query type.
 
   Returns:
-  - `{:ok, record_map}` — record found and verified
+  - `{:ok, record_map, expires_at}` — record found and verified;
+    `expires_at` is the absolute (system_time :second) deadline of the
+    backing NS cache entry, i.e. the record's REMAINING lifetime. Callers
+    caching the result downstream must cap their own TTL by this deadline
+    (review follow-up: a cache hit returns the record's original TTL, not
+    its remaining lifetime).
   - `{:error, :not_found}` — no matching record
   - `{:error, :revoked}` — key has been revoked
   - `{:error, :timeout}` — NS server didn't respond in time
@@ -74,13 +79,13 @@ defmodule ZtlpGateway.NsClient do
   - `{:error, :untrusted_signer}` — signer is not a trust anchor
   - `{:error, :subject_key_mismatch}` — [SEC-52] record's subject key doesn't match requested key
   """
-  @spec query_key(binary()) :: {:ok, map()} | {:error, atom()}
+  @spec query_key(binary()) :: {:ok, map(), integer()} | {:error, atom()}
   def query_key(pubkey, timeout \\ 10_000) when byte_size(pubkey) == 32 do
     pubkey_hex = Base.encode16(pubkey, case: :lower)
 
     # Check local NS cache first
     case cache_lookup(pubkey_hex) do
-      {:ok, _} = hit -> hit
+      {:ok, _, _} = hit -> hit
       :miss -> GenServer.call(__MODULE__, {:query_key, pubkey_hex, pubkey}, timeout)
     end
   end
@@ -296,7 +301,7 @@ defmodule ZtlpGateway.NsClient do
   def handle_call({:query_key, pubkey_hex, pubkey}, _from, state) do
     # Check cache again (in case another caller cached it while we waited)
     case cache_lookup(pubkey_hex) do
-      {:ok, _} = hit ->
+      {:ok, _, _} = hit ->
         {:reply, hit, state}
 
       :miss ->
@@ -309,11 +314,14 @@ defmodule ZtlpGateway.NsClient do
             expires_at = System.system_time(:second) + ttl
             :ets.insert(@ns_cache, {pubkey_hex, {record_map, expires_at}})
 
-          _ ->
-            :ok
-        end
+            # Review follow-up: return the cache entry's absolute expiry so
+            # downstream callers (Identity) can cap their write-back by the
+            # NS record's REMAINING lifetime instead of restarting its TTL.
+            {:reply, {:ok, record_map, expires_at}, state}
 
-        {:reply, result, state}
+          _ ->
+            {:reply, result, state}
+        end
     end
   end
 
@@ -754,7 +762,10 @@ defmodule ZtlpGateway.NsClient do
     case :ets.lookup(@ns_cache, pubkey_hex) do
       [{^pubkey_hex, {record_map, expires_at}}] ->
         if System.system_time(:second) < expires_at do
-          {:ok, record_map}
+          # Include the absolute expiry so query_key/2 callers can cap any
+          # downstream cache by the NS entry's remaining lifetime (review
+          # follow-up: a cache hit returns the record's original TTL).
+          {:ok, record_map, expires_at}
         else
           # Expired — remove and miss
           :ets.delete(@ns_cache, pubkey_hex)

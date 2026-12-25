@@ -122,6 +122,12 @@ defmodule ZtlpGateway.HttpHeaderInjector do
   `X-ZTLP-*` stripping & signing across keep-alive/pipelined requests
   (including `Content-Length` and `Transfer-Encoding: chunked` bodies),
   enforces `Connection: close`, and fails closed on malformed HTTP.
+
+  ## Parameters
+  - `identity` — identity map from TlsIdentity
+  - `service` — service name for route config lookup (fallback)
+  - `backend` — optional route map from SNI resolution; when present, its
+    security settings take precedence over service lookup (SEC-53 fix)
   """
   @spec stream_new(map() | String.t() | nil, String.t() | nil, map() | nil) :: map()
   def stream_new(identity, service, backend \\ nil) do
@@ -904,9 +910,28 @@ defmodule ZtlpGateway.HttpHeaderInjector do
 
   defp get_route_config(service, backend \\ nil)
   defp get_route_config(nil, nil), do: %{auth_mode: :identity}
-  defp get_route_config(nil, backend) when is_map(backend), do: route_config_from_backend(backend)
+
+  # Greptile P1 fix: when the session supplies a matched ROUTE (a map with
+  # :auth_mode from SniRouter.resolve_with_route/1), it MUST take precedence
+  # over the service-name lookup. Previously this clause only handled
+  # service=nil, so when service was an alias that collided with another
+  # route's hostname, lookup_sni_route(service) would find the WRONG route
+  # (e.g., a :passthrough route instead of the selected :enforce route) and
+  # forward client-supplied X-ZTLP-* headers unchanged to the protected
+  # backend. The fix checks whether the supplied backend is a route map
+  # (has :auth_mode) and uses it directly, bypassing the lossy service lookup.
+  defp get_route_config(service, backend) when is_map(backend) do
+    case Map.fetch(backend, :auth_mode) do
+      {:ok, _} -> route_config_from_backend(backend)
+      :error -> route_config_from_service_lookup(service, backend)
+    end
+  end
 
   defp get_route_config(service, backend) do
+    route_config_from_service_lookup(service, backend)
+  end
+
+  defp route_config_from_service_lookup(service, backend) do
     case lookup_sni_route(service) do
       {:ok, route} ->
         route

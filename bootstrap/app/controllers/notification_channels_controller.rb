@@ -3,6 +3,10 @@
 class NotificationChannelsController < ApplicationController
   before_action :set_network
   before_action :set_channel, only: [:show, :edit, :update, :destroy, :test, :toggle]
+  # SEC-37: notification delivery settings are a write action — read_only
+  # accounts must not be able to create, edit, delete, test, or toggle
+  # alert delivery channels.
+  before_action :require_write_access, only: [:create, :update, :destroy, :test, :toggle]
 
   def index
     @channels = @network.notification_channels.order(:name)
@@ -93,6 +97,14 @@ class NotificationChannelsController < ApplicationController
 
   def set_network
     @network = Network.find(params[:network_id])
+  end
+
+  # SEC-37: deny write access to read_only users.
+  def require_write_access
+    if current_admin&.read_only?
+      redirect_to network_notification_channels_path(@network),
+        alert: "You don't have permission to modify notification channels."
+    end
   end
 
   def set_channel

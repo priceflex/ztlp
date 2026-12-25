@@ -102,6 +102,13 @@ module Api
       # on failure, never an HTML redirect.
       skip_before_action :require_authentication
       before_action :require_gateway_auth!
+      # SEC-30: minting enrollment tokens is a privileged write. A
+      # read_only gateway admin (or any cookie-session admin that
+      # happens to be resolved through the gateway path) must not be
+      # able to mint credentials.
+      before_action :require_gateway_write_access!
+      # SEC-31: cross-origin state-change guard — see ApplicationController.
+      before_action :reject_cross_origin_state_changes!
 
       # RFC1035 DNS label shape. Matches the HMAC v1 controller exactly
       # so behavior is consistent across both API surfaces.
@@ -166,7 +173,7 @@ module Api
             token_id:      token.token_id,
             computer_name: computer_name,
             zone:          network.zone,
-            admin_email:   current_admin&.email,
+            admin_email:   (@gateway_authenticated_admin || current_admin)&.email,
             max_uses:      max_uses,
             expires_at:    token.expires_at.iso8601
           },
@@ -189,11 +196,31 @@ module Api
       # (`trusted_gateway_admin`). Cookie-session admins are *not*
       # accepted here even though they would satisfy `current_admin`
       # in other controllers — see file header for rationale.
+      # PR201: save the resolved gateway admin so write-access checks
+      # (and audit records) use the SAME principal, not whatever
+      # cookie session `current_admin` might prefer.
       def require_gateway_auth!
         admin = trusted_gateway_admin
+        @gateway_authenticated_admin = admin
         return if admin
 
         render json: { error: "unauthorized" }, status: :unauthorized
+      end
+
+      # SEC-30/PR201: the gateway-auth path resolved a specific AdminUser
+      # (stored per-request). Permissions MUST be checked against that
+      # same admin — not `current_admin`, which prefers the cookie
+      # session and could be a *different* principal with different
+      # role, letting a writable cookie session authorize a read-only
+      # gateway identity (or vice versa).
+      def require_gateway_write_access!
+        admin = @gateway_authenticated_admin || current_admin
+        return unless admin&.read_only?
+
+        render json: {
+          error: "forbidden",
+          message: "Read-only admins do not have write access to this endpoint."
+        }, status: :forbidden
       end
 
       # Find the Network row this token should belong to. Resolution:
@@ -211,8 +238,12 @@ module Api
           return Network.find_by(zone: params[:zone].to_s)
         end
 
-        if current_admin.respond_to?(:zone) && current_admin.zone.present?
-          row = Network.find_by(zone: current_admin.zone)
+        # PR201: use the gateway-authenticated admin's zone, not
+        # `current_admin`'s (which could resolve a different principal
+        # via cookie session).
+        admin = @gateway_authenticated_admin || current_admin
+        if admin.respond_to?(:zone) && admin.zone.present?
+          row = Network.find_by(zone: admin.zone)
           return row if row
         end
 
@@ -253,7 +284,7 @@ module Api
       # `notes` so future additions to the payload don't require a
       # schema migration. Always prepend the computer_name + issuer.
       def build_notes(computer_name, metadata)
-        issuer = current_admin&.email || "gateway-auth"
+        issuer = (@gateway_authenticated_admin || current_admin)&.email || "gateway-auth"
         prefix = "computer_name=#{computer_name} issued_by=#{issuer}"
         metadata = metadata.is_a?(ActionController::Parameters) ? metadata.permit!.to_h : metadata
         return prefix if metadata.blank?

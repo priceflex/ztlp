@@ -40,7 +40,18 @@ class MachinesController < ApplicationController
   end
 
   def update
-    if @machine.update(machine_params)
+    # SEC-43: the edit form never renders the stored key, so a blank key
+    # field on update means "keep the existing credential", not "wipe it".
+    # A non-blank submission still replaces it.
+    attrs = machine_params
+    if attrs[:ssh_private_key_ciphertext].blank? && @machine.ssh_private_key_ciphertext.present?
+      attrs = attrs.except(:ssh_private_key_ciphertext)
+    end
+    if attrs[:ssh_password_ciphertext].blank? && @machine.ssh_password_ciphertext.present?
+      attrs = attrs.except(:ssh_password_ciphertext)
+    end
+
+    if @machine.update(attrs)
       redirect_to network_machine_path(@network, @machine), notice: "Machine updated."
     else
       render :edit, status: :unprocessable_entity

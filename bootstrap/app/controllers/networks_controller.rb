@@ -1,5 +1,9 @@
 class NetworksController < ApplicationController
   before_action :set_network, only: [:show, :edit, :update, :destroy, :deploy, :register_ns, :run_health_check]
+  # SEC-35/SEC-36: network lifecycle mutations (create/update/destroy),
+  # bulk deployment, and health-check sweeps are write actions that
+  # read_only accounts must not trigger.
+  before_action :require_write_access, only: [:create, :update, :destroy, :deploy, :run_health_check]
 
   def index
     @networks = Network.all.includes(:machines, :enrollment_tokens)
@@ -133,6 +137,14 @@ class NetworksController < ApplicationController
 
   def set_network
     @network = Network.find(params[:id])
+  end
+
+  # SEC-35/SEC-36: deny write access to read_only users. Redirect to the
+  # networks index (the list is readable by read_only accounts).
+  def require_write_access
+    if current_admin&.read_only?
+      redirect_to networks_path, alert: "You don't have permission to modify networks."
+    end
   end
 
   def network_params

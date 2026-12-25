@@ -3,6 +3,9 @@
 class HealthController < ApplicationController
   before_action :set_network
   before_action :set_machine, only: [:machine_health, :check_machine_health]
+  # SEC-34: enqueuing/running health checks executes SSH commands against
+  # machines — a write action read_only accounts must not trigger.
+  before_action :require_write_access, only: [:check_health, :check_machine_health]
 
   # GET /networks/:network_id/health
   def network_health
@@ -41,6 +44,15 @@ class HealthController < ApplicationController
 
   def set_network
     @network = Network.find(params[:network_id])
+  end
+
+  # SEC-34: deny write access to read_only users. Health checks execute
+  # remote SSH commands; only super_admin/admin roles may trigger them.
+  def require_write_access
+    if current_admin&.read_only?
+      redirect_to network_health_path(@network),
+        alert: "You don't have permission to run health checks."
+    end
   end
 
   def set_machine

@@ -4,6 +4,10 @@
 # reviewing the configuration, and triggering a live deploy.
 class WizardController < ApplicationController
   before_action :load_wizard_network, only: [:machines, :add_machine, :remove_machine, :security, :update_security, :review, :deploy, :start_deploy]
+  # SEC-38: the setup wizard mutates networks, machines, and groups and
+  # kicks off deployments — all write actions read_only accounts must not
+  # perform.
+  before_action :require_write_access, only: [:create_network, :add_machine, :remove_machine, :update_security, :start_deploy]
 
   # Step 1: Create Network
   def new
@@ -175,6 +179,15 @@ class WizardController < ApplicationController
   end
 
   private
+
+  # SEC-38: deny write access to read_only users. Wizard pages remain
+  # readable; the mutating steps redirect back to the wizard start with
+  # an alert.
+  def require_write_access
+    if current_admin&.read_only?
+      redirect_to wizard_new_path, alert: "You don't have permission to use the setup wizard."
+    end
+  end
 
   def load_wizard_network
     @network = Network.find_by(id: session[:wizard_network_id])

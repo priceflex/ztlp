@@ -845,8 +845,18 @@ enum Commands {
     Setup {
         /// Enrollment token (base64url or ztlp://enroll/ URI).
         /// If provided, skips the interactive menu and goes straight to enrollment.
+        /// Prefer `--token-file` in automation: argv is world-readable via
+        /// `ps`/process listing on most platforms, so passing the token here
+        /// leaks it to every local user for the lifetime of the process.
         #[arg(short, long)]
         token: Option<String>,
+
+        /// Path to a file holding the enrollment token (base64url or
+        /// ztlp://enroll/ URI). Read into memory at startup; never appears
+        /// in argv. When both this and `--token` are given, `--token-file`
+        /// wins.
+        #[arg(long, conflicts_with = "token")]
+        token_file: Option<std::path::PathBuf>,
 
         /// Device name to register (auto-detected from hostname if omitted)
         #[arg(short, long)]
@@ -11599,6 +11609,27 @@ fn resolve_setup_relay_secret(
     Ok(None)
 }
 
+/// SEC-69 (CR-60): read an enrollment token from `--token-file` for
+/// `ztlp setup`, keeping the secret out of argv entirely.
+///
+/// The CLI's `--token` flag puts the token on the command line, where any
+/// local user can read it via `ps`/process listing for the lifetime of the
+/// setup process. Automation (the Windows installer, the Linux bootstrap
+/// script, CI) should pass `--token-file <path>` instead; this helper reads
+/// the file into memory and returns it as the same `Option<String>` the
+/// `--token` path produces, so nothing downstream changes.
+fn read_setup_token_file(
+    path: &std::path::Path,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let contents = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read --token-file {}: {}", path.display(), e))?;
+    let token = contents.trim().to_string();
+    if token.is_empty() {
+        return Err(format!("--token-file {} is empty", path.display()).into());
+    }
+    Ok(Some(token))
+}
+
 /// Files produced by the create-network wizard.
 #[derive(Debug)]
 struct CreatedNetworkFiles {
@@ -15949,7 +15980,7 @@ async fn main() {
     // Load optional config
     let _config = load_config();
 
-    let result = match &cli.command {
+    let result: Result<(), Box<dyn std::error::Error>> = match &cli.command {
         Commands::Keygen { output, format } => cmd_keygen(output, format),
 
         Commands::Connect {
@@ -16370,6 +16401,7 @@ format. Use only while upgrading peers."
 
         Commands::Setup {
             token,
+            token_file,
             name,
             r#type,
             owner,
@@ -16390,7 +16422,34 @@ format. Use only while upgrading peers."
                     // HW-6: default false = zero-config hardware auto-select.
                     force_software_key: *software_key,
                 };
-                cmd_setup(token, name, *r#type, owner, *bind_user, *yes, &opts).await
+                // SEC-69 (CR-60): automation passes the token via --token-file
+                // so the secret never lands in argv (world-readable via ps on
+                // most platforms). Read the file into memory here; argv still
+                // carries only the file PATH.
+                let token = match (token.as_deref(), token_file.as_deref()) {
+                    (Some(_), Some(path)) => {
+                        // --token-file wins when both given (clap conflicts_with
+                        // makes this unreachable today, but keep the resolution
+                        // explicit so the precedence is documented and stable).
+                        match read_setup_token_file(path) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                eprintln!("{} {}", c_red("error:"), e);
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                    (None, Some(path)) => match read_setup_token_file(path) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            eprintln!("{} {}", c_red("error:"), e);
+                            std::process::exit(1);
+                        }
+                    },
+                    (Some(t), None) => Some(t.to_string()),
+                    (None, None) => None,
+                };
+                cmd_setup(&token, name, *r#type, owner, *bind_user, *yes, &opts).await
             }
         },
 

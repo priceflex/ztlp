@@ -1527,10 +1527,24 @@ pub async fn run_unenrolled_standby(
     poll: Duration,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     let token = Arc::new(ensure_token_file(token_path).map_err(|e| format!("token file: {e}"))?);
+    // SEC-77 (CR-68): the live bearer the standby gate compares against,
+    // behind a shared Mutex so the Linux token-share refresher can ROTATE it
+    // when the selected graphical user changes or logs out. Without this, a
+    // file-only rotation would leave the standby accepting the OLD bearer
+    // forever (the gate reads this value, not the file), and the former
+    // recipient's copied token would keep working.
+    let live_token: Arc<Mutex<Option<Arc<String>>>> = Arc::new(Mutex::new(Some(token.clone())));
     // PR #112 review fix: let the Linux desktop GUI authenticate to the root
     // systemd service (no-op unless this IS that service).
     crate::agent::linux_daemon::share_token_with_gui_if_service(token_path);
-    crate::agent::linux_daemon::spawn_token_share_refresher(token_path.to_path_buf());
+    #[cfg(target_os = "linux")]
+    crate::agent::linux_daemon::spawn_token_share_refresher_with_hook(token_path.to_path_buf(), {
+        let live = live_token.clone();
+        move |new_token: String| {
+            let mut g = live.blocking_lock();
+            *g = Some(Arc::new(new_token));
+        }
+    });
     // macOS root: the control IP (127.100.255.1) is unbindable until lo0
     // is aliased, and the GUI must be able to READ agent.token to talk to
     // us — the same two startup actions the full daemon performs.
@@ -1618,7 +1632,7 @@ pub async fn run_unenrolled_standby(
                     Ok(r) => r,
                     Err(e) => { warn!("standby control socket accept error: {}", e); continue; }
                 };
-                let token = token.clone();
+                let live = live_token.clone();
                 let shutdown_tx = shutdown_tx.clone();
                 let in_flight = enroll_in_flight.clone();
                 tokio::spawn(async move {
@@ -1627,6 +1641,10 @@ pub async fn run_unenrolled_standby(
                     if tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(reader), &mut line).await.unwrap_or(0) == 0 {
                         return;
                     }
+                    // SEC-77 (CR-68): read the CURRENT live bearer per
+                    // connection, so a rotation by the token-share refresher
+                    // takes effect on the very next request.
+                    let token = live.lock().await.clone().unwrap_or_default();
                     let (json, shutdown) = control::handle_standby_request_line_tracked(&token, &line, Some(&in_flight)).await;
                     let _ = writer.write_all(json.as_bytes()).await;
                     let _ = writer.write_all(b"\n").await;
@@ -1955,6 +1973,23 @@ pub async fn run_daemon_with_hooks(
     let token_path = config::default_token_path();
     let token = ensure_token_file(&token_path).map_err(|e| format!("token file: {e}"))?;
     crate::agent::linux_daemon::share_token_with_gui_if_service(&token_path);
+    // SEC-77 (CR-68): the live bearer the control gate compares against,
+    // behind a shared Mutex so the Linux token-share refresher can ROTATE it
+    // when the selected graphical user changes or logs out (the gate reads
+    // this value, not the file — a file-only rotation would leave the old
+    // bearer accepted forever). The refresher's hook writes rotated values
+    // into this same Mutex; AgentState.expected_token holds it directly.
+    let live_token_expected: Arc<Mutex<Option<Arc<String>>>> =
+        Arc::new(Mutex::new(Some(Arc::new(token.clone()))));
+    #[cfg(target_os = "linux")]
+    crate::agent::linux_daemon::spawn_token_share_refresher_with_hook(token_path.clone(), {
+        let live = live_token_expected.clone();
+        move |new_token: String| {
+            let mut g = live.blocking_lock();
+            *g = Some(Arc::new(new_token));
+        }
+    });
+    #[cfg(not(target_os = "linux"))]
     crate::agent::linux_daemon::spawn_token_share_refresher(token_path.clone());
     info!(
         "control plane token at {} ({} chars)",
@@ -2167,7 +2202,10 @@ pub async fn run_daemon_with_hooks(
         dns_listen: effective_dns_listen,
         shutdown_tx: shutdown_tx.clone(),
         // D1.T3: real Bearer token wired in. The T2 gate is now live.
-        expected_token: Some(Arc::new(token)),
+        // SEC-77 (CR-68): the SAME Mutex the token-share refresher's hook
+        // writes rotated values into, so a rotation is visible to the gate
+        // on the very next request.
+        expected_token: live_token_expected,
         setup_probes: Arc::new(control::SetupProbeCache::new()),
     });
 
@@ -2818,9 +2856,149 @@ async fn run_tcp_proxy(
         })
         .collect();
     info!("VIP proxy ports: {}", log_parts.join(","));
-    // Track which VIPs we're already listening on
-    let active_listeners: Arc<Mutex<std::collections::HashSet<Ipv4Addr>>> =
-        Arc::new(Mutex::new(std::collections::HashSet::new()));
+    // Track which VIPs we're already listening on, together with the
+    // name+peer each listener task was started for.
+    //
+    // SEC-70 (CR-61): the address alone is NOT proof that the running
+    // listeners still serve the current allocation. When an entry is GC'd
+    // (TTL expiry) and its address is later re-allocated to a DIFFERENT
+    // service, the old listener tasks keep their originally captured
+    // name/peer and would forward the new allocation's connections to
+    // the previous service. The poll loop therefore compares the captured
+    // (name, peer) against the live pool entry every tick and aborts +
+    // rebuilds any listener whose allocation changed underneath it.
+    #[derive(Clone, PartialEq, Eq)]
+    struct ListenerTarget {
+        name: String,
+        peer: Option<SocketAddr>,
+        peer_node_id: Option<crate::identity::NodeId>,
+    }
+    // Per-address bookkeeping: the target the running listeners serve and
+    // the JoinHandles that must be aborted when the target changes.
+    let listener_targets: Arc<Mutex<std::collections::HashMap<Ipv4Addr, ListenerTarget>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let listener_handles: Arc<
+        Mutex<std::collections::HashMap<Ipv4Addr, Vec<tokio::task::JoinHandle<()>>>>,
+    > = Arc::new(Mutex::new(std::collections::HashMap::new()));
+
+    // Spawn one listener task for `vip:port` serving `target`. Returns the
+    // JoinHandle so the poll loop can abort it when the allocation changes.
+    let spawn_listener =
+        |vip: Ipv4Addr, port: u16, target: &ListenerTarget| -> tokio::task::JoinHandle<()> {
+            let addr = SocketAddr::new(vip.into(), port);
+            let identity = identity.clone();
+            let ns = ns_server.clone();
+            let name = target.name.clone();
+            let peer = target.peer;
+            let peer_node_id = target.peer_node_id;
+            let dns_st = dns_state.clone();
+            let bind = bind_addr.clone();
+            let tls = tls_acceptor.clone();
+            let relay = relay_addr.clone();
+            let fbt = first_byte_timeout.clone();
+            let policy = vip_policy.clone();
+
+            tokio::spawn(async move {
+                match bind_vip_listener(addr).await {
+                    Ok(listener) => {
+                        debug!(
+                            "TCP proxy listening on {} for {} (port {})",
+                            addr, name, port
+                        );
+                        loop {
+                            match listener.accept().await {
+                                Ok((tcp_stream, client_addr)) => {
+                                    // [CWE-284 egi-dcvj] Reject connections from a
+                                    // different local OS user before doing ANYTHING
+                                    // else with this stream — these VIP listeners are
+                                    // loopback-bound and previously trusted every
+                                    // local connection unconditionally, letting any
+                                    // local user/process ride the daemon owner's
+                                    // ZTLP identity.
+                                    if !verify_local_peer(&tcp_stream, peer_policy) {
+                                        continue;
+                                    }
+                                    // Session locked (`freeze`): no new
+                                    // connections; established ones keep
+                                    // running until they idle out.
+                                    if !super::peruser::accept_new_connection(
+                                        super::peruser::is_frozen(),
+                                    ) {
+                                        debug!(
+                                            "frozen: refusing new connection {} -> {}",
+                                            client_addr, name
+                                        );
+                                        continue;
+                                    }
+
+                                    info!(
+                                        "TCP connection {} → {} ({}:{})",
+                                        client_addr,
+                                        name,
+                                        addr.ip(),
+                                        port
+                                    );
+
+                                    // Increment connection count
+                                    {
+                                        let mut st = dns_st.lock().await;
+                                        st.vip_pool.inc_connections(&vip);
+                                    }
+
+                                    let name = name.clone();
+                                    let ns = ns.clone();
+                                    let identity = identity.clone();
+                                    let bind = bind.clone();
+                                    let dns_st = dns_st.clone();
+                                    let tls = tls.clone();
+                                    let relay = relay.clone();
+                                    let fbt = fbt.clone();
+                                    let policy = policy.clone();
+
+                                    tokio::spawn(async move {
+                                        carry_client_connection(
+                                            tcp_stream,
+                                            name,
+                                            port,
+                                            peer,
+                                            peer_node_id,
+                                            identity,
+                                            bind,
+                                            ns,
+                                            tls,
+                                            relay,
+                                            fbt,
+                                            policy,
+                                        )
+                                        .await;
+
+                                        // Decrement connection count
+                                        {
+                                            let mut st = dns_st.lock().await;
+                                            st.vip_pool.dec_connections(&vip);
+                                        }
+                                    });
+                                }
+                                Err(e) => {
+                                    debug!("TCP accept error on {}: {}", addr, e);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        // Port might already be in use — that's OK, but
+                        // promote to warn so operators notice a VIP that
+                        // failed to bind (the 2026-08-30 "silent dead VIP"
+                        // bug was invisible at debug level).
+                        warn!(
+                            "cannot bind VIP {}:{}: {} — seamless access to this \
+                         host will NOT work until the port is freed",
+                            vip, port, e
+                        );
+                    }
+                }
+            })
+        };
 
     let mut poll_interval = tokio::time::interval(Duration::from_millis(50));
 
@@ -2841,49 +3019,69 @@ async fn run_tcp_proxy(
                 .collect()
         };
 
-        for (vip, ztlp_name, peer_addr, peer_node_id) in entries {
-            let already = {
-                let listeners = active_listeners.lock().await;
-                listeners.contains(&vip)
+        for (vip, ztlp_name, peer_addr, peer_node_id) in entries.iter() {
+            let target = ListenerTarget {
+                name: ztlp_name.clone(),
+                peer: *peer_addr,
+                peer_node_id: *peer_node_id,
             };
-
-            if already {
+            let vip = *vip;
+            let needs_rebuild = {
+                let targets = listener_targets.lock().await;
+                match targets.get(&vip) {
+                    // Listeners already running for a DIFFERENT name/peer:
+                    // the address was reassigned underneath us (SEC-70).
+                    Some(prev) => *prev != target,
+                    // No listeners yet: first sighting, spawn fresh.
+                    None => true,
+                }
+            };
+            if !needs_rebuild {
                 continue;
             }
 
-            // Try to bind a TCP listener on this VIP
-            let _listen_addr = SocketAddr::new(vip.into(), 0);
-
-            // We listen on ALL ports by using port 0... but that's not what we want.
-            // We need to listen on specific well-known ports. However, the design says
-            // "accepts any TCP connection to the virtual IP on any port", which means
-            // we need one listener per VIP that handles all ports.
+            // Abort any listeners the previous target left behind so a
+            // reassigned address never keeps forwarding to the previous
+            // service (SEC-70).
             //
-            // The trick: we listen on a fixed set of common ports on each VIP.
-            // For the initial implementation, we start a single listener on port 0
-            // (ephemeral) and the DNS resolver returns the VIP. The app connects to
-            // the VIP on the desired port. But we can't easily listen on arbitrary
-            // ports without root.
-            //
-            // Practical approach: The TCP proxy listens on a single port per VIP
-            // and the target port is inferred from the original connection. On Linux,
-            // we can use SO_ORIGINAL_DST to get the original port, but that requires
-            // iptables REDIRECT. For simplicity, we use a different approach:
-            //
-            // Each VIP listener accepts connections on ANY port. This is done by
-            // spawning listeners on common ports (22, 80, 443, 5432, 3306, 3389, etc.)
-            // OR by using a wildcard approach.
-            //
-            // Simplest approach: listen on a high port (e.g., 23095) and use SSH
-            // ProxyCommand for SSH. For other apps, the DNS resolver will resolve to
-            // the VIP and the app connects to the VIP:port directly.
-
-            // For each VIP, we'll try to listen on the full range of ports that matter.
-            // The list is the startup-resolved `effective_ports` (built-in
-            // eight ∪ `[tunnel] vip_ports`, deduped) — see `run_tcp_proxy`.
+            // PR #206 review #3: `abort()` only REQUESTS cancellation — the
+            // old listener task can still hold its bound socket for a few
+            // scheduling quanta. Spawning the replacement immediately
+            // could bind into `AddrInUse`, fail, and (because the new target
+            // is already recorded in `listener_targets`) never be retried:
+            // the port would stay closed until the next target change or
+            // restart. So AWAIT the aborted handles first (bounded — a
+            // listener parked in `accept()` cancels at its next poll point,
+            // well within the timeout), and retry failed binds below.
+            let mut aborted: Vec<tokio::task::JoinHandle<()>> = Vec::new();
             {
-                let mut listeners = active_listeners.lock().await;
-                listeners.insert(vip);
+                let mut handles = listener_handles.lock().await;
+                if let Some(hs) = handles.remove(&vip) {
+                    aborted = hs;
+                }
+            }
+            for h in &aborted {
+                h.abort();
+            }
+            // Await every aborted handle (bounded): the listener tasks only
+            // ever park in `listener.accept()` — a cancel-safe poll point —
+            // so cancellation completes in milliseconds once the runtime
+            // polls them. The ceiling keeps a pathological task from
+            // wedging the 50 ms poll loop; on timeout we proceed anyway
+            // (the bind retry below covers the residual AddrInUse window).
+            let join_all = |handles: Vec<tokio::task::JoinHandle<()>>| async move {
+                for h in handles {
+                    let _ = h.await;
+                }
+            };
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                join_all(std::mem::take(&mut aborted)),
+            )
+            .await;
+            {
+                let mut targets = listener_targets.lock().await;
+                targets.insert(vip, target.clone());
             }
 
             // macOS: the VIP pool hands out 127.100.0.N lazily and lo0 has no
@@ -2894,120 +3092,58 @@ async fn run_tcp_proxy(
                 crate::agent::macos_daemon::ensure_vip_alias(vip);
             }
 
+            // For each VIP, listen on the full range of ports that matter:
+            // the startup-resolved `effective_ports` (built-in eight ∪
+            // `[tunnel] vip_ports`, deduped) — see `run_tcp_proxy`.
+            //
+            // PR #206 review #3: a bind can still fail with AddrInUse for a
+            // short window after the abort+join above (the OS releases the
+            // listening socket asynchronously, and on macOS the lo0 alias
+            // may lag). `spawn_listener` reports bind failure by returning a
+            // handle whose task finishes immediately (it returns right after
+            // the warn!); a successfully bound listener parks in accept()
+            // forever. So probe each spawned handle with a zero-duration
+            // timeout: if it is already done, the bind failed — respawn with
+            // a short backoff, bounded so a genuinely occupied port gives up
+            // (and logs) instead of spinning forever.
+            let mut handles = listener_handles.lock().await;
+            let mut hs = Vec::new();
             for &port in &effective_ports {
-                let addr = SocketAddr::new(vip.into(), port);
-                let identity = identity.clone();
-                let ns = ns_server.clone();
-                let name = ztlp_name.clone();
-                let peer = peer_addr;
-                let peer_node_id = peer_node_id;
-                let dns_st = dns_state.clone();
-                let bind = bind_addr.clone();
-                let tls = tls_acceptor.clone();
-                let relay = relay_addr.clone();
-                let fbt = first_byte_timeout.clone();
-                let policy = vip_policy.clone();
-
-                tokio::spawn(async move {
-                    match bind_vip_listener(addr).await {
-                        Ok(listener) => {
-                            debug!(
-                                "TCP proxy listening on {} for {} (port {})",
-                                addr, name, port
-                            );
-                            loop {
-                                match listener.accept().await {
-                                    Ok((tcp_stream, client_addr)) => {
-                                        // [CWE-284 egi-dcvj] Reject connections from a
-                                        // different local OS user before doing ANYTHING
-                                        // else with this stream — these VIP listeners are
-                                        // loopback-bound and previously trusted every
-                                        // local connection unconditionally, letting any
-                                        // local user/process ride the daemon owner's
-                                        // ZTLP identity.
-                                        if !verify_local_peer(&tcp_stream, peer_policy) {
-                                            continue;
-                                        }
-                                        // Session locked (`freeze`): no new
-                                        // connections; established ones keep
-                                        // running until they idle out.
-                                        if !super::peruser::accept_new_connection(
-                                            super::peruser::is_frozen(),
-                                        ) {
-                                            debug!(
-                                                "frozen: refusing new connection {} -> {}",
-                                                client_addr, name
-                                            );
-                                            continue;
-                                        }
-
-                                        info!(
-                                            "TCP connection {} → {} ({}:{})",
-                                            client_addr,
-                                            name,
-                                            addr.ip(),
-                                            port
-                                        );
-
-                                        // Increment connection count
-                                        {
-                                            let mut st = dns_st.lock().await;
-                                            st.vip_pool.inc_connections(&vip);
-                                        }
-
-                                        let name = name.clone();
-                                        let ns = ns.clone();
-                                        let identity = identity.clone();
-                                        let bind = bind.clone();
-                                        let dns_st = dns_st.clone();
-                                        let tls = tls.clone();
-                                        let relay = relay.clone();
-                                        let fbt = fbt.clone();
-                                        let policy = policy.clone();
-
-                                        tokio::spawn(async move {
-                                            carry_client_connection(
-                                                tcp_stream,
-                                                name,
-                                                port,
-                                                peer,
-                                                peer_node_id,
-                                                identity,
-                                                bind,
-                                                ns,
-                                                tls,
-                                                relay,
-                                                fbt,
-                                                policy,
-                                            )
-                                            .await;
-
-                                            // Decrement connection count
-                                            {
-                                                let mut st = dns_st.lock().await;
-                                                st.vip_pool.dec_connections(&vip);
-                                            }
-                                        });
-                                    }
-                                    Err(e) => {
-                                        debug!("TCP accept error on {}: {}", addr, e);
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            // Port might already be in use — that's OK, but
-                            // promote to warn so operators notice a VIP that
-                            // failed to bind (the 2026-08-30 "silent dead VIP"
-                            // bug was invisible at debug level).
-                            warn!(
-                                "cannot bind VIP {}:{}: {} — seamless access to this \
-                                 host will NOT work until the port is freed",
-                                vip, port, e
-                            );
-                        }
+                let mut h = spawn_listener(vip, port, &target);
+                let mut tries = 0u32;
+                loop {
+                    let done = tokio::time::timeout(Duration::ZERO, &mut h).await.is_ok();
+                    if !done || tries >= 5 {
+                        break;
                     }
-                });
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    h = spawn_listener(vip, port, &target);
+                }
+                hs.push(h);
+            }
+            handles.insert(vip, hs);
+        }
+
+        // SEC-70: drop bookkeeping for addresses that no longer exist in
+        // the pool (GC'd / released). Their listener tasks are aborted
+        // below so a later re-allocation of the address starts fresh.
+        {
+            let live: std::collections::HashSet<Ipv4Addr> = entries.iter().map(|e| e.0).collect();
+            let mut targets = listener_targets.lock().await;
+            let mut handles = listener_handles.lock().await;
+            targets.retain(|vip, _| live.contains(vip));
+            let dead: Vec<Ipv4Addr> = handles
+                .keys()
+                .filter(|vip| !live.contains(vip))
+                .copied()
+                .collect();
+            for vip in dead {
+                if let Some(hs) = handles.remove(&vip) {
+                    for h in hs {
+                        h.abort();
+                    }
+                }
             }
         }
     }
@@ -6877,7 +7013,10 @@ fn service_name_for_ztlp_name(ztlp_name: &str, port: u16) -> String {
 /// 1. Create parent directories as needed.
 /// 2. Write the new token to `<path>.tmp`.
 /// 3. On unix, chmod the tmp file to `0o600` *before* renaming, so the final
-///    path is never world-readable, not even for a microsecond.
+///    path is never world-readable, not even for a microsecond. On Windows,
+///    [`harden_token_file_before_publish`] replaces the tmp file's inherited
+///    DACL with the service ACL (Administrators + SYSTEM only) in the same
+///    write-then-rename window.
 /// 4. Rename tmp → final. Rename is atomic on the same filesystem.
 ///
 /// Whitespace-only existing files are treated as missing and regenerated.
@@ -6923,10 +7062,229 @@ pub fn ensure_token_file(path: &Path) -> std::io::Result<String> {
         std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
     }
 
+    // SEC-71 (CR-62): on Windows the fresh tmp file inherits the token
+    // directory's ACL, which may include local accounts the installer's
+    // hardened token DACL deliberately excludes. Hardening happens AFTER
+    // the secret bytes are written but BEFORE the rename publishes the
+    // file: the window in which the replacement credential exists at an
+    // unprotected path is the write-then-rename interval, and the DACL is
+    // in place before the final path ever carries bearer bytes. The DACL
+    // applied is the same hardened service ACL (Administrators + SYSTEM),
+    // so a previously hardened destination is never downgraded.
+    //
+    // Fail-closed: a hardening failure aborts publication — an unhardened
+    // bearer token must never reach the final path.
+    #[cfg(windows)]
+    {
+        if let Err(e) = harden_token_file_before_publish(&tmp_path, path) {
+            // Best effort: remove the unhardened tmp file (it carries bearer
+            // bytes under the directory's inherited ACL) before propagating.
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    }
+
     std::fs::rename(&tmp_path, path)?;
 
     Ok(token)
 }
+
+/// SEC-71 (CR-62): restrict `tmp_path` to the service DACL (Administrators +
+/// SYSTEM only) BEFORE it is renamed to `path`. The tmp file inherits the
+/// token directory's ACL on creation, which may include local accounts the
+/// installer's hardened token DACL deliberately excludes. Hardening happens
+/// after the secret bytes are written but before the rename publishes the
+/// file: the window in which the replacement credential exists at an
+/// unprotected path is the write-then-rename interval, and the DACL is in
+/// place before the final path ever carries bearer bytes.
+///
+/// The DACL applied is the same hardened service ACL the installer uses
+/// (protected, Administrators + SYSTEM full-control only), so a previously
+/// hardened destination is replaced by an equivalent DACL — no hardening is
+/// ever lost on regeneration.
+///
+/// Fail-closed: returns `Err` on any hardening failure so the caller never
+/// publishes an unhardened bearer token. The SDDL descriptor's DACL is
+/// extracted explicitly and applied with
+/// `DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION` —
+/// passing the whole descriptor to `SetSecurityInfo` (as this helper once
+/// did) is rejected by Windows and leaves the file readable under the
+/// directory's inherited ACL.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn harden_token_file_before_publish(
+    tmp_path: &Path,
+    _final_path: &Path,
+) -> Result<(), std::io::Error> {
+    use std::ptr;
+    use tracing::{info, warn};
+
+    // Open the tmp file with WRITE_DAC access so its inherited DACL can be
+    // replaced. The fresh file inherits the token directory's ACL, which may
+    // include local accounts the installer's hardened token DACL excludes.
+    // (encode_utf16 + NUL, same wide-string pattern as machine_setup.rs.)
+    let tmp_w: Vec<u16> = tmp_path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let h_tmp = CreateFileW(
+            tmp_w.as_ptr(),
+            FILE_WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        );
+        if h_tmp == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        // Hardened DACL: protected (no inheritance), Administrators + SYSTEM
+        // full-control only — the same grant set the installer's hardened
+        // token DACL carries (SID_ADMINISTRATORS / SID_SYSTEM in
+        // machine_setup.rs). SDDL: D = DACL, P = protected, A = allowed ACE,
+        // GA = generic-all, BA = Built-in Administrators, SY = Local System.
+        let sddl: Vec<u16> = "D:P(A;;GA;;;BA)(A;;GA;;;SY)"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut sd_ptr: *mut std::ffi::c_void = ptr::null_mut();
+        let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1, // SDDL_REVISION_1
+            &mut sd_ptr,
+            ptr::null_mut(),
+        );
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            warn!(
+                "Windows: cannot build hardened DACL for {} (error {})",
+                tmp_path.display(),
+                err
+            );
+            CloseHandle(h_tmp);
+            return Err(err);
+        }
+
+        // SetSecurityInfo's ACL parameter requires the DACL *pointer*, not the
+        // self-relative security descriptor. Extract it from the descriptor
+        // and fail closed if it is missing or null.
+        let mut dacl_present: i32 = 0;
+        let mut dacl_defaulted: i32 = 0;
+        let mut dacl_ptr: *mut std::ffi::c_void = ptr::null_mut();
+        let ok = GetSecurityDescriptorDacl(
+            sd_ptr,
+            &mut dacl_present,
+            &mut dacl_ptr,
+            &mut dacl_defaulted,
+        );
+        if ok == 0 || dacl_present == 0 || dacl_ptr.is_null() {
+            let err = std::io::Error::last_os_error();
+            warn!(
+                "Windows: cannot extract DACL from hardened descriptor for {} (error {})",
+                tmp_path.display(),
+                err
+            );
+            LocalFree(sd_ptr);
+            CloseHandle(h_tmp);
+            return Err(err);
+        }
+
+        // Apply the DACL (protected — no inherited ACEs) to the tmp file,
+        // then release everything.
+        let ok = SetSecurityInfo(
+            h_tmp,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl_ptr,
+            ptr::null_mut(),
+        );
+        LocalFree(sd_ptr);
+        CloseHandle(h_tmp);
+
+        if ok == 0 {
+            // ERROR_SUCCESS (0)
+            info!(
+                "Windows: {} hardened to service DACL (Administrators + SYSTEM only)",
+                tmp_path.display()
+            );
+            Ok(())
+        } else {
+            let err = std::io::Error::from_raw_os_error(ok as i32);
+            warn!(
+                "Windows: SetSecurityInfo failed for {} (error {}); \
+                 refusing to publish an unhardened token",
+                tmp_path.display(),
+                err
+            );
+            Err(err)
+        }
+    }
+}
+
+// Win32 FFI for harden_token_file_before_publish (cfg(windows) only).
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win32_hardening {
+    use std::ffi::c_void;
+
+    pub const INVALID_HANDLE_VALUE: *mut c_void = usize::MAX as *mut c_void;
+    pub const FILE_WRITE_DAC: u32 = 0x00040000;
+    pub const FILE_SHARE_READ: u32 = 0x00000001;
+    pub const FILE_SHARE_WRITE: u32 = 0x00000002;
+    pub const OPEN_EXISTING: u32 = 3;
+    pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x00000080;
+    /// wintrust.h: SE_FILE_OBJECT object class for SetSecurityInfo.
+    pub const SE_FILE_OBJECT: u32 = 1;
+    /// winbase.h: DACL_SECURITY_INFORMATION — replace the DACL only.
+    pub const DACL_SECURITY_INFORMATION: u32 = 0x00000004;
+    /// winbase.h: PROTECTED_DACL_SECURITY_INFORMATION — disable inheritance.
+    pub const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x40000000;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            sa: *const c_void,
+            creation: u32,
+            flags: u32,
+            template: *const c_void,
+        ) -> *mut c_void;
+        pub fn CloseHandle(handle: *mut c_void) -> i32;
+        pub fn SetSecurityInfo(
+            handle: *mut c_void,
+            object_type: u32,
+            info: u32,
+            owner: *const c_void,
+            group: *const c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> i32;
+        pub fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            sd: *mut *mut c_void,
+            locale: *const c_void,
+        ) -> i32;
+        pub fn GetSecurityDescriptorDacl(
+            sd: *const c_void,
+            dacl_present: *mut i32,
+            dacl: *mut *mut c_void,
+            dacl_defaulted: *mut i32,
+        ) -> i32;
+        pub fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+}
+
+#[cfg(windows)]
+use win32_hardening::*;
 
 // ────────────────────────────────────────────────────────────────────────────
 // Option A — split-socket 504 delivery (PR #108, follow-up to PR #106/#107)

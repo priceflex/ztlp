@@ -260,14 +260,34 @@ fn check_macos_installed(cert_path: &Path) -> bool {
 
 // ── Linux ─────────────────────────────────────────────────────────
 
+/// SEC-67 (CR-58): copy the source certificate into the system trust
+/// directory WITHOUT letting the source's permission bits carry over.
+///
+/// `std::fs::copy` preserves the source's mode bits, so a source file that
+/// is writable by unrelated users would leave the installed system trust
+/// file writable by them. Instead: read the source bytes, write them to a
+/// freshly created destination file (new files get the default 0644 mode,
+/// independent of the source), then force the mode to 0644 before running
+/// `update-ca-certificates`. The destination is never made writable by
+/// group/other, regardless of what the source said.
+#[cfg(target_os = "linux")]
+fn copy_ca_cert_securely(cert_path: &Path, dest: &Path) -> std::io::Result<()> {
+    let bytes = std::fs::read(cert_path)?;
+    std::fs::write(dest, bytes)?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o644))?;
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn install_linux(cert_path: &Path) -> Result<()> {
     info!("Installing CA cert to Linux trust store");
 
     let dest = PathBuf::from("/usr/local/share/ca-certificates/ztlp-root-ca.crt");
 
-    // Copy cert to ca-certificates directory
-    std::fs::copy(cert_path, &dest)?;
+    // Copy cert to ca-certificates directory (SEC-67: fixed 0644 mode, not
+    // the source file's permission bits).
+    copy_ca_cert_securely(cert_path, &dest)?;
 
     // Run update-ca-certificates
     let output = Command::new("update-ca-certificates").output()?;
@@ -310,14 +330,20 @@ fn linux_installed_for(cert_path: &Path, installed: &Path) -> bool {
 ///
 /// Pure function so we can unit-test the command shape without a Windows box.
 /// `-enterprise -f` is the documented way to land a cert in `LocalMachine\Root`
-/// without an interactive prompt; without those flags certutil writes to
-/// `CurrentUser\Root` regardless of whether the process is elevated.
+/// without an interactive prompt.
+///
+/// SEC-68 (CR-59): the User scope now passes certutil's explicit `-user`
+/// option. Without it, certutil's documented default store selection targets
+/// machine scope when the caller has sufficient authority (e.g. an elevated
+/// process), so a `CertStoreScope::User` request would silently change
+/// machine trust instead of the promised user-only change. `-user` binds the
+/// operation to `CurrentUser\Root` regardless of the caller's authority.
 ///
 /// Returns the argv that follows `certutil` on the command line — caller is
 /// responsible for appending the cert path.
 fn certutil_install_args(scope: CertStoreScope) -> Vec<&'static str> {
     match scope {
-        CertStoreScope::User => vec!["-addstore", "Root"],
+        CertStoreScope::User => vec!["-addstore", "-user", "Root"],
         CertStoreScope::Machine => vec!["-addstore", "-enterprise", "-f", "Root"],
     }
 }
@@ -492,10 +518,17 @@ mod tests {
 
     #[test]
     fn certutil_install_user_scope_uses_addstore_root() {
-        // Back-compat with the pre-D5.T1 invocation. No `-enterprise`, no `-f`.
-        // Lands in CurrentUser\Root.
+        // SEC-68 (CR-59): `-user` binds the import to CurrentUser\Root
+        // explicitly. certutil's default store selection targets machine
+        // scope when the caller has sufficient authority (elevated process),
+        // so without `-user` a User-scope request could change machine
+        // trust. No `-enterprise`, no `-f`.
         let args = certutil_install_args(CertStoreScope::User);
-        assert_eq!(args, vec!["-addstore", "Root"]);
+        assert_eq!(args, vec!["-addstore", "-user", "Root"]);
+        assert!(
+            !args.contains(&"-enterprise"),
+            "user scope must never use machine-scope flags: {args:?}"
+        );
     }
 
     #[test]
@@ -655,6 +688,45 @@ mod tests {
         assert!(
             linux_installed_for(&mine, &installed),
             "this root is installed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SEC-67 (CR-58): the Linux installer must not carry the source
+    /// certificate's permission bits onto the installed system trust file.
+    /// A source file writable by unrelated users must still produce a
+    /// destination that is 0644 (owner-writable only).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_install_copies_with_fixed_mode_not_source_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "ztlp-sec67-ca-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("root.pem");
+        let dst = dir.join("ztlp-root-ca.crt");
+        // Source with permissive bits: world-writable.
+        std::fs::write(&src, b"-----BEGIN CERTIFICATE-----\nTEST\n").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o666)).unwrap();
+
+        super::copy_ca_cert_securely(&src, &dst).unwrap();
+
+        let mode = std::fs::metadata(&dst).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o777,
+            0o644,
+            "installed cert must be 0644 regardless of source mode, got {:o}",
+            mode & 0o777
+        );
+        assert_eq!(
+            std::fs::read(&dst).unwrap(),
+            b"-----BEGIN CERTIFICATE-----\nTEST\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

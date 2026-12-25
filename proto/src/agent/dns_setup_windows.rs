@@ -9,7 +9,7 @@
 //! ## Why NRPT?
 //!
 //! NRPT is built into Windows DNS Client and ships back to Windows 7+. It lets
-//! you direct queries for a namespace (e.g. `.techrockstars.ztlp`) at specific
+//! you direct queries for a namespace (e.g. `.example.ztlp`) at specific
 //! name servers WITHOUT taking over the global resolver. Browsers, `nslookup`,
 //! `Resolve-DnsName`, and the WinHTTP / WinINet stacks all honor it.
 //!
@@ -42,11 +42,11 @@ pub const ZTLP_NRPT_MARKER: &str = "ZTLP-managed";
 /// agent only needs namespace + name servers + comment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NrptRule {
-    /// Namespace the rule matches, e.g. `.techrockstars.ztlp`.
+    /// Namespace the rule matches, e.g. `.example.ztlp`.
     ///
     /// NRPT namespaces start with a leading dot. We enforce that invariant in
     /// `setup_zones` so callers can pass plain zone names like
-    /// `techrockstars.ztlp` and we'll normalize.
+    /// `example.ztlp` and we'll normalize.
     pub namespace: String,
     /// Name servers queries get forwarded to. Each entry is `host:port`.
     /// For ZTLP we always pass exactly one: the agent's local resolver.
@@ -65,6 +65,10 @@ pub enum NrptError {
     ParseError(String),
     /// I/O failure invoking PowerShell.
     Io(std::io::Error),
+    /// SEC-72 (CR-63): a value was provided that we cannot safely install
+    /// (namespace or resolver string failed validation). The bad value is
+    /// refused before anything reaches PowerShell or the NRPT store.
+    InvalidValue { what: &'static str, detail: String },
 }
 
 impl std::fmt::Display for NrptError {
@@ -75,6 +79,9 @@ impl std::fmt::Display for NrptError {
             }
             NrptError::ParseError(s) => write!(f, "NRPT output parse error: {}", s),
             NrptError::Io(e) => write!(f, "NRPT I/O error: {}", e),
+            NrptError::InvalidValue { what, detail } => {
+                write!(f, "NRPT invalid {}: {}", what, detail)
+            }
         }
     }
 }
@@ -177,7 +184,7 @@ impl NrptApi for FakeNrptApi {
 /// `loopback_alias:port` form and the caller must bind the resolver to
 /// `loopback_alias:53` and install a loopback alias so the NRPT rule works.
 ///
-/// Real bug found live (2026-08-30, DESKTOP-CBSQDNE): `Add-DnsClientNrptRule`
+/// Real bug found live (2026-08-30, DESKTOP-EXAMPLE): `Add-DnsClientNrptRule`
 /// given `127.0.0.53:5353` silently stored an EMPTY `NameServers` list and
 /// Chrome got `DNS_PROBE_FINISHED_NXDOMAIN` — no error, no warning. NRPT
 /// rules only take bare IPs. On Windows, the dedicated loopback alias
@@ -246,7 +253,7 @@ pub fn plan_windows_nrpt_listen(listen: &str) -> Result<WindowsNrptListenPlan, S
 //
 // NRPT is the most surgical but LEAST reliable Windows DNS-interception
 // technique: it depends on the OS `dnscache` honoring the rule, and on some
-// Windows boxes (observed live 2026-08-30 on DESKTOP-CBSQDNE) the Dnscache
+// Windows boxes (observed live 2026-08-30 on DESKTOP-EXAMPLE) the Dnscache
 // subsystem is degraded enough that a correct, bare-IP NRPT rule still
 // doesn't apply — `Get-DnsClientNrptPolicy` throws WIN32 9572,
 // `Add-DnsClientNrptRule` silently no-ops, the DnsAdmin COM class is
@@ -348,7 +355,7 @@ pub fn build_set_dnsserver_cmd(idx: u32, ip: &str, v4: bool) -> String {
 /// Returns `false` when a usable rule for `zone` exists (NRPT is honored;
 /// stay surgical).
 ///
-/// `zone` is the bare enrolled zone (e.g. `demo.spongebob.ztlp`); NRPT rules
+/// `zone` is the bare enrolled zone (e.g. `example.ztlp`); NRPT rules
 /// carry the leading-dot form, so the comparison is leading-dot-tolerant and
 /// case-insensitive.
 pub fn should_use_static_dns_fallback(rules: &[NrptRule], zone: &str) -> bool {
@@ -385,9 +392,19 @@ pub fn nrpt_rule_is_usable(rule: &NrptRule) -> bool {
 /// adapters are non-fatal (we best-effort each one) so a single flaky
 /// interface doesn't block the rest.
 ///
+/// SEC-72 (CR-63): `ip` is validated as a bare IPv4/IPv6 literal before any
+/// `netsh` command is built; the argv is passed as an explicit argument list
+/// (never split through whitespace), so a resolver string can never inject
+/// extra `netsh` options.
+///
 /// On non-Windows targets this is a no-op returning `Ok(false)` — there's no
 /// `netsh` and the Unix path uses its own resolver mechanism.
 pub fn set_adapter_dns(ip: &str) -> Result<bool, NrptError> {
+    // SEC-72 (CR-63): bare-IP validation (no ports, no quotes, no spaces).
+    validate_nrpt_resolver(ip).map_err(|e| NrptError::InvalidValue {
+        what: "resolver",
+        detail: e,
+    })?;
     #[cfg(windows)]
     {
         use std::process::Command;
@@ -401,10 +418,10 @@ pub fn set_adapter_dns(ip: &str) -> Result<bool, NrptError> {
         let adapters = parse_netsh_interfaces(&stdout);
         let mut updated = false;
         for a in adapters.iter().filter(|a| a.active) {
-            // IPv4 primary server.
-            let v4cmd = build_set_dnsserver_cmd(a.idx, ip, true);
+            // IPv4 primary server. Explicit argv list — no split_whitespace.
+            let v4cmd = build_set_dnsserver_args(a.idx, ip, true);
             let r = Command::new(netsh)
-                .args(v4cmd.split_whitespace())
+                .args(&v4cmd)
                 .output()
                 .map_err(NrptError::Io)?;
             if r.status.success() {
@@ -416,9 +433,9 @@ pub fn set_adapter_dns(ip: &str) -> Result<bool, NrptError> {
                 .map(|v| v.is_ipv6())
                 .unwrap_or(false)
             {
-                let v6cmd = build_set_dnsserver_cmd(a.idx, ip, false);
+                let v6cmd = build_set_dnsserver_args(a.idx, ip, false);
                 let r6 = Command::new(netsh)
-                    .args(v6cmd.split_whitespace())
+                    .args(&v6cmd)
                     .output()
                     .map_err(NrptError::Io)?;
                 if r6.status.success() {
@@ -435,12 +452,30 @@ pub fn set_adapter_dns(ip: &str) -> Result<bool, NrptError> {
     }
 }
 
+/// SEC-72 (CR-63): build the `netsh interface ipv4 set dnsserver` argv as an
+/// explicit argument list (one validated value per argv slot — never one
+/// string split on whitespace).
+#[cfg(windows)]
+fn build_set_dnsserver_args(idx: u32, ip: &str, v4: bool) -> Vec<String> {
+    let family = if v4 { "ipv4" } else { "ipv6" };
+    vec![
+        "interface".into(),
+        family.into(),
+        "set".into(),
+        "dnsserver".into(),
+        idx.to_string(),
+        "static".into(),
+        ip.to_string(),
+        "primary".into(),
+    ]
+}
+
 // ─── High-level setup / teardown ───────────────────────────────────────────
 
 /// Normalize a zone name into an NRPT namespace.
 ///
 /// NRPT namespaces are leading-dot strings. Caller may pass either
-/// `techrockstars.ztlp` or `.techrockstars.ztlp`; we always emit the
+/// `example.ztlp` or `.example.ztlp`; we always emit the
 /// dot-prefixed form so PowerShell accepts it.
 pub fn normalize_namespace(zone: &str) -> String {
     let trimmed = zone.trim();
@@ -454,12 +489,117 @@ pub fn normalize_namespace(zone: &str) -> String {
     }
 }
 
+/// SEC-72 (CR-63): validate a zone/namespace string BEFORE it is rendered
+/// into any command, comment or config line.
+///
+/// The Windows NRPT path interpolates namespaces into executable PowerShell
+/// source, and the resolver string into `Add-DnsClientNrptRule` arguments.
+/// A value carrying newlines, PowerShell quote delimiters (ASCII `'` AND
+/// the Unicode typographic quotes PowerShell also recognises: ‘ ’ ‛ ‟),
+/// `;`, `$`, backticks or NUL can break out of the intended literal and
+/// become executable statements. Restricting the alphabet here makes the
+/// interpolation safe by construction, on every platform the validator runs
+/// (the check is pure string logic, unit-tested in CI).
+///
+/// Rules:
+/// * non-empty after trim, at most 253 chars (DNS name limit);
+/// * every character in `[A-Za-z0-9.-]` after stripping one optional
+///   leading dot (the NRPT leading-dot form);
+/// * no leading/trailing dot on the body, no empty label.
+///
+/// PR #206 review #4: consecutive hyphens INSIDE a label are legal
+/// (`a--b.ztlp`, punycode `xn--bcher-kva.example`) — the bootstrap accepts
+/// and mints enrollment tokens for such zones, and the NRPT path must accept
+/// the same names or Windows DNS setup fails for zones enrollment allows.
+/// Only empty labels and leading/trailing hyphens on a label are rejected
+/// (RFC 1035 / RFC 1123 label rules); the empty-label check runs per label.
+pub fn validate_namespace(zone: &str) -> Result<(), String> {
+    let trimmed = zone.trim();
+    if trimmed.is_empty() {
+        return Err("namespace must not be empty".into());
+    }
+    if trimmed.len() > 254 {
+        // 253 chars + the optional leading dot.
+        return Err(format!("namespace too long ({} chars)", trimmed.len()));
+    }
+    let body = trimmed.strip_prefix('.').unwrap_or(trimmed);
+    if body.is_empty() {
+        return Err("namespace must have a non-empty body".into());
+    }
+    if body.len() > 253 {
+        return Err(format!("namespace too long ({} chars)", body.len()));
+    }
+    if !body
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return Err(format!(
+            "namespace {:?} contains characters outside [A-Za-z0-9.-]",
+            zone
+        ));
+    }
+    if body.starts_with('.') || body.ends_with('.') {
+        return Err(format!(
+            "namespace {:?} has an empty or malformed label",
+            zone
+        ));
+    }
+    // Per-label validation: empty labels (`..`) and labels that start or end
+    // with a hyphen are rejected. Consecutive hyphens within a label are
+    // legal (punycode `xn--`, `a--b`).
+    for label in body.split('.') {
+        if label.is_empty() {
+            return Err(format!("namespace {:?} has an empty label", zone));
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(format!(
+                "namespace {:?} has a label that starts or ends with a hyphen",
+                zone
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// SEC-72 (CR-63): validate one resolver string for the NRPT rule.
+///
+/// NRPT can only route a namespace to an IP address (implicit port 53); a
+/// `host:port` value silently installs an EMPTY NameServers list. The value
+/// also rides into executable PowerShell, so it must parse as a bare IP
+/// literal — anything else (hostname, port suffix, quotes, spaces) is
+/// rejected here rather than discovered as a silent no-op on the box.
+pub fn validate_nrpt_resolver(value: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("resolver must not be empty".into());
+    }
+    match trimmed.parse::<std::net::IpAddr>() {
+        Ok(_) => Ok(()),
+        Err(_) => Err(format!(
+            "NRPT resolver {value:?} is not a bare IP address (NRPT cannot express host:port)"
+        )),
+    }
+}
+
 /// Install NRPT rules for every zone and custom-domain suffix in the list.
 ///
 /// `namespaces` is the list of zone names or custom-domain suffixes. We
 /// normalize each one to the leading-dot form before installing.
 /// `agent_resolver` is the address of the agent's local DNS resolver,
-/// e.g. `127.0.0.53:5353`.
+/// e.g. `127.0.0.53` (bare IP; NRPT has no port).
+///
+/// SEC-72 (CR-63): every namespace is validated ([`validate_namespace`])
+/// and every resolver string validated ([`validate_nrpt_resolver`]) BEFORE
+/// any rule is installed — a single bad value aborts the whole call with
+/// nothing installed, so a malformed zone can never reach PowerShell or
+/// the NRPT store partially.
+///
+/// PR #206 review #5: the normalize + validate pass runs over the ENTIRE
+/// list before the first `add_rule` — previously each namespace was
+/// validated only when the loop reached it, so `good.ztlp` followed by
+/// `bad..ztlp` installed the good rule and THEN failed, leaving Windows DNS
+/// changed for a call that reported an error. Now a bad value anywhere in
+/// the list aborts before any rule is touched.
 ///
 /// Returns the list of namespaces actually installed (after normalization +
 /// dedup). The operation is idempotent — calling `setup_zones` twice with
@@ -469,13 +609,28 @@ pub fn setup_zones<A: NrptApi + ?Sized>(
     namespaces: &[String],
     agent_resolver: &str,
 ) -> Result<Vec<String>, NrptError> {
-    let mut installed = Vec::new();
+    validate_nrpt_resolver(agent_resolver).map_err(|e| NrptError::InvalidValue {
+        what: "resolver",
+        detail: e,
+    })?;
+    // PR #206 review #5: validate the WHOLE list first — no rule is
+    // installed until every namespace has passed, so a malformed entry
+    // anywhere aborts with nothing installed (the "invalid input leaves
+    // nothing installed" promise).
+    let mut plan: Vec<String> = Vec::with_capacity(namespaces.len());
     let mut seen = std::collections::HashSet::new();
     for raw in namespaces {
         let ns = normalize_namespace(raw);
-        if !seen.insert(ns.clone()) {
-            continue; // dedup: same namespace already processed this call
+        validate_namespace(&ns).map_err(|e| NrptError::InvalidValue {
+            what: "namespace",
+            detail: e,
+        })?;
+        if seen.insert(ns.clone()) {
+            plan.push(ns);
         }
+    }
+    let mut installed = Vec::with_capacity(plan.len());
+    for ns in plan {
         let rule = NrptRule {
             namespace: ns.clone(),
             name_servers: vec![agent_resolver.to_string()],
@@ -576,21 +731,32 @@ impl WindowsNrptApi {
     /// remove any rule with the same namespace (-ErrorAction SilentlyContinue
     /// so removing a non-existent rule isn't fatal), then add the fresh one.
     /// This matches the trait's idempotent-add contract.
-    pub(crate) fn add_command(rule: &NrptRule) -> String {
+    ///
+    /// SEC-72 (CR-63): the namespace and comment are validated BEFORE being
+    /// rendered into executable source; a rejected value returns `None` and
+    /// the caller aborts without touching the NRPT store. The escaping
+    /// below (doubling single quotes) is defense-in-depth only — the
+    /// validator's `[A-Za-z0-9.-]` alphabet is what makes the interpolation
+    /// safe by construction.
+    pub(crate) fn add_command(rule: &NrptRule) -> Option<String> {
+        validate_namespace(&rule.namespace).ok()?;
         // PowerShell single-quoted strings have NO escape sequences except
-        // for doubled '' to represent a literal '. NRPT namespaces and
-        // comments shouldn't contain single quotes in any realistic input,
-        // but we double-up just in case so a malicious / weird value can't
-        // break out of the string literal.
+        // for doubled '' to represent a literal '. The validator already
+        // excludes quotes; double-up anyway so a future caller that bypasses
+        // the validator still cannot break out of the string literal.
         let ns = rule.namespace.replace('\'', "''");
         let comment = rule.comment.replace('\'', "''");
         let servers = rule
             .name_servers
             .iter()
-            .map(|s| format!("'{}'", s.replace('\'', "''")))
-            .collect::<Vec<_>>()
+            .map(|s| {
+                validate_nrpt_resolver(s)
+                    .map(|_| format!("'{}'", s.replace('\'', "''")))
+                    .ok()
+            })
+            .collect::<Option<Vec<_>>>()?
             .join(",");
-        format!(
+        Some(format!(
             "Get-DnsClientNrptRule | Where-Object {{ $_.Namespace -eq '{ns}' }} \
                 | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue; \
              Add-DnsClientNrptRule -Namespace '{ns}' -NameServers @({servers}) \
@@ -598,17 +764,20 @@ impl WindowsNrptApi {
             ns = ns,
             servers = servers,
             comment = comment,
-        )
+        ))
     }
 
     /// Helper: build a `-Command` argument that removes a rule by namespace.
-    pub(crate) fn remove_command(namespace: &str) -> String {
+    pub(crate) fn remove_command(namespace: &str) -> Option<String> {
+        // `remove_rule` also receives namespaces parsed from the live NRPT
+        // store (not only our own), so validate instead of assuming.
+        validate_namespace(namespace).ok()?;
         let ns = namespace.replace('\'', "''");
-        format!(
+        Some(format!(
             "Get-DnsClientNrptRule | Where-Object {{ $_.Namespace -eq '{ns}' }} \
                 | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue",
             ns = ns
-        )
+        ))
     }
 }
 
@@ -676,7 +845,7 @@ pub(crate) fn parse_list_output(stdout: &str) -> Result<Vec<NrptRule>, NrptError
         // only covers one namespace. PowerShell 5.1 / Windows Server are
         // particularly strict about this; older mocked tests used a bare string
         // and missed the array shape (caught in the v0.34.3 D4 smoke run on
-        // DESKTOP-LRC8DKH). Accept both shapes for forward-compat.
+        // DESKTOP-EXAMPLE). Accept both shapes for forward-compat.
         let namespace = match entry.get("Namespace") {
             Some(serde_json::Value::String(s)) => s.clone(),
             Some(serde_json::Value::Array(arr)) => arr
@@ -700,7 +869,7 @@ pub(crate) fn parse_list_output(stdout: &str) -> Result<Vec<NrptRule>, NrptError
             Some(serde_json::Value::Array(arr)) => {
                 arr.iter().filter_map(|v| ip_string_from_value(v)).collect()
             }
-            // Real shape found live (2026-08-30, DESKTOP-CBSQDNE, second pass):
+            // Real shape found live (2026-08-30, DESKTOP-EXAMPLE, second pass):
             // on some PowerShell/.NET versions `NameServers` serializes as a
             // single .NET `IPAddress` OBJECT (not a string, not an array):
             // {"Address":889192575,...,"IPAddressToString":"127.0.0.53"}.
@@ -744,22 +913,65 @@ pub(crate) fn parse_list_output(stdout: &str) -> Result<Vec<NrptRule>, NrptError
 #[cfg(windows)]
 impl NrptApi for WindowsNrptApi {
     fn add_rule(&self, rule: &NrptRule) -> Result<(), NrptError> {
-        let cmd = Self::add_command(rule);
-        run_powershell(&self.powershell_path, &cmd)?;
+        // SEC-72 (CR-63): `add_command` validates the namespace/resolvers
+        // first; a rejected value aborts before PowerShell is spawned.
+        let cmd = match Self::add_command(rule) {
+            Some(cmd) => cmd,
+            None => {
+                return Err(NrptError::InvalidValue {
+                    what: "nrpt rule",
+                    detail: format!(
+                        "namespace {:?} or resolver(s) {:?} rejected by validation",
+                        rule.namespace, rule.name_servers
+                    ),
+                });
+            }
+        };
+        run_powershell_encoded(&self.powershell_path, &cmd)?;
         Ok(())
     }
 
     fn remove_rule(&self, namespace: &str) -> Result<(), NrptError> {
-        let cmd = Self::remove_command(namespace);
-        run_powershell(&self.powershell_path, &cmd)?;
+        // SEC-72 (CR-63): `remove_rule` can receive a namespace parsed from
+        // the live NRPT store, which we did not author — validate before
+        // rendering it into executable source.
+        let cmd = match Self::remove_command(namespace) {
+            Some(cmd) => cmd,
+            None => {
+                return Err(NrptError::InvalidValue {
+                    what: "nrpt namespace",
+                    detail: format!("{:?} rejected by validation", namespace),
+                });
+            }
+        };
+        run_powershell_encoded(&self.powershell_path, &cmd)?;
         Ok(())
     }
 
     fn list_rules(&self) -> Result<Vec<NrptRule>, NrptError> {
         let cmd = Self::list_command();
-        let stdout = run_powershell(&self.powershell_path, &cmd)?;
+        let stdout = run_powershell_encoded(&self.powershell_path, &cmd)?;
         parse_list_output(&stdout)
     }
+}
+
+/// SEC-72 (CR-63): encode a command string as UTF-16LE base64 so it can be
+/// handed to PowerShell via `-EncodedCommand` instead of `-Command`.
+///
+/// `-Command` passes the source through the Windows command-line parser
+/// (cmd.exe-style quoting rules, argument splitting, `$env:` expansion on
+/// some hosts) before PowerShell ever sees it — a value that survives our
+/// validation can still be re-interpreted in that boundary. `-EncodedCommand`
+/// takes the script as one opaque UTF-16LE base64 argument: no command-line
+/// parser, no quote handling, no expansion — the bytes we base64-encoded are
+/// exactly the bytes PowerShell executes.
+pub fn encode_powershell_command(command: &str) -> String {
+    use base64::Engine;
+    let utf16: Vec<u8> = command
+        .encode_utf16()
+        .flat_map(|u| (u as u16).to_le_bytes())
+        .collect();
+    base64::engine::general_purpose::STANDARD.encode(utf16)
 }
 
 #[cfg(windows)]
@@ -767,6 +979,27 @@ fn run_powershell(path: &str, command: &str) -> Result<String, NrptError> {
     use std::process::Command;
     let output = Command::new(path)
         .args(["-NoProfile", "-NonInteractive", "-Command", command])
+        .output()
+        .map_err(NrptError::Io)?;
+    if !output.status.success() {
+        return Err(NrptError::CommandFailed {
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            exit_code: output.status.code().unwrap_or(-1),
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// SEC-72 (CR-63): run `command` through `-EncodedCommand` (UTF-16LE
+/// base64). Same contract as [`run_powershell`], minus the command-line
+/// parsing boundary — see [`encode_powershell_command`]. Kept compiled on
+/// every target (not `cfg(windows)`) so the UTF-16LE encoding path is
+/// unit-tested in Linux CI.
+fn run_powershell_encoded(path: &str, command: &str) -> Result<String, NrptError> {
+    use std::process::Command;
+    let encoded = encode_powershell_command(command);
+    let output = Command::new(path)
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
         .output()
         .map_err(NrptError::Io)?;
     if !output.status.success() {
@@ -807,7 +1040,7 @@ mod tests {
 
     // ─── Regression: NRPT NameServers must never carry a colon-port ───────
     //
-    // Real bug (2026-08-30, DESKTOP-CBSQDNE): `Add-DnsClientNrptRule` given
+    // Real bug (2026-08-30, DESKTOP-EXAMPLE): `Add-DnsClientNrptRule` given
     // `127.0.0.53:5353` silently stored an EMPTY NameServers list and
     // Chrome got DNS_PROBE_FINISHED_NXDOMAIN — the command reported
     // success, the rule existed, it pointed nowhere. These tests lock in
@@ -829,7 +1062,7 @@ mod tests {
     /// the wizard re-runs dns-setup instead of showing a green check.
     #[test]
     fn host_port_server_is_parsed_but_not_usable() {
-        let json = r#"[{"Namespace":[".demo.spongebob.ztlp"],"NameServers":["127.0.0.53:5353"],"Comment":"ZTLP-managed"}]"#;
+        let json = r#"[{"Namespace":[".example.ztlp"],"NameServers":["127.0.0.53:5353"],"Comment":"ZTLP-managed"}]"#;
         let rules = parse_list_output(json).unwrap();
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].name_servers, vec!["127.0.0.53:5353"]);
@@ -843,7 +1076,7 @@ mod tests {
     #[test]
     fn empty_name_servers_is_not_usable() {
         let rule = NrptRule {
-            namespace: ".demo.spongebob.ztlp".into(),
+            namespace: ".example.ztlp".into(),
             name_servers: Vec::new(),
             comment: ZTLP_NRPT_MARKER.into(),
         };
@@ -854,7 +1087,7 @@ mod tests {
     #[test]
     fn bare_ip_server_is_usable() {
         let rule = NrptRule {
-            namespace: ".demo.spongebob.ztlp".into(),
+            namespace: ".example.ztlp".into(),
             name_servers: vec!["127.0.0.53".into()],
             comment: ZTLP_NRPT_MARKER.into(),
         };
@@ -867,9 +1100,8 @@ mod tests {
     #[test]
     fn setup_zones_stores_the_given_server_verbatim() {
         let api = FakeNrptApi::new();
-        let installed =
-            setup_zones(&api, &["demo.spongebob.ztlp".to_string()], "127.0.0.53").unwrap();
-        assert_eq!(installed, vec![".demo.spongebob.ztlp"]);
+        let installed = setup_zones(&api, &["example.ztlp".to_string()], "127.0.0.53").unwrap();
+        assert_eq!(installed, vec![".example.ztlp"]);
         let rules = api.list_rules().unwrap();
         assert_eq!(rules.len(), 1);
         assert!(
@@ -919,26 +1151,17 @@ mod tests {
 
     #[test]
     fn normalize_namespace_adds_leading_dot() {
-        assert_eq!(
-            normalize_namespace("techrockstars.ztlp"),
-            ".techrockstars.ztlp"
-        );
+        assert_eq!(normalize_namespace("example.ztlp"), ".example.ztlp");
     }
 
     #[test]
     fn normalize_namespace_is_idempotent_on_leading_dot() {
-        assert_eq!(
-            normalize_namespace(".techrockstars.ztlp"),
-            ".techrockstars.ztlp"
-        );
+        assert_eq!(normalize_namespace(".example.ztlp"), ".example.ztlp");
     }
 
     #[test]
     fn normalize_namespace_trims_whitespace() {
-        assert_eq!(
-            normalize_namespace("  techrockstars.ztlp  "),
-            ".techrockstars.ztlp"
-        );
+        assert_eq!(normalize_namespace("  example.ztlp  "), ".example.ztlp");
     }
 
     #[test]
@@ -947,6 +1170,97 @@ mod tests {
         // downstream PowerShell shows a clear "invalid namespace" error
         // instead of us crashing.
         assert_eq!(normalize_namespace(""), ".");
+    }
+
+    // ─── validate_namespace: PR #206 review #4 ────────────────────────────
+    //
+    // Consecutive hyphens INSIDE a label are legal (punycode `xn--`,
+    // `a--b`). Only empty labels and labels that start/end with a hyphen
+    // are rejected. This matches the bootstrap's zone acceptance so a zone
+    // that can be enrolled can also be DNS-set-up on Windows.
+
+    #[test]
+    fn validate_namespace_allows_consecutive_hyphens_inside_label() {
+        assert!(validate_namespace("a--b.ztlp").is_ok());
+        assert!(validate_namespace("xn--bcher-kva.example").is_ok());
+        assert!(validate_namespace("my--zone.ztlp").is_ok());
+    }
+
+    #[test]
+    fn validate_namespace_rejects_empty_labels() {
+        assert!(validate_namespace("bad..ztlp").is_err());
+        assert!(validate_namespace("example.ztlp.").is_err());
+        // A leading dot is the NRPT form — normalize_namespace adds it,
+        // validate_namespace strips it, so ".example.ztlp" is VALID.
+        assert!(validate_namespace(".example.ztlp").is_ok());
+    }
+
+    #[test]
+    fn validate_namespace_rejects_leading_trailing_hyphen_labels() {
+        assert!(validate_namespace("-bad.ztlp").is_err());
+        assert!(validate_namespace("bad-.ztlp").is_err());
+        assert!(validate_namespace("-.ztlp").is_err());
+    }
+
+    #[test]
+    fn validate_namespace_rejects_empty_and_too_long() {
+        assert!(validate_namespace("").is_err());
+        assert!(validate_namespace("   ").is_err());
+        let long = "a".repeat(254);
+        assert!(validate_namespace(&long).is_err());
+    }
+
+    #[test]
+    fn validate_namespace_rejects_invalid_characters() {
+        assert!(validate_namespace("bad space.ztlp").is_err());
+        assert!(validate_namespace("bad_under.ztlp").is_err());
+        assert!(validate_namespace("bad!char.ztlp").is_err());
+    }
+
+    // ─── setup_zones atomicity: PR #206 review #5 ─────────────────────────
+    //
+    // A bad namespace ANYWHERE in the list must abort BEFORE any rule is
+    // installed — the "invalid input leaves nothing installed" promise.
+
+    #[test]
+    fn setup_zones_invalid_input_installs_nothing() {
+        let api = FakeNrptApi::new();
+        let result = setup_zones(
+            &api,
+            &["good.ztlp".into(), "bad..ztlp".into()],
+            "127.0.0.53",
+        );
+        assert!(result.is_err());
+        assert_eq!(api.len(), 0, "no rule may be installed on invalid input");
+    }
+
+    #[test]
+    fn setup_zones_invalid_second_element_installs_nothing() {
+        let api = FakeNrptApi::new();
+        let result = setup_zones(
+            &api,
+            &[
+                "first.ztlp".into(),
+                "second.ztlp".into(),
+                "-bad.ztlp".into(),
+            ],
+            "127.0.0.53",
+        );
+        assert!(result.is_err());
+        assert_eq!(api.len(), 0, "no rule may be installed on invalid input");
+    }
+
+    #[test]
+    fn setup_zones_valid_punycode_installs() {
+        let api = FakeNrptApi::new();
+        let installed = setup_zones(
+            &api,
+            &["xn--bcher-kva.example".into(), "a--b.ztlp".into()],
+            "127.0.0.53",
+        )
+        .unwrap();
+        assert_eq!(installed.len(), 2);
+        assert_eq!(api.len(), 2);
     }
 
     #[test]
@@ -960,8 +1274,8 @@ mod tests {
     fn fake_nrpt_api_add_then_list_returns_rule() {
         let api = FakeNrptApi::new();
         let rule = NrptRule {
-            namespace: ".techrockstars.ztlp".into(),
-            name_servers: vec!["127.0.0.53:5353".into()],
+            namespace: ".example.ztlp".into(),
+            name_servers: vec!["127.0.0.53".into()],
             comment: ZTLP_NRPT_MARKER.into(),
         };
         api.add_rule(&rule).unwrap();
@@ -974,20 +1288,20 @@ mod tests {
     fn fake_nrpt_api_add_same_namespace_replaces_rule() {
         let api = FakeNrptApi::new();
         let v1 = NrptRule {
-            namespace: ".techrockstars.ztlp".into(),
-            name_servers: vec!["127.0.0.53:5353".into()],
+            namespace: ".example.ztlp".into(),
+            name_servers: vec!["127.0.0.53".into()],
             comment: ZTLP_NRPT_MARKER.into(),
         };
         let v2 = NrptRule {
-            namespace: ".techrockstars.ztlp".into(),
-            name_servers: vec!["127.0.0.54:5353".into()],
+            namespace: ".example.ztlp".into(),
+            name_servers: vec!["127.0.0.54".into()],
             comment: ZTLP_NRPT_MARKER.into(),
         };
         api.add_rule(&v1).unwrap();
         api.add_rule(&v2).unwrap();
         let listed = api.list_rules().unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].name_servers, vec!["127.0.0.54:5353"]);
+        assert_eq!(listed[0].name_servers, vec!["127.0.0.54"]);
     }
 
     #[test]
@@ -1002,13 +1316,13 @@ mod tests {
     fn fake_nrpt_api_remove_existing_succeeds() {
         let api = FakeNrptApi::new();
         let rule = NrptRule {
-            namespace: ".techrockstars.ztlp".into(),
-            name_servers: vec!["127.0.0.53:5353".into()],
+            namespace: ".example.ztlp".into(),
+            name_servers: vec!["127.0.0.53".into()],
             comment: ZTLP_NRPT_MARKER.into(),
         };
         api.add_rule(&rule).unwrap();
         assert_eq!(api.len(), 1);
-        api.remove_rule(".techrockstars.ztlp").unwrap();
+        api.remove_rule(".example.ztlp").unwrap();
         assert!(api.is_empty());
     }
 
@@ -1019,13 +1333,13 @@ mod tests {
         let api = FakeNrptApi::new();
         let installed = setup_zones(
             &api,
-            &["techrockstars.ztlp".into(), ".acme.ztlp".into()],
-            "127.0.0.53:5353",
+            &["example.ztlp".into(), ".acme.ztlp".into()],
+            "127.0.0.53",
         )
         .unwrap();
         assert_eq!(
             installed,
-            vec![".techrockstars.ztlp".to_string(), ".acme.ztlp".to_string()]
+            vec![".example.ztlp".to_string(), ".acme.ztlp".to_string()]
         );
         assert_eq!(api.len(), 2);
     }
@@ -1033,7 +1347,7 @@ mod tests {
     #[test]
     fn setup_zones_stamps_managed_marker() {
         let api = FakeNrptApi::new();
-        setup_zones(&api, &["techrockstars.ztlp".into()], "127.0.0.53:5353").unwrap();
+        setup_zones(&api, &["example.ztlp".into()], "127.0.0.53").unwrap();
         let listed = api.list_rules().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].comment, ZTLP_NRPT_MARKER);
@@ -1049,14 +1363,14 @@ mod tests {
         let installed = setup_zones(
             &api,
             &[
-                "techrockstars.ztlp".into(),
-                ".techrockstars.ztlp".into(),
-                "techrockstars.ztlp".into(),
+                "example.ztlp".into(),
+                ".example.ztlp".into(),
+                "example.ztlp".into(),
             ],
-            "127.0.0.53:5353",
+            "127.0.0.53",
         )
         .unwrap();
-        assert_eq!(installed, vec![".techrockstars.ztlp".to_string()]);
+        assert_eq!(installed, vec![".example.ztlp".to_string()]);
         assert_eq!(api.len(), 1);
     }
 
@@ -1065,9 +1379,9 @@ mod tests {
         // The D4.T3 idempotency guarantee: a second setup_zones with the same
         // args must result in the same final state, not double the rules.
         let api = FakeNrptApi::new();
-        let zones = vec!["techrockstars.ztlp".into(), "acme.ztlp".into()];
-        setup_zones(&api, &zones, "127.0.0.53:5353").unwrap();
-        setup_zones(&api, &zones, "127.0.0.53:5353").unwrap();
+        let zones = vec!["example.ztlp".into(), "acme.ztlp".into()];
+        setup_zones(&api, &zones, "127.0.0.53").unwrap();
+        setup_zones(&api, &zones, "127.0.0.53").unwrap();
         assert_eq!(api.len(), 2);
     }
 
@@ -1083,11 +1397,11 @@ mod tests {
             comment: "IT-managed".into(),
         });
         // ZTLP-managed rule.
-        setup_zones(&api, &["techrockstars.ztlp".into()], "127.0.0.53:5353").unwrap();
+        setup_zones(&api, &["example.ztlp".into()], "127.0.0.53").unwrap();
         assert_eq!(api.len(), 2);
 
         let removed = teardown_managed(&api).unwrap();
-        assert_eq!(removed, vec![".techrockstars.ztlp".to_string()]);
+        assert_eq!(removed, vec![".example.ztlp".to_string()]);
         // Operator rule still there.
         let remaining = api.list_rules().unwrap();
         assert_eq!(remaining.len(), 1);
@@ -1119,7 +1433,7 @@ mod tests {
     #[test]
     fn teardown_managed_called_twice_is_idempotent() {
         let api = FakeNrptApi::new();
-        setup_zones(&api, &["techrockstars.ztlp".into()], "127.0.0.53:5353").unwrap();
+        setup_zones(&api, &["example.ztlp".into()], "127.0.0.53").unwrap();
         teardown_managed(&api).unwrap();
         let removed_second = teardown_managed(&api).unwrap();
         assert!(removed_second.is_empty());
@@ -1131,11 +1445,11 @@ mod tests {
         // Lifecycle smoke: install → uninstall → re-install. Common case when
         // the user re-enrolls into the same zone after a teardown.
         let api = FakeNrptApi::new();
-        setup_zones(&api, &["techrockstars.ztlp".into()], "127.0.0.53:5353").unwrap();
+        setup_zones(&api, &["example.ztlp".into()], "127.0.0.53").unwrap();
         assert_eq!(api.len(), 1);
         teardown_managed(&api).unwrap();
         assert!(api.is_empty());
-        setup_zones(&api, &["techrockstars.ztlp".into()], "127.0.0.53:5353").unwrap();
+        setup_zones(&api, &["example.ztlp".into()], "127.0.0.53").unwrap();
         assert_eq!(api.len(), 1);
     }
 
@@ -1161,19 +1475,19 @@ mod tests {
     #[test]
     fn windows_add_command_upserts_via_remove_then_add() {
         let rule = NrptRule {
-            namespace: ".techrockstars.ztlp".into(),
-            name_servers: vec!["127.0.0.53:5353".into()],
+            namespace: ".example.ztlp".into(),
+            name_servers: vec!["127.0.0.53".into()],
             comment: ZTLP_NRPT_MARKER.into(),
         };
-        let cmd = WindowsNrptApi::add_command(&rule);
+        let cmd = WindowsNrptApi::add_command(&rule).unwrap();
         // Must remove any pre-existing rule with the same namespace first.
         assert!(cmd.contains("Remove-DnsClientNrptRule"));
         assert!(cmd.contains("-ErrorAction SilentlyContinue"));
         // ...then add the new one.
         assert!(cmd.contains("Add-DnsClientNrptRule"));
         // Namespace, name server, and comment all rendered in the command.
-        assert!(cmd.contains("'.techrockstars.ztlp'"));
-        assert!(cmd.contains("'127.0.0.53:5353'"));
+        assert!(cmd.contains("'.example.ztlp'"));
+        assert!(cmd.contains("'127.0.0.53'"));
         assert!(cmd.contains("'ZTLP-managed'"));
         // The add path uses -ErrorAction Stop so real failures DO bubble up.
         assert!(cmd.contains("Add-DnsClientNrptRule") && cmd.contains("-ErrorAction Stop"));
@@ -1184,42 +1498,81 @@ mod tests {
         // Future-proofing: if we ever ship multi-resolver NRPT (primary +
         // fallback), the command builder shouldn't drop the second entry.
         let rule = NrptRule {
-            namespace: ".techrockstars.ztlp".into(),
-            name_servers: vec!["127.0.0.53:5353".into(), "127.0.0.54:5353".into()],
+            namespace: ".example.ztlp".into(),
+            name_servers: vec!["127.0.0.53".into(), "127.0.0.54".into()],
             comment: ZTLP_NRPT_MARKER.into(),
         };
-        let cmd = WindowsNrptApi::add_command(&rule);
-        assert!(cmd.contains("'127.0.0.53:5353'"));
-        assert!(cmd.contains("'127.0.0.54:5353'"));
+        let cmd = WindowsNrptApi::add_command(&rule).unwrap();
+        assert!(cmd.contains("'127.0.0.53'"));
+        assert!(cmd.contains("'127.0.0.54'"));
         // Servers must be comma-separated inside the @() PowerShell array.
-        assert!(cmd.contains("@('127.0.0.53:5353','127.0.0.54:5353')"));
+        assert!(cmd.contains("@('127.0.0.53','127.0.0.54')"));
     }
 
     #[test]
-    fn windows_add_command_escapes_embedded_single_quotes() {
-        // Adversarial input: a comment containing a single quote could break
-        // out of the PS string literal. PowerShell doubles '' to escape.
+    fn windows_add_command_rejects_adversarial_namespace() {
+        // SEC-72 (CR-63): a namespace carrying quote delimiters, newlines or
+        // statement separators must be refused by the validator BEFORE any
+        // command string is rendered — no escaping heuristic can be the only
+        // line of defense against PowerShell-source injection.
+        for bad in [
+            "'; Remove-DnsClientNrptRule -Force; '".to_string(),
+            ".a.ztlp\nAdd-DnsClientNrptRule".to_string(),
+            "$(whoami)".to_string(),
+            "a'.ztlp".to_string(),
+            "".to_string(),
+            "..".to_string(),
+        ] {
+            assert!(
+                WindowsNrptApi::add_command(&NrptRule {
+                    namespace: bad.clone(),
+                    name_servers: vec!["127.0.0.53".into()],
+                    comment: ZTLP_NRPT_MARKER.into(),
+                })
+                .is_none(),
+                "namespace {bad:?} must be rejected"
+            );
+            assert!(
+                WindowsNrptApi::remove_command(&bad).is_none(),
+                "namespace {bad:?} must be rejected by remove_command too"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_add_command_rejects_port_suffix_resolver() {
+        // SEC-72 (CR-63): a host:port resolver silently installs an EMPTY
+        // NameServers list (NRPT has no port concept) — the validator must
+        // refuse it loudly instead.
         let rule = NrptRule {
-            namespace: ".acme.ztlp".into(),
+            namespace: ".example.ztlp".into(),
             name_servers: vec!["127.0.0.53:5353".into()],
-            comment: "operator's note".into(),
+            comment: ZTLP_NRPT_MARKER.into(),
         };
-        let cmd = WindowsNrptApi::add_command(&rule);
-        // Doubled '' inside the literal.
-        assert!(cmd.contains("'operator''s note'"));
-        // Outer literal still closed.
-        assert!(!cmd.contains("'operator's"));
+        assert!(WindowsNrptApi::add_command(&rule).is_none());
     }
 
     #[test]
     fn windows_remove_command_filters_by_namespace() {
-        let cmd = WindowsNrptApi::remove_command(".techrockstars.ztlp");
+        let cmd = WindowsNrptApi::remove_command(".example.ztlp").unwrap();
         assert!(cmd.contains("Where-Object"));
-        assert!(cmd.contains("$_.Namespace -eq '.techrockstars.ztlp'"));
+        assert!(cmd.contains("$_.Namespace -eq '.example.ztlp'"));
         assert!(cmd.contains("Remove-DnsClientNrptRule"));
         // SilentlyContinue so removing an absent rule isn't an error — that
         // mirrors the trait's idempotent-remove contract.
         assert!(cmd.contains("-ErrorAction SilentlyContinue"));
+    }
+
+    #[test]
+    fn powershell_command_encoding_is_utf16le_base64() {
+        // SEC-72 (CR-63): the -EncodedCommand data channel must round-trip
+        // through UTF-16LE. "AB" in UTF-16LE is 41 00 42 00 -> base64
+        // "QQBCAA==" (well-known reference vector).
+        assert_eq!(encode_powershell_command("AB"), "QQBCAA==");
+        // A payload with characters that would break the -Command argv
+        // boundary (quotes, $, spaces) must encode losslessly.
+        let payload = "Add-DnsClientNrptRule -Namespace '.a.ztlp' -NameServers @('127.0.0.53')";
+        assert!(encode_powershell_command(payload).len() > payload.len());
     }
 
     // ─── parse_list_output tests ───────────────────────────────────────────
@@ -1246,33 +1599,34 @@ mod tests {
     #[test]
     fn parse_list_single_rule_as_array() {
         // The expected shape after the @() wrap forces array.
-        let json = r#"[{"Namespace":".techrockstars.ztlp","NameServers":"127.0.0.53:5353","Comment":"ZTLP-managed"}]"#;
+        let json = r#"[{"Namespace":".example.ztlp","NameServers":"127.0.0.53","Comment":"ZTLP-managed"}]"#;
         let parsed = parse_list_output(json).unwrap();
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].namespace, ".techrockstars.ztlp");
-        assert_eq!(parsed[0].name_servers, vec!["127.0.0.53:5353"]);
+        assert_eq!(parsed[0].namespace, ".example.ztlp");
+        assert_eq!(parsed[0].name_servers, vec!["127.0.0.53"]);
         assert_eq!(parsed[0].comment, "ZTLP-managed");
     }
 
     #[test]
     fn parse_list_single_rule_as_bare_object() {
         // Some Windows locales unwrap the @() array. Parser must still cope.
-        let json = r#"{"Namespace":".techrockstars.ztlp","NameServers":"127.0.0.53:5353","Comment":"ZTLP-managed"}"#;
+        let json =
+            r#"{"Namespace":".example.ztlp","NameServers":"127.0.0.53","Comment":"ZTLP-managed"}"#;
         let parsed = parse_list_output(json).unwrap();
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].namespace, ".techrockstars.ztlp");
+        assert_eq!(parsed[0].namespace, ".example.ztlp");
     }
 
     #[test]
     fn parse_list_multiple_rules_with_multi_server() {
         let json = concat!(
-            r#"[{"Namespace":".techrockstars.ztlp","NameServers":["127.0.0.53:5353","127.0.0.54:5353"],"Comment":"ZTLP-managed"},"#,
+            r#"[{"Namespace":".example.ztlp","NameServers":["127.0.0.53","127.0.0.54"],"Comment":"ZTLP-managed"},"#,
             r#"{"Namespace":".corp.internal","NameServers":["10.0.0.53"],"Comment":"IT-managed"}]"#,
         );
         let parsed = parse_list_output(json).unwrap();
         assert_eq!(parsed.len(), 2);
         // First rule: ZTLP-managed, two servers.
-        assert_eq!(parsed[0].namespace, ".techrockstars.ztlp");
+        assert_eq!(parsed[0].namespace, ".example.ztlp");
         assert_eq!(parsed[0].name_servers.len(), 2);
         assert_eq!(parsed[0].comment, "ZTLP-managed");
         // Second rule: operator's, one server.
@@ -1313,7 +1667,7 @@ mod tests {
     /// (the underlying CIM type is `string[]`), even when there's only one
     /// namespace per rule. The original parser was string-only and rejected the
     /// real shape with a misleading "missing Namespace" error. This test pins
-    /// the actual JSON captured from `DESKTOP-LRC8DKH` during the D4 smoke run
+    /// the actual JSON captured from `DESKTOP-EXAMPLE` during the D4 smoke run
     /// on 2026-05-30.
     #[test]
     fn parse_list_accepts_namespace_array_real_windows_output() {
@@ -1330,11 +1684,11 @@ mod tests {
     /// — the most common multi-zone shape.
     #[test]
     fn parse_list_accepts_namespace_array_with_servers_array() {
-        let json = r#"[{"Namespace":[".trs.ztlp"],"NameServers":["127.0.0.53:5353"],"Comment":"ZTLP-managed"}]"#;
+        let json = r#"[{"Namespace":[".trs.ztlp"],"NameServers":["127.0.0.53"],"Comment":"ZTLP-managed"}]"#;
         let parsed = parse_list_output(json).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].namespace, ".trs.ztlp");
-        assert_eq!(parsed[0].name_servers, vec!["127.0.0.53:5353"]);
+        assert_eq!(parsed[0].name_servers, vec!["127.0.0.53"]);
     }
 
     /// Edge case: namespace array is empty — should fail with a clear error
@@ -1358,7 +1712,7 @@ mod tests {
     #[test]
     fn parse_list_returns_parse_error_when_namespace_missing() {
         // A rule with no Namespace field can't be reconstructed.
-        let json = r#"[{"NameServers":"127.0.0.53:5353","Comment":"orphan"}]"#;
+        let json = r#"[{"NameServers":"127.0.0.53","Comment":"orphan"}]"#;
         let err = parse_list_output(json).unwrap_err();
         match err {
             NrptError::ParseError(msg) => {
@@ -1368,7 +1722,7 @@ mod tests {
         }
     }
 
-    /// Real bug found live (2026-08-30, DESKTOP-CBSQDNE, second pass): on this
+    /// Real bug found live (2026-08-30, DESKTOP-EXAMPLE, second pass): on this
     /// box `NameServers` serializes as a raw .NET `IPAddress` OBJECT (not a
     /// string, not a string array) — `{"Address":889192575,...,
     /// "IPAddressToString":"127.0.0.53"}`. Before this fix, `Some(other) =>
@@ -1381,7 +1735,7 @@ mod tests {
     #[test]
     fn parse_list_accepts_ipaddress_object_nameservers_shape() {
         let json = concat!(
-            r#"[{"Namespace":[".demo.spongebob.ztlp"],"#,
+            r#"[{"Namespace":[".example.ztlp"],"#,
             r#""NameServers":{"Address":889192575,"AddressFamily":2,"ScopeId":null,"#,
             r#""IsIPv6Multicast":false,"IsIPv6LinkLocal":false,"IsIPv6SiteLocal":false,"#,
             r#""IsIPv6Teredo":false,"IsIPv4MappedToIPv6":false,"IPAddressToString":"127.0.0.53"},"#,
@@ -1389,7 +1743,7 @@ mod tests {
         );
         let parsed = parse_list_output(json).unwrap();
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].namespace, ".demo.spongebob.ztlp");
+        assert_eq!(parsed[0].namespace, ".example.ztlp");
         assert_eq!(parsed[0].name_servers, vec!["127.0.0.53"]);
         assert_eq!(parsed[0].comment, "ZTLP-managed");
         // And it must be classified USABLE by the read-back guard — this is
@@ -1404,7 +1758,7 @@ mod tests {
     #[test]
     fn parse_list_accepts_ipaddress_object_array_nameservers_shape() {
         let json = concat!(
-            r#"[{"Namespace":[".demo.spongebob.ztlp"],"#,
+            r#"[{"Namespace":[".example.ztlp"],"#,
             r#""NameServers":[{"Address":889192575,"IPAddressToString":"127.0.0.53"},"#,
             r#"{"Address":889192576,"IPAddressToString":"127.0.0.54"}],"#,
             r#""Comment":"ZTLP-managed"}]"#,
@@ -1436,7 +1790,7 @@ mod tests {
         }
     }
 
-    /// Exact JSON captured live from DESKTOP-CBSQDNE (2026-08-30, second
+    /// Exact JSON captured live from DESKTOP-EXAMPLE (2026-08-30, second
     /// pass) via `Get-DnsClientNrptRule | ... | ConvertTo-Json` — 4 rules,
     /// mixed comments (3 from a manual registry write with comment "ZTLP",
     /// 1 correctly agent-managed with "ZTLP-managed"), all NameServers in
@@ -1447,19 +1801,19 @@ mod tests {
     #[test]
     fn parse_list_real_desktop_cbsqdne_second_pass_payload() {
         let json = concat!(
-            r#"[{"Namespace":["demo.spongebob.ztlp"],"NameServers":{"Address":889192575,"#,
+            r#"[{"Namespace":["example.ztlp"],"NameServers":{"Address":889192575,"#,
             r#""AddressFamily":2,"ScopeId":null,"IsIPv6Multicast":false,"IsIPv6LinkLocal":false,"#,
             r#""IsIPv6SiteLocal":false,"IsIPv6Teredo":false,"IsIPv4MappedToIPv6":false,"#,
             r#""IPAddressToString":"127.0.0.53"},"Comment":"ZTLP"},"#,
-            r#"{"Namespace":[".demo.spongebob.ztlp"],"NameServers":{"Address":889192575,"#,
+            r#"{"Namespace":[".example.ztlp"],"NameServers":{"Address":889192575,"#,
             r#""AddressFamily":2,"ScopeId":null,"IsIPv6Multicast":false,"IsIPv6LinkLocal":false,"#,
             r#""IsIPv6SiteLocal":false,"IsIPv6Teredo":false,"IsIPv4MappedToIPv6":false,"#,
             r#""IPAddressToString":"127.0.0.53"},"Comment":"ZTLP-managed"},"#,
-            r#"{"Namespace":["demo.spongebob.ztlp"],"NameServers":{"Address":889192575,"#,
+            r#"{"Namespace":["example.ztlp"],"NameServers":{"Address":889192575,"#,
             r#""AddressFamily":2,"ScopeId":null,"IsIPv6Multicast":false,"IsIPv6LinkLocal":false,"#,
             r#""IsIPv6SiteLocal":false,"IsIPv6Teredo":false,"IsIPv4MappedToIPv6":false,"#,
             r#""IPAddressToString":"127.0.0.53"},"Comment":"ZTLP"},"#,
-            r#"{"Namespace":["demo.spongebob.ztlp"],"NameServers":{"Address":889192575,"#,
+            r#"{"Namespace":["example.ztlp"],"NameServers":{"Address":889192575,"#,
             r#""AddressFamily":2,"ScopeId":null,"IsIPv6Multicast":false,"IsIPv6LinkLocal":false,"#,
             r#""IsIPv6SiteLocal":false,"IsIPv6Teredo":false,"IsIPv4MappedToIPv6":false,"#,
             r#""IPAddressToString":"127.0.0.53"},"Comment":"ZTLP"}]"#,
@@ -1474,10 +1828,7 @@ mod tests {
             .find(|r| r.comment == ZTLP_NRPT_MARKER)
             .expect("the ZTLP-managed rule must parse, not vanish into a whole-payload error");
         assert!(nrpt_rule_is_usable(managed));
-        assert!(!should_use_static_dns_fallback(
-            &parsed,
-            "demo.spongebob.ztlp"
-        ));
+        assert!(!should_use_static_dns_fallback(&parsed, "example.ztlp"));
     }
 
     #[test]
@@ -1499,7 +1850,7 @@ mod tests {
 
     // ─── Static-DNS fallback (NextDNS-style) ───────────────────────────────
     //
-    // Real bug (2026-08-30, DESKTOP-CBSQDNE): even a correct, bare-IP NRPT
+    // Real bug (2026-08-30, DESKTOP-EXAMPLE): even a correct, bare-IP NRPT
     // rule did NOT apply on that box — its Dnscache subsystem was degraded
     // (Get-DnsClientNrptPolicy threw WIN32 9572, Add-DnsClientNrptRule
     // silently no-oped, DnsAdmin COM missing), so Chrome/curl still routed
@@ -1522,12 +1873,12 @@ mod tests {
     #[test]
     fn fallback_not_needed_when_nrpt_rule_is_usable() {
         let rules = vec![NrptRule {
-            namespace: ".demo.spongebob.ztlp".into(),
+            namespace: ".example.ztlp".into(),
             name_servers: vec!["127.0.0.53".into()],
             comment: ZTLP_NRPT_MARKER.into(),
         }];
         assert!(
-            !should_use_static_dns_fallback(&rules, "demo.spongebob.ztlp"),
+            !should_use_static_dns_fallback(&rules, "example.ztlp"),
             "a usable NRPT rule for the zone must suppress the fallback"
         );
     }
@@ -1538,7 +1889,7 @@ mod tests {
     fn fallback_fires_when_nrpt_rule_is_absent() {
         let rules: Vec<NrptRule> = Vec::new();
         assert!(
-            should_use_static_dns_fallback(&rules, "demo.spongebob.ztlp"),
+            should_use_static_dns_fallback(&rules, "example.ztlp"),
             "no NRPT rule present must trigger the static-DNS fallback"
         );
     }
@@ -1549,12 +1900,12 @@ mod tests {
     #[test]
     fn fallback_fires_when_nrpt_rule_has_empty_name_servers() {
         let rules = vec![NrptRule {
-            namespace: ".demo.spongebob.ztlp".into(),
+            namespace: ".example.ztlp".into(),
             name_servers: Vec::new(),
             comment: ZTLP_NRPT_MARKER.into(),
         }];
         assert!(
-            should_use_static_dns_fallback(&rules, "demo.spongebob.ztlp"),
+            should_use_static_dns_fallback(&rules, "example.ztlp"),
             "an empty-NameServers rule must trigger the static-DNS fallback"
         );
     }
@@ -1564,12 +1915,12 @@ mod tests {
     #[test]
     fn fallback_fires_when_nrpt_rule_has_host_port_server() {
         let rules = vec![NrptRule {
-            namespace: ".demo.spongebob.ztlp".into(),
+            namespace: ".example.ztlp".into(),
             name_servers: vec!["127.0.0.53:5353".into()],
             comment: ZTLP_NRPT_MARKER.into(),
         }];
         assert!(
-            should_use_static_dns_fallback(&rules, "demo.spongebob.ztlp"),
+            should_use_static_dns_fallback(&rules, "example.ztlp"),
             "a host:port server must NOT count as usable; fallback fires"
         );
     }
@@ -1584,7 +1935,7 @@ mod tests {
             comment: ZTLP_NRPT_MARKER.into(),
         }];
         assert!(
-            should_use_static_dns_fallback(&rules, "demo.spongebob.ztlp"),
+            should_use_static_dns_fallback(&rules, "example.ztlp"),
             "a rule for a different zone must not suppress our fallback"
         );
     }
@@ -1594,14 +1945,16 @@ mod tests {
     #[test]
     fn fallback_zone_match_is_case_insensitive_and_dot_tolerant() {
         let rules = vec![NrptRule {
-            namespace: ".Demo.SpongeBob.ZTLP".into(),
+            namespace: ".Demo.Example.ZTLP".into(),
             name_servers: vec!["127.0.0.53".into()],
             comment: ZTLP_NRPT_MARKER.into(),
         }];
-        assert!(!should_use_static_dns_fallback(
-            &rules,
-            "demo.spongebob.ztlp"
-        ));
+        // Zone match is case-insensitive and leading-dot tolerant, and the
+        // server is a bare IP, so NRPT is honored and fallback does NOT fire.
+        assert!(
+            !should_use_static_dns_fallback(&rules, "demo.example.ztlp"),
+            "case-insensitive zone + bare IP => NRPT honored"
+        );
     }
 
     /// `nrpt_rule_is_usable` is the single source of truth for the read-back

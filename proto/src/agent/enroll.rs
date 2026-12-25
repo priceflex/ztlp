@@ -100,6 +100,19 @@ pub async fn enroll_with_token(
 ) -> Result<EnrollOutcome, Box<dyn std::error::Error>> {
     use crate::identity::NodeIdentity;
 
+    // SEC-75 (CR-66): validate the token's zone BEFORE anything is written
+    // or sent. The zone rides into `full_name`, the generated `agent.toml`
+    // (comment + `[dns] zones` table) and the persistence record — an
+    // unvalidated zone with embedded newlines / TOML delimiters would let
+    // token-controlled text become live configuration. Fail fast, before
+    // the identity is even generated.
+    validate_zone(&token.zone).map_err(|e| {
+        format!(
+            "refusing to enroll: invalid enrollment zone in token: {}",
+            e
+        )
+    })?;
+
     // Full ZTLP name
     let mut full_name = format!("{}.{}", device_name, token.zone);
     ui.say(&format!(
@@ -547,6 +560,18 @@ pub fn defer_enrollment_callback(
         Some(id) => id.clone(),
         None => return,
     };
+    // SEC-74 (CR-65): same validation as the curl path — the deferred
+    // callback is consumed by an app that will POST to this URL; refusing
+    // to record an option-shaped or non-http(s) destination keeps the
+    // pending file free of text that could be misread as instructions.
+    if let Err(e) = validate_callback_url(callback_url) {
+        ui.say(&format!(
+            "  {} Enrollment callback NOT recorded (invalid URL): {}",
+            ui.yellow("!"),
+            e
+        ));
+        return;
+    }
     let body = format!(
         "token_id={}&node_id={}&name={}&pubkey_hex={}",
         token_id, node_id, device_name, pubkey_hex
@@ -572,6 +597,14 @@ pub fn defer_enrollment_callback(
         )),
     }
 }
+
+/// SEC-74 (CR-65): validate an enrollment callback URL before it is handed
+/// to a subprocess.
+///
+/// The canonical implementation lives at [`crate::validate_callback_url`]
+/// (crate root) so the always-built `enrollment` URI parser can share it;
+/// this alias keeps `agent::enroll`'s public surface intact.
+pub use crate::validate_callback_url;
 
 /// Confirm enrollment with the Bootstrap app.
 ///
@@ -620,6 +653,20 @@ pub async fn confirm_enrollment(
         token_id, node_id, device_name, pubkey_hex
     );
 
+    // SEC-74 (CR-65): validate the callback as an http(s) URL BEFORE any
+    // subprocess is spawned. Option-shaped text (e.g. `-o /tmp/x`, `--
+    // upload-file`, `-K -`) would otherwise change curl's operation instead
+    // of selecting a destination — the callback parameter is attacker-
+    // influenceable text from the enrollment URI.
+    if let Err(e) = validate_callback_url(callback_url) {
+        ui.say(&format!(
+            "  {} Skipping enrollment callback (invalid URL): {}",
+            ui.yellow("!"),
+            e
+        ));
+        return;
+    }
+
     let result = tokio::process::Command::new("curl")
         .args([
             "-s",
@@ -642,6 +689,11 @@ pub async fn confirm_enrollment(
             "Content-Type: application/x-www-form-urlencoded",
             "-d",
             &body,
+            // SEC-74 (CR-65): `--` terminates option parsing so the URL can
+            // never be re-read as a curl option even if validation were
+            // ever loosened. Defense in depth on top of
+            // [`validate_callback_url`].
+            "--",
             callback_url,
         ])
         .output()
@@ -1090,8 +1142,79 @@ pub fn guard_existing_identity(
 /// high port. Matches what the demo docs hand-wrote before setup did it.
 pub const SETUP_DEFAULT_DNS_LISTEN: &str = "127.0.0.55:15353";
 
+/// SEC-75 (CR-66): validate an enrollment zone BEFORE its text is written
+/// into any config file.
+///
+/// `write_agent_config_file` interpolates `zone` into the generated
+/// `agent.toml` TWICE — once as a `#` comment (`# Zone: {zone}`) and once
+/// inside the `[dns] zones = [...]` table. A zone carrying a newline can
+/// terminate the comment early and turn subsequent lines of the token's
+/// zone string into live TOML settings; a zone carrying a TOML string
+/// delimiter can break out of the `zones` array. Both let enrollment-token
+/// data (which an attacker can influence if they can mint tokens) write
+/// arbitrary operational configuration on the enrolled device.
+///
+/// Rules (identical to the NRPT namespace validator in
+/// `dns_setup_windows`, so every platform enforces one alphabet):
+/// * non-empty, at most 253 chars;
+/// * every character in `[A-Za-z0-9.-]`;
+/// * no leading dot (a zone is a bare name, not an NRPT namespace);
+/// * no empty labels (`..`, trailing `.`) and no label that starts or ends
+///   with a hyphen (per RFC 1035 / RFC 1123 label rules).
+///
+/// PR #206 review #4: consecutive hyphens INSIDE a label are legal
+/// (`a--b.ztlp`, punycode `xn--bcher-kva.example`) — the bootstrap accepts
+/// and mints enrollment tokens for such zones, so rejecting `--` wholesale
+/// locked valid devices out of enrolling. Only empty labels and
+/// leading/trailing hyphens are rejected; the empty-label check is done per
+/// label so `..` and a trailing `.` are still caught precisely.
+pub fn validate_zone(zone: &str) -> Result<(), String> {
+    let trimmed = zone.trim();
+    if trimmed.is_empty() {
+        return Err("zone must not be empty".into());
+    }
+    if trimmed.len() > 253 {
+        return Err(format!("zone too long ({} chars)", trimmed.len()));
+    }
+    if trimmed.starts_with('.') {
+        return Err(format!("zone {:?} must not start with a dot", zone));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return Err(format!(
+            "zone {:?} contains characters outside [A-Za-z0-9.-]",
+            zone
+        ));
+    }
+    if trimmed.ends_with('.') {
+        return Err(format!("zone {:?} must not end with a dot", zone));
+    }
+    // Per-label validation: empty labels (`..`, trailing `.` handled above)
+    // and labels that start or end with a hyphen are rejected. Consecutive
+    // hyphens within a label are legal (punycode `xn--`, `a--b`).
+    for label in trimmed.split('.') {
+        if label.is_empty() {
+            return Err(format!("zone {:?} has an empty label", zone));
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(format!(
+                "zone {:?} has a label that starts or ends with a hyphen",
+                zone
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Write `~/.ztlp/agent.toml` for a freshly enrolled device so `ztlp agent
 /// start` works without hand edits. Refuses to overwrite an existing file.
+///
+/// SEC-75 (CR-66): the zone is validated ([`validate_zone`]) before ANY
+/// config bytes are produced; a malformed zone aborts the write with the
+/// file untouched instead of injecting token-controlled text into the
+/// generated TOML.
 pub fn write_agent_config_file(
     path: &std::path::Path,
     key_path: &std::path::Path,
@@ -1103,6 +1226,13 @@ pub fn write_agent_config_file(
     if path.exists() {
         return Err(format!("{} already exists; not overwriting", path.display()).into());
     }
+    validate_zone(zone).map_err(|e| {
+        format!(
+            "refusing to write {}: invalid enrollment zone: {}",
+            path.display(),
+            e
+        )
+    })?;
     // CA already initialised alongside this config (ca-init ran first)?
     // Then https just works; otherwise default off (enabling without an
     // intermediate makes every https request fail).
@@ -1497,5 +1627,60 @@ pub async fn ns_query_raw(
             Ok(Some(NsQueryResult { data_bytes }))
         }
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_zone;
+
+    // ─── validate_zone: PR #206 review #4 ─────────────────────────────────
+    //
+    // Consecutive hyphens INSIDE a label are legal (punycode `xn--`,
+    // `a--b`). Only empty labels and labels that start/end with a hyphen
+    // are rejected. This matches the bootstrap's zone acceptance so a zone
+    // that can be enrolled can also pass enrollment validation.
+
+    #[test]
+    fn validate_zone_allows_consecutive_hyphens_inside_label() {
+        assert!(validate_zone("a--b.ztlp").is_ok());
+        assert!(validate_zone("xn--bcher-kva.example").is_ok());
+        assert!(validate_zone("my--zone.ztlp").is_ok());
+    }
+
+    #[test]
+    fn validate_zone_rejects_empty_labels() {
+        assert!(validate_zone("bad..ztlp").is_err());
+        assert!(validate_zone("example.ztlp.").is_err());
+        assert!(validate_zone(".example.ztlp").is_err());
+    }
+
+    #[test]
+    fn validate_zone_rejects_leading_trailing_hyphen_labels() {
+        assert!(validate_zone("-bad.ztlp").is_err());
+        assert!(validate_zone("bad-.ztlp").is_err());
+        assert!(validate_zone("-.ztlp").is_err());
+    }
+
+    #[test]
+    fn validate_zone_rejects_empty_and_too_long() {
+        assert!(validate_zone("").is_err());
+        assert!(validate_zone("   ").is_err());
+        let long = "a".repeat(254);
+        assert!(validate_zone(&long).is_err());
+    }
+
+    #[test]
+    fn validate_zone_rejects_invalid_characters() {
+        assert!(validate_zone("bad space.ztlp").is_err());
+        assert!(validate_zone("bad_under.ztlp").is_err());
+        assert!(validate_zone("bad!char.ztlp").is_err());
+    }
+
+    #[test]
+    fn validate_zone_accepts_normal_zones() {
+        assert!(validate_zone("example.ztlp").is_ok());
+        assert!(validate_zone("office.acme.ztlp").is_ok());
+        assert!(validate_zone("a.ztlp").is_ok());
     }
 }

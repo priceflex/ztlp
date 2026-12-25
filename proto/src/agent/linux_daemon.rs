@@ -83,6 +83,86 @@ pub fn token_share_group_fallback(user: &str, token: &Path) -> Vec<Vec<String>> 
     ]
 }
 
+/// SEC-77 (CR-68): revoke every named-user/group ACL entry from the token so
+/// a user who is NO LONGER the selected graphical session user loses read
+/// access. `setfacl -x` removes one entry at a time; we clear `u:` and `g:`
+/// named entries for the user that just lost selection. `None` when no user
+/// was ever granted (nothing to revoke).
+///
+/// Rotation (see [`rotate_token_for_session_change`]) already removes the
+/// file — and with it every ACL entry — so this planner exists for the
+/// explicit-revoke path (e.g. an operator action or a future per-request
+/// session check) and is unit-tested on every platform.
+pub fn token_revoke_commands(previous: Option<&str>, token: &Path) -> Vec<Vec<String>> {
+    let Some(u) = previous else { return Vec::new() };
+    let t = token.to_string_lossy().to_string();
+    vec![
+        // Remove the named-user ACL entry we added for the previous user.
+        vec!["setfacl".into(), "-x".into(), format!("u:{u}"), t.clone()],
+        // Remove any named-group entry (defensive; we never add g: entries,
+        // but a manual intervention could have).
+        vec!["setfacl".into(), "-x".into(), format!("g:{u}"), t],
+    ]
+}
+
+/// SEC-77 (CR-68): rotate the bearer by deleting the token file and letting
+/// `ensure_token_file` regenerate it. Returns the new token on success.
+///
+/// Why rotate? The old bearer is still in the hands of the user who just
+/// lost selection (they copied it, or their session was hijacked) — and
+/// `setfacl -m` ADDS entries: re-applying a grant for a new user would leave
+/// the previous user's named-user ACL entry (and therefore their read access)
+/// in place. Deleting the token file before regenerating removes every ACL
+/// entry with it (a new inode starts from the base mode only), so rotation
+/// is the one operation that both invalidates the copied bearer AND clears
+/// obsolete grants. `ensure_token_file` recreates it 0600 root:root and then
+/// the share path re-applies the ACL for the current user only.
+///
+/// Caller must hold the service gate (see [`share_token_with_gui_if_service`]).
+#[cfg(target_os = "linux")]
+pub fn rotate_token_for_session_change(token: &Path) -> Result<String, String> {
+    if token.exists() {
+        std::fs::remove_file(token)
+            .map_err(|e| format!("cannot remove old token for rotation: {e}"))?;
+    }
+    super::daemon::ensure_token_file(token).map_err(|e| format!("cannot regenerate token: {e}"))
+}
+
+/// SEC-77 (CR-68): pure decision function — given the previous selected user
+/// and the current selected user, what action must the refresher take?
+///
+/// * `RotateAndRegrant` when prev != cur and both are Some: the session
+///   changed from one user to another; rotate the token and re-grant to
+///   `cur`.
+/// * `RotateAndRevoke` when prev is Some and cur is None: the selected user
+///   logged out; rotate the token (invalidating the old bearer) and leave it
+///   root-only (no grant).
+/// * `GrantOnly` when prev is None and cur is Some: first login after
+///   service start; no rotation needed (the token was never shared), just
+///   grant to `cur`.
+/// * `Nothing` when prev == cur (including both None): no change, no action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionChangeAction {
+    /// Session changed from one user to another: rotate + re-grant.
+    RotateAndRegrant,
+    /// Selected user logged out: rotate + revoke (root-only).
+    RotateAndRevoke,
+    /// First login: grant only (no rotation).
+    GrantOnly,
+    /// No change: do nothing.
+    Nothing,
+}
+
+/// Pure planner for the token-share refresher. Unit-tested on every platform.
+pub fn plan_session_change(previous: Option<&str>, current: Option<&str>) -> SessionChangeAction {
+    match (previous, current) {
+        (Some(prev), Some(cur)) if prev != cur => SessionChangeAction::RotateAndRegrant,
+        (Some(_), None) => SessionChangeAction::RotateAndRevoke,
+        (None, Some(_)) => SessionChangeAction::GrantOnly,
+        _ => SessionChangeAction::Nothing,
+    }
+}
+
 /// Pure parser for `loginctl list-sessions --no-legend` rows combined with
 /// per-session `loginctl show-session <id> -p Name -p Type -p Active -p
 /// Remote` blocks, fed in as `(name, type, active, remote)` tuples. Picks
@@ -215,8 +295,40 @@ pub fn share_token_with_gui_if_service(token: &Path) -> Option<String> {
 /// the service started still gets access. No-op unless this is the root
 /// system service. Idempotent and cheap (two loginctl calls when nothing
 /// changed).
+///
+/// SEC-77 (CR-68): on every selected-user CHANGE or DISAPPEARANCE this does
+/// more than re-grant — it rotates the bearer (delete + regenerate) so a
+/// copied value held by the former recipient stops working, and the fresh
+/// file carries only the new user's ACL entry (the old inode, and with it
+/// every stale `setfacl -m` grant, is gone). See [`plan_session_change`].
+///
+/// PR #206 review #2: `last` starts as `Some(SENTINEL_UNSHARED)` — NOT
+/// `None`. A token file that already exists when the refresher starts was
+/// shared with SOME user in a previous run (the service reuses non-empty
+/// token files on restart), so the first observed user must be treated as
+/// a CHANGE: rotate the old bearer (invalidating the previous recipient's
+/// copied value) and re-grant for the new user. `None` is reserved for
+/// "no user has ever been seen in THIS process", where `GrantOnly` is
+/// correct because this process has not handed the token to anyone yet.
+#[cfg(target_os = "linux")]
+const SENTINEL_UNSHARED: &str = "\u{0}unshared";
 #[cfg(target_os = "linux")]
 pub fn spawn_token_share_refresher(token: PathBuf) {
+    spawn_token_share_refresher_with_hook(token, |_| {});
+}
+
+/// SEC-77 (CR-68): like [`spawn_token_share_refresher`], but invokes
+/// `on_rotate` with the NEW bearer value after every successful rotation, so
+/// the daemon can swap the live value its control gate compares against
+/// (the gate reads the in-memory bearer, not the file — without this the
+/// rotated file would not revoke anything). The hook runs on the refresher
+/// thread; it must not block (the daemon side uses a plain Mutex, which the
+/// tokio tasks hold only for the duration of one comparison).
+#[cfg(target_os = "linux")]
+pub fn spawn_token_share_refresher_with_hook(
+    token: PathBuf,
+    on_rotate: impl Fn(String) + Send + Sync + 'static,
+) {
     // Standby and the full daemon both call this in one process; run once.
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -225,15 +337,61 @@ pub fn spawn_token_share_refresher(token: PathBuf) {
     let _ = std::thread::Builder::new()
         .name("ztlp-token-share".into())
         .spawn(move || {
-            let mut last: Option<String> = None;
+            // PR #206 review #2: start at the SENTINEL, not None. The token
+            // file on disk may already have been shared with a user in a
+            // previous run (restarts reuse non-empty token files); the first
+            // observed user is therefore treated as a CHANGE — rotate first
+            // (the previous recipient's copied bearer stops working), then
+            // re-grant for the new user. `plan_session_change` maps
+            // (Some(sentinel), Some(user)) to RotateAndRegrant, which is
+            // exactly that. None is only ever produced by this function
+            // itself (user logged out), never handed in as the start state.
+            let mut last: Option<String> = if token.exists() {
+                Some(SENTINEL_UNSHARED.to_string())
+            } else {
+                None
+            };
             loop {
                 let now = graphical_session_user();
-                if now != last {
-                    if now.is_some() {
+                match plan_session_change(last.as_deref(), now.as_deref()) {
+                    SessionChangeAction::RotateAndRegrant
+                    | SessionChangeAction::RotateAndRevoke => {
+                        // SEC-77: the selected user changed or logged out.
+                        // Rotate the bearer FIRST (invalidates any copied
+                        // value and clears the old ACL entries with the
+                        // deleted inode), then re-grant for the new user
+                        // (a no-op when nobody is logged in: root-only).
+                        match rotate_token_for_session_change(&token) {
+                            Ok(new_token) => {
+                                // SEC-77: hand the new bearer to the daemon
+                                // so its control gate stops accepting the
+                                // old one immediately.
+                                on_rotate(new_token);
+                                if now.is_some() {
+                                    share_token_with_gui_if_service(&token);
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "Linux: token rotation on session change failed: {e}"
+                                );
+                                // Fall back to the old re-grant behaviour so
+                                // the new user is never locked out by a
+                                // rotation failure.
+                                if now.is_some() {
+                                    share_token_with_gui_if_service(&token);
+                                }
+                            }
+                        }
+                    }
+                    SessionChangeAction::GrantOnly => {
+                        // First login after service start: no rotation needed
+                        // (the token was never shared), just grant.
                         share_token_with_gui_if_service(&token);
                     }
-                    last = now;
+                    SessionChangeAction::Nothing => {}
                 }
+                last = now;
                 std::thread::sleep(std::time::Duration::from_secs(30));
             }
         });
@@ -246,6 +404,15 @@ pub fn share_token_with_gui_if_service(_token: &Path) -> Option<String> {
 
 #[cfg(not(target_os = "linux"))]
 pub fn spawn_token_share_refresher(_token: PathBuf) {}
+
+/// SEC-77 (CR-68): non-Linux stand-in for the hook variant (no graphical
+/// session concept here; the token never rotates on these platforms).
+#[cfg(not(target_os = "linux"))]
+pub fn spawn_token_share_refresher_with_hook(
+    _token: PathBuf,
+    _on_rotate: impl Fn(String) + Send + Sync + 'static,
+) {
+}
 
 #[cfg(test)]
 mod tests {

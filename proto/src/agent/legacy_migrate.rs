@@ -32,8 +32,10 @@
 
 use super::port_broker::BrokerError;
 use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Where the root agent (desktop <= 1.3.0) kept its enrollment.
 pub const LEGACY_DIR: &str = "/Library/Application Support/ZTLP/.ztlp";
@@ -189,6 +191,22 @@ fn identity_paths_in(text: &str) -> Vec<String> {
 
 // ── service (root) side ─────────────────────────────────────────────────
 
+/// SEC-76 (CR-67): serializes the ownership check → durable claim sequence
+/// in [`serve`] for the whole process.
+///
+/// The check (read the marker) and the claim (create it) were two separate
+/// filesystem operations, so two concurrent MIGRATE requests from different
+/// eligible administrators could BOTH see "unclaimed", BOTH pass the check,
+/// and BOTH receive the private enrollment — violating the explicit
+/// single-account restriction. The marker is created with
+/// `create_new(true)` (O_CREAT|O_EXCL), which is atomic at the filesystem
+/// level, so the exclusive claim itself cannot be raced; the process mutex
+/// additionally serializes the whole check→claim sequence within this
+/// process (the only process that writes the marker) and keeps the loser of
+/// a same-process race on the deterministic "already moved" error path
+/// instead of a filesystem error.
+static MIGRATE_CLAIM_LOCK: Mutex<()> = Mutex::new(());
+
 /// Hook for [`super::port_broker::run_broker_with`].
 pub fn broker_hook(uid: u32, line: &str) -> Option<Result<Vec<u8>, String>> {
     let req = match MigrateRequest::parse(line)? {
@@ -210,11 +228,32 @@ pub fn serve(
         return Err("no enrollment from the old root agent on this Mac".into());
     }
     let marker = legacy_dir.join(MARKER_FILE);
-    if let Ok(owner) = std::fs::read_to_string(&marker) {
-        if owner.trim() != uid.to_string() {
-            return Err("the old enrollment was already moved to another account".into());
-        }
+
+    // SEC-76 (CR-67): the ownership check and the durable claim used to be
+    // two separate operations (read marker → read files → write marker), so
+    // two concurrent MIGRATE requests from different eligible administrators
+    // could BOTH pass the check and BOTH receive the private enrollment.
+    // Everything below runs under the process mutex, and the claim itself is
+    // an atomic `create_new` (O_CREAT|O_EXCL) open: exactly one creator wins
+    // the marker, every other UID gets a deterministic refusal instead of
+    // the key. A retry by the SAME uid after a lost reply still passes (the
+    // marker already holds that uid).
+    let _claim_guard = MIGRATE_CLAIM_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    // Ownership check (under the lock): a marker holding another uid's number
+    // is the single-owner refusal. A marker that exists but cannot be read is
+    // treated as owned by someone else — fail closed: an unreadable
+    // ownership marker must never hand out the machine's key.
+    let already_claimed = match std::fs::read_to_string(&marker) {
+        Ok(owner) => owner.trim() != uid.to_string(),
+        Err(_) => marker.try_exists().unwrap_or(true),
+    };
+    if already_claimed {
+        return Err("the old enrollment was already moved to another account".into());
     }
+
     let read = |name: &str| -> Result<Vec<u8>, String> {
         let data = std::fs::read(legacy_dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
         if data.len() > MAX_FILE {
@@ -248,6 +287,50 @@ pub fn serve(
         return Err("only an administrator account can take over this Mac's old enrollment".into());
     }
 
+    // SEC-76 (CR-67): the durable claim — AFTER every eligibility check and
+    // BEFORE the bundle is assembled or returned, so no path in this
+    // function can hand out the enrollment without the claim already on
+    // disk. `create_new(true)` is O_CREAT|O_EXCL: atomic at the filesystem
+    // level, so even a second service instance racing here produces exactly
+    // one winner; a DIFFERENT owner's marker gets the deterministic refusal,
+    // never the bundle. Mode 0600 root:root: the marker is an ownership
+    // record, not a secret, but it must not be writable by non-root accounts
+    // (a user who could rewrite it to their own uid would re-open the claim
+    // to themselves).
+    //
+    // `AlreadyExists` has exactly two meanings here, both under the mutex:
+    //  1. THIS uid's earlier successful migration (the retry-after-lost-
+    //     reply path): the marker already holds this uid — verified below —
+    //     so the retry is served again.
+    //  2. A marker written by a DIFFERENT uid between the check above and
+    //     this open (impossible under the mutex, but fail closed anyway):
+    //     re-read it; if it does not hold this uid, refuse.
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&marker)
+    {
+        Ok(mut f) => {
+            if let Err(e) = f.write_all(format!("{uid}\n").as_bytes()) {
+                // Claim created but its contents never landed: fail closed
+                // and remove the partial claim so the owner can retry
+                // cleanly instead of being locked out by our own failure.
+                let _ = std::fs::remove_file(&marker);
+                return Err(format!("marker: {e}"));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Retry by the SAME uid (lost reply) is allowed: the marker must
+            // verifiably hold this uid. Anything else is refused.
+            let owner = std::fs::read_to_string(&marker).map_err(|e| format!("marker: {e}"))?;
+            if owner.trim() != uid.to_string() {
+                return Err("the old enrollment was already moved to another account".into());
+            }
+        }
+        Err(e) => return Err(format!("marker: {e}")),
+    }
+
     let mut files = vec![("config.toml".to_string(), config)];
     if let Some(a) = agent {
         files.push(("agent.toml".to_string(), a));
@@ -272,10 +355,6 @@ pub fn serve(
     // The identity goes last: the agent treats identity.json + config.toml
     // as "enrolled", so it must not appear before its config.
     files.push(("identity.json".to_string(), identity));
-
-    // One account only. Written before the reply: if the reply is lost the
-    // same account simply asks again.
-    std::fs::write(&marker, format!("{uid}\n")).map_err(|e| format!("marker: {e}"))?;
     Ok(Bundle { files })
 }
 
@@ -602,6 +681,51 @@ mod tests {
         assert!(serve(&legacy_dir, 501, &r, |_| true).is_ok());
         // ...another account is not.
         let e = serve(&legacy_dir, 502, &r, |_| true).unwrap_err();
+        assert!(e.contains("another account"), "{e}");
+    }
+
+    /// SEC-76 (CR-67): concurrent MIGRATE requests from DISTINCT eligible
+    /// administrators must not BOTH receive the enrollment. Before the fix
+    /// the ownership check and the marker write were separate operations, so
+    /// both threads could pass the check before either wrote the marker and
+    /// both got the bundle. With the atomic `create_new` claim under the
+    /// process mutex exactly ONE may succeed; every other caller gets the
+    /// deterministic "another account" refusal.
+    #[test]
+    fn concurrent_migrate_claims_are_single_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy_dir = legacy(tmp.path());
+        let r = req(None, 0);
+
+        // Two distinct admin UIDs race for the unclaimed enrollment.
+        let d1 = legacy_dir.clone();
+        let d2 = legacy_dir.clone();
+        let r1 = r.clone();
+        let r2 = r.clone();
+        let h1 = std::thread::spawn(move || serve(&d1, 501, &r1, |_| true));
+        let h2 = std::thread::spawn(move || serve(&d2, 502, &r2, |_| true));
+        let outcomes = [h1.join().unwrap(), h2.join().unwrap()];
+        let served = outcomes.iter().filter(|o| o.is_ok()).count();
+        assert_eq!(
+            served, 1,
+            "exactly one of two concurrent admins may receive the enrollment: {outcomes:?}"
+        );
+        let refused = outcomes
+            .iter()
+            .find_map(|o| o.as_ref().err())
+            .expect("the loser must be refused");
+        assert!(refused.contains("another account"), "{refused}");
+
+        // The marker holds the winner's uid, and the loser stays refused
+        // even after the winner is done (single-owner for good).
+        let owner = std::fs::read_to_string(legacy_dir.join(MARKER_FILE)).unwrap();
+        let winner_uid: u32 = owner.trim().parse().unwrap();
+        assert!(
+            winner_uid == 501 || winner_uid == 502,
+            "marker must hold the winner's uid: {owner:?}"
+        );
+        let loser = if winner_uid == 501 { 502 } else { 501 };
+        let e = serve(&legacy_dir, loser, &r, |_| true).unwrap_err();
         assert!(e.contains("another account"), "{e}");
     }
 

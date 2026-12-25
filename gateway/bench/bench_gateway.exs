@@ -160,7 +160,7 @@ end, iterations: 50_000)
 Bench.run("Identity.resolve_or_hex/1 — cache miss (hex fallback)", fn ->
   # Direct ETS + hex encode to avoid NS timeout
   case :ets.lookup(:ztlp_gateway_identity_cache, unknown_key) do
-    [{_, id}] -> id
+    [{_, id, _expires_at}] -> id
     [] -> "unknown:" <> Base.encode16(unknown_key, case: :lower)
   end
 end, iterations: 50_000)
@@ -178,7 +178,7 @@ plaintext_1k = :crypto.strong_rand_bytes(1024)
 Bench.run("Decrypt 1KB + resolve identity (cached) + authorize", fn ->
   _decrypted = Crypto.decrypt(key, nonce2, ct_1k, aad, tag_1k)
   identity = case :ets.lookup(:ztlp_gateway_identity_cache, known_key) do
-    [{_, id}] -> id
+    [{_, id, _expires_at}] -> id
     [] -> "unknown"
   end
   PolicyEngine.authorize?(identity, "public-web")

@@ -153,6 +153,116 @@ pub fn windows_service_start(service_name: &str) -> Result<(), Box<dyn std::erro
     Err(format!("{service_name} did not reach RUNNING within 15s").into())
 }
 
+/// Stop a RUNNING service (bounded wait, same shape as
+/// [`windows_service_start`]). Used by the installer to roll back a
+/// registration whose ProgramData state dir could not be secured (SEC-84
+/// fix #6): an unsecured tree must never be left with a running service
+/// writing into it. Already-stopped is success; returns Err if the service
+/// does not reach STOPPED within the bounded wait.
+#[cfg(windows)]
+pub fn windows_service_stop(service_name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use windows_service::service::{ServiceAccess, ServiceState};
+    use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = manager.open_service(
+        service_name,
+        ServiceAccess::STOP | ServiceAccess::QUERY_STATUS,
+    )?;
+    if service.query_status()?.current_state == ServiceState::Running {
+        // ERROR_SERVICE_NOT_ACTIVE (1062) is fine (raced with a stop).
+        if let Err(windows_service::Error::Winapi(e)) = service.stop() {
+            if e.raw_os_error() != Some(1062) {
+                return Err(e.into());
+            }
+        }
+    }
+    for _ in 0..60 {
+        match service.query_status()?.current_state {
+            ServiceState::Stopped => return Ok(()),
+            // PR #205 review fix #12: if the service transitions to
+            // RUNNING while we are waiting (it was StartPending when the
+            // first query reported it, then completed startup), send STOP
+            // so we do not leave a running service against an unsecured
+            // tree. The old code only slept, so after 15s it returned an
+            // error WITHOUT sending STOP — the service stayed running.
+            ServiceState::Running => {
+                // Best-effort stop; ignore the "not active" race.
+                if let Err(windows_service::Error::Winapi(e)) = service.stop() {
+                    if e.raw_os_error() != Some(1062) {
+                        // Surface a real stop failure but keep polling —
+                        // the service may still reach STOPPED on its own.
+                        tracing::warn!(
+                            "windows_service_stop: stop() failed while waiting for RUNNING -> STOPPED: {e}"
+                        );
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            // Start-pending / pause-pending etc.: keep waiting for STOPPED.
+            _ => std::thread::sleep(std::time::Duration::from_millis(250)),
+        }
+    }
+    Err(format!("{service_name} did not reach STOPPED within 15s").into())
+}
+
+/// PR #205 review fix #16 (CodeRabbit security, CWE-693): when the ProgramData
+/// ACL check FAILS during install, disable automatic start so the service does
+/// not come back at boot against the unsecured tree. The old code stopped the
+/// service but left it registered as AutoStart, so a reboot would restart it
+/// against the same unprotected state dir. A later successful ACL check
+/// restores the intended AutoStart setting via [`windows_service_install`].
+///
+/// Queries the current service config, changes `start_type` to OnDemand
+/// (manual start), and writes it back via `change_config`. Best-effort — if
+/// the change fails, the caller still returns the ACL error (the more
+/// important failure), but the service may still auto-start.
+#[cfg(windows)]
+pub fn windows_service_disable_autostart(
+    service_name: &str,
+    binary_path: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use windows_service::service::{ServiceAccess, ServiceInfo, ServiceStartType};
+    use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = manager.open_service(
+        service_name,
+        // PR #205 review fix #7 (CodeRabbit major, CWE-693): include
+        // QUERY_CONFIG so `query_config()` does not fail with ERROR_ACCESS_DENIED
+        // after an ACL failure. Without it, rollback returns before changing
+        // the start type, leaving the service as AutoStart at next boot.
+        ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG,
+    )?;
+    // Build a ServiceInfo with OnDemand start type, preserving the other
+    // fields from the current config. The service name and binary path are
+    // known; everything else is reconstructed from the queried config.
+    let cfg = service.query_config()?;
+    let info = ServiceInfo {
+        name: std::ffi::OsString::from(service_name),
+        display_name: cfg.display_name,
+        service_type: cfg.service_type,
+        start_type: ServiceStartType::OnDemand,
+        error_control: cfg.error_control,
+        executable_path: cfg.executable_path,
+        launch_arguments: Vec::new(),
+        dependencies: cfg.dependencies,
+        account_name: cfg.account_name,
+        account_password: None,
+    };
+    service.change_config(&info)?;
+    Ok(())
+}
+
+/// No-op off Windows — mirrors the rest of this module's `cfg(windows)` gating.
+#[cfg(not(windows))]
+pub fn windows_service_disable_autostart(
+    _service_name: &str,
+    _binary_path: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Ok(())
+}
+
 /// Unregister the service from the SCM (real, not unit-tested).
 #[cfg(windows)]
 pub fn windows_service_uninstall(service_name: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -225,14 +335,116 @@ pub use crate::agent::windows_daemon::WINDOWS_SYSTEM_CONFIG_DIR;
 /// (not raw `CreateFile`/`SetNamedSecurityInfoW`) is used for the same
 /// reason `dns_setup_windows` already uses it: it's the one documented,
 /// stable Windows API surface for ad-hoc ACL edits, no FFI needed.
+///
+/// SEC-84 (CR-75) fix: the installer previously accepted a PRE-EXISTING
+/// state tree and edited only its inherited permissions and the
+/// Administrators grant — a lower-privilege account that precreated the
+/// subtree (with an explicit inheritable grant, or retained ownership)
+/// could keep access when the privileged service later wrote its private
+/// identity beneath it. The command list now FIRST resets the directory
+/// and EVERY EXISTING DESCENDANT (`/T`): inheritance is dropped, all
+/// explicit foreign ACEs (including a pre-creator's inheritable grants)
+/// are removed, and ownership is taken by Administrators — before the
+/// restrictive grant is applied. [`apply_programdata_acl`] then VERIFYs
+/// the lockdown landed and installation fails if it did not.
 pub fn programdata_acl_grant_commands() -> Vec<Vec<String>> {
-    vec![vec![
-        "icacls".to_string(),
-        WINDOWS_SYSTEM_CONFIG_DIR.to_string(),
-        "/inheritance:r".to_string(),
-        "/grant:r".to_string(),
-        "Administrators:(OI)(CI)F".to_string(),
-    ]]
+    vec![
+        // SEC-84 (CR-75) step 1: strip inherited ACEs, the foreign
+        // Everyone/Users grants, and foreign ownership from the whole
+        // existing tree. `/T` walks every file/subdir; `/C` continues
+        // past per-file errors (the verify step below fails the install
+        // if protection could not be established).
+        vec![
+            "icacls".to_string(),
+            WINDOWS_SYSTEM_CONFIG_DIR.to_string(),
+            "/inheritance:r".to_string(),
+            "/remove:g".to_string(),
+            "*S-1-1-0".to_string(), // Everyone
+            "/remove:g".to_string(),
+            "*S-1-5-32-545".to_string(), // Users
+            "/setowner".to_string(),
+            "*S-1-5-32-544".to_string(), // Administrators
+            "/T".to_string(),
+            "/C".to_string(),
+            "/Q".to_string(),
+        ],
+        // Step 2: restrictive grant — Administrators full + SYSTEM full
+        // (inheritable). Nothing else: no Users read on the service state
+        // tree (the identity material written beneath it is private).
+        vec![
+            "icacls".to_string(),
+            WINDOWS_SYSTEM_CONFIG_DIR.to_string(),
+            "/inheritance:r".to_string(),
+            "/grant:r".to_string(),
+            "*S-1-5-32-544:(OI)(CI)F".to_string(),
+            "*S-1-5-18:(OI)(CI)F".to_string(),
+            "/T".to_string(),
+            "/C".to_string(),
+            "/Q".to_string(),
+        ],
+    ]
+}
+
+/// SEC-84 (CR-75): pure parser for `icacls <dir>` output — does the
+/// directory's ACL still grant read access to anyone other than
+/// Administrators / SYSTEM (the service account)? Used to VERIFY the
+/// lockdown landed before the privileged service writes its private
+/// identity beneath the tree; `true` (foreign access present) fails the
+/// installation.
+///
+/// Read-capable accounts are any non-well-known principal holding `F`,
+/// `M`, `RX`, `R`, `GR` or `RD`. Well-known principals that may keep
+/// access: Administrators (`*S-1-5-32-544` / `BUILTIN\*`), SYSTEM /
+/// LocalSystem (`*S-1-5-18` / `NT AUTHORITY\*`).
+///
+/// PR #205 review fix #13: identify trusted principals by their NUMERIC
+/// SID (`*S-1-5-32-544`, `*S-1-5-18`), not English display names. A French
+/// listing can contain `BUILTIN\Administrateurs` and `AUTORITE NT\Système`,
+/// which neither match the English `ends_with` checks nor the SID prefix —
+/// so the old parser reported foreign access and failed the install even
+/// when only Administrators and SYSTEM had access. The SID form is
+/// locale-independent and is what the lockdown commands emit, so comparing
+/// numeric SIDs is the robust check.
+pub fn icacls_output_has_foreign_read(output: &str) -> bool {
+    output.lines().any(|line| {
+        // Find the LAST "account:(perms)" token on the line — the first
+        // line also carries the path, which itself contains ':'.
+        let Some(idx) = line.rfind(":(") else {
+            return false;
+        };
+        let (lhs, perms) = line.split_at(idx);
+        let account = lhs.rsplit(char::is_whitespace).next().unwrap_or(lhs);
+        let account_lc = account.to_ascii_lowercase();
+        // Trusted principals, matched by numeric SID (locale-independent):
+        //   S-1-5-32-544 = BUILTIN\Administrators
+        //   S-1-5-18     = NT AUTHORITY\SYSTEM (LocalSystem)
+        // The `*` prefix is icacls's numeric-SID marker. Also accept the
+        // English display-name fallback for listings that omit SIDs.
+        let well_known = account_lc.starts_with("*s-1-5-32-544")
+            || account_lc.starts_with("*s-1-5-18")
+            || account_lc.ends_with("\\administrators")
+            || account_lc.ends_with("\\system")
+            || account_lc.contains("nt authority");
+        if well_known {
+            return false;
+        }
+        // PR #205 review fix #14: reject retained permission-control
+        // grants, not just read grants. An explicit ACE for a foreign
+        // principal with WRITE, WRITE_DAC, WRITE_OWNER, or CHANGE
+        // PERMISSIONS (or the full-control `F`) lets that principal rewrite
+        // the DACL to grant itself read access after verification succeeds.
+        // Write-only grants (`W`, `WO`) also escape a read-only check but
+        // are still a retained foreign grant — reject them too. Only a
+        // narrow, intentional exception (the console-user read grant on
+        // agent.token) is allowed, and that is file-scoped elsewhere, not
+        // across the whole state tree.
+        let perms = perms.to_ascii_uppercase();
+        const FOREIGN_PERMS: &[&str] = &[
+            "(F)", "(M)", "(RX)", "(R)", "GR", "RD", // read-capable
+            "WDAC", "WO", "W", "D", "DC", "OW", "CC", // write / control
+        ];
+        FOREIGN_PERMS.iter().any(|p| perms.contains(p))
+    })
 }
 
 /// argv for removing the whole ProgramData state dir (and only it — never
@@ -255,45 +467,68 @@ pub fn programdata_cleanup_commands() -> Vec<Vec<String>> {
     ]]
 }
 
-/// Actually run the post-install ACL grant. Best-effort: a failure here
-/// doesn't fail the install itself (the service is already registered and
-/// running correctly at this point) — it's logged and surfaced so the
-/// operator can rerun the exact same `icacls` command by hand if needed.
+/// Actually run the post-install ACL lockdown + verification (SEC-84).
+/// Returns `Ok(())` only when every `icacls` step succeeded AND the
+/// verification pass shows no foreign read access on the state tree;
+/// anything else is an `Err` the installer MUST surface — the service must
+/// not write its private identity into an unprotected tree (a precreated
+/// tree whose protection could not be established fails the install).
 #[cfg(windows)]
-pub fn apply_programdata_acl() {
-    use tracing::{info, warn};
+pub fn apply_programdata_acl() -> Result<(), String> {
+    use tracing::info;
     if let Err(e) = std::fs::create_dir_all(WINDOWS_SYSTEM_CONFIG_DIR) {
-        warn!("D5: failed to create {WINDOWS_SYSTEM_CONFIG_DIR}: {e}");
-        return;
+        return Err(format!("failed to create {WINDOWS_SYSTEM_CONFIG_DIR}: {e}"));
     }
     for cmd in programdata_acl_grant_commands() {
         let argv: Vec<&str> = cmd.iter().map(String::as_str).collect();
-        match std::process::Command::new(argv[0])
+        let out = std::process::Command::new(argv[0])
             .args(&argv[1..])
             .output()
-        {
-            Ok(out) if out.status.success() => {
-                info!(
-                    "D5: {} ok: {:?}",
-                    argv[0],
-                    String::from_utf8_lossy(&out.stdout).trim()
-                )
-            }
-            Ok(out) => warn!(
-                "D5: {} failed (exit {:?}): {}",
+            .map_err(|e| format!("failed to spawn {}: {e}", argv[0]))?;
+        if !out.status.success() {
+            return Err(format!(
+                "{} failed (exit {:?}): {}",
                 argv[0],
                 out.status.code(),
                 String::from_utf8_lossy(&out.stderr).trim()
-            ),
-            Err(e) => warn!("D5: failed to spawn {}: {e}", argv[0]),
+            ));
         }
     }
+    // SEC-84: verify the lockdown before the service writes identity here.
+    // `/T` (recursive) is REQUIRED: the strip/grant commands walk the whole
+    // tree, and a precreated child (e.g. a `.ztlp` subdir with its own
+    // explicit grant) could still hand a foreign account read access that
+    // a top-level-only listing would never see (PR #205 fix #5). Every
+    // existing descendant must verify clean or the install fails.
+    let out = std::process::Command::new("icacls")
+        .arg(WINDOWS_SYSTEM_CONFIG_DIR)
+        .arg("/T")
+        .output()
+        .map_err(|e| format!("icacls verify failed to spawn: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "icacls verify failed (exit {:?}): {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    if icacls_output_has_foreign_read(&String::from_utf8_lossy(&out.stdout)) {
+        return Err(format!(
+            "state dir {WINDOWS_SYSTEM_CONFIG_DIR} still grants read access to a \
+             non-administrator principal; refusing to let the service write its \
+             private identity there"
+        ));
+    }
+    info!("D5: ProgramData state dir secured and verified (SEC-84)");
+    Ok(())
 }
 
 /// No-op off Windows — mirrors the rest of this module's `cfg(windows)`
 /// gating so the pure planner functions stay callable/testable everywhere.
 #[cfg(not(windows))]
-pub fn apply_programdata_acl() {}
+pub fn apply_programdata_acl() -> Result<(), String> {
+    Ok(())
+}
 
 /// Best-effort removal of the ProgramData state dir during `ztlp
 /// uninstall`. Idempotent (missing dir is fine). Never touches the
@@ -382,20 +617,60 @@ mod tests {
     // ── D5 (Phase D plan): post-install ACL + uninstall cleanup ──────────
 
     #[test]
-    fn programdata_acl_grant_targets_programdata_ztlp_and_grants_administrators_full() {
+    fn programdata_acl_grant_locks_the_whole_tree_and_verifies() {
         let cmds = programdata_acl_grant_commands();
-        assert_eq!(cmds.len(), 1, "exactly one icacls invocation");
-        let cmd = &cmds[0];
-        assert_eq!(cmd[0], "icacls");
-        assert_eq!(cmd[1], WINDOWS_SYSTEM_CONFIG_DIR);
-        // Inheritance must be reset before the grant, or the grant could
-        // be shadowed by an inherited ACE from C:\ProgramData.
-        assert!(cmd.contains(&"/inheritance:r".to_string()));
-        assert!(cmd.contains(&"/grant:r".to_string()));
-        // (OI)(CI) = Object Inherit + Container Inherit — the grant must
-        // propagate to files and subdirectories created later, not just
-        // the top-level dir.
-        assert!(cmd.contains(&"Administrators:(OI)(CI)F".to_string()));
+        assert_eq!(cmds.len(), 2, "strip + restrictive grant");
+        // Step 1 must reset inheritance, remove the foreign Everyone/Users
+        // grants, take ownership, and walk existing descendants — a
+        // precreated tree (SEC-84) must not keep a lower-privilege
+        // creator's access.
+        let strip = cmds[0].join(" ");
+        assert!(strip.contains("/inheritance:r"), "{strip}");
+        assert!(strip.contains("/remove:g *S-1-1-0"), "{strip}");
+        assert!(strip.contains("/remove:g *S-1-5-32-545"), "{strip}");
+        assert!(strip.contains("/setowner *S-1-5-32-544"), "{strip}");
+        assert!(strip.contains("/T"), "must walk descendants: {strip}");
+        // Step 2: restrictive grant — Admins + SYSTEM only, inheritable.
+        let grant = cmds[1].join(" ");
+        assert!(grant.contains("/inheritance:r"), "{grant}");
+        assert!(grant.contains("*S-1-5-32-544:(OI)(CI)F"), "{grant}");
+        assert!(grant.contains("*S-1-5-18:(OI)(CI)F"), "{grant}");
+        assert!(
+            !grant.contains("S-1-1-0") && !grant.contains("S-1-5-32-545:"),
+            "no foreign grant may remain: {grant}"
+        );
+        assert!(grant.contains("/T"), "grant must propagate: {grant}");
+    }
+
+    #[test]
+    fn sec84_foreign_read_detection() {
+        // Clean post-lockdown ACL: Admins + SYSTEM only → no foreign read.
+        let clean = "C:\\ProgramData\\ZTLP BUILTIN\\Administrators:(F)\n\
+                     \x20   NT AUTHORITY\\SYSTEM:(F)\n\
+                     \nSuccessfully processed 1 files; Failed processing 0 files\n";
+        assert!(!icacls_output_has_foreign_read(clean));
+        // A precreator's retained grant → foreign read present.
+        let dirty = "C:\\ProgramData\\ZTLP BUILTIN\\Administrators:(F)\n\
+                     \x20   CORP\\mallory:(RX)\n";
+        assert!(icacls_output_has_foreign_read(dirty));
+        // Everyone retains read → foreign read present.
+        let everyone = "C:\\ProgramData\\ZTLP BUILTIN\\Administrators:(F)\n\
+                        \x20   BUILTIN\\Everyone:(R)\n";
+        assert!(icacls_output_has_foreign_read(everyone));
+        // SID forms of the well-known principals are accepted too.
+        let sid_clean = "C:\\ProgramData\\ZTLP *S-1-5-32-544:(F)\n\
+                         \x20   *S-1-5-18:(F)\n";
+        assert!(!icacls_output_has_foreign_read(sid_clean));
+        // PR #205 review fix #14: write-only foreign ACE is also rejected.
+        // An explicit `W` or `WO` grant lets a foreign principal write data
+        // that could be exploited (e.g., a creator writing a malicious config
+        // file). Only Admins + SYSTEM may retain any access.
+        let write_only = "C:\\ProgramData\\ZTLP CORP\\mallory:(W)\n";
+        assert!(icacls_output_has_foreign_read(write_only));
+        // Same for WDAC (write DAC) — the principal can rewrite the ACL to
+        // grant itself read access after verification succeeds.
+        let wdac = "C:\\ProgramData\\ZTLP CORP\\creator:(WDAC)\n";
+        assert!(icacls_output_has_foreign_read(wdac));
     }
 
     #[test]

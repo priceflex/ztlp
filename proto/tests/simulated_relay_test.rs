@@ -627,3 +627,151 @@ async fn rendezvous_register_ipv6_mapped_addr_roundtrips() {
         _ => panic!("expected PeerInfo"),
     }
 }
+
+// ─── PR #204 review #5/#6: capacity cap + expiry on the pair path ─────────
+
+/// PR #204 review #5: when the rendezvous table is at MAX_RENDEZVOUS_ENTRIES,
+/// a SECOND peer completing an already-pending pair must still succeed —
+/// completing the pair removes the entry and frees a slot. The pre-fix code
+/// applied the cap BEFORE the existing-entry lookup, so even the matching
+/// second peer was rejected and pending pairs stayed blocked.
+#[tokio::test]
+async fn rendezvous_full_table_still_allows_pair_completion() {
+    let r = relay().await;
+    let filler = peer().await;
+    let a = peer().await;
+    let b = peer().await;
+
+    // Fill the table to capacity with distinct ids from one socket.
+    for i in 0..ztlp_proto::relay::MAX_RENDEZVOUS_ENTRIES {
+        let mut rid = [0u8; 32];
+        rid[..4].copy_from_slice(&(i as u32).to_be_bytes());
+        r.process_one(
+            &encode_rv_register(&rid, addr(10000 + (i % 1000) as u16)),
+            filler.local_addr().unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        r.rendezvous_count().await,
+        ztlp_proto::relay::MAX_RENDEZVOUS_ENTRIES
+    );
+
+    // A brand-new id must still be rejected at capacity.
+    assert!(!r
+        .process_one(
+            &encode_rv_register(&[0xFEu8; 32], addr(2)),
+            b.local_addr().unwrap()
+        )
+        .await
+        .unwrap());
+
+    // The pending pair (rid below) must complete even at capacity.
+    let rid = [0xF0u8; 32];
+    assert!(
+        !r.process_one(&encode_rv_register(&rid, addr(1)), a.local_addr().unwrap())
+            .await
+            .unwrap(),
+        "a brand-new id must not insert into a full table (cap applies to new inserts)"
+    );
+
+    // Free exactly one slot by completing an existing pair: the entry for
+    // `pair_rid` is pending (registered BEFORE the table filled up is not
+    // possible here, so complete one of the filler ids by having its second
+    // peer register). Filler id 0 was registered from `filler`; a different
+    // socket registering the same id completes the pair and removes the
+    // entry, freeing a slot.
+    let pair_rid = {
+        let mut rid = [0u8; 32];
+        rid[..4].copy_from_slice(&0u32.to_be_bytes());
+        rid
+    };
+    assert!(
+        r.process_one(
+            &encode_rv_register(&pair_rid, addr(2)),
+            b.local_addr().unwrap()
+        )
+        .await
+        .unwrap(),
+        "second peer of a pending pair must complete even when the table is full"
+    );
+    assert_eq!(
+        r.rendezvous_count().await,
+        ztlp_proto::relay::MAX_RENDEZVOUS_ENTRIES - 1,
+        "completed pair frees its slot"
+    );
+
+    // With one slot free, a brand-new id may now insert.
+    assert!(
+        !r.process_one(&encode_rv_register(&rid, addr(1)), a.local_addr().unwrap())
+            .await
+            .unwrap(),
+        "first peer registration is stored, not forwarded"
+    );
+    assert_eq!(
+        r.rendezvous_count().await,
+        ztlp_proto::relay::MAX_RENDEZVOUS_ENTRIES
+    );
+}
+
+/// PR #204 review #6 (partial coverage): the expiry-on-access filter drops
+/// stale entries instead of pairing with them. The stale-entry branch itself
+/// needs a 60 s-old registration, which a fast unit test cannot produce
+/// (RV_ENTRY_TTL_SECS = 60); what IS testable without clock manipulation is
+/// that a completed pair leaves no entry behind, so a later registration of
+/// the same id is treated as a NEW first peer (stored, not paired) — the
+/// same "treat as absent" path an expired entry takes.
+#[tokio::test]
+async fn rendezvous_completed_pair_leaves_no_entry_for_reuse() {
+    let r = relay().await;
+    let a = peer().await;
+    let b = peer().await;
+    let rid = [0xC1u8; 32];
+
+    // A registers, then B completes the pair.
+    r.process_one(
+        &encode_rv_register(&rid, addr(41000)),
+        a.local_addr().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(r
+        .process_one(
+            &encode_rv_register(&rid, addr(42000)),
+            b.local_addr().unwrap()
+        )
+        .await
+        .unwrap());
+    assert_eq!(r.rendezvous_count().await, 0);
+
+    // The id is now free: re-registering it stores a fresh first-peer entry
+    // (exactly the path an expired entry takes via the is_expired filter).
+    assert!(!r
+        .process_one(
+            &encode_rv_register(&rid, addr(45000)),
+            a.local_addr().unwrap()
+        )
+        .await
+        .unwrap());
+    assert_eq!(r.rendezvous_count().await, 1);
+
+    // And a stale-address guard: the entry stored above carries the NEW
+    // address. A THIRD peer completes the pair; the PeerInfo it receives
+    // must carry the fresh mapped addr (45000), not the old one (41000).
+    let c = peer().await;
+    assert!(r
+        .process_one(
+            &encode_rv_register(&rid, addr(46000)),
+            c.local_addr().unwrap()
+        )
+        .await
+        .unwrap());
+    let (pkt_c, _) = recv_with_timeout(&c).await.expect("C gets PeerInfo");
+    match decode_rv_message(&pkt_c).unwrap() {
+        RendezvousMessage::PeerInfo { peer_addr, .. } => {
+            assert_eq!(peer_addr, addr(45000), "C must learn the FRESH mapped addr");
+        }
+        _ => panic!("expected PeerInfo"),
+    }
+}

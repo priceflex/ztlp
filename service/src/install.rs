@@ -105,19 +105,23 @@ fn harden_token_file_acl_impl() -> Result<()> {
     // 1) Strip inherited ACEs so we start from a known baseline.
     run_icacls(token_path, &["/inheritance:r"]).context("icacls /inheritance:r")?;
 
+    // SEC-111: Use /grant:r (replace) instead of /grant (additive) to ensure
+    // we replace any existing grants for these principals rather than adding
+    // to them. This prevents unrelated explicit read grants from surviving.
+
     // 2) SYSTEM gets full control (the daemon runs as LocalSystem and
     //    must be able to rotate the token).
-    run_icacls(token_path, &["/grant", "SYSTEM:(F)"]).context("icacls grant SYSTEM:F")?;
+    run_icacls(token_path, &["/grant:r", "SYSTEM:(F)"]).context("icacls grant SYSTEM:F")?;
 
     // 3) Administrators get read access (operator can audit / recover).
-    run_icacls(token_path, &["/grant", r"BUILTIN\Administrators:(R)"])
+    run_icacls(token_path, &["/grant:r", r"BUILTIN\Administrators:(R)"])
         .context("icacls grant BUILTIN\\Administrators:R")?;
 
     // 4) The user who ran the installer gets read access — this is what
     //    lets the Tauri UI (running in that user's session) read the
     //    token and authenticate to the LocalSystem-owned daemon.
     let user_grant = format!("{current_user}:(R)");
-    run_icacls(token_path, &["/grant", &user_grant])
+    run_icacls(token_path, &["/grant:r", &user_grant])
         .with_context(|| format!("icacls grant {current_user}:R"))?;
 
     tracing::info!(

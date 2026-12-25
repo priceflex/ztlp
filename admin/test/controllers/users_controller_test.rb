@@ -376,6 +376,18 @@ class UsersControllerTest < ActionDispatch::IntegrationTest
     assert_equal [ "pending" ], @bob.devices.reload.map(&:status)
   end
 
+  # SEC-26: an unconfirmed revocation (the ack was not proven by an
+  # authenticated read-back) must NOT change anything in the panel.
+  test "when the revocation is not confirmed the panel changes nothing and says so" do
+    Ztlp::Publisher.expects(:revoke!).raises(Ztlp::NsClient::UnconfirmedReceipt)
+    post revoke_user_path(@alice)
+    assert_redirected_to user_path(@alice)
+    assert_equal "active", @alice.reload.status, "an unconfirmed revocation must not be reported as done"
+    follow_redirect!
+    assert_select "[data-toast]", /NOT revoked.*confirm/i
+    assert AuditLog.where(action: "user.revoke", status: "failed").any?
+  end
+
   test "when the NS revoke fails nothing changes and the admin is told" do
     Ztlp::Publisher.expects(:revoke!).raises(Ztlp::NsClient::NsError.new(0x00, "no_authority"))
     post revoke_user_path(@alice)

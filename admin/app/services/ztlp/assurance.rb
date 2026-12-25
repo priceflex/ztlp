@@ -7,6 +7,9 @@ module Ztlp
   class Assurance
     LEVELS = { "unknown" => 1, "software" => 2, "device-bound" => 3, "device_bound" => 3, "hardware" => 4 }.freeze
     MAX_LEVEL = 4
+    # The floor a NEW identity starts at when nothing on the record attests
+    # higher (SEC-24: replacement keys never inherit a replaced device's level).
+    MIN_LEVEL = 1
 
     # 4 = "hardware" but until attestation is verified (ATTESTATION_VERIFIED=1)
     # it is presented as unverified.

@@ -860,6 +860,20 @@ pub fn generate_enrollment_secret() -> [u8; 32] {
 /// This is called after a successful first enrollment to bind the client
 /// to the specific gateway it enrolled with. Subsequent connections will
 /// reject gateways with different static keys.
+///
+/// PR #204 review (ffi.rs:907): `pinned_gateway_keys` is a TOML **root**
+/// key. The pre-fix implementation appended the pins line to the END of
+/// the file, so a config ending with a table (`[transport]`) got the pins
+/// written INSIDE that table; the root-only pin loaders (`doc.get(...)` in
+/// `ffi.rs` / `ztlp-cli.rs`) then saw no pins at all and both FFI
+/// connection paths silently skipped gateway-pin verification even though
+/// this function returned success. The writer now parses the config,
+/// reads/migrates/validates the existing pins through TOML, and edits the
+/// document with `toml_edit` (syntax-aware, NOT a line-prefix scan) so pins
+/// are spliced at the TOML **root** regardless of multiline string values
+/// (`identity = '''...'''`), comments, or trailing tables — always where the
+/// loaders look. A `pinned_gateway_keys` key nested inside a table is
+/// rejected with an actionable error rather than silently treated as absent.
 pub fn pin_gateway_key(
     config_path: &Path,
     key: &[u8; 32],
@@ -875,65 +889,143 @@ pub fn pin_gateway_key(
         String::new()
     };
 
-    // Check if this key is already pinned
-    if contents.contains(&encoded) {
-        return Ok(());
+    let mut doc: Option<toml::Value> = None;
+    if !contents.trim().is_empty() {
+        doc = Some(
+            contents
+                .parse::<toml::Value>()
+                .map_err(|e| format!("cannot parse {}: {e}", config_path.display()))?,
+        );
     }
 
-    // Parse existing pinned_gateway_keys if present
+    // PR #204 review: collect the existing pins from the TOML ROOT.
+    // `pinned_gateway_keys = []` (deliberately empty) is preserved and the
+    // new key appended to it. A root key that is not an array of base64
+    // strings, or a same-named key nested inside any table, is an error —
+    // never a silent "no pins" (which would disable pin verification).
     let mut existing_keys: Vec<String> = Vec::new();
-    for line in contents.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("pinned_gateway_keys") {
-            // Parse the array value — handle simple cases
-            if let Some(arr_start) = trimmed.find('[') {
-                let arr_str = &trimmed[arr_start..];
-                if let Some(arr_end) = arr_str.find(']') {
-                    let inner = &arr_str[1..arr_end];
-                    for item in inner.split(',') {
-                        let key_str = item.trim().trim_matches('"').trim();
-                        if !key_str.is_empty() {
-                            existing_keys.push(key_str.to_string());
-                        }
+    if let Some(d) = doc.as_ref() {
+        if let Some(raw) = d.get("pinned_gateway_keys") {
+            let arr = raw.as_array().ok_or_else(|| {
+                format!(
+                    "pinned_gateway_keys in {} must be an array of base64 strings",
+                    config_path.display()
+                )
+            })?;
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    format!(
+                        "pinned_gateway_keys entry in {} is not a string",
+                        config_path.display()
+                    )
+                })?;
+                existing_keys.push(s.trim().to_string());
+            }
+        }
+        // A `pinned_gateway_keys` written inside a table (the pre-fix append
+        // bug) would be invisible to the root-only loaders; reject it so the
+        // operator migrates it to the root instead of silently losing pins.
+        if d.get("pinned_gateway_keys").is_none() {
+            for (name, value) in d.as_table().into_iter().flatten() {
+                if name == "pinned_gateway_keys" {
+                    let _ = value;
+                    return Err(format!(
+                        "pinned_gateway_keys in {} is nested inside a table; move it to the \
+                         TOML root (the pin loaders only read root-level pins)",
+                        config_path.display()
+                    )
+                    .into());
+                }
+                // One level of nesting is what the pre-fix writer produced
+                // (e.g. `[transport]` with pins appended under it).
+                if let Some(tbl) = value.as_table() {
+                    if tbl.contains_key("pinned_gateway_keys") {
+                        return Err(format!(
+                            "pinned_gateway_keys in {} is nested inside [{name}]; move it to \
+                             the TOML root (the pin loaders only read root-level pins)",
+                            config_path.display()
+                        )
+                        .into());
                     }
                 }
             }
         }
     }
 
-    existing_keys.push(encoded);
+    // Already pinned? (compare the decoded root pins, not a raw substring —
+    // a substring match could hit a pin inside a nested table or a comment.)
+    if existing_keys.iter().any(|k| k == &encoded) {
+        return Ok(());
+    }
+    existing_keys.push(encoded.clone());
 
-    // Build the new pinned_gateway_keys line
-    let keys_toml = format!(
-        "pinned_gateway_keys = [{}]",
-        existing_keys
-            .iter()
-            .map(|k| format!("\"{}\"", k))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-
-    // Replace or append
-    let new_contents = if contents.contains("pinned_gateway_keys") {
-        let mut result = String::new();
-        for line in contents.lines() {
-            if line.trim().starts_with("pinned_gateway_keys") {
-                result.push_str(&keys_toml);
-            } else {
-                result.push_str(line);
+    // Splice the pins into the ROOT key/value section with a SYNTAX-AWARE
+    // edit (toml_edit): the insertion point is found by the TOML parser, not
+    // by a line-prefix scan, so multiline strings (`identity = '''...'''`),
+    // comments, and trailing whitespace all survive untouched. Appending at
+    // the end of the file (the pre-fix behaviour) would place the pins inside
+    // whatever table the config ends with.
+    //
+    // PR #204 review: if a root `pinned_gateway_keys` already exists, REPLACE
+    // its array in place with the combined list — never insert a second
+    // declaration, which would produce duplicate TOML keys and fail the
+    // reparse below before saving.
+    let new_contents = {
+        let mut doc = match contents.parse::<toml_edit::DocumentMut>() {
+            Ok(d) => d,
+            // Unparseable config: the toml::Value parse above would have
+            // failed already; be explicit rather than silently mangling.
+            Err(e) => {
+                return Err(format!("cannot parse {}: {e}", config_path.display()).into());
             }
-            result.push('\n');
+        };
+        // `Table::entry` on the root table appends a NEW key/value pair at
+        // the end of the root section when vacant (after the last root
+        // key/value, before any `[table]` header) and returns the existing
+        // item when occupied — exactly the replace-or-insert semantics we
+        // need, with zero text scanning.
+        match doc.entry("pinned_gateway_keys") {
+            toml_edit::Entry::Occupied(occ) => {
+                let item = occ.into_mut();
+                let arr = item.as_array_mut().ok_or_else(|| {
+                    format!(
+                        "pinned_gateway_keys in {} must be an array of base64 strings",
+                        config_path.display()
+                    )
+                })?;
+                arr.push(toml_edit::Value::from(encoded.clone()));
+            }
+            toml_edit::Entry::Vacant(vac) => {
+                let arr: toml_edit::Array = existing_keys
+                    .iter()
+                    .cloned()
+                    .map(toml_edit::Value::from)
+                    .collect();
+                vac.insert(toml_edit::Item::Value(toml_edit::Value::Array(arr)));
+            }
         }
-        result
-    } else {
-        let mut result = contents;
-        if !result.is_empty() && !result.ends_with('\n') {
-            result.push('\n');
-        }
-        result.push_str(&keys_toml);
-        result.push('\n');
-        result
+        doc.to_string()
     };
+
+    // Verify the result parses and the pins land at the root before writing.
+    let reparsed: toml::Value = new_contents.parse().map_err(|e| {
+        format!(
+            "internal error: reparsed config for {}: {e}",
+            config_path.display()
+        )
+    })?;
+    let root_pins = reparsed
+        .get("pinned_gateway_keys")
+        .and_then(|v| v.as_array());
+    let ok =
+        root_pins.is_some_and(|arr| arr.iter().filter_map(|v| v.as_str()).any(|s| s == encoded));
+    if !ok {
+        return Err(format!(
+            "internal error: failed to write root-level pinned_gateway_keys to {}",
+            config_path.display()
+        )
+        .into());
+    }
 
     std::fs::write(config_path, new_contents)?;
     Ok(())
@@ -1058,6 +1150,117 @@ mod tests {
         let parsed = EnrollmentToken::from_base64url(&t.to_uri()).expect("test value");
         assert_eq!(parsed.ns_key, Some([0x42; 32]));
         assert_eq!(parsed.validate(&secret), TokenValidation::Valid);
+    }
+
+    /// PR #204 review (ffi.rs:907): pinning into a config that already
+    /// contains tables must write `pinned_gateway_keys` at the TOML ROOT,
+    /// not inside the last table — the root-only pin loaders would
+    /// otherwise see no pins and silently skip gateway-pin verification.
+    #[test]
+    fn pin_gateway_key_writes_root_pins_even_when_config_ends_with_tables() {
+        let dir = std::env::temp_dir().join(format!("ztlp-pin-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("test value");
+        let cfg = dir.join("config.toml");
+        std::fs::write(&cfg, "identity = \"abc\"\n\n[transport]\ngso = \"auto\"\n")
+            .expect("test value");
+
+        let key = [0x42u8; 32];
+        super::pin_gateway_key(&cfg, &key).expect("test value");
+
+        let contents = std::fs::read_to_string(&cfg).expect("test value");
+        let doc: toml::Value = contents.parse().expect("test value");
+        // The pins must be a ROOT array containing the new key...
+        let pins = doc
+            .get("pinned_gateway_keys")
+            .and_then(|v| v.as_array())
+            .expect("pinned_gateway_keys must be at the TOML root");
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(key);
+        assert!(
+            pins.iter().any(|v| v.as_str() == Some(encoded.as_str())),
+            "root pins must contain the new key: {contents}"
+        );
+        // ...and the pre-existing table must be intact.
+        assert_eq!(
+            doc.get("transport")
+                .and_then(|t| t.get("gso"))
+                .and_then(|v| v.as_str()),
+            Some("auto")
+        );
+
+        // Idempotent: pinning the same key again is a no-op success.
+        super::pin_gateway_key(&cfg, &key).expect("test value");
+        let doc2: toml::Value = std::fs::read_to_string(&cfg)
+            .expect("test value")
+            .parse()
+            .expect("test value");
+        let pins2 = doc2
+            .get("pinned_gateway_keys")
+            .and_then(|v| v.as_array())
+            .expect("test value");
+        assert_eq!(pins2.len(), 1);
+
+        // A misplaced (nested) pins key from the pre-fix writer is rejected,
+        // not silently treated as absent.
+        std::fs::write(
+            &cfg,
+            "[transport]\ngso = \"auto\"\npinned_gateway_keys = [\"x\"]\n",
+        )
+        .expect("test value");
+        let err = super::pin_gateway_key(&cfg, &[0x99u8; 32]).expect_err("must fail");
+        assert!(
+            format!("{err}").contains("nested"),
+            "expected nested-pins error, got: {err}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// PR #204 review (enrollment.rs:983): a multiline string value whose
+    /// continuation lines start with `[` (e.g. `identity = '''\n[work]/...\n'''`)
+    /// must NOT be mistaken for a table header by the insertion-point scan.
+    /// The pre-fix line-prefix scan treated the continuation as a `[table]`
+    /// header and inserted the pins inside the string, so the reparse found
+    /// no root `pinned_gateway_keys` and the call failed. The syntax-aware
+    /// toml_edit writer preserves multiline values and lands the pins at the
+    /// root regardless.
+    #[test]
+    fn pin_gateway_key_preserves_multiline_string_values() {
+        let dir = std::env::temp_dir().join(format!("ztlp-pin-ml-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("test value");
+        let cfg = dir.join("config.toml");
+        // Multiline string with a `[` at the start of a continuation line.
+        std::fs::write(
+            &cfg,
+            "identity = '''\n[work]/identity.json\nzone = \"test\"\n'''\n",
+        )
+        .expect("test value");
+
+        let key = [0xABu8; 32];
+        super::pin_gateway_key(&cfg, &key).expect("test value");
+
+        let contents = std::fs::read_to_string(&cfg).expect("test value");
+        let doc: toml::Value = contents.parse().expect("test value");
+
+        // The multiline string must be intact...
+        assert_eq!(
+            doc.get("identity").and_then(|v| v.as_str()),
+            Some("[work]/identity.json\nzone = \"test\"\n"),
+            "multiline string must survive untouched: {contents}"
+        );
+        // ...and the pins must be at the root.
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(key);
+        let pins = doc
+            .get("pinned_gateway_keys")
+            .and_then(|v| v.as_array())
+            .expect("pinned_gateway_keys must be at the TOML root");
+        assert!(
+            pins.iter().any(|v| v.as_str() == Some(encoded.as_str())),
+            "root pins must contain the new key: {contents}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Cross-language vector: the NS enrollment test enrolls with these exact

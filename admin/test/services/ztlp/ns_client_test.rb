@@ -93,6 +93,44 @@ class NsClientTest < ActiveSupport::TestCase
     assert_equal "unauthorized", err.reason
   end
 
+  # SEC-26: the 0x06 ack byte alone is forgeable by an on-path attacker. A
+  # caller that passes a `receipt` callable gets :ok only when the receipt
+  # confirms; a false receipt raises UnconfirmedReceipt (the revocation stays
+  # retryable, never locally complete).
+  test "SEC-26: a confirmed receipt turns the ack into :ok" do
+    sock = FakeSocket.new("\x06")
+    confirmed = false
+    result = Ztlp::NsClient.register("127.0.0.1:1", 5, name: "g.groups.t.ztlp", type: "group",
+                                                    data: {}, seed: AUTHORITY[0], socket: sock,
+                                                    receipt: ->(_reply) { confirmed = true })
+    assert_equal :ok, result
+    assert confirmed, "the receipt callable ran"
+    assert_equal 1, sock.sent.size
+  end
+
+  test "SEC-26: an unconfirmed receipt raises UnconfirmedReceipt, never :ok" do
+    sock = FakeSocket.new("\x06")
+    err = assert_raises(Ztlp::NsClient::UnconfirmedReceipt) do
+      Ztlp::NsClient.register("127.0.0.1:1", 5, name: "g.groups.t.ztlp", type: "group",
+                                                     data: {}, seed: AUTHORITY[0], socket: sock,
+                                                     receipt: ->(_reply) { false })
+    end
+    assert_match(/confirm/i, err.message)
+  end
+
+  test "SEC-26: a receipt that raises leaves the registration unconfirmed" do
+    sock = FakeSocket.new("\x06")
+    assert_raises(RuntimeError) do
+      Ztlp::NsClient.register("127.0.0.1:1", 5, name: "g.groups.t.ztlp", type: "group",
+                                                     data: {}, seed: AUTHORITY[0], socket: sock,
+                                                     receipt: ->(_reply) { raise "read-back failed" })
+    end
+  end
+
+  test "SEC-26: without a receipt the bare ack still returns :ok (unchanged contract)" do
+    assert_equal :ok, reg(FakeSocket.new("\x06"))
+  end
+
   test "a timeout is retried exactly once, then NsError 0x0C" do
     sock = FakeSocket.new(Errno::EAGAIN.new, Errno::EAGAIN.new, "\x06")
     err = assert_raises(Ztlp::NsClient::NsError) { reg(sock) }
@@ -231,7 +269,61 @@ class NsClientTest < ActiveSupport::TestCase
       assert_equal [], Ztlp::NsClient.list(9103, "s" * 32, type: "group", ts: 1)
     end
     with_env("ZTLP_NS_ADMIN_BASE_URL" => nil) { assert_equal "127.0.0.1", Ztlp::NsClient.ns_admin_host }
-    with_env("ZTLP_NS_ADMIN_BASE_URL" => "garbage") { assert_equal "127.0.0.1", Ztlp::NsClient.ns_admin_host }
+    # SEC-27: a schemeless string is not a valid endpoint (the URI would parse
+    # it as an opaque path with no host); it is refused, never guessed.
+    with_env("ZTLP_NS_ADMIN_BASE_URL" => "garbage") do
+      err = assert_raises(Ztlp::NsClient::NsError) { Ztlp::NsClient.ns_admin_host }
+      assert_equal "unsupported_admin_scheme", err.reason
+    end
+  end
+
+  # SEC-27: the endpoint is parsed once as a complete URI; an https
+  # configuration must never issue a plaintext request.
+  test "SEC-27: an https admin URL keeps its scheme and enables verified TLS" do
+    uri = Ztlp::NsClient.admin_api_uri("https://ns.example.ztlp:9443")
+    assert_equal "https", uri.scheme
+    assert_equal "ns.example.ztlp", uri.host
+    assert_equal 9443, uri.port
+
+    mock_http = mock("net_http")
+    Net::HTTP.expects(:new).with("ns.example.ztlp", 9443).returns(mock_http)
+    mock_http.expects(:use_ssl=).with(true)
+    mock_http.expects(:verify_mode=).with(OpenSSL::SSL::VERIFY_PEER)
+    http = Ztlp::NsClient.build_admin_http(uri, 9103)
+    assert_equal mock_http, http
+  end
+
+  test "SEC-27: an http admin URL stays plaintext (the documented default)" do
+    uri = Ztlp::NsClient.admin_api_uri("http://127.0.0.1:9103")
+    http = Ztlp::NsClient.build_admin_http(uri, 9103)
+    refute http.use_ssl?
+    assert_equal 9103, http.port
+  end
+
+  test "SEC-27: list connects with TLS when the configuration is https (no plaintext fallback)" do
+    with_env("ZTLP_NS_ADMIN_BASE_URL" => "https://ns.example.ztlp:9443") do
+      # The real Net::HTTP must be built with use_ssl: intercept the constructor.
+      mock_http = mock("net_http")
+      mock_http.expects(:use_ssl=).with(true)
+      mock_http.expects(:verify_mode=).with(OpenSSL::SSL::VERIFY_PEER)
+      mock_http.expects(:get).with("/admin/records?type=group", anything).returns(FakeHttp::Resp.new("200", '{"records":[]}'))
+      Net::HTTP.expects(:new).with("ns.example.ztlp", 9443).returns(mock_http)
+      assert_equal [], Ztlp::NsClient.list(9103, "s" * 32, type: "group", ts: 1)
+    end
+  end
+
+  test "SEC-27: an unsupported scheme is refused" do
+    with_env("ZTLP_NS_ADMIN_BASE_URL" => "ftp://ns.example.ztlp:9103") do
+      assert_raises(Ztlp::NsClient::NsError) { Ztlp::NsClient.list(9103, "s" * 32, type: "group", ts: 1) }
+    end
+  end
+
+  test "SEC-27: the URI port wins over the caller's port; credentials are stripped" do
+    uri = Ztlp::NsClient.admin_api_uri("https://user:pass@ns.example.ztlp:9443/x#f", 9103)
+    assert_equal 9443, uri.port
+    assert_nil uri.user
+    assert_nil uri.password
+    assert_nil uri.fragment
   end
 
   def with_env(vars)

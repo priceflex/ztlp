@@ -233,6 +233,12 @@ impl TransportNode {
     ///
     /// The pipeline lock is held only through Layers 1-4. Decryption
     /// happens outside the lock to avoid blocking send_data() on ACKs.
+    ///
+    /// SEC-98 fix: This method now returns ONLY authenticated application
+    /// data. Control packets (handshake, keepalive, etc.) that pass the
+    /// pipeline but are not encrypted data packets are dropped here instead
+    /// of being returned as "data". Callers that need control packets must
+    /// use [`recv_raw`](Self::recv_raw) directly.
     pub async fn recv_data(&self) -> Result<Option<(Vec<u8>, SocketAddr)>, TransportError> {
         let (data, addr) = self.recv_raw().await?;
 
@@ -315,8 +321,15 @@ impl TransportNode {
             return Ok(Some((plaintext, addr)));
         }
 
-        // Pass but not a data packet — could be handshake
-        Ok(Some((data, addr)))
+        // SEC-98 fix: Pass but not a data packet — could be handshake or control.
+        // Drop it here instead of returning it as "data". Callers that need
+        // control packets must use recv_raw() directly.
+        debug!(
+            "recv_data: dropping {} bytes of non-data packet from {} (use recv_raw for control)",
+            data.len(),
+            addr
+        );
+        Ok(None)
     }
 
     /// Get the current effective MTU for sending data.

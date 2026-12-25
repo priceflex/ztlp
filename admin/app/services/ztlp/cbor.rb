@@ -79,12 +79,24 @@ module Ztlp
       end
     end
 
-    # Minimal deterministic CBOR decoder for the record-data subset the NS
+    # Minimum deterministic CBOR decoder for the record-data subset the NS
     # stores (RFC 8949): unsigned ints, byte strings, text strings, arrays,
     # maps and booleans. Text maps decode to String keys.
-    def self.decode(raw)
+    #
+    # SEC-20: a nesting budget protects every consumer (NsClient query/list,
+    # DevicePickup, Reconciler) from a stored record that nests deeply enough
+    # to blow the decoder's stack. DECODE_MAX_DEPTH caps the recursion;
+    # DECODE_MAX_BYTES caps the raw payload so a huge record cannot consume
+    # unbounded memory before the depth check ever fires. Both are raised as
+    # ArgumentError (the same error class the decoder already raises for
+    # malformed input), so callers keep one rescue path.
+    DECODE_MAX_DEPTH = 32
+    DECODE_MAX_BYTES = 64 * 1024
+
+    def self.decode(raw, depth: DECODE_MAX_DEPTH, max_bytes: DECODE_MAX_BYTES)
       raw = raw.b
-      value, _pos = do_decode(raw, 0)
+      raise ArgumentError, "CBOR payload exceeds #{max_bytes} bytes" if raw.bytesize > max_bytes
+      value, _pos = do_decode(raw, 0, depth)
       value
     end
 
@@ -107,7 +119,9 @@ module Ztlp
     MAJOR_TYPE_ARRAY  = 4
     MAJOR_TYPE_MAP    = 5
 
-    def self.do_decode(raw, pos)
+    def self.do_decode(raw, pos, depth = DECODE_MAX_DEPTH)
+      raise ArgumentError, "CBOR nesting exceeds #{DECODE_MAX_DEPTH} levels" if depth <= 0
+
       byte = raw.getbyte(pos)
       raise ArgumentError, "truncated CBOR at byte #{pos}" if byte.nil?
 
@@ -129,7 +143,7 @@ module Ztlp
         i = pos + 1 + header_size(n)
         items = []
         n.times do
-          value, i = do_decode(raw, i)
+          value, i = do_decode(raw, i, depth - 1)
           items << value
         end
         [ items, i ]
@@ -138,8 +152,8 @@ module Ztlp
         i = pos + 1 + header_size(n)
         map = {}
         n.times do
-          key, i = do_decode(raw, i)
-          value, i = do_decode(raw, i)
+          key, i = do_decode(raw, i, depth - 1)
+          value, i = do_decode(raw, i, depth - 1)
           map[key] = value
         end
         [ map, i ]

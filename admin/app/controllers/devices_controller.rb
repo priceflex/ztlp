@@ -89,6 +89,14 @@ class DevicesController < ApplicationController
       # stolen key cannot come back under a different device name.
       Ztlp::Publisher.revoke!(@zone, name: @device.ns_name, also: [ @device.node_id_hex ].compact,
                                      target: @device, reason: reason, admin: current_admin)
+    rescue Ztlp::NsClient::UnconfirmedReceipt
+      # SEC-26: the ack was not proven by an authenticated read-back. The
+      # revocation may not have committed: nothing changes, the row stays
+      # pending for the retry, and the admin is told it is NOT revoked.
+      audit!("device.revoke", target: @device, status: "failed",
+                              details: { name: @device.name, result: "unconfirmed_receipt" })
+      return redirect_to device_path(@device),
+                         alert: "#{@device.name} was NOT revoked: the name server ack was not confirmed by an authenticated read-back. Nothing changed; the revocation is queued for retry."
     rescue Ztlp::NsClient::NsError => e
       audit!("device.revoke", target: @device, status: "failed",
                                details: { name: @device.name, result: format("0x%02X %s", e.code, e.reason) })

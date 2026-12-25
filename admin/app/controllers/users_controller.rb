@@ -124,6 +124,14 @@ class UsersController < ApplicationController
       Ztlp::Publisher.revoke!(@zone, name: @user.ns_name, also: devices.flat_map { |d| [ d.ns_name, d.node_id_hex ] }.compact,
                                      target: @user,
                                      reason: "user revoked", admin: current_admin)
+    rescue Ztlp::NsClient::UnconfirmedReceipt
+      # SEC-26: the ack was not proven by an authenticated read-back. The
+      # revocation may not have committed: nothing changes, the row stays
+      # pending for the retry, and the admin is told it is NOT revoked.
+      audit!("user.revoke", target: @user, status: "failed",
+                            details: { username: @user.username, result: "unconfirmed_receipt" })
+      return redirect_to user_path(@user),
+                         alert: "#{@user.display_name} was NOT revoked: the name server ack was not confirmed by an authenticated read-back. Nothing changed; the revocation is queued for retry."
     rescue Ztlp::NsClient::NsError => e
       audit!("user.revoke", target: @user, status: "failed",
                             details: { username: @user.username, result: format("0x%02X %s", e.code, e.reason) })

@@ -140,6 +140,12 @@ sha2 = { version = "0.10", default-features = false }
 sha1 = "0.10"
 subtle = "2.6"
 toml = "0.8"
+# PR #204 review (enrollment.rs:983): pin_gateway_key splices the root
+# `pinned_gateway_keys` array into agent.toml with a SYNTAX-AWARE edit so
+# multiline strings (`identity = '''...'''`) and comments survive untouched.
+# Version matches the toml_edit that `toml 0.8` itself uses (feature-parity,
+# no extra download); parse/display are its defaults.
+toml_edit = "0.22"
 base64 = "0.22"
 ed25519-dalek = { version = "3.0.0", features = ["alloc"] }
 curve25519-dalek = "5.1.0"
@@ -195,6 +201,12 @@ rustls = { version = "0.23.46" }
 # layer is effectively ignored). Gated behind `quic-transport` to keep the
 # default + ios-sync builds lean.
 rcgen = { version = "0.13", default-features = false, features = ["x509-parser", "pem", "aws_lc_rs"] }
+# SEC-79 provenance check (PR #205): machine_setup::validate_root_cert_pem
+# verifies an adopted root is truly SELF-SIGNED (signature over its own
+# TBS) before it may enter machine-wide trust. x509-parser is already in
+# the tree via rcgen's `x509-parser` feature; declaring it directly keeps
+# the import stable across rcgen bumps (same pattern as `time` above).
+x509-parser = { version = "0.16", features = ["verify"] }
 # D5.T2: cert_mint needs explicit time::OffsetDateTime for leaf validity
 # windows. Already pulled transitively by rcgen but we declare it directly
 # so future rcgen bumps don't silently break us.

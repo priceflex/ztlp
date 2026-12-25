@@ -199,6 +199,51 @@ defmodule ZtlpNs.RegistrationAuth do
     end
   end
 
+  @doc """
+  SEC-59: Authorize a REVOKE registration against the signer's zone scope.
+
+  A revocation may only retire identities the signer is authoritative for —
+  otherwise any validly-signed registration could revoke another zone's
+  names. Each target id is checked in turn:
+
+  - **Name targets** (containing a dot, possibly `user@host` form): the
+    target must fall inside a zone the signer is authoritative for, either
+    a pinned authority (`ZTLP_NS_ZONE_AUTHORITY=zone=hex,...`) or a
+    registered delegation anchor (a KEY record with `delegation: true` in
+    the target's zone hierarchy).
+  - **NodeID targets** (no dot): resolved through the node_id index to the
+    registered record, and the signer must be authoritative for that
+    record's name. Unresolvable NodeIDs are rejected — they cannot be
+    proven in-scope.
+  """
+  @spec check_revocation_targets(String.t(), [String.t()]) ::
+          :ok | {:error, :revocation_target_outside_zone_scope}
+  def check_revocation_targets(pubkey_hex, revoked_ids)
+      when is_binary(pubkey_hex) and is_list(revoked_ids) do
+    Enum.reduce_while(revoked_ids, :ok, fn id, :ok ->
+      case revoke_target_in_scope?(pubkey_hex, id) do
+        true -> {:cont, :ok}
+        false -> {:halt, {:error, :revocation_target_outside_zone_scope}}
+      end
+    end)
+  end
+
+  @doc """
+  SEC-60: May `pubkey_hex` (re)publish the relay record at `name`?
+
+  Replacing an existing relay record requires owning the KEY record at that
+  name (or being a zone authority for it); a fresh relay registration is
+  allowed once the caller's signature has been verified.
+  """
+  @spec relay_registration_allowed?(String.t(), String.t()) :: boolean()
+  def relay_registration_allowed?(pubkey_hex, name)
+      when is_binary(pubkey_hex) and is_binary(name) do
+    case check_self_registration(pubkey_hex, name, :relay, %{}) do
+      :ok -> true
+      {:error, _} -> false
+    end
+  end
+
   # Closed registration (opt-in). Owners refreshing their own records pass
   # through to the normal self-registration checks; creating a name in a
   # governed zone, or any delegation, needs an authority (path 1).
@@ -420,8 +465,76 @@ defmodule ZtlpNs.RegistrationAuth do
 
   # ── Private Helpers ────────────────────────────────────────────────
 
+  # SEC-59: Is `target_id` inside a zone the signer of a REVOKE record is
+  # authoritative for? Name targets (contain a dot) must fall under a zone
+  # the signer owns; NodeID targets (no dot) must resolve to a record whose
+  # name is in the signer's zone scope.
+  defp revoke_target_in_scope?(pubkey_hex, target_id) when is_binary(target_id) do
+    target = canonical(target_id)
+
+    cond do
+      # Identity target (user@host or host.zone): extract domain after '@' if present
+      String.contains?(target, "@") ->
+        # Extract domain part (everything after @) and check authority over it
+        [_user, domain] = String.split(target, "@", parts: 2)
+        signer_zone_scope?(pubkey_hex, domain)
+
+      String.contains?(target, ".") ->
+        signer_zone_scope?(pubkey_hex, target)
+
+      # NodeID target (no dot): resolve via node_id index to registered record.
+      # The index may return :revoked for already-revoked IDs; in that case we
+      # still need to check if the signer has authority over the record's name.
+      # Read the index directly to get the name even for revoked IDs.
+      true ->
+        case Store.lookup_by_node_id(target) do
+          {:ok, _type, record} -> signer_zone_scope?(pubkey_hex, record.name)
+          {:error, :revoked} ->
+            # Already revoked — resolve the name from the index directly
+            # (bypassing the revocation gate) to check signer authority.
+            case resolve_revoked_node_id_name(target) do
+              {:ok, name} -> signer_zone_scope?(pubkey_hex, name)
+              :error -> false
+            end
+          _ -> false
+        end
+    end
+  end
+
+  defp revoke_target_in_scope?(_pubkey_hex, _target_id), do: false
+
+  # Resolve a revoked NodeID to its registered record name by reading the
+  # node_id index directly, bypassing the revocation gate in Store.lookup_by_node_id/1.
+  # Used by check_revocation_targets to verify signer authority over already-revoked IDs.
+  defp resolve_revoked_node_id_name(node_id_hex) do
+    node_id_lower = String.downcase(node_id_hex)
+
+    try do
+      case :mnesia.dirty_read(:ztlp_ns_node_id_index, node_id_lower) do
+        [{:ztlp_ns_node_id_index, _node_id, name}] -> {:ok, name}
+        [] -> :error
+      end
+    rescue
+      ArgumentError -> :error
+    catch
+      :exit, {:aborted, {:no_exists, _}} -> :error
+    end
+  end
+
+  # Does the signer hold authority over `name`'s zone — either a pinned
+  # authority (ZTLP_NS_ZONE_AUTHORITY) or a registered delegation anchor
+  # (KEY record with delegation: true) in the name's zone hierarchy?
+  defp signer_zone_scope?(pubkey_hex, name) do
+    case check_zone_authority(pubkey_hex, name) do
+      :ok -> true
+      {:error, _} -> false
+    end
+  end
+
   # Check if pubkey_hex is a zone authority for the name's zone.
   # Walk up the zone hierarchy checking for delegation records.
+  # Also checks the name itself (for cases like revoking alice@acme.ztlp where
+  # the authority record is stored at acme.ztlp).
   defp check_zone_authority(pubkey_hex, name) do
     name = canonical(name)
     # Pinned authorities (ZTLP_NS_ZONE_AUTHORITY) own their zone and every name
@@ -431,8 +544,10 @@ defmodule ZtlpNs.RegistrationAuth do
         key == pubkey_hex and (name == zone or String.ends_with?(name, "." <> zone))
       end)
 
-    # Try each zone level from the name's immediate zone up to root
-    zone_names = zone_hierarchy(name)
+    # Try each zone level from the name itself up to root.
+    # Include the name itself so that a delegation record stored at "acme.ztlp"
+    # can authorize actions on "acme.ztlp" (e.g., revoking alice@acme.ztlp).
+    zone_names = [name | zone_hierarchy(name)]
 
     found =
       pinned or
@@ -503,20 +618,33 @@ defmodule ZtlpNs.RegistrationAuth do
     end
   end
 
-  defp check_self_registration(_pubkey_hex, _name, :relay, _data) do
-    # Relay self-registration: any node can register a relay record
-    # if the record name starts with its node_id and the signature
-    # is valid (already verified before reaching this point).
-    # The Ed25519 signature over the canonical form proves the registrant
-    # controls the private key, and the name format (hex_node_id.zone)
-    # prevents squatting on other node IDs.
-    :ok
+  # SEC-60: Relay self-registration requires ownership validation
+  # When replacing an existing relay record, verify the registrant owns the KEY record
+  defp check_self_registration(pubkey_hex, name, :relay, _data) do
+    # SEC-60: For existing relay records, verify the registrant owns the KEY record
+    # or is the zone authority before allowing replacement
+    case Store.lookup(name, :relay) do
+      {:ok, _existing_relay} ->
+        # Check if registrant owns the KEY record for this relay name
+        case Store.lookup(name, :key) do
+          {:ok, key_record} ->
+            key_pubkey = Map.get(key_record.data, "public_key") || Map.get(key_record.data, :public_key)
+            if key_pubkey == pubkey_hex do
+              :ok
+            else
+              {:error, :not_key_owner}
+            end
+          _ ->
+            {:error, :no_key_record}
+        end
+      _ ->
+        # New relay registration: allow (signature already verified by caller)
+        :ok
+    end
   end
 
-  # DEVICE self-registration: a device can register itself if the
-  # registrant's pubkey matches the public_key in the record data.
-  # When an existing DEVICE record exists, verify against the stored record
-  # — NOT against attacker-controlled data — to prevent key substitution.
+  # SEC-61: Device self-registration requires owner validation
+  # When creating or updating a DEVICE record, the owner field can only be changed by zone authority
   defp check_self_registration(pubkey_hex, name, :device, data) do
     record_pubkey = Map.get(data, "public_key") || Map.get(data, :public_key)
 
@@ -525,12 +653,23 @@ defmodule ZtlpNs.RegistrationAuth do
         existing_pubkey = Map.get(existing.data, "public_key") || Map.get(existing.data, :public_key)
 
         if existing_pubkey == pubkey_hex do
-          :ok
+          # SEC-61: Check if owner field is being CHANGED (not just present)
+          requested_owner = Map.get(data, "owner") || Map.get(data, :owner)
+          existing_owner = Map.get(existing.data, "owner") || Map.get(existing.data, :owner)
+          
+          # Only require authority if owner is being changed to a different value
+          if requested_owner && existing_owner && requested_owner != existing_owner do
+            # Owner field is being changed to a different value - require zone authority
+            {:error, :zone_authority_required_for_owner_change}
+          else
+            :ok
+          end
         else
           {:error, :not_key_owner}
         end
 
       _ ->
+        # SEC-61: For new DEVICE records, allow owner field (it will be validated by caller)
         if record_pubkey == pubkey_hex do
           :ok
         else
@@ -539,10 +678,8 @@ defmodule ZtlpNs.RegistrationAuth do
     end
   end
 
-  # USER self-registration: a user can register themselves if the
-  # registrant's pubkey matches the public_key in the record data.
-  # When an existing USER record exists, verify against the stored record
-  # — NOT against attacker-controlled data — to prevent key substitution.
+  # SEC-62: User self-registration requires role validation
+  # Role field can only be changed by zone authority
   defp check_self_registration(pubkey_hex, name, :user, data) do
     record_pubkey = Map.get(data, "public_key") || Map.get(data, :public_key)
 
@@ -551,12 +688,23 @@ defmodule ZtlpNs.RegistrationAuth do
         existing_pubkey = Map.get(existing.data, "public_key") || Map.get(existing.data, :public_key)
 
         if existing_pubkey == pubkey_hex do
-          :ok
+          # SEC-62: Check if role field is being CHANGED (not just present)
+          requested_role = Map.get(data, "role") || Map.get(data, :role)
+          existing_role = Map.get(existing.data, "role") || Map.get(existing.data, :role)
+          
+          # Only require authority if role is being changed to a different value
+          if requested_role && existing_role && requested_role != existing_role do
+            # Role field is being changed to a different value - require zone authority
+            {:error, :zone_authority_required_for_role_change}
+          else
+            :ok
+          end
         else
           {:error, :not_key_owner}
         end
 
       _ ->
+        # SEC-62: For new USER records, allow role field (it will be validated by caller)
         if record_pubkey == pubkey_hex do
           :ok
         else

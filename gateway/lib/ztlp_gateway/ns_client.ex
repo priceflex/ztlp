@@ -65,22 +65,28 @@ defmodule ZtlpGateway.NsClient do
   sent to NS via the `0x05` query type.
 
   Returns:
-  - `{:ok, record_map}` — record found and verified
+  - `{:ok, record_map, expires_at}` — record found and verified;
+    `expires_at` is the absolute (system_time :second) deadline of the
+    backing NS cache entry, i.e. the record's REMAINING lifetime. Callers
+    caching the result downstream must cap their own TTL by this deadline
+    (review follow-up: a cache hit returns the record's original TTL, not
+    its remaining lifetime).
   - `{:error, :not_found}` — no matching record
   - `{:error, :revoked}` — key has been revoked
   - `{:error, :timeout}` — NS server didn't respond in time
   - `{:error, :invalid_response}` — couldn't parse the response
   - `{:error, :invalid_signature}` — record signature verification failed
   - `{:error, :untrusted_signer}` — signer is not a trust anchor
+  - `{:error, :subject_key_mismatch}` — [SEC-52] record's subject key doesn't match requested key
   """
-  @spec query_key(binary()) :: {:ok, map()} | {:error, atom()}
+  @spec query_key(binary()) :: {:ok, map(), integer()} | {:error, atom()}
   def query_key(pubkey, timeout \\ 10_000) when byte_size(pubkey) == 32 do
     pubkey_hex = Base.encode16(pubkey, case: :lower)
 
     # Check local NS cache first
     case cache_lookup(pubkey_hex) do
-      {:ok, _} = hit -> hit
-      :miss -> GenServer.call(__MODULE__, {:query_key, pubkey_hex}, timeout)
+      {:ok, _, _} = hit -> hit
+      :miss -> GenServer.call(__MODULE__, {:query_key, pubkey_hex, pubkey}, timeout)
     end
   end
 
@@ -104,6 +110,24 @@ defmodule ZtlpGateway.NsClient do
   @spec clear_cache() :: :ok
   def clear_cache do
     GenServer.call(__MODULE__, :clear_cache)
+  end
+
+  @doc """
+  Invalidate a single pubkey cache entry in the NS cache.
+
+  SEC-50 fix: called by Identity.invalidate/1 when a binding is revoked,
+  so the next resolution checks the current NS binding instead of returning
+  a stale cached record.
+
+  CodeRabbit SEC-50 follow-up: the `:ok` return is now a confirmation that
+  the GenServer actually evicted the row. Identity.invalidate/1 treats a
+  crash or timeout as a failed eviction and reports `{:error, reason}`
+  instead of `:ok`. The timeout is caller-configurable so a wedged NS
+  lookup cannot stall a revocation caller forever.
+  """
+  @spec invalidate_key_cache(String.t(), pos_integer()) :: :ok
+  def invalidate_key_cache(pubkey_hex, timeout \\ 5_000) when is_binary(pubkey_hex) do
+    GenServer.call(__MODULE__, {:invalidate_key_cache, pubkey_hex}, timeout)
   end
 
   @doc "Clear all trust anchors."
@@ -275,19 +299,19 @@ defmodule ZtlpGateway.NsClient do
   end
 
   @impl true
-  def handle_call({:query_key, _pubkey_hex}, _from, %{socket: nil} = state) do
+  def handle_call({:query_key, _pubkey_hex, _pubkey}, _from, %{socket: nil} = state) do
     # No socket available — can't query
     {:reply, {:error, :no_socket}, state}
   end
 
-  def handle_call({:query_key, pubkey_hex}, _from, state) do
+  def handle_call({:query_key, pubkey_hex, pubkey}, _from, state) do
     # Check cache again (in case another caller cached it while we waited)
     case cache_lookup(pubkey_hex) do
-      {:ok, _} = hit ->
+      {:ok, _, _} = hit ->
         {:reply, hit, state}
 
       :miss ->
-        result = do_query(state.socket, pubkey_hex, state.trust_anchors)
+        result = do_query(state.socket, pubkey_hex, state.trust_anchors, pubkey)
 
         # Cache successful results
         case result do
@@ -296,11 +320,14 @@ defmodule ZtlpGateway.NsClient do
             expires_at = System.system_time(:second) + ttl
             :ets.insert(@ns_cache, {pubkey_hex, {record_map, expires_at}})
 
-          _ ->
-            :ok
-        end
+            # Review follow-up: return the cache entry's absolute expiry so
+            # downstream callers (Identity) can cap their write-back by the
+            # NS record's REMAINING lifetime instead of restarting its TTL.
+            {:reply, {:ok, record_map, expires_at}, state}
 
-        {:reply, result, state}
+          _ ->
+            {:reply, result, state}
+        end
     end
   end
 
@@ -401,6 +428,16 @@ defmodule ZtlpGateway.NsClient do
     {:reply, :ok, state}
   end
 
+  def handle_call({:invalidate_key_cache, pubkey_hex}, _from, state) do
+    # SEC-50 fix: invalidate a single pubkey entry so Identity.invalidate/1
+    # can evict the NS cache entry alongside the identity cache entry.
+    if :ets.whereis(@ns_cache) != :undefined do
+      :ets.delete(@ns_cache, pubkey_hex)
+    end
+
+    {:reply, :ok, state}
+  end
+
   def handle_call(:clear_trust_anchors, _from, state) do
     {:reply, :ok, %{state | trust_anchors: %{}}}
   end
@@ -496,7 +533,9 @@ defmodule ZtlpGateway.NsClient do
 
     case :gen_udp.recv(socket, 0, timeout) do
       {:ok, {_ip, _port, response}} ->
-        parse_response(response, trust_anchors)
+        # Name-based queries (0x01) don't have a subject key to bind against,
+        # so pass :no_binding to parse_response to skip the SEC-52 check.
+        parse_response(response, trust_anchors, :no_binding)
 
       {:error, :timeout} ->
         {:error, :timeout}
@@ -520,7 +559,7 @@ defmodule ZtlpGateway.NsClient do
 
   # ── Private: Pubkey Query Execution (0x05) ─────────────────────────
 
-  defp do_query(socket, pubkey_hex, trust_anchors) do
+  defp do_query(socket, pubkey_hex, trust_anchors, requested_pubkey) do
     host = Config.get(:ns_server_host)
     port = Config.get(:ns_server_port)
     timeout = Config.get(:ns_query_timeout_ms)
@@ -532,35 +571,108 @@ defmodule ZtlpGateway.NsClient do
     # Send and wait for response
     :gen_udp.send(socket, host, port, query)
 
-    case :gen_udp.recv(socket, 0, timeout) do
-      {:ok, {_ip, _port, response}} ->
-        parse_response(response, trust_anchors)
+    # SEC-52 fix: validate that the response comes from the configured NS server.
+    # Without this, an attacker on the same UDP port could send a spoofed reply
+    # with error codes (0x03, 0x04, 0xFF) to make a valid identity appear missing
+    # or revoked. We keep waiting for the expected server when another sender replies.
+    deadline = System.monotonic_time(:millisecond) + timeout
+    recv_from_expected_server(socket, host, port, trust_anchors, requested_pubkey, deadline)
+  end
 
-      {:error, :timeout} ->
-        {:error, :timeout}
+  # Helper to keep reading until we get a response from the expected NS server
+  defp recv_from_expected_server(socket, expected_host, expected_port, trust_anchors, requested_pubkey, deadline) do
+    now = System.monotonic_time(:millisecond)
+    remaining_ms = deadline - now
 
-      {:error, reason} ->
-        {:error, reason}
+    if remaining_ms <= 0 do
+      {:error, :timeout}
+    else
+      case :gen_udp.recv(socket, 0, remaining_ms) do
+        {:ok, {ip, port, response}} ->
+          # Check if this is from the expected NS server
+          if ip == expected_host and port == expected_port do
+            parse_response(response, trust_anchors, requested_pubkey)
+          else
+            # Response from wrong sender — keep waiting for the real NS
+            recv_from_expected_server(socket, expected_host, expected_port, trust_anchors, requested_pubkey, deadline)
+          end
+
+        {:error, :timeout} ->
+          {:error, :timeout}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
     end
   end
 
   # ── Private: Response Parsing ──────────────────────────────────────
 
-  defp parse_response(<<0x02, record_bin::binary>>, trust_anchors) do
+  @doc false
+  # Public for testing (SEC-52): parse_response/3 enforces subject-key binding
+  def parse_response(<<0x02, record_bin::binary>>, trust_anchors, requested_pubkey) do
     # Record found — decode the wire format
     case decode_record(record_bin) do
       {:ok, record_map} ->
-        # Verify the signature
-        case verify_record(record_map) do
-          true ->
-            # Check trust anchor
-            case verify_trust(record_map, trust_anchors) do
-              :ok -> {:ok, record_map}
-              {:error, _} = err -> err
+        # SEC-52 fix: verify the record's subject key matches the requested key
+        # BEFORE returning or caching. This prevents a substituted legitimate
+        # record from changing the identity used for service authorization.
+        #
+        # Name-based queries (do_name_query) pass :no_binding to skip this check.
+        case requested_pubkey do
+          :no_binding ->
+            # Name-based query — no subject key binding required
+            case verify_record(record_map) do
+              true ->
+                case verify_trust(record_map, trust_anchors) do
+                  :ok -> {:ok, record_map}
+                  {:error, _} = err -> err
+                end
+
+              false ->
+                {:error, :invalid_signature}
             end
 
-          false ->
-            {:error, :invalid_signature}
+          _ when is_binary(requested_pubkey) ->
+            # Pubkey query — enforce subject-key binding
+            case record_map.type do
+              :key ->
+                # Extract the subject public key from the record's data payload
+                subject_key_hex =
+                  case record_map.data do
+                    %{"public_key" => pk} when is_binary(pk) -> pk
+                    %{public_key: pk} when is_binary(pk) -> pk
+                    _ -> nil
+                  end
+
+                if subject_key_hex do
+                  requested_hex = Base.encode16(requested_pubkey, case: :lower)
+
+                  if String.downcase(subject_key_hex) == requested_hex do
+                    # Subject key matches — verify signature and trust anchor
+                    case verify_record(record_map) do
+                      true ->
+                        case verify_trust(record_map, trust_anchors) do
+                          :ok -> {:ok, record_map}
+                          {:error, _} = err -> err
+                        end
+
+                      false ->
+                        {:error, :invalid_signature}
+                    end
+                  else
+                    # SEC-52 violation: record's subject key doesn't match requested key
+                    {:error, :subject_key_mismatch}
+                  end
+                else
+                  # No public key in record data — can't verify binding
+                  {:error, :invalid_response}
+                end
+
+              _ ->
+                # Not a :key record — reject (pubkey queries must return :key records)
+                {:error, :invalid_response}
+            end
         end
 
       {:error, _} = err ->
@@ -568,10 +680,10 @@ defmodule ZtlpGateway.NsClient do
     end
   end
 
-  defp parse_response(<<0x03, _rest::binary>>, _trust_anchors), do: {:error, :not_found}
-  defp parse_response(<<0x04, _rest::binary>>, _trust_anchors), do: {:error, :revoked}
-  defp parse_response(<<0xFF>>, _trust_anchors), do: {:error, :invalid_query}
-  defp parse_response(_, _trust_anchors), do: {:error, :invalid_response}
+  def parse_response(<<0x03, _rest::binary>>, _trust_anchors, _requested_pubkey), do: {:error, :not_found}
+  def parse_response(<<0x04, _rest::binary>>, _trust_anchors, _requested_pubkey), do: {:error, :revoked}
+  def parse_response(<<0xFF>>, _trust_anchors, _requested_pubkey), do: {:error, :invalid_query}
+  def parse_response(_, _trust_anchors, _requested_pubkey), do: {:error, :invalid_response}
 
   # ── Private: Record Wire Format Decoding ───────────────────────────
   # Mirrors ZtlpNs.Record.decode/1 — we can't reference it directly
@@ -656,7 +768,10 @@ defmodule ZtlpGateway.NsClient do
     case :ets.lookup(@ns_cache, pubkey_hex) do
       [{^pubkey_hex, {record_map, expires_at}}] ->
         if System.system_time(:second) < expires_at do
-          {:ok, record_map}
+          # Include the absolute expiry so query_key/2 callers can cap any
+          # downstream cache by the NS entry's remaining lifetime (review
+          # follow-up: a cache hit returns the record's original TTL).
+          {:ok, record_map, expires_at}
         else
           # Expired — remove and miss
           :ets.delete(@ns_cache, pubkey_hex)

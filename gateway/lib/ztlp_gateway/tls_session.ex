@@ -50,6 +50,8 @@ defmodule ZtlpGateway.TlsSession do
           backend_socket: port() | nil,
           sni: String.t() | nil,
           service: String.t() | nil,
+          matched_route: map() | nil,
+          route_security: map() | nil,
           identity: map() | nil,
           source: {tuple(), non_neg_integer()} | nil,
           started_at: integer(),
@@ -81,6 +83,7 @@ defmodule ZtlpGateway.TlsSession do
       |> check_revocation()
       |> extract_connection_info()
       |> resolve_backend()
+      |> resolve_route_security_state()
       |> check_policy()
       |> check_assurance()
       |> audit_connection_established()
@@ -138,6 +141,8 @@ defmodule ZtlpGateway.TlsSession do
       backend_socket: nil,
       sni: nil,
       service: nil,
+      matched_route: nil,
+      route_security: nil,
       identity: nil,
       source: source,
       started_at: System.monotonic_time(:millisecond),
@@ -266,13 +271,117 @@ defmodule ZtlpGateway.TlsSession do
   end
 
   defp resolve_backend(state) do
-    service = SniRouter.resolve(state.sni)
-    %{state | service: service}
+    # SEC-53 fix: use resolve_with_route to capture the matched route,
+    # so security settings follow the SELECTED route even when multiple
+    # hostnames share a service alias.
+    case SniRouter.resolve_with_route(state.sni) do
+      {:ok, service, route} ->
+        %{state | service: service, matched_route: route}
+
+      :error ->
+        # Fallback to legacy resolve/1 if resolve_with_route fails
+        # (shouldn't happen, but keep for safety)
+        service = SniRouter.resolve(state.sni)
+        %{state | service: service}
+    end
+  end
+
+  @doc """
+  Resolve security settings for a service, following alias resolution.
+
+  SEC-53 fix: when SniRouter.resolve_with_route/1 is used, the caller should
+  pass the matched route directly via resolve_route_security_from_route/1.
+  This function is kept for backward compatibility but is less reliable when
+  multiple hostnames share a service alias.
+
+  This function walks the route table to find which hostname maps to the given
+  service, then returns that route's security settings. If no route is found,
+  returns %{auth_mode: nil} to fail closed (session will be rejected).
+
+  ## Parameters
+  - `service` — the service name (possibly an alias from SNI resolution)
+
+  ## Returns
+  - `%{auth_mode: atom(), min_assurance: atom()}` — the resolved security settings
+  """
+  @spec resolve_route_security(String.t() | nil) :: map()
+  def resolve_route_security(nil), do: %{auth_mode: nil, min_assurance: nil}
+
+  def resolve_route_security(service) when is_binary(service) do
+    # First try exact match (service is the hostname itself)
+    case SniRouter.get_route(service) do
+      {:ok, route} ->
+        route_security_from_route(route)
+
+      {:error, :not_found} ->
+        # Service is an alias — walk all routes to find which hostname maps to it
+        routes = SniRouter.list_routes()
+
+        case Enum.find(routes, fn {_hostname, route} -> Map.get(route, :service) == service end) do
+          {_hostname, route} ->
+            route_security_from_route(route)
+
+          nil ->
+            # No route found for this service — fail closed
+            %{auth_mode: nil, min_assurance: nil}
+        end
+    end
+  end
+
+  @doc """
+  Resolve security settings from a matched route (SEC-53 preferred path).
+
+  When SniRouter.resolve_with_route/1 returns a matched route, use this
+  function to extract its security settings. This ensures that even when
+  multiple hostnames share a service alias, the SELECTED route's settings
+  are used rather than reconstructing from the service name.
+
+  ## Parameters
+  - `route` — the route map from SniRouter.resolve_with_route/1
+
+  ## Returns
+  - `%{auth_mode: atom(), min_assurance: atom()}` — the route's security settings
+  """
+  @spec resolve_route_security_from_route(map()) :: map()
+  def resolve_route_security_from_route(route) when is_map(route) do
+    %{
+      auth_mode: Map.get(route, :auth_mode),
+      min_assurance: Map.get(route, :min_assurance)
+    }
+  end
+
+  defp route_security_from_route(route) do
+    %{
+      auth_mode: Map.get(route, :auth_mode),
+      min_assurance: Map.get(route, :min_assurance)
+    }
+  end
+
+  defp resolve_route_security_state(state) do
+    # SEC-53 fix: if we have a matched_route from SNI resolution, use it directly.
+    # Otherwise fall back to the service-based lookup (legacy path).
+    security =
+      case Map.get(state, :matched_route) do
+        nil -> resolve_route_security(state.service)
+        route -> resolve_route_security_from_route(route)
+      end
+
+    %{state | route_security: security}
+  end
+
+  # Test seam: exposed route-bound backend selection (SEC-53 review
+  # follow-up). Mirrors the private backend_destination/1 used by
+  # connect_backend/1 so regression tests can verify that the backend
+  # destination follows the matched route rather than the alias lookup.
+  # Not part of the stable API.
+  @doc false
+  def __test_backend_destination__(state) do
+    backend_destination(state)
   end
 
   defp check_policy(state) do
     identity_str = identity_string(state.identity)
-    auth_mode = get_auth_mode(state.service, state.config)
+    auth_mode = get_auth_mode(state.route_security, state.config)
 
     if identity_str do
       unless PolicyEngine.authorize?(identity_str, state.service || "") do
@@ -292,8 +401,8 @@ defmodule ZtlpGateway.TlsSession do
   end
 
   defp check_assurance(state) do
-    min_assurance = get_min_assurance(state.service, state.config)
-    auth_mode = get_auth_mode(state.service, state.config)
+    min_assurance = get_min_assurance(state.route_security, state.config)
+    auth_mode = get_auth_mode(state.route_security, state.config)
 
     # In enforce mode, mTLS is required
     if auth_mode == :enforce and !identity_authenticated?(state.identity) do
@@ -328,7 +437,7 @@ defmodule ZtlpGateway.TlsSession do
   defp connect_backend(state) do
     backend_mode = get_backend_mode(state.service, state.config)
 
-    case SniRouter.backend_for(state.service) do
+    case backend_destination(state) do
       {:ok, {host, port}} ->
         case backend_mode do
           :tls ->
@@ -388,11 +497,66 @@ defmodule ZtlpGateway.TlsSession do
     end
   end
 
+  # SEC-53 fix (review follow-up): the backend destination must come from the
+  # SAME route that supplied the security settings. If a public route with
+  # `auth_mode: :passthrough` carries a service alias equal to a protected
+  # route's hostname, `SniRouter.backend_for/1`'s exact lookup would prefer
+  # the protected route's backend — letting an anonymous client reach it while
+  # the session only applied the public route's policy. When a matched route
+  # is available, resolve the backend from it directly; the alias-based
+  # lookup remains only as a legacy fallback for the `resolve/1` fallback path.
+  defp backend_destination(state) do
+    case Map.get(state, :matched_route) do
+      nil -> SniRouter.backend_for(state.service)
+      route -> parse_backend_address(Map.get(route, :backend))
+    end
+  end
+
+  # Parse a route's "host:port" backend string into {:ok, {ip, port}}.
+  # Mirrors SniRouter's private parse_backend/1 without depending on it.
+  #
+  # CodeRabbit follow-up: an unparseable host is REJECTED (:invalid_backend)
+  # instead of silently falling back to 127.0.0.1. The loopback default
+  # made a misconfigured backend like "db.internal:5432" connect to a local
+  # service on that port, applying the route's policy to a destination the
+  # operator never configured.
+  defp parse_backend_address(backend) when is_binary(backend) do
+    case String.split(backend, ":", parts: 2) do
+      [host, port_str] ->
+        with {port, ""} <- Integer.parse(port_str),
+             {:ok, addr} <- parse_host_address(host) do
+          {:ok, {addr, port}}
+        else
+          _ -> {:error, :invalid_backend}
+        end
+
+      _ ->
+        {:error, :invalid_backend}
+    end
+  end
+
+  defp parse_backend_address(_), do: {:error, :invalid_backend}
+
+  defp parse_host_address(host) do
+    case :inet.parse_address(to_charlist(host)) do
+      {:ok, addr} -> {:ok, addr}
+      _ -> :error
+    end
+  end
+
   defp start_bidirectional_proxy(state) do
     # Switch SSL socket to active mode for bidirectional streaming
     :ssl.setopts(state.ssl_socket, [{:active, true}])
 
-    injector = HttpHeaderInjector.stream_new(state.identity, state.service)
+    # SEC-53 fix: pass the matched_route into the injector so HTTP header
+    # injection follows the SAME route that supplied the backend and security
+    # settings. Previously the injector resolved config from state.service,
+    # which could be an alias pointing to a different route (e.g., an enforce
+    # route for protected.example using service alias public.example that also
+    # names a passthrough route). The injector would then select the passthrough
+    # route's config and forward requests unchanged, bypassing header stripping
+    # and identity injection on the protected backend path.
+    injector = HttpHeaderInjector.stream_new(state.identity, state.service, state.matched_route)
     # Enter the message receive loop
     proxy_receive_loop(Map.put(state, :http_injector, injector))
   end
@@ -548,7 +712,7 @@ defmodule ZtlpGateway.TlsSession do
           )
 
         :insufficient_assurance ->
-          min = get_min_assurance(state.service, state.config)
+          min = get_min_assurance(state.route_security, state.config)
           actual = state.identity && Map.get(state.identity, :assurance, :unknown)
           build_assurance_error_response(min, actual)
 
@@ -620,39 +784,52 @@ defmodule ZtlpGateway.TlsSession do
 
   defp to_assurance_atom(_), do: :unknown
 
-  defp get_min_assurance(service, config) when is_map(config) do
+  # SEC-53 fix: these helpers now take route_security (resolved settings)
+  # instead of service (which may be an alias that fails exact lookup).
+  # If route_security is nil, fall back to the service lookup (which may
+  # be nil/unknown for truly unknown services — fails closed).
+
+  defp get_min_assurance(route_security, config) when is_map(config) do
     case Map.get(config, :min_assurance) do
-      nil -> get_route_min_assurance(service)
-      val -> val
+      nil ->
+        if route_security do
+          Map.get(route_security, :min_assurance)
+        else
+          nil
+        end
+
+      val ->
+        val
     end
   end
 
-  defp get_min_assurance(service, _config), do: get_route_min_assurance(service)
-
-  defp get_route_min_assurance(nil), do: nil
-
-  defp get_route_min_assurance(service) do
-    case SniRouter.get_route(service) do
-      {:ok, route} -> Map.get(route, :min_assurance)
-      _ -> nil
+  defp get_min_assurance(route_security, _config) do
+    if route_security do
+      Map.get(route_security, :min_assurance)
+    else
+      nil
     end
   end
 
-  defp get_auth_mode(service, config) when is_map(config) do
+  defp get_auth_mode(route_security, config) when is_map(config) do
     case Map.get(config, :auth_mode) do
-      nil -> get_route_auth_mode(service)
-      val -> val
+      nil ->
+        if route_security do
+          Map.get(route_security, :auth_mode, :passthrough)
+        else
+          :passthrough
+        end
+
+      val ->
+        val
     end
   end
 
-  defp get_auth_mode(service, _config), do: get_route_auth_mode(service)
-
-  defp get_route_auth_mode(nil), do: :passthrough
-
-  defp get_route_auth_mode(service) do
-    case SniRouter.get_route(service) do
-      {:ok, route} -> Map.get(route, :auth_mode, :passthrough)
-      _ -> :passthrough
+  defp get_auth_mode(route_security, _config) do
+    if route_security do
+      Map.get(route_security, :auth_mode, :passthrough)
+    else
+      :passthrough
     end
   end
 

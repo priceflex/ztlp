@@ -39,6 +39,11 @@ module Api
       skip_forgery_protection
       skip_before_action :require_authentication
       before_action :require_gateway_auth!
+      # SEC-30: creating networks is a privileged write — read_only
+      # gateway admins must not be able to provision zones.
+      before_action :require_gateway_write_access!
+      # SEC-31: cross-origin state-change guard — see ApplicationController.
+      before_action :reject_cross_origin_state_changes!
 
       # Mirrors Network model + EnsureNetworkFromEnv zone validation.
       ZONE_FORMAT = /\A[a-z0-9]([a-z0-9\-\.]*[a-z0-9])?\z/.freeze
@@ -77,7 +82,7 @@ module Api
             network_id:  network.id,
             zone:        network.zone,
             name:        network.name,
-            admin_email: current_admin&.email
+            admin_email:   (@gateway_authenticated_admin || current_admin)&.email
           },
           ip_address: request.remote_ip
         )
@@ -88,9 +93,23 @@ module Api
       private
 
       def require_gateway_auth!
-        return if trusted_gateway_admin
+        admin = trusted_gateway_admin
+        @gateway_authenticated_admin = admin
+        return if admin
 
         render json: { error: "unauthorized" }, status: :unauthorized
+      end
+
+      # SEC-30/PR201: check the gateway-authenticated admin, not
+      # `current_admin` (which prefers the cookie session).
+      def require_gateway_write_access!
+        admin = @gateway_authenticated_admin || current_admin
+        return unless admin&.read_only?
+
+        render json: {
+          error: "forbidden",
+          message: "Read-only admins do not have write access to this endpoint."
+        }, status: :forbidden
       end
 
       # Resolve UNIQUE(name) collisions the same way EnsureNetworkFromEnv does:

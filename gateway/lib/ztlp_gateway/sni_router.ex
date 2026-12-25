@@ -59,6 +59,33 @@ defmodule ZtlpGateway.SniRouter do
   end
 
   @doc """
+  Resolve an SNI hostname to the matched route and its service name.
+
+  SEC-53 fix: returns both the service name AND the full route configuration
+  so that TlsSession can carry the SELECTED route's security settings
+  (auth_mode, min_assurance) forward, rather than trying to reconstruct them
+  from the service alias later.
+
+  Returns `{:ok, service_name, route_map}` or `:error`.
+  """
+  @spec resolve_with_route(charlist() | String.t() | nil) :: {:ok, String.t(), map()} | :error
+  def resolve_with_route(nil), do: :error
+  def resolve_with_route(hostname) when is_list(hostname), do: resolve_with_route(to_string(hostname))
+  def resolve_with_route(hostname) when is_binary(hostname) do
+    case :ets.lookup(@table, hostname) do
+      [{^hostname, route}] ->
+        {:ok, Map.get(route, :service, hostname), route}
+
+      [] ->
+        # Try wildcard match
+        case find_wildcard_match(hostname) do
+          nil -> :error
+          route -> {:ok, Map.get(route, :service, hostname), route}
+        end
+    end
+  end
+
+  @doc """
   Get the backend host:port for a service.
 
   Returns `{:ok, {host_tuple, port}}` or `{:error, :no_route}`.

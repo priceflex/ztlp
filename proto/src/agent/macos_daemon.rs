@@ -9,7 +9,7 @@
 //! - **pure planning** (`macos_startup_plan`, `generate_launchdaemon_plist`,
 //!   `vip_needs_loopback_alias`) — no I/O, unit-tested on every platform;
 //! - **execution** (`MacosAction::command`, `execute`) — shells out to
-//!   `ifconfig` / `security` / `chgrp`; only ever *invoked* from
+//!   `ifconfig` / `security` / `chown`; only ever *invoked* from
 //!   `daemon.rs` behind `cfg!(target_os = "macos")`.
 //!
 //! Nothing here is reachable from the Windows NRPT block or the Linux
@@ -288,9 +288,11 @@ pub enum MacosAction {
     /// arbitrary local account can't read the daemon's bearer token and
     /// call privileged control commands (e.g. `enroll`) as if it were the
     /// GUI. Resolved via `scutil` at execute time (`console_user_name`);
-    /// falls back to `chgrp staff`/`0640` ONLY if no console user can be
-    /// determined (e.g. nobody is logged in at the console yet) so the
-    /// daemon doesn't leave the token unreadable by anyone at all.
+    /// when no console user can be determined (e.g. nobody is logged in at
+    /// the console yet) the token stays root-owned 0600 — SEC-81 (CR-72):
+    /// failure to identify the authorized account must never BROADEN access
+    /// to the credential. The grant is re-applied as soon as a console user
+    /// is resolved.
     TokenGuiReadable(PathBuf),
 }
 
@@ -371,10 +373,11 @@ impl MacosAction {
 
     /// All shell commands this action runs, in order.
     ///
-    /// `TokenGuiReadable` here renders the FALLBACK form (`chgrp staff` +
-    /// `chmod 0640`, used only when no console user can be resolved at
-    /// runtime) purely for unit testing; `execute()` resolves the real
-    /// console user first and calls [`token_owner_commands`] directly.
+    /// `TokenGuiReadable` here renders the FALLBACK form (root:wheel +
+    /// `chmod 0600`, used only when no console user can be resolved at
+    /// runtime — SEC-81: the token is NEVER group-readable) purely for unit
+    /// testing; `execute()` resolves the real console user first and calls
+    /// [`token_owner_commands`] directly.
     pub fn commands(&self) -> Vec<Vec<String>> {
         match self {
             MacosAction::TokenGuiReadable(p) => token_owner_commands(None, p),
@@ -402,9 +405,9 @@ impl MacosAction {
                 match &user {
                     Some(u) => info!("macOS: restricting agent.token to console user `{u}` only"),
                     None => warn!(
-                        "macOS: no console user resolved — falling back to chgrp staff/0640 \
-                         for agent.token (CWE-732: broader than intended, but still root-only \
-                         to write and not world-readable)"
+                        "macOS: no console user resolved — keeping agent.token root-only \
+                         (0600); the grant is re-applied once a console user is resolved \
+                         (SEC-81: never broaden the token to the staff group)"
                     ),
                 }
                 for cmd in token_owner_commands(user.as_deref(), p) {
@@ -430,11 +433,15 @@ impl MacosAction {
 /// (`0600`); it only matters for the OWNER bit, which is the named user.
 ///
 /// Fallback (`user = None`, no console user resolvable — e.g. daemon started
-/// before anyone logs in): `chgrp staff` + `chmod 0640`, same as before this
-/// fix. This is broader (any `staff`-group local account can read the token,
-/// CWE-732) but keeps the control API usable rather than locking everyone
-/// out; `execute()` logs a warning whenever this path is taken so it's
-/// visible in `agent.stderr.log`, not a silent security regression.
+/// before anyone logs in): SEC-81 (CR-72) fix — the token stays ROOT-OWNED
+/// with mode 0600. The old fallback (`chgrp staff` + `chmod 0640`) granted
+/// every local `staff` account read access to a credential meant for the
+/// console user, letting any of them authenticate enrollment and
+/// service-control requests on the loopback control listener. Failure to
+/// identify the authorized account must NOT broaden access to the
+/// credential: root-only is the safe default, and the ACL grant is applied
+/// (and re-applied by the periodic refresher) as soon as a console user is
+/// resolved.
 fn token_owner_commands(user: Option<&str>, path: &Path) -> Vec<Vec<String>> {
     let p = path.to_string_lossy().to_string();
     match user {
@@ -442,11 +449,77 @@ fn token_owner_commands(user: Option<&str>, path: &Path) -> Vec<Vec<String>> {
             vec!["chown".into(), format!("{u}:staff"), p.clone()],
             vec!["chmod".into(), "0600".into(), p],
         ],
+        // SEC-81: root:wheel + 0600 — never group-readable.
         None => vec![
-            vec!["chgrp".into(), "staff".into(), p.clone()],
-            vec!["chmod".into(), "0640".into(), p],
+            vec!["chown".into(), "root:wheel".into(), p.clone()],
+            vec!["chmod".into(), "0600".into(), p],
         ],
     }
+}
+
+/// SEC-81 follow-up (PR #205 fix #7): re-apply the token grant every 30s
+/// while the root daemon runs, so a user who logs in AFTER the daemon
+/// started (boot autostart precedes logon) still gets read access. The
+/// one-shot [`MacosAction::TokenGuiReadable`] startup step resolves the
+/// console user ONCE; before any login it correctly falls back to the
+/// root-owned 0600 form — but nothing ever re-applied the user grant, so
+/// the desktop app could not authenticate until a daemon restart. This
+/// refresher keeps the SEC-81 guarantee (never broaden to group-readable
+/// 0640; the grant is always `chown <user>:staff` + `chmod 0600`, i.e.
+/// exactly ONE owner) while making later logins work. Mirrors
+/// `windows_daemon::spawn_token_acl_refresher`. Single thread per
+/// process; the action is idempotent. No-op off macOS.
+pub fn spawn_token_acl_refresher(token_path: PathBuf) {
+    #[cfg(target_os = "macos")]
+    {
+        static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("ztlp-token-grant".into())
+            .spawn(move || {
+                let mut last: Option<String> = None;
+                loop {
+                    let now = console_user_name();
+                    if now != last {
+                        if let Some(user) = &now {
+                            // PR #205 review fix #6: apply the grant to the SAME
+                            // resolved user as this lookup and record `last` only
+                            // after the grant succeeds. A transient `scutil`
+                            // failure inside the action (its own lookup returning
+                            // None -> root:wheel fallback) previously still
+                            // recorded `last = Some(A)`, so later polls skipped
+                            // the action and the GUI never got its grant back.
+                            // Failed grants stay eligible for retry.
+                            // PR #205 review fix #5 (CodeRabbit minor): invalidate
+                            // the cached grant after a partially failed update.
+                            // If chown succeeds but chmod fails, ownership has
+                            // already changed, so `last` must be cleared to force
+                            // a retry even if the console returns to the prior user.
+                            let ok = token_grant_applied_to(token_path.as_path(), user);
+                            if ok {
+                                last = now;
+                            } else {
+                                // Partial progress: chown may have succeeded while
+                                // chmod failed. Invalidate the cache so the next poll
+                                // retries even if the owner returns to `last`.
+                                last = None;
+                            }
+                        } else {
+                            // No console user: root-only 0600 fallback, and it is
+                            // recorded (nothing to retry — the refresher will
+                            // re-run when a user logs in and `now` changes).
+                            MacosAction::TokenGuiReadable(token_path.clone()).execute();
+                            last = now;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                }
+            });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = token_path;
 }
 
 /// Resolve the current console (GUI-logged-in) user via `scutil`, the same
@@ -496,6 +569,49 @@ fn run_cmd(argv: &[&str]) {
             String::from_utf8_lossy(&o.stderr).trim()
         ),
         Err(e) => warn!("macOS: could not run `{}`: {e}", argv.join(" ")),
+    }
+}
+
+/// PR #205 review fix #6: apply the token grant to a specific resolved user
+/// and return whether it succeeded. Used by the refresher loop so `last` is
+/// recorded only after success (prevents transient `scutil` failures from
+/// suppressing retries). The grant is `chown <user>:staff` + `chmod 0600`;
+/// it counts as applied only when BOTH commands succeed.
+#[cfg(target_os = "macos")]
+fn token_grant_applied_to(path: &std::path::Path, user: &str) -> bool {
+    let cmds = token_owner_commands(Some(user), path);
+    let mut all_ok = !cmds.is_empty();
+    for cmd in &cmds {
+        let argv: Vec<&str> = cmd.iter().map(String::as_str).collect();
+        if !run_cmd_checked(&argv) {
+            all_ok = false;
+        }
+    }
+    all_ok
+}
+
+/// PR #205 review fix #6: variant of `run_cmd` that returns success/failure
+/// so the token-grant refresher can record `last` ONLY after a successful
+/// grant (prevents a transient `scutil` failure from suppressing retries).
+fn run_cmd_checked(argv: &[&str]) -> bool {
+    match Command::new(argv[0]).args(&argv[1..]).output() {
+        Ok(o) if o.status.success() => {
+            info!("macOS: ran `{}`", argv.join(" "));
+            true
+        }
+        Ok(o) => {
+            warn!(
+                "macOS: `{}` exited {} (continuing): {}",
+                argv.join(" "),
+                o.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            false
+        }
+        Err(e) => {
+            warn!("macOS: could not run `{}`: {e}", argv.join(" "));
+            false
+        }
     }
 }
 
@@ -552,36 +668,40 @@ pub fn is_root() -> bool {
     }
 }
 
-/// Whether `agent.token` is readable by the currently-logged-in console
-/// user (the GUI process's owner), in addition to root. `None` when no
-/// console user can be resolved (nobody logged in yet) — callers must
-/// treat that as "unknown", not "false" (mirrors the `execute()` fallback
-/// tolerance: the token still works for root/the daemon, just hasn't been
-/// shared with a human yet).
+/// Whether `agent.token` has been granted to the currently-logged-in
+/// console user (the GUI process's owner), in addition to root. `None`
+/// when no console user can be resolved (nobody logged in yet) — callers
+/// must treat that as "unknown", not "false".
 ///
-/// Implemented as: console user exists AND the file's group is `staff`
-/// (the macOS default for files we created with `chgrp staff`) — the same
-/// two facts `token_owner_commands`' happy-path branch produces. A file
-/// that exists but has no console user, or a console user with no matching
-/// group grant, is `Some(false)`.
+/// SEC-81 (CR-72): `token_owner_commands` now chowns the token to the
+/// console user (`chown <user>:staff` + `chmod 0600`) on the happy path,
+/// so "shared with the GUI" == the file's OWNER is that console user (and
+/// the mode stays owner-only 0600). The old 0640/group-readable signal is
+/// gone: the token is never group-readable now.
 #[cfg(target_os = "macos")]
 pub fn token_shared_with_gui(token_path: &std::path::Path) -> Option<bool> {
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::fs::PermissionsExt;
     let user = console_user_name()?;
     let meta = std::fs::metadata(token_path).ok()?;
-    let _ = user; // the user's actual group membership would require a
-                  // `id -gn` shell-out; for the wizard's purposes "a
-                  // console user IS logged in and the token file exists
-                  // with non-0600 perms" is a sufficient signal, matching
-                  // how `execute()`'s happy path already reasons about it.
+    // Resolve the console user's uid and compare it with the file owner.
+    let owner_uid = meta.uid();
+    let user_uid = console_user_uid().unwrap_or(u32::MAX);
     let mode = meta.permissions().mode();
-    // 0640 = rw-r----- (root owner, group-readable, others-none) — the
-    // exact mode token_owner_commands(None) produces when no console user
-    // is resolved. 0644/0640-with-console-user both mean "shared".
-    let readable_by_group = mode & 0o040 != 0;
-    let not_world_readable = mode & 0o004 == 0;
-    Some(readable_by_group && not_world_readable)
+    // Shared == owned by the console user AND owner-only (0600): the exact
+    // state token_owner_commands(Some(user), ..) produces.
+    Some(owner_uid == user_uid && mode & 0o777 == 0o600)
+}
+
+/// The console user's uid via `id -u <name>`; `None` on any failure.
+#[cfg(target_os = "macos")]
+fn console_user_uid() -> Option<u32> {
+    let name = console_user_name()?;
+    let out = Command::new("id").arg("-u").arg(&name).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
 #[cfg(test)]
@@ -919,26 +1039,40 @@ mod tests {
     }
 
     #[test]
-    fn token_gui_readable_fallback_commands_render_chgrp_staff_and_chmod_0640() {
+    fn token_gui_readable_fallback_commands_keep_the_token_root_only_0600() {
         // commands() is the pure/testable FALLBACK form (no console user
         // resolvable). execute() calls token_owner_commands(Some(user), ..)
         // directly when a console user IS found — see the tests below.
+        // SEC-81 (CR-72): the fallback must NOT hand the token to the staff
+        // group — it stays root:wheel 0600 (the old chgrp staff/0640 let any
+        // local staff account read the control bearer).
         let a = MacosAction::TokenGuiReadable(PathBuf::from("/x/agent.token"));
         assert_eq!(
             a.commands(),
             vec![
                 vec![
-                    "chgrp".to_string(),
-                    "staff".to_string(),
+                    "chown".to_string(),
+                    "root:wheel".to_string(),
                     "/x/agent.token".to_string()
                 ],
                 vec![
                     "chmod".to_string(),
-                    "0640".to_string(),
+                    "0600".to_string(),
                     "/x/agent.token".to_string()
                 ],
             ]
         );
+        // No group-read bit under any circumstance.
+        for cmd in a.commands() {
+            assert!(
+                !cmd.iter().any(|a| a == "chgrp"),
+                "fallback must not chgrp: {cmd:?}"
+            );
+            assert!(
+                !cmd.iter().any(|a| a == "0640"),
+                "fallback must not chmod 0640: {cmd:?}"
+            );
+        }
     }
 
     #[test]
@@ -964,23 +1098,26 @@ mod tests {
     }
 
     #[test]
-    fn token_owner_commands_without_console_user_falls_back_to_staff_group() {
+    fn token_owner_commands_without_console_user_stays_root_owned_0600() {
+        // SEC-81 (CR-72): with no console user resolvable the token must
+        // stay root:wheel 0600 — never chgrp staff / 0640.
         let cmds = token_owner_commands(None, &PathBuf::from("/x/agent.token"));
         assert_eq!(
             cmds,
             vec![
                 vec![
-                    "chgrp".to_string(),
-                    "staff".to_string(),
+                    "chown".to_string(),
+                    "root:wheel".to_string(),
                     "/x/agent.token".to_string()
                 ],
                 vec![
                     "chmod".to_string(),
-                    "0640".to_string(),
+                    "0600".to_string(),
                     "/x/agent.token".to_string()
                 ],
             ]
         );
+        assert!(!cmds.iter().any(|c| c.contains(&"chgrp".to_string())));
     }
 
     #[test]

@@ -3,6 +3,9 @@
 class ZtlpGroupsController < ApplicationController
   before_action :set_network
   before_action :set_group, only: [:show, :destroy, :add_member, :remove_member]
+  # SEC-38: group and membership mutations are write actions — read_only
+  # accounts must not be able to create, delete, or repopulate groups.
+  before_action :require_write_access, only: [:create, :destroy, :add_member, :remove_member]
 
   def index
     @groups = @network.ztlp_groups.includes(:group_memberships).order(:name)
@@ -76,6 +79,14 @@ class ZtlpGroupsController < ApplicationController
 
   def set_network
     @network = Network.find(params[:network_id])
+  end
+
+  # SEC-38: deny write access to read_only users.
+  def require_write_access
+    if current_admin&.read_only?
+      redirect_to network_ztlp_groups_path(@network),
+        alert: "You don't have permission to modify groups."
+    end
   end
 
   def set_group

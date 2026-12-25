@@ -281,8 +281,11 @@ class SshProvisionerTest < ActiveSupport::TestCase
   # ── Config edge cases ──────────────────────────────────────
 
   test "NS config without peers has no CLUSTER_PEERS line" do
-    # Create a network with only one NS machine
-    net = Network.create!(name: "solo", zone: "solo.ztlp", status: "active")
+    # Create a network with only one NS machine.
+    # SEC-41: provisioning an NS now fails closed without an enrollment
+    # secret, so the network must carry one before generating config.
+    net = Network.create!(name: "solo", zone: "solo.ztlp", status: "active",
+                          enrollment_secret_ciphertext: SecureRandom.hex(32))
     solo_ns = net.machines.create!(
       hostname: "solo-ns", ip_address: "10.0.0.1", roles: "ns",
       ssh_port: 22, ssh_user: "root", ssh_auth_method: "key",

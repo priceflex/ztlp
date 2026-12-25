@@ -361,7 +361,13 @@ class HealthChecker
     when "password"
       opts[:password] = @machine.ssh_password_ciphertext
     when "agent"
-      opts[:forward_agent] = true
+      # SEC-39: health checks authenticate with the LOCAL SSH agent via
+      # `auth_agent` (net-ssh default when no keys/password are given) —
+      # forwarding the agent to the remote host would hand the remote
+      # host a signing oracle for OTHER systems that trust the same
+      # identity, and the machine's ip_address is admin-editable. Never
+      # forward: the local agent authenticates the connection itself.
+      nil
     end
 
     opts

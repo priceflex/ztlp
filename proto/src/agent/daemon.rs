@@ -455,20 +455,66 @@ pub(crate) fn forget_peer_candidates(ztlp_name: &str) {
 // Same process-wide pattern as the candidate cache: the resolver publishes
 // what the verified NS record says about each gateway's QUIC certificate;
 // `connect_tunnel` dials with it on a cache hit.
+//
+// PR #205 review fix #2 (CodeRabbit major, CWE-863): the cached expectation
+// must carry the authorization that produced it — the minimum expiry of all
+// LIVE covering grants in the store at resolve time. `grant_backing_store_is_live`
+// alone is insufficient: a non-expiring home grant keeps it true after the
+// delegate expires, so the cache could persist forever using a delegate's
+// authorization. Instead, stamp `grant_expiry: Option<u64>` (None = home/never
+// expires, Some(t) = earliest live covering grant's expiry) and re-validate on
+// every cache hit: a strict dial with `grant_expiry = Some(t)` where `now >= t`
+// forces a fresh resolve, even if a different live grant covers the name.
 static PEER_CERTS: std::sync::OnceLock<
-    std::sync::RwLock<std::collections::HashMap<String, crate::quic_transport::CertExpectation>>,
+    std::sync::RwLock<std::collections::HashMap<String, CachedCertExpectation>>,
 > = std::sync::OnceLock::new();
 
-fn cert_cache() -> &'static std::sync::RwLock<
-    std::collections::HashMap<String, crate::quic_transport::CertExpectation>,
-> {
+/// Cached cert expectation + the backing grant's expiry (SEC-82 enforcement).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedCertExpectation {
+    /// The expectation as published by the resolver.
+    expect: crate::quic_transport::CertExpectation,
+    /// PR #205 fix #2: the earliest unix-time expiry among all LIVE covering
+    /// grants at resolve time. `None` = home server (never expires). A strict
+    /// cached dial must re-validate: if `now >= Some(t)`, the delegate that
+    /// authorized this expectation has expired — discard and resolve fresh,
+    /// even if another live grant (e.g. home) now covers the name.
+    grant_expiry: Option<u64>,
+}
+
+fn cert_cache(
+) -> &'static std::sync::RwLock<std::collections::HashMap<String, CachedCertExpectation>> {
     PEER_CERTS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
 }
 
 /// Record the certificate expectation for `ztlp_name` (resolver).
+///
+/// PR #205 fix #2: stamp the cached expectation with the minimum expiry of
+/// all LIVE covering grants (the backing authorization). The dial path
+/// re-checks this expiry before reusing a strict cached expectation.
 pub(crate) fn set_peer_cert(ztlp_name: &str, expect: &crate::quic_transport::CertExpectation) {
+    set_peer_cert_with_store(ztlp_name, expect, &super::ns_trust::load_cached().ok());
+}
+
+/// PR #205 fix #2: [`set_peer_cert`] with an explicit trust store (tests).
+/// When `store` is `None` (no trust file / load error) the stamp is `None`
+/// (home-like): the dial path then relies on the strict + liveness checks.
+fn set_peer_cert_with_store(
+    ztlp_name: &str,
+    expect: &crate::quic_transport::CertExpectation,
+    store: &Option<super::ns_trust::NsTrustStore>,
+) {
+    let grant_expiry = store
+        .as_ref()
+        .and_then(|s| grant_expiry_for_name(s, ztlp_name));
     if let Ok(mut g) = cert_cache().write() {
-        g.insert(ztlp_name.to_ascii_lowercase(), expect.clone());
+        g.insert(
+            ztlp_name.to_ascii_lowercase(),
+            CachedCertExpectation {
+                expect: expect.clone(),
+                grant_expiry,
+            },
+        );
     }
 }
 
@@ -478,11 +524,78 @@ fn forget_peer_cert(ztlp_name: &str) {
     }
 }
 
+/// PR #205 fix #2: the earliest expiry among all LIVE covering grants in
+/// `store` for `ztlp_name`. Returns:
+/// - `None` if a home server covers the name (never expires, safe to reuse);
+/// - `Some(t)` for a delegate with the earliest live covering grant's expiry
+///   (dial path re-checks: `now >= t` forces fresh resolve);
+/// - `Some(0)` if NO live grant covers the name (expired delegate — treat as
+///   already expired so the dial path discards the cache and resolves fresh).
+fn grant_expiry_for_name(store: &super::ns_trust::NsTrustStore, ztlp_name: &str) -> Option<u64> {
+    let now = super::ns_trust::now_unix();
+    let mut min_expiry: Option<u64> = None;
+    let mut any_live = false;
+    for s in &store.servers {
+        for z in s.zones() {
+            if !super::ns_trust::zone_covers(&z, ztlp_name) {
+                continue;
+            }
+            // Home server: never expires, so the cache is backed indefinitely.
+            if s.home {
+                return None;
+            }
+            // Delegate: check this zone's grant validity.
+            if s.grant_valid_for(&z, now) {
+                any_live = true;
+                // Grant is live; find its expiry.
+                if let Some(g) = s
+                    .grants
+                    .iter()
+                    .find(|g| g.zone == z && g.expires_at.is_some())
+                {
+                    let exp = g.expires_at.unwrap();
+                    min_expiry = Some(min_expiry.map_or(exp, |cur| cur.min(exp)));
+                }
+            }
+        }
+    }
+    // No live grant covers the name: treat as expired (Some(0)) so the dial
+    // path discards the cached expectation and resolves fresh.
+    if !any_live {
+        return Some(0);
+    }
+    min_expiry
+}
+
+/// PR #205 review fix #9 (CodeRabbit security, CWE-863): is any LIVE (still
+/// valid) grant in `store` covering `ztlp_name`? Used by the cached-dial path
+/// to drop a cached `Verified` cert expectation whose delegate grant has
+/// expired — a dial after expiry must resolve fresh, not reuse the old
+/// fingerprint. A home server (never expires) or a delegate with a live
+/// grant covering the name returns true; otherwise false.
+fn grant_backing_store_is_live(store: &super::ns_trust::NsTrustStore, ztlp_name: &str) -> bool {
+    let now = super::ns_trust::now_unix();
+    store.servers.iter().any(|s| {
+        s.zones()
+            .iter()
+            .any(|z| super::ns_trust::zone_covers(z, ztlp_name) && s.grant_valid_for(z, now))
+    })
+}
+
 fn cached_peer_cert(ztlp_name: &str) -> Option<crate::quic_transport::CertExpectation> {
-    cert_cache()
-        .read()
-        .ok()
-        .and_then(|g| g.get(&ztlp_name.to_ascii_lowercase()).cloned())
+    cert_cache().read().ok().and_then(|g| {
+        g.get(&ztlp_name.to_ascii_lowercase())
+            .map(|e| e.expect.clone())
+    })
+}
+
+/// PR #205 fix #2: should a cached expectation be discarded because its
+/// backing grant has expired? True iff the cached entry carries
+/// `grant_expiry = Some(t)` AND `now >= t`. `None` (home-backed) never forces
+/// a re-resolve on time alone.
+fn cached_cert_expired(c: &CachedCertExpectation) -> bool {
+    c.grant_expiry
+        .is_some_and(|exp| super::ns_trust::now_unix() >= exp)
 }
 
 /// Should a cache hit be dialed as-is, or resolved fresh first? A device
@@ -1445,6 +1558,13 @@ pub async fn run_unenrolled_standby(
             MacosAction::LoopbackAlias(ip).execute();
         }
         MacosAction::TokenGuiReadable(token_path.to_path_buf()).execute();
+        // PR #205 fix #7 (SEC-81): the one-shot grant above resolves the
+        // console user ONCE — before any login it falls back to root:wheel
+        // 0600 and the later-login user would never get the token grant.
+        // Re-apply it periodically while standby runs (mirrors the Windows
+        // `spawn_token_acl_refresher` just below); never broadens the
+        // fallback (still chown <user> + 0600, single owner).
+        crate::agent::macos_daemon::spawn_token_acl_refresher(token_path.to_path_buf());
     }
     // Windows service: grant the console user read on agent.token BEFORE
     // enrollment. Previously this ran only in the full daemon (identity
@@ -2001,6 +2121,14 @@ pub async fn run_daemon_with_hooks(
     if let Some(mut i) = macos_inputs {
         i.dns_listen = effective_dns_listen.clone();
         crate::agent::macos_daemon::run_startup_post_bind(&i);
+        // PR #205 fix #7 (SEC-81): phase 2's TokenGuiReadable grant is
+        // one-shot; keep re-applying it so a user who logs in AFTER the
+        // root daemon started (boot autostart precedes logon) still gets
+        // token read access. Mirrors the Windows standby/full-daemon
+        // token ACL refreshers; the fallback stays root-only 0600 — never
+        // group-readable 0640.
+        #[cfg(target_os = "macos")]
+        crate::agent::macos_daemon::spawn_token_acl_refresher(config::default_token_path());
     }
 
     // ── Windows service startup (CA trust, NRPT, token ACL) — Phase D
@@ -4566,6 +4694,107 @@ mod tests {
         super::forget_peer_candidates("cert.CACHE.ztlp");
         assert_eq!(super::cached_peer_cert("cert.cache.ztlp"), None);
     }
+
+    /// PR #205 fix #2 (CodeRabbit major, CWE-863): the cached cert
+    /// expectation must carry the expiry of the grant that AUTHORIZED it,
+    /// and a strict cache hit whose stamped expiry has passed must be
+    /// discarded even when a DIFFERENT live grant (e.g. the never-expiring
+    /// home grant) covers the name. These tests pin the stamping + expiry
+    /// semantics of `grant_expiry_for_name` / `cached_cert_expired`.
+    #[test]
+    fn grant_expiry_stamped_from_live_delegate_grant() {
+        use crate::agent::ns_trust::{NsServerTrust, NsTrustStore, ZoneGrant};
+        // A delegate with a live grant for example.ztlp expiring far in the
+        // future (year 2100). Use a large timestamp so the grant is unambiguously live.
+        let far_future = 4_102_444_800; // 2100-01-01T00:00:00Z
+        let store = NsTrustStore {
+            servers: vec![NsServerTrust {
+                addr: "203.0.113.20:23096".into(),
+                key: [2; 32],
+                home: false,
+                grants: vec![ZoneGrant {
+                    zone: "example.ztlp".into(),
+                    expires_at: Some(far_future),
+                }],
+            }],
+        };
+        // The stamp is the delegate's expiry (Some(far_future)), NOT None.
+        assert_eq!(
+            super::grant_expiry_for_name(&store, "gw.example.ztlp"),
+            Some(far_future)
+        );
+        // A live expectation (now < far_future) is NOT expired.
+        let live = super::CachedCertExpectation {
+            expect: crate::quic_transport::CertExpectation::default(),
+            grant_expiry: Some(far_future),
+        };
+        assert!(!super::cached_cert_expired(&live));
+        // An expectation stamped Some(0) (no live grant) is always expired.
+        let expired = super::CachedCertExpectation {
+            expect: crate::quic_transport::CertExpectation::default(),
+            grant_expiry: Some(0),
+        };
+        assert!(super::cached_cert_expired(&expired));
+    }
+
+    /// A home server covering the name stamps `None` (never expires): the
+    /// cache is safe to reuse indefinitely even after a delegate lapses.
+    #[test]
+    fn grant_expiry_none_for_home_covered_name() {
+        use crate::agent::ns_trust::{NsServerTrust, NsTrustStore, ZoneGrant};
+        let store = NsTrustStore {
+            servers: vec![NsServerTrust {
+                addr: "203.0.113.10:23096".into(),
+                key: [1; 32],
+                home: true,
+                grants: vec![ZoneGrant {
+                    zone: "example.ztlp".into(),
+                    expires_at: None,
+                }],
+            }],
+        };
+        assert_eq!(
+            super::grant_expiry_for_name(&store, "gw.example.ztlp"),
+            None
+        );
+        let home_backed = super::CachedCertExpectation {
+            expect: crate::quic_transport::CertExpectation::default(),
+            grant_expiry: None,
+        };
+        assert!(!super::cached_cert_expired(&home_backed));
+    }
+
+    /// A delegate whose grant has EXPIRED (or was never stored) stamps
+    /// `Some(0)` so the dial path discards the cache and resolves fresh —
+    /// this is the exact gap the liveness-only check left open (a home
+    /// grant kept `grant_backing_store_is_live` true after the delegate
+    /// lapsed, so the cached delegate-authorized fingerprint persisted).
+    #[test]
+    fn grant_expiry_expired_delegate_forces_fresh_resolve() {
+        use crate::agent::ns_trust::{NsServerTrust, NsTrustStore, ZoneGrant};
+        // Delegate grant already expired (expires_at in the past).
+        let store = NsTrustStore {
+            servers: vec![NsServerTrust {
+                addr: "203.0.113.20:23096".into(),
+                key: [2; 32],
+                home: false,
+                grants: vec![ZoneGrant {
+                    zone: "example.ztlp".into(),
+                    expires_at: Some(1), // long past
+                }],
+            }],
+        };
+        // No live grant covers the name -> Some(0) (treated as expired).
+        assert_eq!(
+            super::grant_expiry_for_name(&store, "gw.example.ztlp"),
+            Some(0)
+        );
+        let expired = super::CachedCertExpectation {
+            expect: crate::quic_transport::CertExpectation::default(),
+            grant_expiry: Some(0),
+        };
+        assert!(super::cached_cert_expired(&expired));
+    }
     use std::time::Duration;
 
     // ── Direct-first dial plan, step B3 (2026-10-05) ────────────────────────
@@ -6129,12 +6358,49 @@ async fn connect_tunnel_fresh(
     // resolver published for this name (falls back to the single cached
     // best address for entries that predate the list); otherwise resolve
     // fresh via NS.
-    let strict = super::ns_trust::load_cached()
-        .map(|s| s.strict_for(ztlp_name))
+    // PR #205 review fix #9 (CodeRabbit security, CWE-863): a cached dial
+    // must not reuse an expired delegate's authorization. `strict_for`
+    // (live grants) would drop an expired delegate's zone out of strict
+    // mode, and `cache_hit_usable` then accepts the cached `Verified`
+    // fingerprint — so a dial AFTER the grant expired could still use the
+    // old expectation until a DNS query or VIP reap replaced it. Instead:
+    // strictness comes from CONFIGURED coverage (any zone listed, live or
+    // expired — fix #8), and a cached Verified expectation whose covering
+    // grant is no longer valid is dropped (forced fresh resolve).
+    // PR #205 review fix #2 (CodeRabbit major, CWE-863): additionally, the
+    // cached expectation carries the expiry of the grant that AUTHORIZED it
+    // (stamped by `set_peer_cert`). A non-expiring home grant keeps
+    // `grant_backing_store_is_live` true after the delegate expired, so the
+    // liveness check alone cannot bound reuse. The stamped `grant_expiry`
+    // is re-validated on every strict cache hit: expired → discard + fresh.
+    let (strict, cached_cert) = match super::ns_trust::load_cached() {
+        Ok(store) => {
+            let strict = store.strict_for_configured(ztlp_name);
+            let cert = cached_peer_cert(ztlp_name);
+            // Drop a cached expectation that a live grant no longer backs
+            // OR whose stamped backing-grant expiry has passed.
+            let cert = if strict && matches!(cert, Some(ref c) if c.strict) {
+                let backing_live = grant_backing_store_is_live(&store, ztlp_name);
+                let stamped_expiry_ok = cert_cache()
+                    .read()
+                    .ok()
+                    .and_then(|g| g.get(&ztlp_name.to_ascii_lowercase()).cloned())
+                    .map_or(true, |e| !cached_cert_expired(&e));
+                if backing_live && stamped_expiry_ok {
+                    cert
+                } else {
+                    forget_peer_cert(ztlp_name);
+                    None
+                }
+            } else {
+                cert
+            };
+            (strict, cert)
+        }
         // A broken trust file must not silently downgrade to legacy.
-        .unwrap_or(true);
+        Err(_) => (true, cached_peer_cert(ztlp_name)),
+    };
     let cached = candidates_for_dial(peer_addr, &cached_peer_candidates(ztlp_name));
-    let cached_cert = cached_peer_cert(ztlp_name);
     // After a network change the cached view is from the other network
     // (never the case unless `notify_network_changed` was acted on).
     let from_cache = !cached.is_empty()
@@ -6701,6 +6967,46 @@ mod option_a_tests {
 
     type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 
+    /// PR #204 review #9: point `ZTLP_HOME` at a fresh temp dir for the
+    /// duration of one test and RESTORE the previous value afterwards.
+    ///
+    /// The pre-fix helpers only dropped `ZTLP_HOME_TEST_LOCK` (which releases
+    /// the lock, nothing else): later tests in the same process kept using
+    /// the temporary home, and the temp dir was left on disk. The guard
+    /// restores the old value (or removes the variable when it was unset)
+    /// and deletes the directory on drop.
+    struct ZtlpHomeTempGuard {
+        home: std::path::PathBuf,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl ZtlpHomeTempGuard {
+        fn new() -> Self {
+            let home = std::env::temp_dir().join(format!(
+                "ztlp-sec-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            std::fs::create_dir_all(&home).ok();
+            let previous = std::env::var_os("ZTLP_HOME");
+            std::env::set_var("ZTLP_HOME", &home);
+            Self { home, previous }
+        }
+    }
+
+    impl Drop for ZtlpHomeTempGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(v) => std::env::set_var("ZTLP_HOME", v),
+                None => std::env::remove_var("ZTLP_HOME"),
+            }
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
     fn real_identity() -> NodeIdentity {
         NodeIdentity::generate().unwrap()
     }
@@ -6725,7 +7031,18 @@ mod option_a_tests {
     /// Run `proxy_dial_then_bridge` against a black-hole NS on the given
     /// port and return the bytes the CLIENT side of the socket received
     /// before it closed (bounded so the test can't hang).
+    ///
+    /// SEC test isolation: these tests exercise the deadline/stall path,
+    /// not NS trust. Point `ZTLP_HOME` at an empty temp dir so a stale or
+    /// malformed `ns_trust.toml` on the test host can't abort the dial at
+    /// resolution ("refusing unverified answers") before the black-hole NS
+    /// deadline ever fires. `ZTLP_HOME_TEST_LOCK` serializes the env mutation
+    /// against every other test that touches it; the guard restores the
+    /// previous value and removes the temp dir on drop (PR #204 review #9).
     async fn dial_against_blackhole(port: u16, deadline: Duration) -> (Vec<u8>, Option<BoxErr>) {
+        let _home_guard = crate::agent::config::ZTLP_HOME_TEST_LOCK.lock().unwrap();
+        let _home = ZtlpHomeTempGuard::new();
+
         let (ns_addr, _ns_task) = start_blackhole_ns().await;
 
         let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8429,6 +8746,42 @@ mod single_address_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UdpSocket;
 
+    /// PR #204 review #9: `ZTLP_HOME` temp-dir guard with restore-on-drop
+    /// (same shape as `option_a_tests::ZtlpHomeTempGuard`). Without it the
+    /// process-wide variable leaked into later tests and the temp dir stayed
+    /// on disk.
+    struct ZtlpHomeTempGuard {
+        home: std::path::PathBuf,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl ZtlpHomeTempGuard {
+        fn new() -> Self {
+            let home = std::env::temp_dir().join(format!(
+                "ztlp-sec-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            std::fs::create_dir_all(&home).ok();
+            let previous = std::env::var_os("ZTLP_HOME");
+            std::env::set_var("ZTLP_HOME", &home);
+            Self { home, previous }
+        }
+    }
+
+    impl Drop for ZtlpHomeTempGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(v) => std::env::set_var("ZTLP_HOME", v),
+                None => std::env::remove_var("ZTLP_HOME"),
+            }
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
     /// A name server that accepts and never answers (not expected to be
     /// asked at all here: the sites are already known).
     async fn blackhole_ns() -> String {
@@ -8505,6 +8858,13 @@ mod single_address_tests {
         // (not while another test has shared connections and a network
         // change in progress: this one counts on the sites' cached routes)
         let _mode = SHARED_MODE_TEST_LOCK.lock().await;
+        // SEC test isolation: this test counts on the sites' cached routes,
+        // not on NS trust. Point ZTLP_HOME at an empty temp dir so a stale or
+        // malformed ns_trust.toml on the test host cannot abort resolution.
+        // The guard restores the previous value and removes the dir on drop
+        // (PR #204 review #9).
+        let _home_guard = crate::agent::config::ZTLP_HOME_TEST_LOCK.lock().unwrap();
+        let _home = ZtlpHomeTempGuard::new();
         let ns = blackhole_ns().await;
         let wiki_gw = silent_gateway().await;
         let mail_gw = silent_gateway().await;
@@ -8578,6 +8938,40 @@ mod splash_wiring_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    /// PR #204 review #9: `ZTLP_HOME` temp-dir guard with restore-on-drop
+    /// (same shape as `option_a_tests::ZtlpHomeTempGuard`).
+    struct ZtlpHomeTempGuard {
+        home: std::path::PathBuf,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl ZtlpHomeTempGuard {
+        fn new() -> Self {
+            let home = std::env::temp_dir().join(format!(
+                "ztlp-sec-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            std::fs::create_dir_all(&home).ok();
+            let previous = std::env::var_os("ZTLP_HOME");
+            std::env::set_var("ZTLP_HOME", &home);
+            Self { home, previous }
+        }
+    }
+
+    impl Drop for ZtlpHomeTempGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(v) => std::env::set_var("ZTLP_HOME", v),
+                None => std::env::remove_var("ZTLP_HOME"),
+            }
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
     async fn blackhole_ns() -> String {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap().to_string();
@@ -8594,6 +8988,14 @@ mod splash_wiring_tests {
     }
 
     async fn run(port: u16, request: &'static [u8]) -> Vec<u8> {
+        // SEC test isolation: these tests exercise the splash-gate path,
+        // not NS trust. Point ZTLP_HOME at an empty temp dir so a stale or
+        // malformed ns_trust.toml on the test host cannot abort the dial at
+        // resolution before the splash gate ever runs. The guard restores
+        // the previous value and removes the dir on drop (PR #204 review #9).
+        let _home_guard = crate::agent::config::ZTLP_HOME_TEST_LOCK.lock().unwrap();
+        let _home = ZtlpHomeTempGuard::new();
+
         let ns = blackhole_ns().await;
         let (mut browser, agent) = tokio::io::duplex(256 * 1024);
         browser.write_all(request).await.unwrap();

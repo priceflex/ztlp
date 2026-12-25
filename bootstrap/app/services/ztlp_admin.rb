@@ -149,7 +149,12 @@ class ZtlpAdmin
     when "password"
       opts[:password] = machine.ssh_password_ciphertext
     when "agent"
-      opts[:forward_agent] = true
+      # SEC-42: namespace administration authenticates with the LOCAL
+      # SSH agent (net-ssh default when no keys/password are given) —
+      # forwarding the agent to the NS host would hand it a signing
+      # oracle for OTHER systems that trust the same identity, and the
+      # machine's ip_address is admin-editable. Never forward.
+      nil
     end
 
     opts

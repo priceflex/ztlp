@@ -9,6 +9,15 @@
 class EnrollmentPickupJob < ApplicationJob
   queue_as :default
 
+  # SEC-20: parser failures from one remote record (a JSON listing that cannot
+  # be parsed, an over-deep CBOR payload, a stack-exhausting record) are
+  # contained at the enrollment boundary: this enrollment is reported as an
+  # error and the batch continues to the next token, and the publication
+  # retries still run. Anything else (a database error, for example) is
+  # reported the same way so one bad token never stops the others.
+  BATCH_ERRORS = [ Ztlp::DevicePickup::RecordParseError, JSON::NestingError, JSON::ParserError,
+                   SystemStackError ].freeze
+
   def perform(ns_client: Ztlp::NsClient)
     Enrollment.includes(:zone, :user)
               .where(status: "pending")
@@ -17,7 +26,7 @@ class EnrollmentPickupJob < ApplicationJob
               .find_each.to_h do |e|
                 result = begin
                   Ztlp::DevicePickup.check(e, ns_client: ns_client)
-                rescue ActiveRecord::ActiveRecordError => err
+                rescue ActiveRecord::ActiveRecordError, *BATCH_ERRORS => err
                   Rails.logger.error("enrollment_pickup #{e.code}: #{err.class}: #{err.message}")
                   :error
                 end

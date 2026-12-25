@@ -416,15 +416,111 @@ impl NodeIdentity {
         }
         #[cfg(any(target_os = "ios", feature = "ios-sync"))]
         {
-            std::fs::write(path, json)?;
+            // SEC-94 fix: Create the credential file with mode 0600 AT OPEN
+            // TIME (OpenOptions::mode applies at creation on Unix), so the
+            // private key bytes never exist on disk with looser permissions.
+            // The pre-fix pattern (fs::write then set_permissions) left a
+            // window where another local account could open the new file
+            // before permissions tightened — and tightening afterwards does
+            // not revoke an already-open descriptor. Permission failures
+            // propagate to the caller.
+            //
+            // PR #204 review #10: temp-file guard removes the sibling temp
+            // file on every failure path (write, sync, rename) so a failed
+            // save never leaves key material behind under the temp name.
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perms = std::fs::metadata(path)?.permissions();
-                perms.set_mode(0o600);
-                std::fs::set_permissions(path, perms)?;
+                use std::io::Write;
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+                let parent = path.parent().unwrap_or(Path::new("."));
+                std::fs::create_dir_all(parent)?;
+
+                let tmp = parent.join(format!(
+                    ".{}.tmp-{}-{:?}",
+                    path.file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "ztlp-identity".to_string()),
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.subsec_nanos())
+                        .unwrap_or(0),
+                ));
+
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)
+                    .map_err(IdentityError::Io)?;
+
+                // Arm the cleanup guard only after exclusive creation succeeds so a
+                // collision (EEXIST from a stale temp name after PID reuse) leaves any
+                // pre-existing file at this path untouched. The guard still removes the
+                // temp file on every subsequent failure path (write, sync, rename).
+                struct TmpGuard<'a>(&'a Path);
+                impl Drop for TmpGuard<'_> {
+                    fn drop(&mut self) {
+                        let _ = std::fs::remove_file(self.0);
+                    }
+                }
+                let _tmp_guard = TmpGuard(&tmp);
+
+                // 0600 at create time — the secret is never world-readable.
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(IdentityError::Io)?;
+                file.write_all(json.as_bytes()).map_err(IdentityError::Io)?;
+                file.sync_all().map_err(IdentityError::Io)?;
+                drop(file);
+
+                // Atomic replace so the destination is never half-written.
+                std::fs::rename(&tmp, path).map_err(IdentityError::Io)?;
+                Ok(())
             }
-            Ok(())
+            #[cfg(not(unix))]
+            {
+                // PR #204 review #10: same temp-file guard on the non-Unix
+                // path — a failed write/rename must not leave key material
+                // behind under the temp name.
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                let tmp = {
+                    let parent = path.parent().unwrap_or(Path::new("."));
+                    parent.join(format!(
+                        ".{}.tmp-{}-{:?}",
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "ztlp-identity".to_string()),
+                        std::process::id(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.subsec_nanos())
+                            .unwrap_or(0),
+                    ))
+                };
+
+                struct TmpGuard<'a>(&'a Path);
+                impl Drop for TmpGuard<'_> {
+                    fn drop(&mut self) {
+                        let _ = std::fs::remove_file(self.0);
+                    }
+                }
+                let _tmp_guard = TmpGuard(&tmp);
+
+                {
+                    use std::io::Write;
+                    let mut file = std::fs::File::create(&tmp).map_err(IdentityError::Io)?;
+                    file.write_all(json.as_bytes()).map_err(IdentityError::Io)?;
+                    file.sync_all().map_err(IdentityError::Io)?;
+                }
+
+                std::fs::rename(&tmp, path).map_err(IdentityError::Io)?;
+                Ok(())
+            }
         }
     }
 

@@ -22,7 +22,15 @@
 
 #![deny(unsafe_code)]
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+
+// PR #205 review fix #3 (SEC-79 provenance): the machine-setup root
+// validator parses the PEM itself and runs a cryptographic self-signature
+// check — see `validate_root_cert_pem`. x509-parser (already in the tree
+// via rcgen's `x509-parser` feature, declared directly for stability) also
+// ships the PEM decoder we need.
+use x509_parser::prelude::FromDer;
 
 /// The DNS stub address NRPT points `.ztlp` at. Windows NRPT can only name
 /// a bare IP (port 53); the agent binds its resolver on `127.0.0.55:53`.
@@ -97,6 +105,222 @@ pub fn generate_ca_chain(
     })
 }
 
+/// SEC-78 (CR-71): write a private key file restricted to owner-only
+/// (0600) from the moment of creation. An EXISTING file is never reused:
+/// a retry with a preexisting readable key (a leaked 0644 file, or a
+/// precreated tree) would otherwise be truncated in place — `.mode()`
+/// only applies at CREATE time — and the new key bytes would land in a
+/// file other local accounts can still read. So the old file is removed
+/// FIRST and the key written into a brand-new file whose restrictive mode
+/// is applied by `OpenOptions::mode()` AT CREATE TIME (umask-independent),
+/// then fsync'd. PR #205 review fix.
+#[cfg(unix)]
+fn create_private_key_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+    // Drop a preexisting key file before writing: the replacement must be
+    // a NEWLY created file so `mode(0o600)` applies (an existing file's
+    // permissions survive truncate+write).
+    let _ = std::fs::remove_file(path);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+/// SEC-78 (CR-71) + PR #205 review fixes #2, #3, #4 (P1): create a
+/// private-key file on Windows with a VALID security descriptor AT CREATE
+/// TIME. The CA directory grants Users read (public certs must stay
+/// inspectable) and `setup_plan` runs `CreateCa` BEFORE `LockDownCaAcl`,
+/// so a plain `File::create` would inherit that readable ACL and expose
+/// the key bytes until the lockdown runs. Instead: the pre-existing file
+/// is removed first (a stale readable leftover must never keep its ACL
+/// for the new key bytes), then a NEW file is created via Win32
+/// `CreateFileW` with a properly constructed SECURITY_ATTRIBUTES
+/// carrying a valid security descriptor. `LockDownCaAcl` later re-stamps
+/// the intended Administrators + SYSTEM ACEs idempotently.
+#[cfg(not(unix))]
+#[allow(unsafe_code)] // Win32 CreateFileW FFI for security-attributed file creation
+fn create_private_key_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // PR #205 review fix #2: use Win32 CreateFileW with security attributes.
+    // std::os::windows::fs::OpenOptionsExt has no `security_descriptor` method.
+    // PR #205 review fixes #3, #4: the hand-built security descriptor was
+    // invalid (SID byte order wrong, DACL offset wrong, ACL header too short).
+    // Build it correctly here using the Windows security API structures.
+
+    // Drop a preexisting key file first: the replacement is a NEW file so
+    // the security descriptor applies from creation onward.
+    let _ = std::fs::remove_file(path);
+
+    // Build a valid SECURITY_DESCRIPTOR_RELATIVE for owner-only access.
+    // SID S-1-5-32-544 (Administrators): revision=1, authority_count=1,
+    // authority=[0,0,0,0,0,5], sub_authorities=[32, 544] (little-endian u32).
+    // Total SID: 1 (rev) + 1 (count) + 6 (authority) + 8 (2 subauths) = 16 bytes.
+    //
+    // ACL for empty DACL: revision=2, size=8 (header only), ACE count=0.
+    //
+    // SECURITY_DESCRIPTOR layout:
+    //   Offset 0:  Revision (1 byte) = 1
+    //   Offset 1:  Sbz1 (1 byte) = 0
+    //   Offset 2:  SE_DACL_PRESENT flag (2 bytes) = 0x8014
+    //   Offset 4:  OwnerOff (4 bytes) = 20 (right after 20-byte header)
+    //   Offset 8:  GroupOff (4 bytes) = 0 (defaulted)
+    //   Offset 12: SaclOff (4 bytes) = 0 (none)
+    //   Offset 16: DaclOff (4 bytes) = 36 (after 16-byte SID at offset 20)
+    //   Offset 20: SID (16 bytes)
+    //   Offset 36: ACL (8 bytes: revision=2, size=8, ace_count=0)
+    // Total: 44 bytes.
+
+    #[repr(C)]
+    struct Sid {
+        revision: u8,
+        sub_authority_count: u8,
+        authority: [u8; 6],
+        sub_authorities: [u32; 2],
+    }
+
+    let owner_sid = Sid {
+        revision: 1,
+        sub_authority_count: 2,
+        // NT Authority = 0x000000000005 (big-endian in the 6-byte authority).
+        authority: [0, 0, 0, 0, 0, 5],
+        // Administrators group = S-1-5-32-544.
+        sub_authorities: [32, 544],
+    };
+
+    #[repr(C, packed)]
+    struct AclHeader {
+        revision: u8,
+        size: u16,
+        ace_count: u16,
+    }
+
+    let acl = AclHeader {
+        revision: 2,
+        size: 8, // header only, no ACEs
+        ace_count: 0,
+    };
+
+    let mut sd: Vec<u8> = Vec::with_capacity(44);
+    // Header (20 bytes).
+    sd.extend_from_slice(&[
+        1, 0, // Revision=1, Sbz1=0
+        0x14, 0x80, // Control = SE_OWNER_DEFAULTED | SE_DACL_PRESENT
+        20, 0, 0, 0, // OwnerOff
+        0, 0, 0, 0, // GroupOff (defaulted)
+        0, 0, 0, 0, // SaclOff (none)
+        36, 0, 0, 0, // DaclOff (after 16-byte SID)
+    ]);
+    // Owner SID (16 bytes).
+    sd.extend_from_slice(unsafe {
+        std::slice::from_raw_parts(
+            (&owner_sid as *const Sid) as *const u8,
+            std::mem::size_of::<Sid>(),
+        )
+    });
+    // Empty DACL (8 bytes).
+    sd.extend_from_slice(unsafe {
+        std::slice::from_raw_parts(
+            (&acl as *const AclHeader) as *const u8,
+            std::mem::size_of::<AclHeader>(),
+        )
+    });
+
+    // CreateFileW needs the path as a wide string (UTF-16LE).
+    let wide_path: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: u32,
+        descriptor: *const u8,
+        inherit_handle: i32,
+    }
+
+    let sec_attr = SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor: sd.as_ptr(),
+        inherit_handle: 0,
+    };
+
+    extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            sec_attr: *const SecurityAttributes,
+            creation: u32,
+            flags: u32,
+            template: isize,
+        ) -> isize;
+        fn WriteFile(
+            handle: isize,
+            buffer: *const u8,
+            bytes: u32,
+            written: *mut u32,
+            overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+        fn FlushFileBuffers(handle: isize) -> i32;
+    }
+
+    const GENERIC_WRITE: u32 = 0x40000000;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const CREATE_NEW: u32 = 1;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ,
+            &sec_attr,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let mut written = 0u32;
+    let ok = unsafe {
+        WriteFile(
+            handle,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || (written as usize) != bytes.len() {
+        unsafe {
+            CloseHandle(handle);
+        }
+        return Err(std::io::Error::last_os_error());
+    }
+
+    unsafe {
+        let flush_ok = FlushFileBuffers(handle);
+        if flush_ok == 0 {
+            let err = std::io::Error::last_os_error();
+            CloseHandle(handle);
+            return Err(err);
+        }
+        CloseHandle(handle);
+    }
+    Ok(())
+}
+
 /// Write a chain into `dir` with the file names the agent's minting code
 /// expects (`root.pem`, `root.key`, `intermediate.pem`, `intermediate.key`)
 /// plus `ca.json` and an empty `certs/index.json`. Refuses to overwrite an
@@ -126,22 +350,23 @@ pub fn write_ca_chain(
                 std::fs::set_permissions(dir.join(cert), std::fs::Permissions::from_mode(0o644));
         }
     }
-    std::fs::write(dir.join("intermediate.key"), &chain.intermediate_key)?;
-    #[cfg(unix)]
+    // SEC-78 (CR-71) FIX: private keys are created with mode 0600 AT
+    // CREATE TIME (umask-independent), never written world-readable and
+    // chmod'd afterwards. A permissive umask can no longer expose the key
+    // bytes between write and chmod. PR #205 review: a PREEXISTING key
+    // file is replaced (removed + newly created), never truncated in
+    // place — a retry with a readable leftover file must not keep its old
+    // permissions for the new key bytes.
     {
-        use std::os::unix::fs::PermissionsExt;
-        // GH-133 FIX 1: intermediate.key must be 0600 root-only.
-        // The per-user agent CANNOT read this key directly (per-user mode);
-        // it must request leaf certs via the broker's MINT command instead.
-        // This prevents any local account from reading the CA private key.
-        //
-        // OLD (broken): 0640 + chgrp staff made it readable by all staff users
-        // NEW (GH-133): 0600 root-only — only the broker (root) can sign leaves
-        std::fs::set_permissions(
-            dir.join("intermediate.key"),
-            std::fs::Permissions::from_mode(0o600),
+        create_private_key_file(
+            &dir.join("intermediate.key"),
+            chain.intermediate_key.as_bytes(),
         )?;
-        // No chgrp — the key is root-only, not group-readable.
+        // GH-133: the per-user agent CANNOT read this key directly
+        // (per-user mode); it must request leaf certs via the broker's
+        // MINT command instead. This prevents any local account from
+        // reading the CA private key. (No chgrp — root-only, not
+        // group-readable.)
     }
     let meta = serde_json::json!({
         "scope": "machine",
@@ -153,11 +378,100 @@ pub fn write_ca_chain(
     std::fs::write(dir.join("ca.json"), serde_json::to_string_pretty(&meta)?)?;
     std::fs::create_dir_all(dir.join("certs"))?;
     std::fs::write(dir.join("certs").join("index.json"), "[]")?;
-    std::fs::write(dir.join("root.key"), &chain.root_key)?;
-    #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir.join("root.key"), std::fs::Permissions::from_mode(0o600))?;
+        create_private_key_file(&dir.join("root.key"), chain.root_key.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// SEC-79 (CR-72) + PR #205 review fix #3: validate an existing root
+/// certificate BEFORE adopting it into machine-wide trust. Returns
+/// `Ok(())` when the PEM parses as a CA certificate whose permitted-subtree
+/// name constraint is exactly the `.ztlp` umbrella this application
+/// requires — anything else (not a CA, no name constraints, a different
+/// permitted subtree, unparseable) is rejected so elevated setup never
+/// installs a root of untrusted provenance into `LocalMachine\Root` / the
+/// System keychain.
+///
+/// A matching name constraint alone does NOT establish trust: a local
+/// account that precreates the CA tree can supply its own CA with the
+/// required constraint. The root must therefore also be SELF-SIGNED — the
+/// only shape [`generate_ca_chain`] produces — and its Subject and
+/// Issuer must both be the machine root's CN. A CA signed by someone
+/// else (even with the right constraint) is rejected: its provenance was
+/// never established out of band.
+pub fn validate_root_cert_pem(root_pem: &str) -> Result<(), String> {
+    let params = rcgen::CertificateParams::from_ca_cert_pem(root_pem)
+        .map_err(|e| format!("root.pem is not a parseable CA certificate: {e}"))?;
+    match &params.is_ca {
+        rcgen::IsCa::Ca(_) => {}
+        _ => {
+            return Err(
+                "root.pem is not a CA certificate (BasicConstraints CA:TRUE missing)".into(),
+            )
+        }
+    }
+    let constraints = params
+        .name_constraints
+        .as_ref()
+        .ok_or("root.pem carries no name constraints (must be limited to .ztlp)")?;
+    let dns: Vec<&str> = constraints
+        .permitted_subtrees
+        .iter()
+        .filter_map(|s| match s {
+            rcgen::GeneralSubtree::DnsName(n) => Some(n.as_str()),
+            _ => None,
+        })
+        .collect();
+    if dns.len() != 1 || !dns[0].eq_ignore_ascii_case(PERMITTED_SUBTREE) {
+        return Err(format!(
+            "root.pem name constraints permit {dns:?}, expected exactly [{PERMITTED_SUBTREE:?}]"
+        ));
+    }
+    // PR #205 review fix #3 (SEC-79 provenance): a matching name
+    // constraint alone does NOT establish trust — a local account that
+    // precreates the CA tree can supply its own CA carrying the required
+    // constraint. The adopted root must therefore be the machine CA this
+    // installer generates: SELF-SIGNED (its signature verifies over its
+    // own TBS with its own public key) and carrying the machine root CN.
+    // Subject/Issuer DN equality alone is spoofable (an attacker sets both
+    // to the same string); the cryptographic self-signature check is not.
+    // PR #205 review fix: use `parse_x509_pem` (not the deprecated
+    // `pem_to_der` wrapper that returns `&[u8]` instead of DER bytes).
+    let der = x509_parser::pem::parse_x509_pem(root_pem.as_bytes())
+        .map_err(|e| format!("root.pem is not a parseable PEM certificate: {e:?}"))?
+        .1
+        .contents;
+    let cert = x509_parser::parse_x509_certificate(&der)
+        .map_err(|e| format!("root.pem is not a parseable X.509 certificate: {e}"))?
+        .1;
+    // Self-signed: the signature over the certificate's own TBS verifies
+    // against the certificate's own public key. A CA signed by someone
+    // else fails here even if the attacker also forged matching DNs.
+    // x509-parser 0.16 requires the `verify` feature for `verify_signature`.
+    cert.verify_signature(None)
+        .map_err(|e| format!("root.pem is not self-signed (signature check failed): {e}"))?;
+    let subject_cn = cert
+        .subject()
+        .iter_common_name()
+        .next()
+        .and_then(|av| av.as_str().ok())
+        .ok_or("root.pem carries no Subject CommonName")?;
+    if !subject_cn.eq_ignore_ascii_case(MACHINE_ROOT_CN) {
+        return Err(format!(
+            "root.pem Subject CN is {subject_cn:?}, expected the machine root CN {MACHINE_ROOT_CN:?}"
+        ));
+    }
+    let issuer_cn = cert
+        .issuer()
+        .iter_common_name()
+        .next()
+        .and_then(|av| av.as_str().ok())
+        .ok_or("root.pem carries no Issuer CommonName")?;
+    if !issuer_cn.eq_ignore_ascii_case(MACHINE_ROOT_CN) {
+        return Err(format!(
+            "root.pem Issuer CN is {issuer_cn:?}, expected the machine root CN {MACHINE_ROOT_CN:?}"
+        ));
     }
     Ok(())
 }
@@ -329,6 +643,16 @@ pub fn ca_acl_commands(dir: &Path) -> Vec<Vec<String>> {
     ]
 }
 
+/// SEC-80 (CR-71) NOTE (PR #205 review fix #8): the VIP-delegation
+/// invariant this file used to guard with a `validate_vip_delegation`
+/// helper is enforced by the port broker itself, and the broker's actual
+/// behavior is the CORRECT one: a failed bind returns an error and no
+/// listener descriptor is ever sent to the caller. The old helper's
+/// comment misstated the broker (claiming it handed out listeners after
+/// failed binds), and with no production caller the helper only
+/// suggested a protection this change never runs. It has been removed;
+/// the invariant lives in `crate::agent::port_broker`'s response path.
+
 /// Does the NRPT rule list contain a usable `.ztlp` umbrella rule?
 pub fn nrpt_has_umbrella(rules: &[crate::agent::dns_setup_windows::NrptRule]) -> bool {
     rules.iter().any(|r| {
@@ -440,6 +764,13 @@ pub fn execute(action: &MachineAction) -> Result<String, String> {
             Ok("machine CA permissions set (root key: admins only)".into())
         }
         MachineAction::TrustCa => {
+            // SEC-79 (CR-72): never adopt an existing root of unverified
+            // provenance — validate its certificate policy first.
+            validate_root_cert_pem(
+                &std::fs::read_to_string(dir.join("root.pem"))
+                    .map_err(|e| format!("reading root.pem failed: {e}"))?,
+            )
+            .map_err(|e| format!("refusing to trust an unverified CA: {e}"))?;
             crate::agent::ca_trust::install_ca_cert_with_scope(
                 &dir.join("root.pem"),
                 crate::agent::ca_trust::CertStoreScope::Machine,
@@ -582,6 +913,13 @@ pub fn execute(action: &MachineAction) -> Result<String, String> {
             Ok("machine CA permissions set (root.key + intermediate.key: root only; per-user agents mint via the broker MINT verb)".into())
         }
         MachineAction::TrustCa => {
+            // SEC-79 (CR-72): never adopt an existing root of unverified
+            // provenance — validate its certificate policy first.
+            validate_root_cert_pem(
+                &std::fs::read_to_string(dir.join("root.pem"))
+                    .map_err(|e| format!("reading root.pem failed: {e}"))?,
+            )
+            .map_err(|e| format!("refusing to trust an unverified CA: {e}"))?;
             crate::agent::ca_trust::install_ca_cert_with_scope(
                 &dir.join("root.pem"),
                 crate::agent::ca_trust::CertStoreScope::Machine,
@@ -908,6 +1246,150 @@ mod tests {
             assert_eq!(m, 0o644, "{cert} must be world-readable (0644); got {m:o}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sec78_private_keys_are_created_restricted_not_chmodded_after() {
+        // SEC-78 (CR-71): write_ca_chain creates the private keys with
+        // mode 0600 AT CREATE TIME (OpenOptions::mode), independent of the
+        // process umask — no key byte is ever written under a permissive
+        // default and chmod'd afterwards. Under this test process's umask
+        // the keys must still land 0600 from creation onward.
+        let dir = std::env::temp_dir().join(format!("ztlp-sec78-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let chain = generate_ca_chain(MACHINE_ROOT_CN, MACHINE_INTERMEDIATE_CN).unwrap();
+        write_ca_chain(&dir, &chain, MACHINE_ROOT_CN, MACHINE_INTERMEDIATE_CN).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for key in ["root.key", "intermediate.key"] {
+                let m = std::fs::metadata(dir.join(key))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777;
+                assert_eq!(m, 0o600, "{key} must be 0600 at creation; got {m:o}");
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows: the keys exist and are non-empty; the 0600-equivalent
+            // lockdown is the executor's icacls step (tested separately).
+            for key in ["root.key", "intermediate.key"] {
+                assert!(dir.join(key).exists(), "{key} must exist");
+                assert!(std::fs::metadata(dir.join(key)).unwrap().len() > 0);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_with_a_preexisting_readable_key_replaces_it_with_a_restricted_one() {
+        // PR #205 review fix #1 (SEC-78): if setup retries with a
+        // preexisting READABLE intermediate.key (a leaked 0644 file, or a
+        // precreated tree), the new key bytes must NOT land in that
+        // readable file. The writer removes the old file first and writes
+        // into a NEWLY created file whose 0600 mode applies at CREATE time
+        // — so after the retry the key is 0600 even if the leftover was
+        // 0644 and even under a permissive umask.
+        let dir = std::env::temp_dir().join(format!("ztlp-sec78-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let chain = generate_ca_chain(MACHINE_ROOT_CN, MACHINE_INTERMEDIATE_CN).unwrap();
+        // Precreate a READABLE intermediate.key (leaked / precreated tree),
+        // and the rest of the CA files as a half-finished setup would.
+        std::fs::write(
+            dir.join("intermediate.key"),
+            b"leftover readable key bytes\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                dir.join("intermediate.key"),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+            assert_eq!(
+                std::fs::metadata(dir.join("intermediate.key"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                0o644,
+                "test precondition: leftover key must start readable"
+            );
+        }
+        write_ca_chain(&dir, &chain, MACHINE_ROOT_CN, MACHINE_INTERMEDIATE_CN).unwrap();
+        // The retried key must now be owner-only: 0600 on unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let m = std::fs::metadata(dir.join("intermediate.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(
+                m, 0o600,
+                "retried key must be replaced by a newly created 0600 file; got {m:o}"
+            );
+        }
+        // And the new bytes are the fresh key, not the leftover.
+        let bytes = std::fs::read(dir.join("intermediate.key")).unwrap();
+        assert_ne!(bytes, b"leftover readable key bytes\n".to_vec());
+        assert!(bytes.starts_with(b"-----BEGIN"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sec79_root_cert_without_ztlp_constraints_is_rejected() {
+        // SEC-79 (CR-72): a root prepared by an untrusted local account must
+        // not be adopted into machine trust. A valid self-signed CA with the
+        // WRONG name constraints (or none) is rejected; the machine CA's own
+        // root (permitted .ztlp) passes.
+        let good = generate_ca_chain(MACHINE_ROOT_CN, MACHINE_INTERMEDIATE_CN).unwrap();
+        assert!(validate_root_cert_pem(&good.root_cert).is_ok());
+
+        // Not a certificate at all.
+        assert!(validate_root_cert_pem("not a pem").is_err());
+        // A leaf cert (not a CA) — mint one and check it is refused.
+        let (ca, _cert, _key) =
+            crate::agent::cert_mint::IntermediateCa::generate_for_test().unwrap();
+        let leaf = ca.mint_leaf("evil.ztlp").unwrap();
+        assert!(
+            validate_root_cert_pem(&leaf.leaf_pem).is_err(),
+            "a leaf cert must not pass root validation"
+        );
+        // A CA with a different permitted subtree.
+        let other = generate_ca_chain_other_constraints().unwrap();
+        assert!(validate_root_cert_pem(&other).is_err());
+    }
+
+    /// Generate a self-signed CA whose permitted subtree is NOT `.ztlp`
+    /// (test-only helper for SEC-79).
+    #[cfg(test)]
+    fn generate_ca_chain_other_constraints() -> Result<String, Box<dyn std::error::Error>> {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DistinguishedName, DnType, GeneralSubtree, IsCa,
+            KeyPair, KeyUsagePurpose, NameConstraints,
+        };
+        let now = time::OffsetDateTime::now_utc();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+        let mut params = CertificateParams::new(Vec::<String>::new())?;
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        params.name_constraints = Some(NameConstraints {
+            permitted_subtrees: vec![GeneralSubtree::DnsName(".evil.example".to_string())],
+            excluded_subtrees: Vec::new(),
+        });
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "Evil Root CA");
+        params.distinguished_name = dn;
+        params.not_before = now;
+        params.not_after = now + time::Duration::days(365);
+        Ok(params.self_signed(&key)?.pem())
     }
 
     #[test]

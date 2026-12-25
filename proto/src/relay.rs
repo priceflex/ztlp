@@ -27,6 +27,19 @@ use crate::nat::{
 use crate::packet::{SessionId, MAGIC};
 use crate::transport::MAX_PACKET_SIZE;
 
+/// SEC-97 fix: Hard cap on the number of pending rendezvous registrations a
+/// relay will hold. Unbounded registration is an amplification vector: every
+/// distinct 32-byte identifier costs an insert plus (pre-fix) a full-table
+/// expiration scan in the shared packet-forwarding loop.
+pub const MAX_RENDEZVOUS_ENTRIES: usize = 4096;
+
+/// SEC-97 fix: Minimum spacing between full-table expiration purges. Each
+/// purge is O(n) over the rendezvous table; doing it on EVERY registration
+/// makes cumulative work quadratic in the number of registrations. Bounded
+/// periodic cleanup amortizes the scan without letting entries outlive the
+/// TTL by much (purges happen at least every 10 s while registrations flow).
+const RENDEZVOUS_PURGE_INTERVAL_SECS: u64 = 10;
+
 /// Relay connection state — tracks how to reach a peer through a relay.
 #[derive(Debug, Clone)]
 pub struct RelayConnection {
@@ -94,6 +107,10 @@ pub struct SimulatedRelay {
     peers: Arc<Mutex<HashMap<SessionId, PeerState>>>,
     /// Rendezvous table for NAT traversal coordination.
     rendezvous: Arc<Mutex<HashMap<[u8; 32], RendezvousEntry>>>,
+    /// SEC-97 fix: Timestamp of the last full-table expiration purge.
+    /// Purges are rate-limited so registration cannot trigger an O(n) scan
+    /// on every packet.
+    last_rendezvous_purge: Arc<Mutex<Option<Instant>>>,
 }
 
 impl SimulatedRelay {
@@ -108,6 +125,7 @@ impl SimulatedRelay {
             local_addr,
             peers: Arc::new(Mutex::new(HashMap::new())),
             rendezvous: Arc::new(Mutex::new(HashMap::new())),
+            last_rendezvous_purge: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -249,10 +267,61 @@ impl SimulatedRelay {
             } => {
                 let mut table = self.rendezvous.lock().await;
 
-                // Purge expired entries
-                table.retain(|_, entry| !entry.is_expired());
+                // SEC-97 fix: Rate-limit full-table expiration purges.
+                // Instead of scanning the entire table on every registration
+                // (O(n) per packet → quadratic cumulative work), purge at most
+                // once every RENDEZVOUS_PURGE_INTERVAL_SECS. Entries still
+                // expire via is_expired() checks on access; the purge just
+                // reclaims memory from abandoned entries.
+                let now = Instant::now();
+                let should_purge = {
+                    let mut last = self.last_rendezvous_purge.lock().await;
+                    match *last {
+                        None => {
+                            *last = Some(now);
+                            true
+                        }
+                        Some(t)
+                            if now.duration_since(t).as_secs()
+                                >= RENDEZVOUS_PURGE_INTERVAL_SECS =>
+                        {
+                            *last = Some(now);
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if should_purge {
+                    table.retain(|_, entry| !entry.is_expired());
+                }
 
-                if let Some(existing) = table.remove(&rendezvous_id) {
+                // PR #204 review #5 + #6: look the existing entry up FIRST,
+                // then apply the capacity cap ONLY when inserting a NEW id.
+                //
+                // Pre-fix order (cap first, lookup second) meant a full table
+                // rejected even the second peer of an already-pending pair —
+                // although completing that pair removes the entry and frees a
+                // slot, unauthenticated registrations could fill the table and
+                // block pending pairs until cleanup ran.
+                //
+                // Expiry is also checked on the existing-entry branch now:
+                // purges run at most every RENDEZVOUS_PURGE_INTERVAL_SECS, so
+                // a stale registration (older than the 60 s TTL) could still
+                // be paired between scans and send the new peer to a stale
+                // address. An expired entry is treated as absent (dropped).
+                let existing = table.remove(&rendezvous_id).filter(|entry| {
+                    if entry.is_expired() {
+                        debug!(
+                            "relay: rendezvous {} — existing entry expired, treating as absent",
+                            hex::encode(&rendezvous_id[..8])
+                        );
+                        false
+                    } else {
+                        true
+                    }
+                });
+
+                if let Some(existing) = existing {
                     // Second peer arrived — exchange endpoint info
                     if existing.addr == from {
                         // Same peer re-registering — put it back
@@ -286,7 +355,22 @@ impl SimulatedRelay {
                     );
                     Ok(true)
                 } else {
-                    // First peer — store and wait
+                    // First peer — store and wait.
+                    //
+                    // SEC-97 fix: Enforce hard cap on pending registrations.
+                    // Without a cap, an attacker can fill the table with
+                    // distinct 32-byte identifiers, making every insert +
+                    // purge O(n). The cap applies ONLY to new-id inserts:
+                    // completing an existing pair (handled above) frees a
+                    // slot and must never be blocked by the cap.
+                    if table.len() >= MAX_RENDEZVOUS_ENTRIES {
+                        debug!(
+                            "relay: rendezvous table at capacity ({}), rejecting new registration from {}",
+                            table.len(),
+                            from
+                        );
+                        return Ok(false);
+                    }
                     debug!(
                         "relay: rendezvous {} — first peer {} (mapped: {})",
                         hex::encode(&rendezvous_id[..8]),

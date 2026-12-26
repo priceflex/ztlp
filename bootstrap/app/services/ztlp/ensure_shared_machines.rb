@@ -174,6 +174,9 @@ module Ztlp
         ssh_auth_method:  "agent", # agent path skips the key/password ciphertext requirement
         roles:            roles,
         status:           "ready", # shared infra is always "ready" from the tenant's perspective
+        # SEC-133: set the server-controlled shared flag explicitly so
+        # shared status does not depend on the editable ssh_user marker.
+        shared_infrastructure: true,
         # Machine has no `notes` column; reuse `last_error` as the marker
         # text. It's null on normal machines and visible in the dashboard
         # show page next to a "shared production infra" badge.

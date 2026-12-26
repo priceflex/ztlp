@@ -50,8 +50,13 @@ module Admin
           },
           ip_address: request.remote_ip
         )
+        # SEC-141 (Greptile #4): one-time secret handoff. The per-client
+        # credential is generated on create; show it to the operator ONCE
+        # via flash so they can distribute it to the caller. It is never
+        # rendered again after this request.
         redirect_to admin_api_clients_path,
-                    notice: "API client #{@api_client.name} (#{@api_client.zone}) created."
+                    notice: "API client #{@api_client.name} (#{@api_client.zone}) created. " \
+                            "Signing secret (shown once, copy it now): #{@api_client.secret_hex}"
       else
         render :new, status: :unprocessable_entity
       end

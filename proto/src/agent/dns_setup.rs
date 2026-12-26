@@ -222,6 +222,15 @@ fn generate_resolved_conf(dns_ip: &str, dns_port: u16, zones: &[String]) -> Stri
         // '~defcon.ztlp' doesn't get rejected. The validator then checks
         // the normalized suffix for injection safety.
         let normalized = zone.trim_start_matches('~');
+        // SEC-PR216-CR2: allow '.' as a special-case root routing domain
+        // for systemd-resolved. This mirrors the logic in setup_dns().
+        if normalized == "." {
+            let entry = "~.".to_string();
+            if !domain_entries.contains(&entry) {
+                domain_entries.push(entry);
+            }
+            continue;
+        }
         if validate_dns_zone(normalized).is_err() {
             continue;
         }
@@ -1016,6 +1025,45 @@ mod tests {
         assert_eq!(
             conf.lines().filter(|l| l.starts_with("Domains=")).count(),
             1
+        );
+    }
+
+    // SEC-PR216-CR2: test that '.' (root routing domain) is correctly
+    // rendered by generate_resolved_conf() for systemd-resolved. This
+    // mirrors the logic in setup_dns() where '.' is accepted as a special case.
+    #[test]
+    fn sec_pr216_cr2_renderer_emits_root_routing_domain_dot() {
+        let zones = vec![".".to_string(), "defcon.ztlp".to_string()];
+        let conf = generate_resolved_conf("127.0.0.53", 5353, &zones);
+        let domains_line = conf
+            .lines()
+            .find(|l| l.starts_with("Domains="))
+            .expect("conf must contain a Domains= line");
+        // The renderer should emit both ~ztlp and ~. for the root domain.
+        assert!(
+            domains_line.contains("~ztlp"),
+            "Domains= line must include ~ztlp: {domains_line}"
+        );
+        assert!(
+            domains_line.contains("~."),
+            "Domains= line must include ~. for root routing: {domains_line}"
+        );
+    }
+
+    #[test]
+    fn sec_pr216_cr2_renderer_emits_tilde_prefixed_root() {
+        // Callers might pass '~.' as well — should deduplicate correctly.
+        let zones = vec!["~.".to_string(), "defcon.ztlp".to_string()];
+        let conf = generate_resolved_conf("127.0.0.53", 5353, &zones);
+        let domains_line = conf
+            .lines()
+            .find(|l| l.starts_with("Domains="))
+            .expect("conf must contain a Domains= line");
+        // Should have exactly one '~.' entry, not duplicated.
+        let tilde_dot_count = domains_line.matches("~.").count();
+        assert_eq!(
+            tilde_dot_count, 1,
+            "Domains= line must have exactly one ~. entry: {domains_line}"
         );
     }
 }

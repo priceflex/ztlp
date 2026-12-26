@@ -873,6 +873,26 @@ defmodule ZtlpGateway.Session do
     end
   end
 
+  def handle_cast({:resend_hello_ack, client_addr}, state) do
+    # Only resend if we're still waiting for msg3 (not already established)
+    if state.phase == :awaiting_msg3 do
+      Logger.info(
+        "[Session] Resending HELLO_ACK for retransmitted HELLO from #{inspect(client_addr)} (Greptile P1 fix)"
+      )
+
+      # Rebuild the HELLO_ACK from the current handshake state and resend
+      {_hs, msg2_bytes} = Handshake.create_msg2(state.handshake)
+      response = Packet.build_hello_ack(state.session_id, msg2_bytes)
+      result = send_udp(state, response)
+
+      Logger.info(
+        "[Session] Resent msg2 (#{byte_size(response)} bytes) to #{inspect(state.client_addr)}, result=#{inspect(result)}"
+      )
+    end
+
+    {:noreply, state}
+  end
+
   # Backend sent data — enqueue for paced sending
   @impl true
   def handle_info({:backend_data, data}, state) do
@@ -1615,9 +1635,13 @@ defmodule ZtlpGateway.Session do
           "[Session] Replacement authenticated — retiring previous session #{Base.encode16(old_sid)} for #{inspect(client_addr)} (SEC-159)"
         )
 
-        # Terminate the old session gracefully. The registry monitor will clean
-        # up the ETS entries when the process exits.
-        ZtlpGateway.Session.terminate(old_pid, :replaced_by_new_session)
+        # [Greptile P1 fix] Do NOT call Session.terminate/2 directly — that's the GenServer
+        # cleanup callback, not a function that stops a process. When two attempts share an address
+        # and the earlier one finishes first, calling terminate/2 would run inside that session with
+        # :replaced_by_new_session as its state, and the callback would immediately read state.session_id
+        # and raise, crashing the successful attempt.
+        # Instead, send the old session a message to gracefully stop itself.
+        send(old_pid, {:shutdown, :replaced_by_new_session})
 
       _ ->
         :ok

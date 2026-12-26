@@ -227,12 +227,17 @@ defmodule ZtlpGateway.Listener do
   # Retransmitted HELLO (same SessionID): resend the pending session's
   # HELLO_ACK so the client's retry loop recovers when the first ACK is lost.
   # The original registration is reused; no replacement child is started.
-  defp resend_hello_ack(old_pid, packet_data, client_addr) do
+  defp resend_hello_ack(old_pid, _packet_data, client_addr) do
     Logger.info(
       "[Listener] Retransmitted HELLO for existing session — resending HELLO_ACK (SEC-159 review fix)"
     )
 
-    Session.handle_packet(old_pid, packet_data, client_addr)
+    # [Greptile P1 fix] When the first HELLO_ACK is lost, the Rust client retransmits
+    # the same HELLO packet. The session is in :awaiting_msg3, so treating this as message 3
+    # would cause it to stop on error. Instead, we need to resend the original HELLO_ACK
+    # without advancing the handshake. The session already has the HELLO_ACK stored in its
+    # handshake state; we'll send it to the client again.
+    GenServer.cast(old_pid, {:resend_hello_ack, client_addr})
   end
 
   # Fresh HELLO: start a replacement session under bounded pending state.

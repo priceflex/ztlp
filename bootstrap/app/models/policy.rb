@@ -200,7 +200,7 @@ class Policy < ApplicationRecord
     end
 
     combined = arel_conditions.reduce { |a, b| a.or(b) }
-    matching = scope.where(combined).pluck(:network_id, :subject_type, :resource_type, :resource_value, :subject_value, :action)
+    matching = scope.where(combined).distinct.pluck(:network_id, :subject_type, :resource_type, :resource_value, :subject_value, :action)
 
     # Build a hash of (group_key => Set of actions) from the query result.
     actions_by_group = Hash.new { |h, k| h[k] = Set.new }

@@ -28,7 +28,7 @@ class PoliciesController < ApplicationController
     # Greptile #6: stable ordering (policy_type, name, id) so pages do
     # not shift when rows are created/destroyed between requests.
     page = (params[:page].presence || 1).to_i.clamp(1, 100_000)
-    total_count = @network.policies.count
+    total_count = @policies.count
     @total_pages = [((total_count + POLICIES_PER_PAGE - 1) / POLICIES_PER_PAGE), 1].max
     @current_page = page
     @policies = @policies.order(:policy_type, :name, :id)

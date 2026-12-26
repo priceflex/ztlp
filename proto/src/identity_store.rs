@@ -68,6 +68,10 @@ const SALT_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 /// AEAD key length (bytes).
 const KEY_LEN: usize = 32;
+/// ChaCha20-Poly1305 authentication tag length (bytes). A ciphertext shorter
+/// than the tag can never authenticate, so the inspector rejects such
+/// envelopes up front instead of reporting a usable sealing tier for them.
+const AEAD_TAG_LEN: usize = 16;
 /// HKDF info / DPAPI entropy / Keychain service domain separator.
 const DOMAIN_SEPARATOR: &[u8] = b"ztlp-identity-v2";
 
@@ -132,7 +136,11 @@ pub struct IdentityInspection {
     pub sealer_name: String,
     /// True if the file is encrypted (ZTLPID2 envelope).
     pub is_encrypted: bool,
-    /// True if using hardware-backed sealing (TPM/CNG/Keychain).
+    /// True if hardware-backed sealing is verifiable on THIS platform: the
+    /// recorded sealer is a hardware tier AND `unwrap_key` can open it here.
+    /// False for software tiers, for sealers this platform cannot open (the
+    /// file stays describable via the metadata view), and for the reserved
+    /// Linux TPM 2.0 sealer whose backend is not implemented yet.
     pub is_hardware_sealed: bool,
 }
 
@@ -158,10 +166,39 @@ pub fn inspect_identity_file(path: &Path) -> Result<Option<IdentityInspection>, 
         // exactly like the load path does, so the inspector can never report
         // a sealing tier for a file the loader would reject.
         let (env, _aad) = Envelope::parse(&bytes)?;
+        // The loader rejects ciphertext shorter than the ChaCha20-Poly1305
+        // authentication tag at open time (no such ciphertext can ever
+        // authenticate), so the inspector must reject it up front too and
+        // never report a usable tier for it (PR #208 CodeRabbit Minor).
+        if env.ciphertext.len() < AEAD_TAG_LEN {
+            return Err(IdentityError::InvalidKey(format!(
+                "identity envelope ciphertext is shorter than the AEAD tag: {} bytes (minimum {})",
+                env.ciphertext.len(),
+                AEAD_TAG_LEN
+            )));
+        }
         let version = env.version;
         let sealer = env.sealer;
 
-        let is_hardware_sealed = matches!(sealer, Sealer::WindowsTpmCng | Sealer::LinuxTpm2);
+        // Only report a hardware tier when THIS platform can actually open the
+        // envelope with unwrap_key (PR #208 CodeRabbit Minor): a Windows TPM
+        // CNG envelope on Windows reports hardware sealing, but every other
+        // sealer reports false even though the metadata view still describes
+        // the file — rejecting all foreign sealers would make
+        // `ztlp identity status` fail on files written by another platform
+        // that this build can still describe.
+        let is_hardware_sealed = match sealer {
+            #[cfg(target_os = "windows")]
+            Sealer::WindowsTpmCng => true,
+            #[cfg(target_os = "linux")]
+            Sealer::LinuxTpm2 => {
+                // Reserved sealer value: the Linux TPM 2.0 backend is disabled
+                // until real TPM sealing lands (unwrap_key fails closed for it),
+                // so never claim a hardware tier the loader cannot honor.
+                false
+            }
+            _ => false,
+        };
 
         Ok(Some(IdentityInspection {
             envelope_version: version,
@@ -1333,9 +1370,6 @@ mod os_seal {
     /// NCRYPT_PAD_OAEP_FLAG (ncrypt.h). The previous value 0x28 was wrong
     /// (PR #208 CodeRabbit Major).
     const NCRYPT_PAD_OAEP_FLAG: u32 = 0x00000004;
-    /// NCRYPT_KEY_SPEC_FLAGS: creation flags combining key usage and
-    /// export policy for the sealing key (ncrypt.h).
-    const NCRYPT_KEY_SPEC_FLAGS: u32 = 0x00000002 | 0x00000004; // NCRYPT_EXPORT_POLICY_FLAG | NCRYPT_ALLOW_PLAINTEXT_DECRYPTION_FLAG
     /// NCRYPT_MACHINE_KEY_FLAG: the sealing key is bound to the machine so
     /// any process running as the same user can unseal (ncrypt.h).
     const NCRYPT_MACHINE_KEY_FLAG: u32 = 0x00004000;
@@ -1392,16 +1426,19 @@ mod os_seal {
 
             if hr != 0 {
                 // Key doesn't exist; create it. dwLegacyKeySpec must match
-                // the NCryptOpenKey key spec; creation flags carry usage
-                // (PR #208 CodeRabbit Major). Key length is set via the
-                // NCRYPT_LENGTH_PROPERTY named property before finalization.
+                // the NCryptOpenKey key spec. The previous creation flags
+                // (0x2 | 0x4) were not valid CNG creation flags and made
+                // NCryptCreatePersistedKey fail, silently falling back to
+                // DPAPI even when a TPM was available (PR #208 Greptile P1).
+                // Creation uses the default flags; any required key policies
+                // are set through NCryptSetProperty named properties instead.
                 let hr = NCryptCreatePersistedKey(
                     provider,
                     &mut key,
                     BCRYPT_RSA_ALG_ID.as_ptr(),
                     ZTLP_TPM_KEY_NAME.as_ptr(),
                     NCRYPT_RSA_LEGACY_KEY_SPEC,
-                    NCRYPT_KEY_SPEC_FLAGS | NCRYPT_MACHINE_KEY_FLAG,
+                    NCRYPT_MACHINE_KEY_FLAG,
                 );
                 if hr != 0 {
                     NCryptFreeObject(provider);
@@ -2129,10 +2166,15 @@ mod tests {
             env.sealer.name(),
             "inspected sealer must match the envelope's recorded sealer"
         );
-        assert_eq!(
-            inspection.is_hardware_sealed,
-            matches!(env.sealer, Sealer::WindowsTpmCng | Sealer::LinuxTpm2),
-            "hardware-sealed flag must follow the recorded sealer"
+        // The hardware-sealing flag must reflect what THIS platform's
+        // unwrap_key can actually open (PR #208 CodeRabbit Minor), not just
+        // the sealer byte recorded in the envelope: on every platform the
+        // machine-HKDF and DPAPI sealers are software tiers, and the reserved
+        // Linux TPM 2.0 sealer fails closed in unwrap_key, so a locally
+        // written envelope is never reported as hardware-sealed here.
+        assert!(
+            !inspection.is_hardware_sealed,
+            "a locally written envelope must not claim an unverifiable hardware tier"
         );
 
         // On Unix (TPM backend disabled), the machine-HKDF fallback result
@@ -2182,6 +2224,68 @@ mod tests {
         let inspection = inspect_identity_file(&path).unwrap().unwrap();
         assert_eq!(inspection.sealer, Some(Sealer::UnixMachineHkdf));
         assert!(!inspection.is_hardware_sealed);
+    }
+
+    #[test]
+    fn inspect_rejects_ciphertext_shorter_than_aead_tag() {
+        // PR #208 CodeRabbit Minor: a ciphertext shorter than the 16-byte
+        // ChaCha20-Poly1305 tag can never authenticate, so the inspector must
+        // reject it instead of reporting a usable sealing tier for a file the
+        // loader would fail to open.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.json");
+
+        let env = Envelope {
+            version: VERSION_V2,
+            sealer: Sealer::UnixMachineHkdf,
+            salt: [7u8; SALT_LEN],
+            nonce: [9u8; NONCE_LEN],
+            wrapped_key: vec![1, 2, 3, 4],
+            ciphertext: vec![0u8; AEAD_TAG_LEN - 1], // 15 bytes: cannot authenticate
+        };
+        std::fs::write(&path, env.to_bytes()).unwrap();
+        assert!(inspect_identity_file(&path).is_err());
+
+        // Exactly the tag length parses but still fails to open; the
+        // inspector's metadata view stays available for such files.
+        let env = Envelope {
+            ciphertext: vec![0u8; AEAD_TAG_LEN],
+            ..env
+        };
+        std::fs::write(&path, env.to_bytes()).unwrap();
+        let inspection = inspect_identity_file(&path).unwrap().unwrap();
+        assert_eq!(inspection.sealer, Some(Sealer::UnixMachineHkdf));
+        assert!(inspection.is_encrypted);
+    }
+
+    #[test]
+    fn inspect_hardware_flag_requires_local_openability() {
+        // PR #208 CodeRabbit Minor: is_hardware_sealed must only be true for
+        // a sealer THIS platform's unwrap_key can open. The reserved Linux
+        // TPM 2.0 sealer fails closed in unwrap_key on Linux, so an envelope
+        // carrying it is described by the metadata view (sealer + name) but
+        // never reported as hardware-sealed.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.json");
+
+        let env = Envelope {
+            version: VERSION_V2,
+            sealer: Sealer::LinuxTpm2,
+            salt: [7u8; SALT_LEN],
+            nonce: [9u8; NONCE_LEN],
+            wrapped_key: vec![1, 2, 3, 4],
+            ciphertext: vec![0u8; 48],
+        };
+        std::fs::write(&path, env.to_bytes()).unwrap();
+        let inspection = inspect_identity_file(&path).unwrap().unwrap();
+        assert_eq!(inspection.sealer, Some(Sealer::LinuxTpm2));
+        assert_eq!(inspection.sealer_name, "linux-tpm2");
+        assert!(inspection.is_encrypted);
+        assert!(
+            !inspection.is_hardware_sealed,
+            "the reserved Linux TPM 2.0 sealer fails closed on Linux, so the \
+             inspector must not claim a hardware tier for it"
+        );
     }
 
     #[test]

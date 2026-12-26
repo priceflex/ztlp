@@ -28,6 +28,13 @@ services:
       LAUNCH_REFERRAL_CODES: ${LAUNCH_REFERRAL_CODES:-}
       LAUNCH_REFERRAL_REQUIRED: ${LAUNCH_REFERRAL_REQUIRED:-1}
       LAUNCH_TOKEN_SECRET: ${LAUNCH_TOKEN_SECRET:-ztlp-launch-dev-secret-change-me}
+      # SEC-224/225: trusted proxy configuration. When the app runs behind a
+      # reverse proxy (nginx, Cloudflare, ALB, etc.), set this to the proxy's
+      # IP address or CIDR range (e.g., "127.0.0.1,10.0.0.0/8") so the app
+      # trusts X-Forwarded-Proto and X-Forwarded-For headers. When empty
+      # (default), forwarded headers are never trusted — safe for direct
+      # deployments.
+      LAUNCH_TRUSTED_PROXIES: ${LAUNCH_TRUSTED_PROXIES:-}
       # ZTLP infrastructure addresses — these MUST be passed through to the
       # container; otherwise the launch app falls back to the build-time
       # defaults baked into app.py and advertises the wrong NS to users.

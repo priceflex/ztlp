@@ -155,11 +155,17 @@ class EchoHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def log_message(self, format, *args):
-        """Log to stdout (captured by systemd journal)."""
+        """SEC-147: Log to stdout (captured by systemd journal).
+        
+        Escape control characters in the request line to prevent log injection.
+        The raw request line may contain NUL bytes, newlines, or other control
+        chars that could forge additional journal records or confuse log parsers.
+        """
+        safe_msg = repr(format % args)
         sys.stdout.write("%s - - [%s] %s\n" % (
             self.client_address[0],
             self.log_date_time_string(),
-            format % args
+            safe_msg
         ))
         sys.stdout.flush()
 

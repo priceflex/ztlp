@@ -209,6 +209,15 @@ pub fn inspect_identity_file(path: &Path) -> Result<Option<IdentityInspection>, 
         }))
     } else {
         // Legacy plaintext JSON.
+        //
+        // Validate UTF-8 exactly like the loader does (line ~1791): a corrupt
+        // binary file (e.g. a single byte 0xff) would otherwise be described as
+        // "legacy-plaintext" even though the loader rejects it as invalid UTF-8.
+        // This ensures the inspector never reports a sealing tier for a file
+        // that cannot be loaded.
+        std::str::from_utf8(&bytes).map_err(|e| {
+            IdentityError::InvalidKey(format!("identity file is not valid UTF-8: {}", e))
+        })?;
         Ok(Some(IdentityInspection {
             envelope_version: 0,
             sealer: None,
@@ -2137,6 +2146,25 @@ mod tests {
         assert_eq!(inspection.sealer_name, "legacy-plaintext");
         assert!(!inspection.is_encrypted);
         assert!(!inspection.is_hardware_sealed);
+    }
+
+    #[test]
+    fn inspect_identity_file_rejects_invalid_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.json");
+        // A corrupt binary file with a single invalid byte (0xff).
+        std::fs::write(&path, &[0xff]).unwrap();
+
+        // The loader rejects this as invalid UTF-8, so the inspector must too.
+        let result = inspect_identity_file(&path);
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        match err {
+            IdentityError::InvalidKey(msg) => {
+                assert!(msg.contains("not valid UTF-8"));
+            }
+            _ => panic!("Expected InvalidKey error, got: {:?}", err),
+        }
     }
 
     #[test]

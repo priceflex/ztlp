@@ -118,13 +118,21 @@ if [[ -e "$bundle" ]]; then
         echo "ERROR: bundle directory is not owned by current user: $bundle (owner: $bundle_owner)" >&2
         exit 1
     fi
-    # Check permissions (must not be world-readable)
+    # Check permissions: reject any existing bundle that is group- or
+    # world-accessible. Previously only modes ending in `7` were rejected, so
+    # e.g. 755/770 dirs were accepted and reused without tightening; credential
+    # files inside kept their old modes (umask only guards NEW files), leaving
+    # secrets readable. SEC-212 review: reuse must not expose credentials.
     bundle_perms="$(stat -c '%a' "$bundle" 2>/dev/null || stat -f '%Lp' "$bundle" 2>/dev/null)"
-    if [[ "$bundle_perms" =~ [0-7][0-7]7$ ]]; then
-        echo "ERROR: bundle directory has unsafe permissions: $bundle ($bundle_perms)" >&2
+    if [[ "$bundle_perms" =~ [0-7][0-7][0-7] ]] && [[ "$bundle_perms" != 700 ]]; then
+        echo "ERROR: bundle directory permissions are not private 700: $bundle ($bundle_perms)" >&2
+        echo "       Remove the directory or chmod 700 it, then rerun." >&2
         exit 1
     fi
-    echo "WARNING: reusing existing bundle directory: $bundle" >&2
+    # Tighten any mode that is already private-but-not-700 (e.g. 755 -> 700 is
+    # still unsafe because it is world-readable; only exactly 700 is accepted,
+    # so the branch above rejects everything else).
+    echo "NOTE: reusing existing bundle directory: $bundle" >&2
 else
     mkdir -p "$bundle"
     chmod 700 "$bundle"
@@ -153,7 +161,12 @@ fi
 
 # SEC-211: Keep captured env private on failure; print fixed message + status + bundle
 # location without exposing partial credential-bearing output.
-if ! "${docker_cmd[@]}" exec "$container" env > "$bundle/exec-env.txt" 2>&1; then
+# SEC-212 review: `!` flips the failed command's status to success, so
+# `exit_code=$?` inside the then-branch always saved 0. Use an else branch on
+# an unnegated command so $? is the docker exec exit status.
+if "${docker_cmd[@]}" exec "$container" env > "$bundle/exec-env.txt" 2>&1; then
+    :
+else
     exit_code=$?
     echo "ERROR: docker exec env failed for container '${container}' (exit code: $exit_code)" >&2
     echo "       Partial output captured in: $bundle/exec-env.txt (private, do not share)" >&2

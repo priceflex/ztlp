@@ -20,17 +20,23 @@ chmod 700 \"\$REMOTE_TMP\"
 trap 'rm -rf \"\$REMOTE_TMP\"' EXIT
 REMOTE_RAW=\"\$REMOTE_TMP/ztlp-ios-syslog.raw.log\"
 REMOTE_FILTERED=\"\$REMOTE_TMP/ztlp-ios-syslog.filtered.log\"
-( '$REMOTE_PMD3' --no-color syslog live --udid '$UDID' --out \"\$REMOTE_RAW\" --label \\
-    -ei 'ztlp|networkextension|packet tunnel|packettunnel|nesession|neagent|nehelper|nesm|vpn|jetsam|memorystatus|crash|exception|watchdog|termination|terminated|runningboard|assertion|com\\\\.ztlp|ZTLPTunnel' \\
-    > \"\$REMOTE_FILTERED\" 2>&1 & ) &
+# SEC-212 fix: start the collector directly (no extra subshell layer) so \$!
+# captures the collector's own PID, not a wrapper subshell's. A wrapper exits
+# immediately, leaving the real collector running and holding open log files
+# after the kill window.
+'\$REMOTE_PMD3' --no-color syslog live --udid '\$UDID' --out \"\$REMOTE_RAW\" --label \
+    -ei 'ztlp|networkextension|packet tunnel|packettunnel|nesession|neagent|nehelper|nesm|vpn|jetsam|memorystatus|crash|exception|watchdog|termination|terminated|runningboard|assertion|com\\\\.ztlp|ZTLPTunnel' \
+    > \"\$REMOTE_FILTERED\" 2>&1 &
 COLLECTOR_PID=\$!
 echo 'Started iOS syslog capture'
 echo 'PID='\"\$COLLECTOR_PID\"
 echo 'RAW='\"\$REMOTE_RAW\"
 echo 'FILTERED='\"\$REMOTE_FILTERED\"
-sleep '$DURATION'
+sleep '\$DURATION'
+# Stop the collector itself and wait for it before the trap removes the
+# directory, so no collector is left holding open log files.
 if kill -0 \"\$COLLECTOR_PID\" 2>/dev/null; then kill \"\$COLLECTOR_PID\" 2>/dev/null || true; fi
-sleep 1
+wait \"\$COLLECTOR_PID\" 2>/dev/null || true
 echo '--- filtered tail ---'
 tail -n 220 \"\$REMOTE_FILTERED\" || true"
 

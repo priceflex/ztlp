@@ -36,7 +36,9 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 
-use crate::identity::{NodeId, NodeIdentity};
+#[cfg(test)]
+use crate::identity::NodeId;
+use crate::identity::NodeIdentity;
 use crate::punch::{decode_punch_notify, encode_punch_report, respond_to_punch, PeerEndpoint};
 
 /// Default keepalive cadence — kept in sync with
@@ -265,6 +267,13 @@ impl PunchAgent {
     /// could otherwise embed any address in a forged `PUNCH_NOTIFY`
     /// and turn this gateway into an open UDP proxy (SSRF/reflection).
     ///
+    /// SEC-199: IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are
+    /// normalized to their embedded IPv4 address before the policy
+    /// check, so mapped loopback/private/link-local destinations are
+    /// rejected exactly like their IPv4 forms. Without normalization a
+    /// dual-stack socket would deliver the mapped address to its
+    /// embedded IPv4 peer, bypassing every IPv4 exclusion below.
+    ///
     /// Returns `true` for addresses that are safe to punch, `false`
     /// otherwise.
     ///
@@ -272,7 +281,7 @@ impl PunchAgent {
     /// version (1.88, tracked by rust-lang/rust#27709), so we
     /// implement the check inline.
     fn is_safe_punch_target(addr: SocketAddr) -> bool {
-        match addr.ip() {
+        match Self::normalized_punch_ip(addr.ip()) {
             std::net::IpAddr::V4(ipv4) => {
                 // Reject: unspecified, loopback, shared, link-local,
                 // private (RFC 1918), broadcast.
@@ -299,6 +308,24 @@ impl PunchAgent {
                 true
             }
         }
+    }
+
+    /// SEC-199: Normalize an IPv4-mapped IPv6 address to its embedded
+    /// IPv4 address.
+    ///
+    /// `::ffff:127.0.0.1` (and any `::ffff:0:0/96` mapped address) is
+    /// returned as the IPv4 form so callers apply the IPv4 exclusion
+    /// policy to the address the socket actually contacts. Native IPv6
+    /// addresses pass through unchanged. IPv4 inputs pass through
+    /// unchanged.
+    pub(crate) fn normalized_punch_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+        if let std::net::IpAddr::V6(v6) = ip {
+            // Check for IPv4-mapped: first 80 bits zero, next 16 bits one.
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return std::net::IpAddr::V4(v4);
+            }
+        }
+        ip
     }
 
     /// Spawn a background task that consumes intercepted `PUNCH_NOTIFY`
@@ -1032,5 +1059,104 @@ mod tests {
                 explicit_listener_port
             );
         }
+    }
+
+    // ── SEC-199: IPv4-mapped IPv6 normalization ────────────────────────
+
+    /// SEC-199: Verify normalized_punch_ip converts IPv4-mapped IPv6 to IPv4.
+    ///
+    /// `::ffff:127.0.0.1` should normalize to `127.0.0.1` so the IPv4
+    /// exclusion policy applies to the embedded address.
+    #[test]
+    fn test_sec199_normalized_punch_ip_mapped_loopback() {
+        let mapped = std::net::IpAddr::V6(std::net::Ipv6Addr::from([
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1,
+        ]));
+        let normalized = PunchAgent::normalized_punch_ip(mapped);
+        assert_eq!(
+            normalized,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)),
+            "::ffff:127.0.0.1 should normalize to 127.0.0.1"
+        );
+    }
+
+    /// SEC-199: Verify normalized_punch_ip leaves native IPv6 unchanged.
+    #[test]
+    fn test_sec199_normalized_punch_ip_native_v6() {
+        let native = std::net::IpAddr::V6(std::net::Ipv6Addr::from([
+            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ]));
+        let normalized = PunchAgent::normalized_punch_ip(native);
+        assert_eq!(
+            normalized, native,
+            "native IPv6 should pass through unchanged"
+        );
+    }
+
+    /// SEC-199: Verify normalized_punch_ip leaves IPv4 unchanged.
+    #[test]
+    fn test_sec199_normalized_punch_ip_v4() {
+        let v4 = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 1));
+        let normalized = PunchAgent::normalized_punch_ip(v4);
+        assert_eq!(normalized, v4, "IPv4 should pass through unchanged");
+    }
+
+    /// SEC-199: Verify is_safe_punch_target rejects mapped loopback.
+    ///
+    /// A dual-stack socket delivering `::ffff:127.0.0.1` would contact
+    /// `127.0.0.1` — the IPv4 exclusion policy must reject it.
+    #[test]
+    fn test_sec199_is_safe_punch_target_mapped_loopback() {
+        let mapped: std::net::SocketAddr = "[::ffff:127.0.0.1]:8080".parse().unwrap();
+        assert!(
+            !PunchAgent::is_safe_punch_target(mapped),
+            "mapped loopback ::ffff:127.0.0.1 should be rejected"
+        );
+    }
+
+    /// SEC-199: Verify is_safe_punch_target rejects mapped private (RFC 1918).
+    #[test]
+    fn test_sec199_is_safe_punch_target_mapped_private() {
+        let mapped: std::net::SocketAddr = "[::ffff:192.168.1.1]:8080".parse().unwrap();
+        assert!(
+            !PunchAgent::is_safe_punch_target(mapped),
+            "mapped private ::ffff:192.168.1.1 should be rejected"
+        );
+
+        let mapped10: std::net::SocketAddr = "[::ffff:10.0.0.1]:8080".parse().unwrap();
+        assert!(
+            !PunchAgent::is_safe_punch_target(mapped10),
+            "mapped private ::ffff:10.0.0.1 should be rejected"
+        );
+    }
+
+    /// SEC-199: Verify is_safe_punch_target rejects mapped link-local.
+    #[test]
+    fn test_sec199_is_safe_punch_target_mapped_link_local() {
+        let mapped: std::net::SocketAddr = "[::ffff:169.254.1.1]:8080".parse().unwrap();
+        assert!(
+            !PunchAgent::is_safe_punch_target(mapped),
+            "mapped link-local ::ffff:169.254.1.1 should be rejected"
+        );
+    }
+
+    /// SEC-199: Verify is_safe_punch_target accepts globally routable IPv4.
+    #[test]
+    fn test_sec199_is_safe_punch_target_public_v4() {
+        let public: std::net::SocketAddr = "8.8.8.8:53".parse().unwrap();
+        assert!(
+            PunchAgent::is_safe_punch_target(public),
+            "public IPv4 8.8.8.8 should be accepted"
+        );
+    }
+
+    /// SEC-199: Verify is_safe_punch_target accepts globally routable IPv6.
+    #[test]
+    fn test_sec199_is_safe_punch_target_public_v6() {
+        let public: std::net::SocketAddr = "[2001:4860:4860::8888]:53".parse().unwrap();
+        assert!(
+            PunchAgent::is_safe_punch_target(public),
+            "public IPv6 2001:4860:4860::8888 should be accepted"
+        );
     }
 }

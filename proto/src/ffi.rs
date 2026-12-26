@@ -46,8 +46,23 @@ pub(crate) fn ios_log(msg: &str) {
             // kCFStringEncodingUTF8 = 0x08000100
             let cfstr = CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), 0x08000100);
             if !cfstr.is_null() {
-                // NSLog(@"%@", cfstr) — but simpler: NSLog(cfstr) since it's the format
-                NSLog(cfstr);
+                // SEC-191: the message must NEVER be the format string.
+                // `msg` can contain untrusted resolver names whose `%`
+                // directives would make NSLog consume variadic arguments
+                // that were never supplied (invalid native memory access).
+                // Use a constant `%@` format and pass the message as the
+                // variadic object argument instead.
+                let fmt = CFStringCreateWithCString(
+                    std::ptr::null(),
+                    b"%@\0".as_ptr() as *const c_char,
+                    0x08000100,
+                );
+                if fmt.is_null() {
+                    CFRelease(cfstr);
+                    return;
+                }
+                NSLog(fmt, cfstr as *const c_void);
+                CFRelease(fmt);
                 CFRelease(cfstr);
             }
         }
@@ -3768,21 +3783,27 @@ pub extern "C" fn ztlp_verify_gateway_pin(key_hex: *const c_char) -> i32 {
             return ZtlpResult::InvalidArgument as i32;
         }
 
-        // Load pinned keys from agent config. Best-effort: a malformed
-        // `agent.toml` here means "no pins configured" (fail-open for this
-        // FFI helper, not for the daemon's startup path).
-        let agent_config = crate::agent::config::AgentConfig::load().unwrap_or_default();
-        let pinned_keys = &agent_config.gateway.pinned_keys;
-
-        if pinned_keys.is_empty() {
-            // No pins configured — accept all
-            return 1;
-        }
+        // SEC-192: verify against the SAME pin policy the public writer
+        // (`ztlp_pin_gateway_key` -> `enrollment::pin_gateway_key`) writes:
+        // the root `pinned_gateway_keys` in `~/.ztlp/config.toml`. The
+        // pre-fix code read `agent.toml`'s `gateway.pinned_keys` instead —
+        // a different file and schema — so a successful pin write did not
+        // constraint this verifier (and an empty agent pin list returned
+        // "accept" for any gateway key).
+        // Fail closed on a damaged pin config: an unreadable pin policy is
+        // not an "accept" — reject the gateway key instead.
+        let pins = match load_gateway_pins_for_ffi() {
+            Ok(p) => p,
+            Err(e) => {
+                set_last_error(&format!("gateway pin config error: {e}"));
+                return ZtlpResult::InternalError as i32;
+            }
+        };
 
         let mut key = [0u8; 32];
         key.copy_from_slice(&key_bytes);
 
-        if pinned_keys.contains(&key) {
+        if pins.contains(&key) {
             1 // Match found
         } else {
             0 // No match
@@ -6423,9 +6444,21 @@ fn do_ns_resolve_sync(
         socket.set_read_timeout(Some(timeout_remaining)).ok();
 
         match socket.recv_from(&mut buf) {
-            Ok((len, _addr)) => {
+            // SEC-193: only accept responses FROM the selected NS endpoint.
+            // A reply injected by an unrelated sender must not replace the
+            // lookup result (the caller trusts the returned records to
+            // supply service/relay destinations).
+            Ok((len, from)) if from == ns_addr => {
                 let data = &buf[..len];
                 if let Some(record) = crate::ns_cbor::parse_ns_record(data) {
+                    // SEC-193: the record's name and type must match the
+                    // pending query — a structurally valid record for a
+                    // DIFFERENT name/type is not an answer to this lookup.
+                    if record.status == crate::ns_cbor::NsResponseStatus::Found
+                        && (record.name != name || record.record_type != record_type)
+                    {
+                        continue;
+                    }
                     match record.status {
                         crate::ns_cbor::NsResponseStatus::Found => {
                             all_records.push(record);
@@ -6441,6 +6474,14 @@ fn do_ns_resolve_sync(
                     }
                 }
                 // If parse fails, skip and keep reading
+            }
+            Ok((_len, from)) => {
+                // Unrelated sender: ignore, keep waiting within the deadline.
+                diag_log!(
+                    "[ZTLP] ns_resolve_sync: dropping reply from unrelated sender {} (expected {})",
+                    from,
+                    ns_addr
+                );
             }
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::WouldBlock

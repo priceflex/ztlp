@@ -1866,9 +1866,17 @@ enum TokenCommands {
         #[arg(long)]
         node_id: String,
 
-        /// Hex-encoded 32-byte secret key
-        #[arg(short, long)]
-        secret: String,
+        /// Hex-encoded 32-byte secret key (INSECURE: visible in process list)
+        #[arg(short, long, conflicts_with_all = &["secret_file", "secret_stdin"])]
+        secret: Option<String>,
+
+        /// Read secret from file (SECURE: avoids process argument exposure)
+        #[arg(long, conflicts_with_all = &["secret", "secret_stdin"])]
+        secret_file: Option<PathBuf>,
+
+        /// Read secret from stdin (SECURE: avoids process argument exposure)
+        #[arg(long, conflicts_with_all = &["secret", "secret_file"])]
+        secret_stdin: bool,
 
         /// TTL in seconds (default: 300)
         #[arg(long, default_value = "300")]
@@ -3258,7 +3266,6 @@ impl NsResolver for UdpNsResolver {
         group_name: &str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<String>> + Send + '_>> {
         let group = group_name.to_string();
-        let ns = self.ns_server.clone();
         let trust = self.trust.clone();
         Box::pin(async move {
             if let Some(t) = trust {
@@ -3269,14 +3276,18 @@ impl NsResolver for UdpNsResolver {
                     .and_then(|r| r.data_str_array("members"))
                     .unwrap_or_default();
             }
-            // Query GROUP record (type 0x12)
-            match ns_query_raw(&group, &ns, 0x12).await {
-                Ok(Some(result)) => {
-                    // Extract "members" field from CBOR as a string array
-                    cbor_extract_string_array(&result.data_bytes, "members")
-                }
-                _ => vec![],
-            }
+            // SEC-183: fail closed. Without a pinned --ns-key, GROUP records
+            // from the NS are UNSIGNED-ORIGIN: an attacker who can rewrite
+            // an allowed group's membership (the demo NS runs with
+            // ZTLP_NS_REQUIRE_REGISTRATION_AUTH=false, so any unauthenticated
+            // peer can mutate records) would admit themselves to the SSH
+            // backend. Same reasoning as SEC-93 in gateway_ns_verify: no key
+            // pinned -> no authorization data accepted. group: rules simply
+            // cannot match, which is a deny, not a bypass.
+            debug!(
+                "SEC-183: rejecting unsigned GROUP record for policy (no --ns-key pinned): {group}"
+            );
+            vec![]
         })
     }
 
@@ -3285,7 +3296,6 @@ impl NsResolver for UdpNsResolver {
         user_name: &str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>> {
         let user = user_name.to_string();
-        let ns = self.ns_server.clone();
         let trust = self.trust.clone();
         Box::pin(async move {
             if let Some(t) = trust {
@@ -3295,11 +3305,12 @@ impl NsResolver for UdpNsResolver {
                     .await
                     .and_then(|r| r.data_str("role"));
             }
-            // Query USER record (type 0x11)
-            match ns_query_raw(&user, &ns, 0x11).await {
-                Ok(Some(result)) => cbor_extract_string(&result.data_bytes, "role"),
-                _ => None,
-            }
+            // SEC-183: fail closed — unsigned USER records cannot supply
+            // policy roles. (See group_members for the full rationale.)
+            debug!(
+                "SEC-183: rejecting unsigned USER record for policy (no --ns-key pinned): {user}"
+            );
+            None
         })
     }
 
@@ -3308,7 +3319,6 @@ impl NsResolver for UdpNsResolver {
         device_name: &str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>> {
         let device = device_name.to_string();
-        let ns = self.ns_server.clone();
         let trust = self.trust.clone();
         Box::pin(async move {
             if let Some(t) = trust {
@@ -3322,11 +3332,12 @@ impl NsResolver for UdpNsResolver {
                     .await
                     .and_then(|r| r.data_str("owner"));
             }
-            // Query DEVICE record (type 0x10)
-            match ns_query_raw(&device, &ns, 0x10).await {
-                Ok(Some(result)) => cbor_extract_string(&result.data_bytes, "owner"),
-                _ => None,
-            }
+            // SEC-183: fail closed — unsigned DEVICE records cannot supply
+            // policy ownership. (See group_members for the full rationale.)
+            debug!(
+                "SEC-183: rejecting unsigned DEVICE record for policy (no --ns-key pinned): {device}"
+            );
+            None
         })
     }
 }
@@ -9661,8 +9672,19 @@ fn print_ns_record(data: &[u8], _query_name: &str) -> Result<(), Box<dyn std::er
     let name = std::str::from_utf8(&data[3..3 + name_len]).unwrap_or("<invalid utf8>");
     let rest = &data[3 + name_len..];
 
+    // SEC-184: the name comes from an UNTRUSTED NS response. Valid UTF-8
+    // control characters (ESC, BEL, CR, ...) would otherwise be printed
+    // raw and could forge diagnostic lines or recolor subsequent terminal
+    // output. Escape them into visible `\xHH` / `\e` notation before
+    // rendering, and label the record as unverified (the renderer has no
+    // signature check here — only `ns_verify`-checked paths are trusted).
+    let safe_name = ztlp_proto::security_utils::escape_terminal_controls(name);
     eprintln!("  {} ZTLP_{}", c_cyan("Type:"), c_bold(type_name));
-    eprintln!("  {} {}", c_cyan("Name:"), c_bold(name));
+    eprintln!("  {} {}", c_cyan("Name:"), c_bold(&safe_name));
+    eprintln!(
+        "  {} (name from NS response; not signature-verified here — control characters escaped)",
+        c_dim("Note:")
+    );
 
     // Parse data section
     if rest.len() >= 4 {
@@ -11664,7 +11686,10 @@ fn create_network_files(
 
     let secret_hex = hex::encode(generate_enrollment_secret());
     let secret_path = ztlp_dir.join("zone.key");
-    std::fs::write(&secret_path, &secret_hex)?;
+    // SEC-186: enrollment secret is private — create 0600 at open time
+    // (temp + atomic rename) instead of fs::write-then-chmod, which left
+    // a readable interval under a permissive umask.
+    ztlp_proto::security_utils::write_private_file(&secret_path, secret_hex.as_bytes())?;
 
     let identity = NodeIdentity::generate()?;
     let identity_path = ztlp_dir.join("identity.json");
@@ -11673,6 +11698,8 @@ fn create_network_files(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // belt-and-braces: identity.save already enforces 0600 on Unix,
+        // and write_private_file above created zone.key 0600 at open time.
         for p in [&secret_path, &identity_path] {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).ok();
         }
@@ -11776,13 +11803,11 @@ fn cmd_admin_init_zone(
         std::fs::create_dir_all(parent)?;
     }
 
-    std::fs::write(&output_path, &secret_hex)?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&output_path, std::fs::Permissions::from_mode(0o600)).ok();
-    }
+    // SEC-186: zone-secret initialization writes a private enrollment
+    // secret. Create the file with mode 0600 AT OPEN TIME (temp + atomic
+    // rename) instead of fs::write-then-chmod, which left a readable
+    // interval under a permissive umask.
+    ztlp_proto::security_utils::write_private_file(&output_path, secret_hex.as_bytes())?;
 
     eprintln!(
         "  {} Zone secret saved to {}",
@@ -12213,6 +12238,38 @@ fn decode_admin_api_secret(secret: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+/// SEC-185: Resolve the scheme of an admin base URL and validate it is
+/// supported. Returns the host and port for the raw-TCP transport path.
+///
+/// - `http://` is accepted (plaintext; the admin API is HMAC-signed, so
+///   integrity is preserved even without TLS, but confidentiality is not).
+/// - `https://` is REJECTED with a clear error: the raw-TCP transport in
+///   `admin_api_get` does not implement TLS, so silently downgrading an
+///   HTTPS URL to plaintext HTTP would mislead the operator into believing
+///   their admin traffic is encrypted. The fix is to either (a) run the NS
+///   admin API behind a TLS-terminating reverse proxy and point
+///   `ZTLP_NS_ADMIN_BASE_URL` at the proxy's `http://` endpoint, or (b)
+///   implement TLS in the admin client (tracked as a future enhancement).
+/// - Any other scheme is rejected as unsupported.
+fn validate_admin_base_url_scheme(base_url: &str) -> Result<(), String> {
+    let lower = base_url.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return Err(format!(
+            "ZTLP_NS_ADMIN_BASE_URL uses https:// but the admin client does not yet implement \
+             TLS (SEC-185). Either (a) run the NS admin API behind a TLS-terminating reverse \
+             proxy and set ZTLP_NS_ADMIN_BASE_URL to the proxy's http:// endpoint, or (b) wait \
+             for TLS support in the admin client. Refusing to silently downgrade to plaintext \
+             HTTP — that would expose admin credentials and record data to network observers."
+        ));
+    }
+    if !lower.starts_with("http://") {
+        return Err(format!(
+            "ZTLP_NS_ADMIN_BASE_URL must start with http:// (got: {base_url})"
+        ));
+    }
+    Ok(())
+}
+
 /// Percent-encode a query value. Zone/pattern strings are plain
 /// `label.label` glob-ish text in practice, but anything outside the
 /// unreserved set is escaped so an unexpected character can't corrupt
@@ -12261,6 +12318,12 @@ async fn admin_api_get(path_and_query: &str) -> Result<serde_json::Value, String
     let secret_env = std::env::var("ZTLP_NS_ADMIN_API_SECRET")
         .map_err(|_| "ZTLP_NS_ADMIN_API_SECRET not set".to_string())?;
     let secret = decode_admin_api_secret(&secret_env)?;
+
+    // SEC-185: reject https:// (no TLS in this transport) and any other
+    // unsupported scheme BEFORE any socket I/O, so an operator who
+    // configured an HTTPS URL gets a clear error instead of silent
+    // plaintext downgrade.
+    validate_admin_base_url_scheme(&base_url)?;
 
     let without_scheme = base_url
         .trim_end_matches('/')
@@ -13335,8 +13398,12 @@ fn cmd_admin_rotate_zone_key(json_output: bool) -> Result<(), Box<dyn std::error
         std::fs::copy(&key_path, &backup_path)?;
     }
 
-    // Save new key (64-byte secret key)
-    std::fs::write(&key_path, secret.to_bytes())?;
+    // Save new key (64-byte secret key).
+    // SEC-186: create with mode 0600 AT OPEN TIME via the shared private
+    // writer (temp file + atomic rename). The pre-fix `fs::write` created
+    // the file under the process umask and never restricted it, leaving a
+    // world-readable interval for the private zone seed.
+    ztlp_proto::security_utils::write_private_file(&key_path, &secret.to_bytes())?;
 
     if json_output {
         println!(
@@ -13637,20 +13704,18 @@ fn cmd_admin_ca_init(
     let (root_cert_pem, root_key_pem, intermediate_cert_pem, intermediate_key_pem) =
         generate_real_ca_chain(zone)?;
     std::fs::write(&root_cert_path, &root_cert_pem)?;
-    std::fs::write(&root_key_path, &root_key_pem)?;
+    // SEC-187: private key files are created with mode 0600 AT OPEN TIME
+    // via the shared private writer (temp + atomic rename). The pre-fix
+    // fs::write-then-set_permissions left the private keys readable under
+    // a permissive umask until the chmod ran — and an already-open
+    // descriptor survives the chmod, so "tighten later" never fully
+    // revokes access.
+    ztlp_proto::security_utils::write_private_file(&root_key_path, root_key_pem.as_bytes())?;
     std::fs::write(&intermediate_cert_path, &intermediate_cert_pem)?;
-    std::fs::write(&intermediate_key_path, &intermediate_key_pem)?;
-
-    // Mode 600 on Unix (Windows ACLs handle this elsewhere).
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&root_key_path, std::fs::Permissions::from_mode(0o600))?;
-        std::fs::set_permissions(
-            &intermediate_key_path,
-            std::fs::Permissions::from_mode(0o600),
-        )?;
-    }
+    ztlp_proto::security_utils::write_private_file(
+        &intermediate_key_path,
+        intermediate_key_pem.as_bytes(),
+    )?;
 
     // Zone metadata — used by ca-rotate-intermediate and audit tooling.
     // Now records cert subject DNs instead of the bogus ed25519 hex keys
@@ -13843,7 +13908,9 @@ fn cmd_admin_ca_rotate_intermediate(
 
     // Generate new intermediate key
     let new_key = generate_signing_key();
-    std::fs::write(&old_intermediate, new_key.to_bytes())?;
+    // SEC-187: rotated intermediate private key — 0600 at create time
+    // (temp + atomic rename), never fs::write under a permissive umask.
+    ztlp_proto::security_utils::write_private_file(&old_intermediate, &new_key.to_bytes())?;
 
     // Update metadata
     let meta_path = ca_dir.join("ca.json");
@@ -13920,11 +13987,15 @@ fn cmd_admin_cert_issue(
         )
     })?;
 
-    // `mint_leaf` mints a 90-day leaf (the module's sweet spot for browsers).
-    // The `days` arg is kept for the index/expiry display; the minted cert's
-    // own `not_valid_after` is authoritative.
+    // SEC-188: pass the REQUESTED lifetime to the minter and enforce the
+    // supported validity bounds before signing. The pre-fix code called
+    // `mint_leaf(hostname)` (always 90 days) while reporting the `--days`
+    // expiry, so a shorter requested lifetime appeared enforced while the
+    // signed credential stayed valid. The index/displayed expiry now comes
+    // from the minted certificate itself (`leaf.not_after_unix`).
+    let days_i64 = i64::from(days);
     let leaf = ca
-        .mint_leaf(hostname)
+        .mint_leaf_with_validity(hostname, days_i64)
         .map_err(|e| format!("failed to mint leaf for {}: {}", hostname, e))?;
 
     let output_dir = output.clone().unwrap_or_else(|| ca_dir.join("certs"));
@@ -13942,11 +14013,12 @@ fn cmd_admin_cert_issue(
         hex::encode(&kp.public_key_raw()[..8]).to_uppercase()
     };
 
-    // Compute the displayed expiry from the `days` arg (matches what the
-    // index shows; the minted cert's own validity is the source of truth).
+    // SEC-188: derive the displayed expiry from the GENERATED certificate's
+    // actual not_after (not from the `days` arg), so the index and the
+    // printed expiry can never disagree with what was signed.
     let now_secs = unix_now();
     let now_iso = utc_timestamp_iso();
-    let expiry_secs = now_secs + (days as u64) * 86400;
+    let expiry_secs = leaf.not_after_unix.max(0) as u64;
     let expiry_iso = {
         let (y, m, d) = days_to_ymd(expiry_secs / 86400);
         let tod = expiry_secs % 86400;
@@ -14117,7 +14189,143 @@ fn cmd_admin_cert_show(
     Ok(())
 }
 
-fn cmd_admin_cert_revoke(
+/// SEC-189: Publish a certificate revocation to the name server so
+/// verifiers (not just the local index) can enforce it.
+///
+/// Builds a signed REVOKE record (`revoke.<identifier>`, type 0x05) whose
+/// CBOR payload lists the revoked certificate's serial in `revoked_ids`,
+/// registers it with the NS using the device's own identity key (the v2
+/// signed-registration shape an auth-required NS enforces), and reads back
+/// the NS answer. Returns `Ok(true)` only when the NS ACKed the
+/// registration (0x06) — the caller must NOT report enforcement success
+/// otherwise.
+///
+/// The pre-fix command only updated the local `index.json`; previously
+/// distributed credentials stayed usable because nothing on the verifier
+/// side consulted that file. Publishing through the NS gives every
+/// signature-checking verifier (gateway policy path, `ns_verify`) a
+/// revocation signal anchored to the certificate's actual serial.
+async fn publish_cert_revocation_to_ns(
+    identifier: &str,
+    serial: &str,
+    reason: &str,
+    ns_addr: &str,
+    identity: &ztlp_proto::identity::NodeIdentity,
+) -> Result<bool, String> {
+    let revoke_name = format!("revoke.{identifier}");
+    let mut revoke_data = build_revoke_cbor(identifier, reason);
+    // SEC-189: anchor the revocation to the certificate's ACTUAL serial so
+    // verifiers can match it against the credential being checked (the
+    // hostname alone is not the certificate's identity).
+    revoke_data.extend_from_slice(&cbor_text("cert_serial"));
+    revoke_data.extend_from_slice(&cbor_text(serial));
+
+    let pkt = build_signed_registration_packet(&revoke_name, 0x05, &revoke_data, identity)
+        .map_err(|e| format!("failed to build signed revoke registration: {e}"))?;
+
+    let addr: std::net::SocketAddr = ns_addr
+        .parse()
+        .map_err(|e| format!("invalid NS address {ns_addr}: {e}"))?;
+    let sock = tokio::net::UdpSocket::bind("0.0.0.0:0")
+        .await
+        .map_err(|e| format!("UDP bind failed: {e}"))?;
+    sock.send_to(&pkt, addr)
+        .await
+        .map_err(|e| format!("NS revoke send failed: {e}"))?;
+
+    let mut buf = vec![0u8; 4096];
+    match tokio::time::timeout(Duration::from_secs(5), sock.recv_from(&mut buf)).await {
+        Ok(Ok((len, _from))) => {
+            let resp = &buf[..len];
+            match resp.first() {
+                Some(0x06) => Ok(true), // ACK — revocation published
+                Some(0xFF) => {
+                    let code = if resp.len() >= 2 { resp[1] } else { 0x00 };
+                    Err(format!(
+                        "NS rejected the revocation registration (reason code 0x{code:02X}: {})",
+                        decode_registration_error(resp)
+                    ))
+                }
+                Some(other) => Err(format!(
+                    "NS returned unexpected response 0x{other:02X} for revocation"
+                )),
+                None => Err("NS returned an empty response for revocation".into()),
+            }
+        }
+        Ok(Err(e)) => Err(format!("network error during revocation publish: {e}")),
+        Err(_) => Err("timeout waiting for NS revocation acknowledgment".into()),
+    }
+}
+
+/// SEC-189: Verify that a certificate serial appears in a published NS
+/// revocation record. Reads `revoke.<identifier>` (type 0x05) from the NS
+/// and checks its `revoked_ids` / `cert_serial` fields. Returns
+/// `Ok(Some(true))` when the serial is listed, `Ok(Some(false))` when the
+/// record exists but does not list it, and `Ok(None)` when the record
+/// cannot be read (NS unreachable / not found) — callers treat `None` as
+/// "enforcement not confirmable", never as "not revoked".
+async fn ns_revokes_serial(
+    identifier: &str,
+    serial: &str,
+    ns_addr: &str,
+) -> Result<Option<bool>, String> {
+    let revoke_name = format!("revoke.{identifier}");
+    let addr: std::net::SocketAddr = ns_addr
+        .parse()
+        .map_err(|e| format!("invalid NS address {ns_addr}: {e}"))?;
+    let sock = tokio::net::UdpSocket::bind("0.0.0.0:0")
+        .await
+        .map_err(|e| format!("UDP bind failed: {e}"))?;
+
+    // Query packet: 0x01 REGISTER/QUERY, name_len, name, type 0x05
+    let name = revoke_name.as_bytes();
+    let name_len = u16::try_from(name.len()).map_err(|_| "revoke name too long".to_string())?;
+    let mut q = Vec::with_capacity(1 + 2 + name.len() + 1 + NS_QUERY_PAD_BYTES);
+    q.push(0x01);
+    q.extend_from_slice(&name_len.to_be_bytes());
+    q.extend_from_slice(name);
+    q.push(0x05);
+    q.resize(q.len().max(NS_QUERY_PAD_BYTES), 0);
+
+    sock.send_to(&q, addr)
+        .await
+        .map_err(|e| format!("NS query send failed: {e}"))?;
+    let mut buf = vec![0u8; 4096];
+    match tokio::time::timeout(Duration::from_secs(5), sock.recv_from(&mut buf)).await {
+        Ok(Ok((len, _from))) => {
+            let resp = &buf[..len];
+            // 0x02 = SIGNED RECORD: <<0x02, record>>
+            if resp.first() != Some(&0x02) {
+                return Ok(None);
+            }
+            let record = &resp[1..];
+            // Parse record: name_len(2) name type data_len(2) data
+            if record.len() < 5 {
+                return Ok(None);
+            }
+            let name_len = u16::from_be_bytes([record[0], record[1]]) as usize;
+            if record.len() < 2 + name_len + 1 + 2 {
+                return Ok(None);
+            }
+            let record_type = record[2 + name_len];
+            if record_type != 0x05 {
+                return Ok(None);
+            }
+            let data_start = 2 + name_len + 1;
+            let data_len =
+                u16::from_be_bytes([record[data_start], record[data_start + 1]]) as usize;
+            let data = &record[data_start + 2..data_start + 2 + data_len];
+            let ids = cbor_extract_string_array(data, "revoked_ids");
+            let listed = ids.iter().any(|id| id == serial)
+                || cbor_extract_string(data, "cert_serial").is_some_and(|s| s == serial);
+            Ok(Some(listed))
+        }
+        Ok(Err(_)) => Ok(None),
+        Err(_) => Ok(None),
+    }
+}
+
+async fn cmd_admin_cert_revoke(
     serial: &Option<String>,
     hostname: &Option<String>,
     reason: &str,
@@ -14170,20 +14378,147 @@ fn cmd_admin_cert_revoke(
     }
 
     if found {
+        // SEC-189: update the local index AND publish the revocation to
+        // the NS so verifiers can enforce it. Report enforcement success
+        // only after the revocation state has been updated where it is
+        // actually checked.
         std::fs::write(&index_path, serde_json::to_string_pretty(&certs)?)?;
         let display_id = serial.as_deref().or(hostname.as_deref()).unwrap_or("?");
-        if json_output {
-            println!(
-                "{{\"status\":\"ok\",\"revoked\":\"{}\",\"reason\":\"{}\"}}",
-                display_id, reason
-            );
-        } else {
-            eprintln!(
-                "  {} Revoked: {} (reason: {})",
-                c_green("✓"),
-                display_id,
-                reason
-            );
+
+        // Determine the certificate's actual serial for NS publication.
+        let cert_serial = serial.as_deref().unwrap_or("?");
+
+        // Attempt NS publication (best-effort: if NS is unreachable, the
+        // local index is still updated but the operator is warned).
+        let config = load_config();
+        let ns_addr = resolve_ns_server(&None, &config)?;
+        // Load the identity used to sign the revocation. A missing identity
+        // is a warning path (local-only revocation), never a silent
+        // success: the caller is told publication did not happen.
+        let identity_path = get_ztlp_dir()
+            .unwrap_or_else(|_| PathBuf::from(".ztlp"))
+            .join("identity.json");
+        let identity = match NodeIdentity::load(&identity_path) {
+            Ok(id) => id,
+            Err(e) => {
+                if json_output {
+                    println!(
+                        "{{\"status\":\"warning\",\"revoked\":\"{}\",\"reason\":\"{}\",\"published\":false,\"warning\":\"local index updated but NS publication skipped (no identity: {e})\"}}",
+                        display_id, reason
+                    );
+                } else {
+                    eprintln!(
+                        "  {} Revoked locally: {} (reason: {})",
+                        c_green("✓"),
+                        display_id,
+                        reason
+                    );
+                    eprintln!("  {} NS publication skipped: {}", c_yellow("⚠"), e);
+                }
+                return Ok(());
+            }
+        };
+
+        match publish_cert_revocation_to_ns(display_id, cert_serial, reason, &ns_addr, &identity)
+            .await
+        {
+            Ok(true) => {
+                // SEC-189: verify the revocation actually reaches verifiers.
+                // Read the record back from the NS and confirm the serial is
+                // listed; report enforcement failure rather than assuming
+                // the ACK means the revocation is checkable.
+                match ns_revokes_serial(display_id, cert_serial, &ns_addr).await {
+                    Ok(Some(true)) => {
+                        if json_output {
+                            println!(
+                                "{{\"status\":\"ok\",\"revoked\":\"{}\",\"reason\":\"{}\",\"published\":true,\"verified\":true}}",
+                                display_id, reason
+                            );
+                        } else {
+                            eprintln!(
+                                "  {} Revoked: {} (reason: {}) — published to NS and verified",
+                                c_green("✓"),
+                                display_id,
+                                reason
+                            );
+                        }
+                    }
+                    Ok(Some(false)) => {
+                        if json_output {
+                            println!(
+                                "{{\"status\":\"warning\",\"revoked\":\"{}\",\"reason\":\"{}\",\"published\":true,\"verified\":false,\"warning\":\"NS ACKed registration but the serial is not in the published revocation record\"}}",
+                                display_id, reason
+                            );
+                        } else {
+                            eprintln!(
+                                "  {} Revoked locally, but NS verification FAILED: the published revoke record does not list serial {}",
+                                c_yellow("⚠"),
+                                cert_serial
+                            );
+                        }
+                    }
+                    Ok(None) => {
+                        if json_output {
+                            println!(
+                                "{{\"status\":\"warning\",\"revoked\":\"{}\",\"reason\":\"{}\",\"published\":true,\"verified\":false,\"warning\":\"revocation record not readable from NS\"}}",
+                                display_id, reason
+                            );
+                        } else {
+                            eprintln!(
+                                "  {} Revoked locally, but NS verification FAILED: revoke record not readable",
+                                c_yellow("⚠")
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if json_output {
+                            println!(
+                                "{{\"status\":\"warning\",\"revoked\":\"{}\",\"reason\":\"{}\",\"published\":true,\"verified\":false,\"warning\":{}}}",
+                                display_id,
+                                reason,
+                                serde_json::to_string(&e)?
+                            );
+                        } else {
+                            eprintln!(
+                                "  {} Revoked locally, but NS verification FAILED: {}",
+                                c_yellow("⚠"),
+                                e
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(false) => {
+                if json_output {
+                    println!(
+                        "{{\"status\":\"warning\",\"revoked\":\"{}\",\"reason\":\"{}\",\"published\":false,\"warning\":\"NS did not acknowledge\"}}",
+                        display_id, reason
+                    );
+                } else {
+                    eprintln!(
+                        "  {} Revoked locally: {} — NS did not acknowledge (check NS connectivity)",
+                        c_yellow("⚠"),
+                        display_id
+                    );
+                }
+            }
+            Err(e) => {
+                if json_output {
+                    println!(
+                        "{{\"status\":\"warning\",\"revoked\":\"{}\",\"reason\":\"{}\",\"published\":false,\"warning\":{}}}",
+                        display_id,
+                        reason,
+                        serde_json::to_string(&e)?
+                    );
+                } else {
+                    eprintln!(
+                        "  {} Revoked locally: {} — NS publication failed: {}",
+                        c_yellow("⚠"),
+                        display_id,
+                        e
+                    );
+                }
+            }
         }
     } else if json_output {
         println!("{{\"status\":\"error\",\"error\":\"Certificate not found\"}}");
@@ -16395,68 +16730,80 @@ format. Use only while upgrading peers."
 
         Commands::Status { target } => cmd_status(target).await,
 
-        Commands::Token(subcmd) => match subcmd {
-            TokenCommands::Inspect { hex } => cmd_token_inspect(hex),
-            TokenCommands::Verify {
-                hex,
-                secret,
-                secret_file,
-                secret_stdin,
-            } => {
-                // SEC-182: Use secure secret input
-                let secret_value = if let Some(s) = secret {
-                    s
-                } else if let Some(path) = secret_file {
-                    std::fs::read_to_string(&path)
-                        .map_err(|e| format!("failed to read secret file: {}", e))?
-                        .trim()
-                        .to_string()
-                } else if secret_stdin {
-                    use std::io::Read;
-                    let mut buffer = String::new();
-                    std::io::stdin()
-                        .read_to_string(&mut buffer)
-                        .map_err(|e| format!("failed to read from stdin: {}", e))?;
-                    buffer.trim().to_string()
-                } else {
-                    return Err(
-                        "No secret provided. Use --secret, --secret-file, or --secret-stdin".into(),
+        Commands::Token(subcmd) => {
+            match subcmd {
+                TokenCommands::Inspect { hex } => cmd_token_inspect(hex),
+                TokenCommands::Verify {
+                    hex,
+                    secret,
+                    secret_file,
+                    secret_stdin,
+                } => {
+                    // SEC-182: Use secure secret input
+                    let secret_result: Result<String, Box<dyn std::error::Error>> = (|| {
+                        if let Some(s) = secret {
+                            Ok(s.clone())
+                        } else if let Some(path) = secret_file {
+                            Ok(std::fs::read_to_string(path)
+                                .map_err(|e| format!("failed to read secret file: {}", e))?
+                                .trim()
+                                .to_string())
+                        } else if *secret_stdin {
+                            use std::io::Read;
+                            let mut buffer = String::new();
+                            std::io::stdin()
+                                .read_to_string(&mut buffer)
+                                .map_err(|e| format!("failed to read from stdin: {}", e))?;
+                            Ok(buffer.trim().to_string())
+                        } else {
+                            Err("No secret provided. Use --secret, --secret-file, or --secret-stdin".into())
+                        }
+                    })(
                     );
-                };
-                cmd_token_verify(hex, &secret_value)
-            }
-            TokenCommands::Issue {
-                node_id,
-                secret,
-                secret_file,
-                secret_stdin,
-                ttl,
-                issuer_id,
-                session_scope,
-            } => {
-                // SEC-182: Use secure secret input
-                let secret_value = if let Some(s) = secret {
-                    s
-                } else if let Some(path) = secret_file {
-                    std::fs::read_to_string(&path)
-                        .map_err(|e| format!("failed to read secret file: {}", e))?
-                        .trim()
-                        .to_string()
-                } else if secret_stdin {
-                    use std::io::Read;
-                    let mut buffer = String::new();
-                    std::io::stdin()
-                        .read_to_string(&mut buffer)
-                        .map_err(|e| format!("failed to read from stdin: {}", e))?;
-                    buffer.trim().to_string()
-                } else {
-                    return Err(
-                        "No secret provided. Use --secret, --secret-file, or --secret-stdin".into(),
+                    match secret_result {
+                        Ok(secret_value) => cmd_token_verify(hex, &secret_value),
+                        Err(e) => Err(e),
+                    }
+                }
+                TokenCommands::Issue {
+                    node_id,
+                    secret,
+                    secret_file,
+                    secret_stdin,
+                    ttl,
+                    issuer_id,
+                    session_scope,
+                } => {
+                    // SEC-182: Use secure secret input
+                    let secret_result: Result<String, Box<dyn std::error::Error>> = (|| {
+                        if let Some(s) = secret {
+                            Ok(s.clone())
+                        } else if let Some(path) = secret_file {
+                            Ok(std::fs::read_to_string(path)
+                                .map_err(|e| format!("failed to read secret file: {}", e))?
+                                .trim()
+                                .to_string())
+                        } else if *secret_stdin {
+                            use std::io::Read;
+                            let mut buffer = String::new();
+                            std::io::stdin()
+                                .read_to_string(&mut buffer)
+                                .map_err(|e| format!("failed to read from stdin: {}", e))?;
+                            Ok(buffer.trim().to_string())
+                        } else {
+                            Err("No secret provided. Use --secret, --secret-file, or --secret-stdin".into())
+                        }
+                    })(
                     );
-                };
-                cmd_token_issue(node_id, secret_value, ttl, issuer_id, session_scope)
+                    match secret_result {
+                        Ok(secret_value) => {
+                            cmd_token_issue(&node_id, &secret_value, *ttl, issuer_id, session_scope)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
             }
-        },
+        }
 
         Commands::Setup {
             token,
@@ -16642,7 +16989,7 @@ format. Use only while upgrading peers."
                 reason,
                 ca_dir,
                 json,
-            } => cmd_admin_cert_revoke(serial, hostname, reason, ca_dir, *json),
+            } => cmd_admin_cert_revoke(serial, hostname, reason, ca_dir, *json).await,
         },
 
         Commands::Scan {

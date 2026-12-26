@@ -469,6 +469,7 @@ defmodule ZtlpGateway.Session do
     Config,
     Crypto,
     Handshake,
+    Listener,
     Packet,
     Rekey,
     Sack,
@@ -1565,6 +1566,28 @@ defmodule ZtlpGateway.Session do
   end
 
   # Ignore stale timers
+  def handle_info({:shutdown, :replaced_by_new_session}, state) do
+    # [Greptile P1 fix] This session was replaced by a newer authenticated one.
+    # Tell the Listener to retire this session's pending entry so it stops
+    # occupying a bounded per-source slot before the process exits.
+    if ZtlpGateway.Config.get(:legacy_udp_handshakes) == :allow do
+      send(Listener, {:session_done, state.session_id})
+    end
+
+    {:stop, :normal, state}
+  end
+
+  def handle_info({:shutdown, reason}, state) do
+    # Other shutdown reasons (e.g. {:shutdown, :stall_timeout}) — log and stop.
+    Logger.info("[Session] Received shutdown signal: #{inspect(reason)}")
+
+    if ZtlpGateway.Config.get(:legacy_udp_handshakes) == :allow do
+      send(Listener, {:session_done, state.session_id})
+    end
+
+    {:stop, :normal, state}
+  end
+
   def handle_info(_msg, state) do
     {:noreply, state}
   end
@@ -1573,6 +1596,15 @@ defmodule ZtlpGateway.Session do
   def terminate(_reason, state) do
     # Clean up: unregister, close backend, log
     SessionRegistry.unregister(state.session_id, self())
+
+    # [Greptile P1 fix] Notify the Listener that this session is done so its
+    # pending entry is retired immediately, keeping the bounded per-source
+    # limit on unfinished attempts only (finished attempts never block
+    # reconnects).
+    if ZtlpGateway.Config.get(:legacy_udp_handshakes) == :allow do
+      send(Listener, {:session_done, state.session_id})
+    end
+
     Stats.session_closed()
 
     if state.backend_pid && Process.alive?(state.backend_pid) do
@@ -1764,6 +1796,13 @@ defmodule ZtlpGateway.Session do
                       # session; once the replacement proves its identity the
                       # old session is no longer needed and is terminated.
                       retire_previous_session(state.session_id, state.client_addr)
+
+                      # [Greptile P1 fix] This session authenticated; retire its
+                      # pending entry in the Listener immediately so finished
+                      # attempts stop occupying bounded per-source slots.
+                      if Config.get(:legacy_udp_handshakes) == :allow do
+                        send(Listener, {:session_done, state.session_id})
+                      end
 
                       # Process any packets that arrived during handshake
                       new_state =

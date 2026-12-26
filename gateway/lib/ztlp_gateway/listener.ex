@@ -151,6 +151,15 @@ defmodule ZtlpGateway.Listener do
     {:noreply, state}
   end
 
+  @impl true
+  def handle_info({:session_done, session_id}, state) do
+    # [Greptile P1 fix] Session signalled it finished (authenticated or
+    # terminated). Retire its pending entry so completed attempts stop
+    # occupying bounded per-source slots and a third fresh connection from the
+    # same address is not rejected while stale entries live out their deadline.
+    {:noreply, retire_pending(session_id, state)}
+  end
+
   def handle_info(_msg, state) do
     {:noreply, state}
   end
@@ -187,6 +196,13 @@ defmodule ZtlpGateway.Listener do
     end
   end
 
+  # Remove a session's pending entry once the attempt is no longer unfinished
+  # (authenticated or terminated). Keeps the per-source limit on in-flight
+  # attempts only, so finished attempts never block reconnects (Greptile P1).
+  defp retire_pending(session_id, state) do
+    %{state | pending: Enum.reject(state.pending, fn {sid, _pid, _addr, _deadline} -> sid == session_id end)}
+  end
+
   defp start_new_session(packet_data, client_addr, state) do
     # Check session limit
     current = SessionRegistry.count()
@@ -200,7 +216,12 @@ defmodule ZtlpGateway.Listener do
       {:ok, sid} ->
         case SessionRegistry.lookup(sid) do
           {:ok, old_pid} ->
-            # Retransmitted HELLO for existing session: resend HELLO_ACK
+            # Retransmitted HELLO for existing session: resend HELLO_ACK and
+            # retire this session's pending entry. The session is registered,
+            # so the attempt is no longer an unfinished handshake; keeping the
+            # entry would let two attempts from the same address fill both
+            # bounded slots and reject a third fresh connection (Greptile P1).
+            retire_pending(sid, state)
             resend_hello_ack(old_pid, packet_data, client_addr)
             state
 

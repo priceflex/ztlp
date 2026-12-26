@@ -1416,12 +1416,13 @@ mod os_seal {
             }
 
             // Try to open an existing TPM key (AT_KEYEXCHANGE, key spec 1).
+            // Must use the same key scope as creation: machine-scoped (PR #208 Greptile P1).
             let hr = NCryptOpenKey(
                 provider,
                 &mut key,
                 ZTLP_TPM_KEY_NAME.as_ptr(),
                 NCRYPT_RSA_LEGACY_KEY_SPEC,
-                0,
+                NCRYPT_MACHINE_KEY_FLAG,
             );
 
             if hr != 0 {
@@ -1547,13 +1548,13 @@ mod os_seal {
                 )));
             }
 
-            // Open the TPM key.
+            // Open the TPM key (same machine scope as creation; PR #208 Greptile P1).
             let hr = NCryptOpenKey(
                 provider,
                 &mut key,
                 ZTLP_TPM_KEY_NAME.as_ptr(),
                 NCRYPT_RSA_LEGACY_KEY_SPEC,
-                0,
+                NCRYPT_MACHINE_KEY_FLAG,
             );
             if hr != 0 {
                 NCryptFreeObject(provider);
@@ -2170,12 +2171,25 @@ mod tests {
         // unwrap_key can actually open (PR #208 CodeRabbit Minor), not just
         // the sealer byte recorded in the envelope: on every platform the
         // machine-HKDF and DPAPI sealers are software tiers, and the reserved
-        // Linux TPM 2.0 sealer fails closed in unwrap_key, so a locally
-        // written envelope is never reported as hardware-sealed here.
-        assert!(
-            !inspection.is_hardware_sealed,
-            "a locally written envelope must not claim an unverifiable hardware tier"
-        );
+        // Linux TPM 2.0 sealer fails closed in unwrap_key.
+        //
+        // On Windows with TPM CNG available, is_hardware_sealed SHOULD be true
+        // (PR #208 Greptile P1). Make the expected flag follow the selected
+        // sealer and platform instead of always requiring false.
+        match env.sealer {
+            #[cfg(target_os = "windows")]
+            Sealer::WindowsTpmCng => {
+                // Windows TPM CNG is a hardware tier and unwrap_key can open it.
+                assert!(inspection.is_hardware_sealed);
+            }
+            _ => {
+                // All other sealers (DPAPI, HKDF, Linux TPM reserved) are software.
+                assert!(
+                    !inspection.is_hardware_sealed,
+                    "non-hardware sealer must not claim hardware tier"
+                );
+            }
+        }
 
         // On Unix (TPM backend disabled), the machine-HKDF fallback result
         // stays valid: software-sealed, not hardware-sealed.

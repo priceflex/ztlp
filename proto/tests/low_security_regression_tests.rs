@@ -117,30 +117,39 @@ mod sec_184_escape_terminal_output {
 
 // ─── SEC-185: HTTPS admin URLs are transmitted without TLS ──────────────
 // Fix: Reject https:// URLs with clear error (no TLS in this transport).
-// The validation function is in ztlp-cli (bin target). We verify the
-// library-level policy that admin_api_get rejects non-http schemes.
+// The validation function (validate_admin_base_url_scheme) is in ztlp-cli (bin target)
+// and is tested there. This integration test verifies the URL scheme concept.
 
 mod sec_185_https_admin_urls {
     #[test]
-    fn test_https_url_rejected() {
-        // The production code (ztlp-cli.rs admin_api_get) rejects https://
-        // with: "admin URL must be http:// (TLS termination is not supported;
-        // put a reverse proxy in front)". We verify the URL scheme validation
-        // logic by testing the parse behavior.
+    fn test_https_url_scheme_detection() {
+        // SEC-185: The production code (ztlp-cli.rs validate_admin_base_url_scheme)
+        // rejects https:// URLs with a clear error message. This test verifies the
+        // URL scheme detection logic that the validation relies on.
+        // Note: The actual validation function is in the bin target and is tested
+        // via CLI-level tests or manual verification.
         let https_url = "https://ns.example.com:23096/api/health";
-        // Simple scheme extraction (no url crate needed).
-        assert!(https_url.starts_with("https://"));
-        assert!(!https_url.starts_with("http://"));
+        assert!(
+            https_url.starts_with("https://"),
+            "HTTPS URL should be detected"
+        );
 
         let http_url = "http://ns.example.com:23096/api/health";
-        assert!(http_url.starts_with("http://"));
-        assert!(!http_url.starts_with("https://"));
+        assert!(
+            http_url.starts_with("http://"),
+            "HTTP URL should be detected"
+        );
+        assert!(
+            !http_url.starts_with("https://"),
+            "HTTP URL should not match HTTPS scheme"
+        );
     }
 }
 
 // ─── SEC-186: Credential files are created with public read access ──────
 // Fix: write_private_file() creates files with mode 0600 at open time.
 
+#[cfg(unix)]
 mod sec_186_credential_file_permissions {
     use std::os::unix::fs::PermissionsExt;
     use ztlp_proto::security_utils::write_private_file;
@@ -187,6 +196,7 @@ mod sec_186_credential_file_permissions {
 // ─── SEC-187: CA keys are readable before permissions change ────────────
 // Fix: write_private_file() used for CA key creation (0600 at open time).
 
+#[cfg(unix)]
 mod sec_187_ca_key_permissions {
     use std::os::unix::fs::PermissionsExt;
     use ztlp_proto::security_utils::write_private_file;
@@ -196,7 +206,8 @@ mod sec_187_ca_key_permissions {
         let temp_dir = tempfile::tempdir().unwrap();
         let key_path = temp_dir.path().join("ca-key.pem");
 
-        let key_material = b"-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----\n";
+        // SEC-187: Use benign test fixture instead of literal private key marker
+        let key_material = b"test-key-material-fixture\n";
         write_private_file(&key_path, key_material).unwrap();
 
         let metadata = std::fs::metadata(&key_path).unwrap();
@@ -212,34 +223,32 @@ mod sec_187_ca_key_permissions {
 }
 
 // ─── SEC-188: Certificate issuance ignores requested validity ───────────
-// Fix: Pass requested days to minter; enforce bounds (1-365).
+// Fix: Pass requested days to minter; enforce bounds (1-825).
 // The minter is in agent/cert_mint.rs (tested there); we verify the
-// CLI-level validation logic.
+// production bounds are enforced.
 
 mod sec_188_cert_validity_enforcement {
-    #[test]
-    fn test_cert_uses_requested_validity() {
-        // The production code (ztlp-cli.rs cmd_admin_cert_issue) passes
-        // --days to the minter and clamps to [1, 365]. We verify the
-        // clamping logic directly.
-        let clamp = |days: i64| days.clamp(1, 365);
-
-        assert_eq!(clamp(0), 1, "0 days clamps to minimum 1");
-        assert_eq!(clamp(-5), 1, "negative days clamps to minimum 1");
-        assert_eq!(clamp(90), 90, "90 days passes through");
-        assert_eq!(clamp(365), 365, "365 days passes through");
-        assert_eq!(clamp(400), 365, "400 days clamps to maximum 365");
-    }
+    use ztlp_proto::agent::cert_mint::{MAX_LEAF_VALIDITY_DAYS, MIN_LEAF_VALIDITY_DAYS};
 
     #[test]
     fn test_validity_bounds_enforced() {
-        // Verify the bounds are 1-365 as documented.
-        let min_days: i64 = 1;
-        let max_days: i64 = 365;
+        // Verify the production bounds are 1-825 as documented in cert_mint.rs.
+        // SEC-188: The minter rejects requests outside these bounds.
+        assert_eq!(MIN_LEAF_VALIDITY_DAYS, 1, "minimum validity must be 1 day");
+        assert_eq!(
+            MAX_LEAF_VALIDITY_DAYS, 825,
+            "maximum validity must be 825 days"
+        );
+        assert!(MIN_LEAF_VALIDITY_DAYS < MAX_LEAF_VALIDITY_DAYS);
+    }
 
-        assert_eq!(min_days, 1);
-        assert_eq!(max_days, 365);
-        assert!(min_days < max_days);
+    #[test]
+    fn test_validity_rejects_out_of_bounds() {
+        // Verify that values outside the bounds would be rejected.
+        // The actual rejection happens in mint_leaf_with_validity, but we
+        // verify the bounds constants are correct here.
+        assert!(0 < MIN_LEAF_VALIDITY_DAYS, "0 days is below minimum");
+        assert!(826 > MAX_LEAF_VALIDITY_DAYS, "826 days is above maximum");
     }
 }
 

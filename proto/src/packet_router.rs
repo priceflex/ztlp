@@ -1043,10 +1043,17 @@ impl PacketRouter {
     /// SEC-196: Iterates only flows with pending output (non-empty send_buf or
     /// close_pending) instead of scanning the entire flow table. This prevents
     /// O(n) work on every drain call when most flows are idle.
+    ///
+    /// TODO(SEC-196): The initial filter still iterates all flows to collect pending_keys,
+    /// making this O(n) per call even if only a few flows have pending output. A proper fix
+    /// would maintain a separate tracking structure (e.g., a Vec or HashSet of flow keys with
+    /// pending output) that is updated when send_buf changes. This would bound the per-call
+    /// work to the number of flows actually needing drainage, not the total flow count.
     fn drain_flow_send_buffers(&mut self) {
         // SEC-196: Collect only flows with pending work (send_buf data or
         // close_pending flag) instead of scanning all flows. This bounds the
         // per-call work to the number of flows actually needing drainage.
+        // Note: The filter iteration is still O(n); see TODO above.
         let pending_keys: Vec<FlowKey> = self
             .flows
             .iter()
@@ -1112,10 +1119,18 @@ impl PacketRouter {
     /// SEC-196: Bounds the scan to `MAX_CLEANUP_SCAN_PER_CALL` flows per call
     /// to prevent quadratic CPU work when short packets arrive in rapid
     /// succession. Remaining stale flows are cleaned up on subsequent calls.
+    ///
+    /// TODO(SEC-196): The filter iteration still scans all flows to find closed/stale
+    /// candidates, making this O(n) per call. The take(MAX_CLEANUP_SCAN_PER_CALL) only
+    /// bounds how many are removed, not how many are inspected. A proper fix would
+    /// maintain a separate tracking structure (e.g., a Vec of potentially stale flow keys
+    /// with a scan position) or use a different data structure that allows bounded scans.
+    /// This would fully realize the advertised SEC-196 work bound.
     pub(crate) fn cleanup_closed_flows(&mut self) {
         let now = Instant::now();
         // SEC-196: Collect up to MAX_CLEANUP_SCAN_PER_CALL expired/closed flows
         // instead of scanning the entire table. This bounds per-call work.
+        // Note: The filter iteration is still O(n); see TODO above.
         let to_remove: Vec<FlowKey> = self
             .flows
             .iter()

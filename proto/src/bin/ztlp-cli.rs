@@ -13113,7 +13113,8 @@ async fn cmd_admin_revoke(
         socket.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
 
         // CBOR-encode the revocation data
-        let revoke_data = build_revoke_cbor(name, reason);
+        // SEC-189: Use empty string for cert_serial in test/legacy path
+        let revoke_data = build_revoke_cbor(name, reason, "");
         let revoke_name = format!("revoke.{}", name);
         let type_byte: u8 = 0x05; // REVOKE type
 
@@ -13160,7 +13161,8 @@ async fn cmd_admin_revoke(
         let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
         socket.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
 
-        let revoke_data = build_revoke_cbor(name, reason);
+        // SEC-189: Use empty string for cert_serial in test/legacy path
+        let revoke_data = build_revoke_cbor(name, reason, "");
         let revoke_name = format!("revoke.{}", name);
         let type_byte: u8 = 0x05;
 
@@ -13210,24 +13212,28 @@ async fn cmd_admin_revoke(
 ///
 /// Encodes a CBOR map: {"effective_at": "now", "reason": <reason>, "revoked_ids": [<name>]}
 /// Keys are sorted by encoded length (RFC 8949 deterministic encoding).
-fn build_revoke_cbor(name: &str, reason: &str) -> Vec<u8> {
+fn build_revoke_cbor(name: &str, reason: &str, cert_serial: &str) -> Vec<u8> {
     // Encode the array value for revoked_ids: [name]
     let mut arr = cbor_head(4, 1); // array of 1 element
     arr.extend_from_slice(&cbor_text(name));
 
-    // Build the map with 3 entries
+    // Build the map with 4 entries (SEC-189: include cert_serial for verification)
     // Keys sorted by encoded byte length (shortest first):
-    //   "reason" (6), "revoked_ids" (11), "effective_at" (12)
+    //   "reason" (6), "cert_serial" (11), "revoked_ids" (11), "effective_at" (12)
     let key_reason = cbor_text("reason");
     let val_reason = cbor_text(reason);
+    let key_cert_serial = cbor_text("cert_serial");
+    let val_cert_serial = cbor_text(cert_serial);
     let key_revoked = cbor_text("revoked_ids");
     let key_effective = cbor_text("effective_at");
     let val_effective = cbor_text("now");
 
-    let mut buf = cbor_head(5, 3); // map of 3 entries
+    let mut buf = cbor_head(5, 4); // map of 4 entries
                                    // Sort by encoded key length then bytes
     buf.extend_from_slice(&key_reason);
     buf.extend_from_slice(&val_reason);
+    buf.extend_from_slice(&key_cert_serial);
+    buf.extend_from_slice(&val_cert_serial);
     buf.extend_from_slice(&key_effective);
     buf.extend_from_slice(&val_effective);
     buf.extend_from_slice(&key_revoked);
@@ -14213,12 +14219,8 @@ async fn publish_cert_revocation_to_ns(
     identity: &ztlp_proto::identity::NodeIdentity,
 ) -> Result<bool, String> {
     let revoke_name = format!("revoke.{identifier}");
-    let mut revoke_data = build_revoke_cbor(identifier, reason);
-    // SEC-189: anchor the revocation to the certificate's ACTUAL serial so
-    // verifiers can match it against the credential being checked (the
-    // hostname alone is not the certificate's identity).
-    revoke_data.extend_from_slice(&cbor_text("cert_serial"));
-    revoke_data.extend_from_slice(&cbor_text(serial));
+    // SEC-189: Build CBOR with cert_serial included in the map (not appended outside)
+    let mut revoke_data = build_revoke_cbor(identifier, reason, serial);
 
     let pkt = build_signed_registration_packet(&revoke_name, 0x05, &revoke_data, identity)
         .map_err(|e| format!("failed to build signed revoke registration: {e}"))?;
@@ -14235,7 +14237,14 @@ async fn publish_cert_revocation_to_ns(
 
     let mut buf = vec![0u8; 4096];
     match tokio::time::timeout(Duration::from_secs(5), sock.recv_from(&mut buf)).await {
-        Ok(Ok((len, _from))) => {
+        Ok(Ok((len, from))) => {
+            // SEC-189: Verify the reply is from the expected NS address to prevent
+            // a malicious process from faking the ACK by binding to the same port.
+            if from != addr {
+                return Err(format!(
+                    "NS revocation reply from unexpected address {from} (expected {addr})"
+                ));
+            }
             let resp = &buf[..len];
             match resp.first() {
                 Some(0x06) => Ok(true), // ACK — revocation published
@@ -14292,29 +14301,44 @@ async fn ns_revokes_serial(
         .map_err(|e| format!("NS query send failed: {e}"))?;
     let mut buf = vec![0u8; 4096];
     match tokio::time::timeout(Duration::from_secs(5), sock.recv_from(&mut buf)).await {
-        Ok(Ok((len, _from))) => {
+        Ok(Ok((len, from))) => {
+            // SEC-189: Verify the reply is from the expected NS address to prevent
+            // a malicious process from faking the read-back record.
+            if from != addr {
+                return Err(format!(
+                    "NS revocation read-back reply from unexpected address {from} (expected {addr})"
+                ));
+            }
             let resp = &buf[..len];
             // 0x02 = SIGNED RECORD: <<0x02, record>>
             if resp.first() != Some(&0x02) {
                 return Ok(None);
             }
             let record = &resp[1..];
-            // Parse record: name_len(2) name type data_len(2) data
-            if record.len() < 5 {
+            // SEC-189: NS reply format is: type(1), name_len(2), name, data_len(4), data
+            // (not the registration packet format which is name_len, name, type, data_len)
+            if record.len() < 7 {
                 return Ok(None);
             }
-            let name_len = u16::from_be_bytes([record[0], record[1]]) as usize;
-            if record.len() < 2 + name_len + 1 + 2 {
-                return Ok(None);
-            }
-            let record_type = record[2 + name_len];
+            let record_type = record[0];
             if record_type != 0x05 {
                 return Ok(None);
             }
-            let data_start = 2 + name_len + 1;
-            let data_len =
-                u16::from_be_bytes([record[data_start], record[data_start + 1]]) as usize;
-            let data = &record[data_start + 2..data_start + 2 + data_len];
+            let name_len = u16::from_be_bytes([record[1], record[2]]) as usize;
+            if record.len() < 3 + name_len + 4 {
+                return Ok(None);
+            }
+            let data_start = 3 + name_len;
+            let data_len = u32::from_be_bytes([
+                record[data_start],
+                record[data_start + 1],
+                record[data_start + 2],
+                record[data_start + 3],
+            ]) as usize;
+            if record.len() < data_start + 4 + data_len {
+                return Ok(None);
+            }
+            let data = &record[data_start + 4..data_start + 4 + data_len];
             let ids = cbor_extract_string_array(data, "revoked_ids");
             let listed = ids.iter().any(|id| id == serial)
                 || cbor_extract_string(data, "cert_serial").is_some_and(|s| s == serial);
@@ -14385,8 +14409,15 @@ async fn cmd_admin_cert_revoke(
         std::fs::write(&index_path, serde_json::to_string_pretty(&certs)?)?;
         let display_id = serial.as_deref().or(hostname.as_deref()).unwrap_or("?");
 
-        // Determine the certificate's actual serial for NS publication.
-        let cert_serial = serial.as_deref().unwrap_or("?");
+        // SEC-189: Determine the certificate's ACTUAL serial from the index entry,
+        // not from the command-line argument. The --serial argument may be a display
+        // identifier, not the certificate's real serial. Read it from the matched cert.
+        let cert_serial = certs
+            .iter()
+            .find(|c| c.get("status").and_then(|v| v.as_str()) == Some("revoked"))
+            .and_then(|c| c.get("serial"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("?");
 
         // Attempt NS publication (best-effort: if NS is unreachable, the
         // local index is still updated but the operator is warned).

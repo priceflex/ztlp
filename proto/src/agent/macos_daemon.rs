@@ -390,7 +390,10 @@ impl MacosAction {
     pub fn execute(&self) {
         match self {
             MacosAction::WriteResolver { listen, zones } => {
-                match crate::agent::dns_setup::setup_dns(listen, zones) {
+                // SEC-190: Use setup_dns_without_probe because the resolver task
+                // hasn't spawned yet at this point in daemon startup. The socket
+                // is bound but nothing is listening yet, so the probe would timeout.
+                match crate::agent::dns_setup::setup_dns_without_probe(listen, zones) {
                     Ok(r) => info!("macOS: resolver files written: {:?}", r.files_written),
                     Err(e) => warn!("macOS: resolver setup failed (continuing): {e}"),
                 }

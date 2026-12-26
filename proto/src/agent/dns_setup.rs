@@ -84,6 +84,30 @@ pub fn setup_dns(
     // endpoint is not actually served by a live resolver.
     verify_dns_endpoint_live(listen_addr)?;
 
+    setup_dns_internal(listen_addr, zones)
+}
+
+/// Configure system DNS without probing the endpoint first.
+///
+/// Use this when the caller already owns the DNS socket (e.g., the daemon
+/// startup path where the resolver task hasn't spawned yet). The probe would
+/// timeout because nothing is listening on the socket yet, even though the
+/// socket is bound and will be served momentarily.
+///
+/// SEC-190: Skips the live-endpoint verification gate. Only use this when
+/// you have independent confirmation that the endpoint will be served.
+pub fn setup_dns_without_probe(
+    listen_addr: &str,
+    zones: &[String],
+) -> Result<DnsSetupResult, Box<dyn std::error::Error>> {
+    setup_dns_internal(listen_addr, zones)
+}
+
+/// Internal implementation shared by setup_dns and setup_dns_without_probe.
+fn setup_dns_internal(
+    listen_addr: &str,
+    zones: &[String],
+) -> Result<DnsSetupResult, Box<dyn std::error::Error>> {
     let backend = detect_backend();
     info!("detected DNS backend: {:?}", backend);
 
@@ -143,9 +167,28 @@ pub fn verify_dns_endpoint_live(listen_addr: &str) -> Result<(), Box<dyn std::er
 
     let mut buf = [0u8; 512];
     match probe.recv_from(&mut buf) {
-        Ok((_, from)) => {
-            // Any datagram back from the endpoint counts as "alive" — we
-            // only care that a resolver owns the socket, not what it says.
+        Ok((len, from)) => {
+            // SEC-190: Verify the reply is from the expected endpoint and is a
+            // valid DNS response to our query. This prevents accepting replies
+            // from other DNS servers that might be listening on the same port.
+            if from.ip() != target.ip() || from.port() != target.port() {
+                return Err(format!(
+                    "DNS endpoint probe got reply from unexpected address {from} (expected {target})"
+                )
+                .into());
+            }
+            // Validate minimum DNS response header (12 bytes) and that it's a response
+            if len < 12 {
+                return Err("DNS endpoint probe reply too short to be valid DNS".into());
+            }
+            // Check that the ID matches our query (first 2 bytes)
+            if buf[0] != 0xAB || buf[1] != 0xCD {
+                return Err("DNS endpoint probe reply ID does not match query".into());
+            }
+            // Check QR bit (response flag) - bit 15 of flags should be 1 for responses
+            if buf[2] & 0x80 == 0 {
+                return Err("DNS endpoint probe reply is not a response (QR bit not set)".into());
+            }
             info!("SEC-190: DNS endpoint {target} verified live (reply from {from})",);
             Ok(())
         }
@@ -918,10 +961,17 @@ mod tests {
         let server_addr = server.local_addr().unwrap();
 
         // Spawn a thread to echo one datagram.
+        // SEC-190: The echo server must return a valid DNS response (with QR bit set)
+        // to pass the probe's response validation.
         let handle = std::thread::spawn(move || {
             let mut buf = [0u8; 512];
             if let Ok((n, src)) = server.recv_from(&mut buf) {
-                let _ = server.send_to(&buf[..n], src);
+                if n >= 12 {
+                    // Set QR bit (bit 15 of flags) to indicate this is a response.
+                    // Flags are at bytes 2-3; QR bit is the high bit of byte 2.
+                    buf[2] |= 0x80;
+                    let _ = server.send_to(&buf[..n], src);
+                }
             }
         });
 

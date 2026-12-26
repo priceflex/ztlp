@@ -3803,7 +3803,12 @@ pub extern "C" fn ztlp_verify_gateway_pin(key_hex: *const c_char) -> i32 {
         let mut key = [0u8; 32];
         key.copy_from_slice(&key_bytes);
 
-        if pins.contains(&key) {
+        // SEC-192: If no pins are configured, accept any key (documented behavior:
+        // "1 if the key matches a pinned key (or no keys are pinned)").
+        // This preserves first-run behavior where the user hasn't pinned any keys yet.
+        if pins.is_empty() {
+            1 // No pins configured — accept (documented first-run behavior)
+        } else if pins.contains(&key) {
             1 // Match found
         } else {
             0 // No match

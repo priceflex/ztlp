@@ -77,14 +77,19 @@ pub fn setup_dns(
     // any backend renders it. A zone with embedded newlines or other
     // control characters could inject privileged resolver assignments
     // (e.g. a second `DNS=` line replacing the intended resolver).
-    // SEC-PR216-CR7: Normalize routing prefixes (~domain) before validation.
-    // systemd-resolved uses ~domain syntax, but validate_dns_zone rejects ~.
-    // Strip the prefix before checking so existing configurations keep working.
+    // SEC-PR216-CR2: Handle systemd-resolved's root routing domain (~.).
+    // The merge-base renderer accepted '~.' and emitted 'Domains=~ztlp ~.';
+    // '~.' is systemd-resolved's special root routing domain. Strip the
+    // '~' prefix for validation, then allow '.' as a special case.
     let normalized_zones: Vec<String> = zones
         .iter()
         .map(|z| z.strip_prefix('~').unwrap_or(z).to_string())
         .collect();
     for zone in &normalized_zones {
+        // SEC-PR216-CR2: Allow '.' (root routing domain) on systemd-resolved.
+        if zone == "." {
+            continue;
+        }
         validate_dns_zone(zone)?;
     }
     let backend = detect_backend();
@@ -287,9 +292,11 @@ fn teardown_systemd_resolved() -> Result<Vec<PathBuf>, Box<dyn std::error::Error
         // it reloads. Another local account could re-bind that endpoint and
         // receive forwarded queries. Restart the resolver so the active
         // policy is actually revoked BEFORE we report teardown complete.
-        // Best-effort: if the restart cannot be performed (no privileges,
-        // no systemctl) we say so explicitly instead of silently reporting
-        // success.
+        // SEC-PR216-CR3: Propagate restart failures instead of logging and
+        // returning Ok(removed). The CLI prints "DNS configuration removed"
+        // even when the old policy is still active. Also preserve a retry
+        // path: if restart fails, keep the drop-in so a later teardown can
+        // retry synchronization.
         match std::process::Command::new("systemctl")
             .args(["restart", "systemd-resolved"])
             .status()
@@ -298,17 +305,45 @@ fn teardown_systemd_resolved() -> Result<Vec<PathBuf>, Box<dyn std::error::Error
                 info!("restarted systemd-resolved to revoke the active forwarding policy");
             }
             Ok(status) => {
-                warn!(
-                    "systemd-resolved restart exited {:?} — the old forwarding policy may \
-                     still be active; run `sudo systemctl restart systemd-resolved` manually",
+                return Err(format!(
+                    "systemd-resolved restart exited {:?} — the old forwarding policy may still be active; \
+                     run `sudo systemctl restart systemd-resolved` manually, then retry teardown",
                     status.code()
-                );
+                )
+                .into());
             }
             Err(e) => {
-                warn!(
-                    "could not restart systemd-resolved ({e}) — the old forwarding policy may \
-                     still be active; run `sudo systemctl restart systemd-resolved` manually"
-                );
+                return Err(format!(
+                    "could not restart systemd-resolved ({e}) — the old forwarding policy may still be active; \
+                     run `sudo systemctl restart systemd-resolved` manually, then retry teardown"
+                )
+                .into());
+            }
+        }
+    } else {
+        // SEC-PR216-CR3: Drop-in already absent but restart may have failed
+        // previously. Still attempt restart so a retry can complete synchronization.
+        match std::process::Command::new("systemctl")
+            .args(["restart", "systemd-resolved"])
+            .status()
+        {
+            Ok(status) if status.success() => {
+                info!("restarted systemd-resolved to revoke the active forwarding policy");
+            }
+            Ok(status) => {
+                return Err(format!(
+                    "systemd-resolved restart exited {:?} — the old forwarding policy may still be active; \
+                     run `sudo systemctl restart systemd-resolved` manually, then retry teardown",
+                    status.code()
+                )
+                .into());
+            }
+            Err(e) => {
+                return Err(format!(
+                    "could not restart systemd-resolved ({e}) — the old forwarding policy may still be active; \
+                     run `sudo systemctl restart systemd-resolved` manually, then retry teardown"
+                )
+                .into());
             }
         }
     }

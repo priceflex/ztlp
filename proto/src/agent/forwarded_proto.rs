@@ -29,6 +29,11 @@ const MAX_HEAD: usize = 64 * 1024;
 /// anything longer is hostile or broken framing.
 const MAX_CHUNK_LINE: usize = 16;
 
+/// SEC-PR216-CR4: Cap on incomplete chunk extensions and trailer lines.
+/// These are text (not hex), so the 16-byte hex limit is too strict.
+/// A valid trailer like `X-Trail: 1234567890` needs more than 16 bytes.
+const MAX_FRAME_LINE: usize = 1024;
+
 /// The header the agent adds to every request on a TLS-terminated connection.
 pub const FORWARDED_PROTO_HEADER: &str = "X-Forwarded-Proto: https";
 
@@ -260,37 +265,48 @@ impl ForwardedProtoStamper {
         input: &mut Vec<u8>,
         out: &mut Vec<u8>,
     ) -> bool {
+        // SEC-PR216-CR5: Use offset instead of repeated drains to avoid
+        // quadratic copying. Each drain shifts the unread remainder, so
+        // processing many small chunks performs O(n²) work. Instead, track
+        // a cursor and copy only incomplete framing into chunked_pending.
+        let mut offset = 0;
         loop {
+            let remaining = &input[offset..];
             match *cs {
                 ChunkState::SizeLine => {
                     // Need a CRLF-terminated size line.
-                    let Some(nl) = input.iter().position(|b| *b == b'\n') else {
+                    let Some(nl) = remaining.iter().position(|b| *b == b'\n') else {
                         // Incomplete size line: hold it in `input` for the
                         // next feed. Bound the line so a hostile sender
                         // cannot make us buffer forever.
-                        if input.len() > MAX_CHUNK_LINE {
+                        if remaining.len() > MAX_CHUNK_LINE {
                             // Hostile/broken: abandon chunk tracking.
-                            out.extend_from_slice(input);
-                            input.clear();
+                            out.extend_from_slice(&input[offset..]);
+                            offset = input.len();
                             self.state = State::Passthrough;
+                            // Trim input to unconsumed portion (empty).
+                            input.drain(..offset);
                             return false;
                         }
+                        // Trim input to unconsumed portion for next feed.
+                        input.drain(..offset);
                         return true;
                     };
-                    let line = &input[..nl];
+                    let line = &remaining[..nl];
                     let size_text = line.split(|b| *b == b';').next().unwrap_or(line);
                     let size_text = size_text.strip_suffix(b"\r").unwrap_or(size_text);
                     let Ok(size) = parse_hex_usize(size_text) else {
                         // Malformed chunk size: abandon tracking, passthrough.
-                        out.extend_from_slice(input);
-                        input.clear();
+                        out.extend_from_slice(&input[offset..]);
+                        offset = input.len();
                         self.state = State::Passthrough;
+                        input.drain(..offset);
                         return false;
                     };
                     let consumed = nl + 1;
                     // The size line itself is part of the framing: emit it.
-                    out.extend_from_slice(&input[..consumed]);
-                    input.drain(..consumed);
+                    out.extend_from_slice(&input[offset..offset + consumed]);
+                    offset += consumed;
                     if size == 0 {
                         *cs = ChunkState::Trailers;
                         continue;
@@ -299,73 +315,87 @@ impl ForwardedProtoStamper {
                     // fall through to Data
                 }
                 ChunkState::Data(n) => {
-                    let take = n.min(input.len());
-                    out.extend_from_slice(&input[..take]);
-                    input.drain(..take);
+                    let remaining = &input[offset..];
+                    let take = n.min(remaining.len());
+                    out.extend_from_slice(&remaining[..take]);
+                    offset += take;
                     if take == n {
                         // Full chunk data consumed: next comes the trailing CRLF.
                         *cs = ChunkState::DataCrlf;
                     }
-                    if input.is_empty() {
+                    if offset == input.len() {
+                        input.drain(..offset);
                         return true;
                     }
                     continue;
                 }
                 ChunkState::DataCrlf => {
                     // Expect exactly CRLF terminating the chunk data.
-                    if input.is_empty() {
+                    let remaining = &input[offset..];
+                    if remaining.is_empty() {
+                        input.drain(..offset);
                         return true;
                     }
-                    if input[0] != b'\r' {
+                    if remaining[0] != b'\r' {
                         // Not CRLF: broken framing. Abandon tracking.
-                        out.extend_from_slice(input);
-                        input.clear();
+                        out.extend_from_slice(&input[offset..]);
+                        offset = input.len();
                         self.state = State::Passthrough;
+                        input.drain(..offset);
                         return false;
                     }
-                    if input.len() == 1 {
+                    if remaining.len() == 1 {
+                        input.drain(..offset);
                         return true; // wait for the second CRLF byte
                     }
-                    if input[1] != b'\n' {
-                        out.extend_from_slice(input);
-                        input.clear();
+                    if remaining[1] != b'\n' {
+                        out.extend_from_slice(&input[offset..]);
+                        offset = input.len();
                         self.state = State::Passthrough;
+                        input.drain(..offset);
                         return false;
                     }
                     // Emit the CRLF (part of the framing).
-                    out.extend_from_slice(&input[..2]);
-                    input.drain(..2);
+                    out.extend_from_slice(&input[offset..offset + 2]);
+                    offset += 2;
                     *cs = ChunkState::SizeLine;
                     continue;
                 }
                 ChunkState::Trailers => {
                     // After the 0-size chunk: optional trailer headers, then
                     // a final CRLF ends the chunked body.
-                    if input.is_empty() {
+                    let remaining = &input[offset..];
+                    if remaining.is_empty() {
+                        input.drain(..offset);
                         return true;
                     }
-                    if input.len() >= 2 && input[0] == b'\r' && input[1] == b'\n' {
+                    if remaining.len() >= 2 && remaining[0] == b'\r' && remaining[1] == b'\n' {
                         // Final CRLF: chunked body complete. Emit it.
-                        out.extend_from_slice(&input[..2]);
-                        input.drain(..2);
+                        out.extend_from_slice(&input[offset..offset + 2]);
+                        offset += 2;
+                        input.drain(..offset);
                         return false;
                     }
                     // A trailer line (or the start of one). Trailers pass
                     // through verbatim; scan for the terminating CRLF.
-                    match input.iter().position(|b| *b == b'\n') {
+                    match remaining.iter().position(|b| *b == b'\n') {
                         Some(nl) => {
-                            out.extend_from_slice(&input[..nl + 1]);
-                            input.drain(..nl + 1);
+                            out.extend_from_slice(&input[offset..offset + nl + 1]);
+                            offset += nl + 1;
                             // keep scanning for the final CRLF
                         }
                         None => {
                             // Incomplete trailer line: hold.
-                            if input.len() > MAX_CHUNK_LINE {
-                                out.extend_from_slice(input);
-                                input.clear();
+                            // SEC-PR216-CR4: Use MAX_FRAME_LINE (1024) instead of
+                            // MAX_CHUNK_LINE (16) for trailer text, which can be longer.
+                            if remaining.len() > MAX_FRAME_LINE {
+                                out.extend_from_slice(&input[offset..]);
+                                offset = input.len();
                                 self.state = State::Passthrough;
+                                input.drain(..offset);
                                 return false;
                             }
+                            input.drain(..offset);
                             return true;
                         }
                     }

@@ -2209,6 +2209,18 @@ pub async fn run_daemon_with_hooks(
             for action in crate::agent::windows_daemon::windows_startup_plan(&inputs) {
                 action.execute();
             }
+            // SEC-PR216-CR1: Spawn token ACL refresher with hook to update
+            // live_token_expected when the token rotates. Without this, a token
+            // rotation after handover would update only the retired standby mutex,
+            // and the control gate would reject the newly issued token.
+            let live = live_token_expected.clone();
+            crate::agent::windows_daemon::spawn_token_acl_refresher_with_hook(
+                config::default_token_path(),
+                move |new_token: String| {
+                    let mut g = live.blocking_lock();
+                    *g = Some(Arc::new(new_token));
+                },
+            );
         }
     }
 

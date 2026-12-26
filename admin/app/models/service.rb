@@ -13,6 +13,13 @@ class Service < ApplicationRecord
   validates :name, presence: true, length: { maximum: 63 },
                    format: { with: Admin::USERNAME, message: "must be a lowercase DNS label" },
                    uniqueness: { scope: :gateway_id }
+  # SEC-123: the gateway reserves the policy name "default" as its FALLBACK
+  # authorization (PolicyEngine.authorize? consults it when no per-service
+  # entry matches). A regular service named "default" would silently widen the
+  # fallback: its rules would apply to every backend whose policy entry was
+  # omitted (disabled service, no allow rules), so the panel reserves the name
+  # for every gateway kind.
+  validate :name_is_not_reserved
   validates :min_assurance, inclusion: { in: ASSURANCE_LEVELS }
   # host:port (optional http(s):// scheme, IPv6 in brackets). It is interpolated into the rendered
   # gateway policy and the --forward flag, so no whitespace/newlines/markup can ever get in.
@@ -20,4 +27,14 @@ class Service < ApplicationRecord
   validates :backend, format: { with: BACKEND_FORMAT, message: "must be host:port" }, allow_blank: true
 
   def ztlp_name = "#{name}.#{gateway.zone.name}"
+
+  # SEC-123: the gateway reserves the policy name "default" for its FALLBACK
+  # authorization. An ordinary service with that name would silently widen the
+  # fallback for every backend whose policy entry was omitted, so the name is
+  # rejected on create/update for every gateway kind.
+  def name_is_not_reserved
+    return if name.blank? || name != "default"
+
+    errors.add(:name, "is reserved by the gateway as the fallback policy name and cannot be used for a service")
+  end
 end

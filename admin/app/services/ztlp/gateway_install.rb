@@ -15,6 +15,12 @@ module Ztlp
     class Unsafe < StandardError; end
 
     QUIC_CERT_DIR = "/data/quic-cert"
+    # SEC-122: the header-signing secret lives in this file inside the install
+    # directory (mode 600, owned by the gateway uid) and is mounted read-only
+    # into the container. The gateway reads it at startup; it is NEVER passed as
+    # a process argument (readable by any local account via ps//proc on hosts
+    # permitting cross-user command-line inspection).
+    HEADER_SECRET_FILE = "/run/secrets/ztlp_header_hmac_secret"
     SECRET = /\A[!-~]{8,512}\z/ # printable ASCII, no spaces, no newlines
 
     def self.slug(gateway) = "#{gateway.name}-#{gateway.zone.name.tr('.', '-')}"
@@ -45,6 +51,9 @@ module Ztlp
       # silently dropped by an unrecognised (custom) image.
       verify_ns_key_support!(gateway)
       env = [ "#{relay_env(gateway)}=#{relay_secret}" ]
+      # SEC-122: the header secret is written to a protected secret FILE (mode
+      # 600) mounted read-only into the container — never interpolated into the
+      # gateway command, so it can never become a process argument.
       env << "GATEWAY_HEADER_SECRET=#{header_secret}" if gateway.inject_headers
       image = safe!(gateway.effective_image)
       fqdn = gateway.ns_name
@@ -71,6 +80,7 @@ module Ztlp
         #{env.join("\n")}
         ZTLP_ENV
         chmod 600 .env
+        #{gateway.inject_headers ? header_secret_step.chomp : ""}
 
         cat > docker-compose.yml <<'ZTLP_COMPOSE'
         #{compose(gateway).chomp}
@@ -190,6 +200,26 @@ module Ztlp
       trap '[ -n "$ZTLP_TOKEN_DONE" ] || ztlp_drop_token; eval "$ZTLP_PREV_EXIT"' EXIT
     SH
 
+    # SEC-122: write the header-signing secret to a protected secret file
+    # (mode 600, owned by the gateway uid) mounted read-only into the container.
+    # The gateway reads it at startup from the file; it is NEVER passed as a
+    # process argument, so it cannot be read via `ps` or /proc/<pid>/cmdline by
+    # another local account on hosts permitting cross-user inspection. The
+    # secret value comes from the already-rendered .env (GATEWAY_HEADER_SECRET),
+    # so it is extracted there — never interpolated into this heredoc.
+    def self.header_secret_step
+      <<~SH
+        mkdir -p "$DIR/secrets"
+        # Extract the header secret from .env into the protected secret file.
+        # The value never appears in the command line or the compose file.
+        grep -m1 '^GATEWAY_HEADER_SECRET=' .env | cut -d= -f2- \\
+          > "$DIR/secrets/ztlp_header_hmac_secret"
+        chmod 600 "$DIR/secrets/ztlp_header_hmac_secret"
+        chown -R 1000:1000 "$DIR/secrets"
+      SH
+    end
+    private_class_method :header_secret_step
+
     def self.enroll_step(gateway, token)
       # Every argument shell-quoted: zone.ns_addr is only checked for presence. Bracketed IPv6 stays one word.
       enroll = [ "gateway", "enroll", "--token-file", "/data/gateway.token", "--key", "/data/identity.json",
@@ -299,7 +329,15 @@ module Ztlp
       cmd += [ "--service-name", gateway.name, "--zone", gateway.zone.name, "--ns-register-name", gateway.ns_name,
                "--max-sessions", gateway.max_sessions.to_s, "--policy", "/data/policy.toml" ]
       cmd << "--no-punch" unless gateway.punch
-      cmd += [ "--http-inject-headers", "--header-hmac-secret", "${GATEWAY_HEADER_SECRET}" ] if gateway.inject_headers
+      # SEC-122: the header-signing secret must never become a process argument
+      # (readable by any local account via `ps`/`/proc/<pid>/cmdline` on hosts
+      # permitting cross-user inspection). It is delivered as a protected secret
+      # FILE (mode 600, owned by the gateway uid) mounted read-only into the
+      # container; the compose file points the flag at that file via a
+      # ${ZTLP_HEADER_SECRET_FILE} env value, so the secret itself is never in
+      # the command, the compose file, or any environment the process can read.
+      cmd += [ "--http-inject-headers" ] if gateway.inject_headers
+      cmd += [ "--header-hmac-secret-file", "${ZTLP_HEADER_SECRET_FILE}" ] if gateway.inject_headers
       Array(gateway.subject_map).each { |line| cmd += [ "--admin-pubkey-email", line ] }
 
       lines = cmd.map { |arg| "      - #{yaml_scalar(safe!(arg))}" }
@@ -315,9 +353,11 @@ module Ztlp
             environment:
               ZTLP_QUIC_CERT_DIR: #{QUIC_CERT_DIR}
               #{relay_env(gateway)}: "${#{relay_env(gateway)}}"
+              ZTLP_HEADER_SECRET_FILE: #{HEADER_SECRET_FILE}
               RUST_LOG: info
             volumes:
               - ./data:/data
+              - ./secrets:/run/secrets:ro
             entrypoint: ["ztlp"]
             command:
         #{lines.join("\n")}

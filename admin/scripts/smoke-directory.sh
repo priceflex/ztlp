@@ -35,7 +35,16 @@ set -uo pipefail
 PORT="${1:-18081}"
 WEB="${2:-ztlp-admin-web}"
 BASE="http://127.0.0.1:${PORT}"
-CJ=/tmp/smoke_cookie
+# SEC-126/127/128: the smoke's scratch files (response bodies, curl cookie
+# jars) live in a PRIVATE temp directory with 700 permissions, removed on
+# exit — never in world-readable/writable /tmp with predictable names. The
+# cookie jars carry live signed-in session cookies; the bodies carry signed-in
+# panel pages. Predictable /tmp names also let another local user pre-create
+# them (symlink attacks on the cookie jars).
+TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/ztlp-smoke.XXXXXX") || { echo "FAIL: cannot create the smoke temp dir" >&2; exit 1; }
+chmod 700 "$TMPDIR"
+trap 'rm -rf "$TMPDIR"' EXIT
+CJ="$TMPDIR/cookie"
 CODE=0
 FAILED=""
 
@@ -74,10 +83,10 @@ get() { # get <path> -> body
 }
 
 # ---- 0. /up ----------------------------------------------------------------
-CODE=$(curl -s -m 15 -o /tmp/smoke_up -w "%{http_code}" "${BASE}/up")
-[ "$CODE" = "200" ] && grep -q ok /tmp/smoke_up \
-  && ok "/up -> 200 $(cat /tmp/smoke_up)" \
-  || fail "/up -> HTTP ${CODE} ($(cat /tmp/smoke_up 2>/dev/null | head -c 120))"
+CODE=$(curl -s -m 15 -o "$TMPDIR/up" -w "%{http_code}" "${BASE}/up")
+[ "$CODE" = "200" ] && grep -q ok "$TMPDIR/up" \
+  && ok "/up -> 200 $(cat "$TMPDIR/up")" \
+  || fail "/up -> HTTP ${CODE} ($(cat "$TMPDIR/up" 2>/dev/null | head -c 120))"
 
 # ---- 1. claim (REAL signed flow via the in-container Ruby script) -----------
 # smoke-claim-login.rb runs INSIDE the web container under the production
@@ -133,31 +142,31 @@ esac
 # must use the cookie jar after the -L follow (not the pre-rotation one).
 # The claim script's cookie (step 1) is in the same jar and was rotated too —
 # the smoke2 exchange's cookie is the one that carries the signed-in session.
-CODE=$(curl -s -m 20 -b "$CJ" -c "$CJ" -o /tmp/smoke_body -w "%{http_code}" -L "$LOGINURL")
-[ "$CODE" = "200" ] && grep -q "Overview" /tmp/smoke_body \
+CODE=$(curl -s -m 20 -b "$CJ" -c "$CJ" -o "$TMPDIR/body" -w "%{http_code}" -L "$LOGINURL")
+[ "$CODE" = "200" ] && grep -q "Overview" "$TMPDIR/body" \
   && ok "challenge/verify exchange -> signed-in Overview (smoke2)" \
   || fail "session exchange (HTTP ${CODE})"
 
 # ---- 2. create user / group / member -------------------------------------------
 BODY=$(get /users/new)
 T=$(printf '%s' "$BODY" | tok)
-CODE=$(curl -s -m 20 -b "$CJ" -c "$CJ" -L -o /tmp/smoke_body -w "%{http_code}" "${BASE}/users" \
+CODE=$(curl -s -m 20 -b "$CJ" -c "$CJ" -L -o "$TMPDIR/body" -w "%{http_code}" "${BASE}/users" \
   --data-urlencode "user[username]=smoketest" \
   --data-urlencode "user[display_name]=Smoke Test" \
   --data-urlencode "user[role]=user" \
   --data-urlencode "user[kind]=person" \
   --data-urlencode "authenticity_token=${T}")
-[ "$CODE" = "200" ] && grep -qi "created (invited)" /tmp/smoke_body \
+[ "$CODE" = "200" ] && grep -qi "created (invited)" "$TMPDIR/body" \
   && ok "created user smoketest" \
   || fail "user create (HTTP ${CODE})"
 
 BODY=$(get /groups/new)
 T=$(printf '%s' "$BODY" | tok)
-CODE=$(curl -s -m 20 -b "$CJ" -c "$CJ" -L -o /tmp/smoke_body -w "%{http_code}" "${BASE}/groups" \
+CODE=$(curl -s -m 20 -b "$CJ" -c "$CJ" -L -o "$TMPDIR/body" -w "%{http_code}" "${BASE}/groups" \
   --data-urlencode "group[name]=smokegrp" \
   --data-urlencode "group[description]=smoke group" \
   --data-urlencode "authenticity_token=${T}")
-[ "$CODE" = "200" ] && grep -qi "created" /tmp/smoke_body \
+[ "$CODE" = "200" ] && grep -qi "created" "$TMPDIR/body" \
   && ok "created group smokegrp" \
   || fail "group create (HTTP ${CODE})"
 
@@ -170,17 +179,17 @@ GID=$(echo "$IDS" | awk '{print $2}')
 
 BODY=$(get "/groups/${GID}")
 T=$(printf '%s' "$BODY" | tok "" "add_member")
-CODE=$(curl -s -m 20 -b "$CJ" -c "$CJ" -L -o /tmp/smoke_body -w "%{http_code}" \
+CODE=$(curl -s -m 20 -b "$CJ" -c "$CJ" -L -o "$TMPDIR/body" -w "%{http_code}" \
   "${BASE}/groups/${GID}/add_member" \
   --data-urlencode "user_id=${UID_SMOKE}" \
   --data-urlencode "authenticity_token=${T}")
-[ "$CODE" = "200" ] && grep -qi "added to smokegrp" /tmp/smoke_body \
+[ "$CODE" = "200" ] && grep -qi "added to smokegrp" "$TMPDIR/body" \
   && ok "added smoketest to smokegrp (membership shows)" \
   || fail "add member (HTTP ${CODE})"
 
 # ---- 3. /zone -------------------------------------------------------------------
-CODE=$(curl -s -m 20 -b "$CJ" -c "$CJ" -o /tmp/smoke_body -w "%{http_code}" "${BASE}/zone")
-[ "$CODE" = "200" ] && grep -qi "zone" /tmp/smoke_body \
+CODE=$(curl -s -m 20 -b "$CJ" -c "$CJ" -o "$TMPDIR/body" -w "%{http_code}" "${BASE}/zone")
+[ "$CODE" = "200" ] && grep -qi "zone" "$TMPDIR/body" \
   && ok "/zone renders" \
   || fail "/zone (HTTP ${CODE})"
 
@@ -227,11 +236,11 @@ KEYS=$(docker exec "$WEB" /rails/bin/docker-entrypoint ./bin/rails runner \
   's, p = Ztlp::Ed25519.generate; puts "#{p} #{s}"' 2>/dev/null | tail -1)
 PUB=$(echo "$KEYS" | awk '{print $1}')
 SIG=$(echo "$KEYS" | awk '{print $2}')
-RCJ2=/tmp/smoke_bg_cj; rm -f "$RCJ2"
+RCJ2="$TMPDIR/bg_cookie"; rm -f "$RCJ2"
 BGBODY=$(curl -s -m 20 -b "$RCJ2" -c "$RCJ2" -L "${BASE}/claim")
 BGTOK=$(printf '%s' "$BGBODY" | tok)
 [ ${#BGTOK} -gt 0 ] || fail "could not extract CSRF token from /claim"
-CODE=$(curl -s -m 20 -b "$RCJ2" -c "$RCJ2" -L -o /tmp/smoke_bg -w "%{http_code}" "${BASE}/claim" \
+CODE=$(curl -s -m 20 -b "$RCJ2" -c "$RCJ2" -L -o "$TMPDIR/bg" -w "%{http_code}" "${BASE}/claim" \
   --data-urlencode "claim[claim_code]=${BGC}" \
   --data-urlencode "claim[username]=rescue" \
   --data-urlencode "claim[display_name]=Rescue" \
@@ -255,9 +264,9 @@ case "$RLOGINURL" in
   *"127.0.0.1:3000"*) RLOGINURL="${RLOGINURL#*127.0.0.1:3000}"; RLOGINURL="http://127.0.0.1:${PORT}${RLOGINURL}" ;;
 esac
 [ -n "$RLOGINURL" ] || fail "rescue verify returned no login_url"
-RCJ=/tmp/smoke_rescue_cj; rm -f "$RCJ"
-CODE=$(curl -s -m 20 -b "$RCJ" -c "$RCJ" -o /tmp/smoke_body -w "%{http_code}" -L "$RLOGINURL")
-[ "$CODE" = "200" ] && grep -q "Overview" /tmp/smoke_body \
+RCJ="$TMPDIR/rescue_cookie"; rm -f "$RCJ"
+CODE=$(curl -s -m 20 -b "$RCJ" -c "$RCJ" -o "$TMPDIR/body" -w "%{http_code}" -L "$RLOGINURL")
+[ "$CODE" = "200" ] && grep -q "Overview" "$TMPDIR/body" \
   && ok "rescue admin signed in over the real challenge/verify path" \
   || fail "rescue session exchange (HTTP ${CODE})"
 

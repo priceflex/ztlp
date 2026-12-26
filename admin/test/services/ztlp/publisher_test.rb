@@ -120,6 +120,39 @@ class PublisherTest < ActiveSupport::TestCase
     assert_equal "alice.users.test.ztlp", call[:data]["owner"]
   end
 
+  # SEC-124: inside the lock the device row is RELOADED, so a stale caller
+  # instance (a snapshot taken before a disable, reassignment or re-enrollment
+  # committed) can never push its cached status/owner to the NS. The payload
+  # is rebuilt from the reloaded row.
+  test "SEC-124: a stale caller instance cannot publish a cached status/owner over a committed change" do
+    stale = Device.find(@device.id) # snapshot BEFORE the disable commits
+    @device.update!(status: "disabled")
+
+    publish_device(stale) # the stale instance still says "enrolled" with an owner
+
+    call = @fake.calls.pop
+    assert_equal "device", call[:type]
+    assert_equal "", call[:data]["owner"],
+                 "the payload is rebuilt from the reloaded (disabled) row: no owner"
+  end
+
+  test "SEC-124: the caller's own pending in-memory changes still win (assign_owner workflow)" do
+    # assign_owner publishes an in-memory owner BEFORE saving it: the pending
+    # change must survive the reload-merge, or the record would go out owner-less.
+    new_owner = @zone.users.create!(username: "carol", ns_name: "carol.users.test.ztlp",
+                                    role: "user", status: "active", signing_pubkey_hex: "11" * 32)
+    device = @zone.devices.create!(name: "carol-pc", user: @user, status: "enrolled",
+                                   node_id_hex: "ef" * 16, noise_pubkey_hex: "cd" * 32)
+    device.user = new_owner # pending, unsaved change
+
+    publish_device(device)
+
+    call = @fake.calls.pop
+    assert_equal new_owner.ns_name, call[:data]["owner"],
+                 "the pending unsaved owner is merged over the reloaded row"
+    assert_equal @user.ns_name, device.reload.user.ns_name, "the row itself is untouched"
+  end
+
   test "publish_* never puts record data into the audit details" do
     publish_user(@user)
     publish_group(@group)

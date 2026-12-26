@@ -79,7 +79,10 @@ module Ztlp
     def self.check(enrollment, ns_client: NsClient)
       return :not_pending unless enrollment.pending? && !enrollment.expired?
       return :no_device_name if enrollment.device_name.blank? && enrollment.token_ref.blank?
+      # SEC-121: a suspended (disabled or revoked) owner's pending enrollments are
+      # not usable — pickup refuses them instead of activating the owner later.
       return :revoked_user if enrollment.user&.revoked?
+      return :suspended_user if enrollment.user&.disabled?
 
       zone = enrollment.zone
       return :no_ns_key if zone.ns_pubkey_hex.blank?
@@ -224,14 +227,20 @@ module Ztlp
       end
     end
 
-    # Owned, enrolled devices whose DEVICE record never reached the NS since their last enrollment
+    # Owned devices whose DEVICE record never reached the NS since their last enrollment
     # (a failed publish during pickup, or a re-key): publish them now. Recent enrollments only, and
     # only in zones that can publish at all, so a zone without an authority is not retried forever.
+    #
+    # SEC-125: a DISABLED device whose restrictive (owner-less) payload was never acknowledged is
+    # also retried here — its old access-bearing record is still live on the NS until the removal
+    # lands, and excluding the row would leave it unusable for repair forever. The republished
+    # payload carries no owner (Records.device_data drops it while the device is suspended), so the
+    # retry never re-enables the device.
     RETRY_WINDOW = 1.day
 
     def self.publish_pending!(ns_client: NsClient)
       Device.joins(:zone).includes(:zone, :user)
-            .where(status: "enrolled").where.not(user_id: nil)
+            .where(status: %w[enrolled disabled]).where.not(user_id: nil)
             .where.not(zones: { authority_seed_ct: [ nil, "" ] })
             .where("devices.enrolled_at > ?", RETRY_WINDOW.ago)
             .where("devices.ns_published_at IS NULL OR devices.ns_published_at < devices.enrolled_at")
@@ -242,9 +251,17 @@ module Ztlp
     # A delayed retry may see the device with owner A cached, then assign_owner changes owner to C.
     # Reload inside the lock and check ns_published_at is still stale/nil BEFORE building the NS payload,
     # so the retry never publishes stale owner A over newly committed owner C.
+    #
+    # SEC-125: a DISABLED device is retried like an enrolled one until its restrictive payload is
+    # acknowledged; the publisher rebuilds the payload from the locked row, so a device disabled
+    # between selection and publication publishes owner-less (never re-enabling it).
     def self.publish_owner_stale_retry(device, ns_client)
       return :no_owner if device.user.nil?
       return :no_authority unless device.zone.authority_configured?
+      # SEC-125: only enrolled and disabled devices are in the repair set (see
+      # publish_pending!); a revoked device's removal is a permanent REVOKE record,
+      # never a republish, so a stray revoked row is skipped rather than rewritten.
+      return :revoked if device.revoked?
 
       result = :published
       # Reload inside the lock to get current owner (assign_owner may have committed while we waited).

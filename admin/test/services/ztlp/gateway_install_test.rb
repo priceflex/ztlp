@@ -44,8 +44,40 @@ class GatewayInstallTest < ActiveSupport::TestCase
     assert_includes env_block, "#{Ztlp::ServiceRegistrar.relay_env_var(@zone)}=#{RELAY}"
     assert_includes env_block, "GATEWAY_HEADER_SECRET=#{HEADER}"
     assert_equal 1, script.scan(RELAY).size
+    # SEC-122: the header secret appears exactly ONCE in the script — in the .env
+    # block. At runtime it is extracted into a protected secret file via grep,
+    # so the secret value itself does not appear a second time in the script text.
+    # (The gateway command line carries only the file path, never the value.)
     assert_equal 1, script.scan(HEADER).size
     assert_includes script, "chmod 600 .env"
+  end
+
+  # SEC-122: the header-signing secret must never become a process argument
+  # (ps//proc/<pid>/cmdline are world-readable on hosts permitting
+  # cross-user inspection). The compose passes --header-hmac-secret-file
+  # ${ZTLP_HEADER_SECRET_FILE}; the secret lives in a mode-600 file mounted
+  # read-only at /run/secrets.
+  test "SEC-122: the header secret rides a secret file, never the command line" do
+    c = Ztlp::GatewayInstall.compose(@gw)
+    assert_includes c, "- --header-hmac-secret-file"
+    assert_includes c, '- "${ZTLP_HEADER_SECRET_FILE}"'
+    assert_not_includes c, "--header-hmac-secret\n", "the inline secret flag must be gone"
+    assert_not_includes c, HEADER, "the secret value must never appear in the compose file"
+    assert_includes c, "ZTLP_HEADER_SECRET_FILE: #{Ztlp::GatewayInstall::HEADER_SECRET_FILE}"
+    assert_includes c, "- ./secrets:/run/secrets:ro"
+
+    s = script
+    assert_includes s, 'mkdir -p "$DIR/secrets"'
+    assert_includes s, "grep -m1 '^GATEWAY_HEADER_SECRET=' .env | cut -d= -f2-"
+    assert_includes s, '> "$DIR/secrets/ztlp_header_hmac_secret"'
+    assert_includes s, 'chmod 600 "$DIR/secrets/ztlp_header_hmac_secret"'
+    assert_includes s, 'chown -R 1000:1000 "$DIR/secrets"'
+    # The command line carries only the file path.
+    args = compose_args
+    assert_includes args, "--header-hmac-secret-file"
+    i = args.index("--header-hmac-secret-file")
+    assert_equal "${ZTLP_HEADER_SECRET_FILE}", args[i + 1]
+    refute_includes args, HEADER
   end
 
   test "the compose file carries every parameter, production shape" do
@@ -55,8 +87,9 @@ class GatewayInstallTest < ActiveSupport::TestCase
       "- ./data:/data", 'entrypoint: ["ztlp"]', "- listen", "- --gateway", "- 0.0.0.0:23098", "- /data/identity.json",
       "- www:172.20.0.2:80", "- 203.0.113.10:23096", "- 203.0.113.10:23095", "- --service-name", "- --zone",
       "- #{@zone.name}", "- --ns-register-name", "- www.#{@zone.name}", "- --max-sessions", "- \"50\"",
-      "- --policy", "- /data/policy.toml", "- --no-punch", "- --http-inject-headers", "- --header-hmac-secret",
-      '- "${GATEWAY_HEADER_SECRET}"', "- --admin-pubkey-email", "- \"#{'cd' * 32}=steve\"" ].each do |line|
+      "- --policy", "- /data/policy.toml", "- --no-punch", "- --http-inject-headers",
+      "- --header-hmac-secret-file", '- "${ZTLP_HEADER_SECRET_FILE}"',
+      "- --admin-pubkey-email", "- \"#{'cd' * 32}=steve\"" ].each do |line|
       assert_includes c, line, "compose is missing #{line}"
     end
   end
@@ -65,7 +98,7 @@ class GatewayInstallTest < ActiveSupport::TestCase
     @gw.update!(punch: true, inject_headers: false, header_secret_ct: nil, subject_map: nil, relay_addr: nil, policy_file: true)
     @zone.update!(relay_addrs: nil)
     c = Ztlp::GatewayInstall.compose(@gw)
-    %w[--no-punch --http-inject-headers --header-hmac-secret --admin-pubkey-email --relay].each do |flag|
+    %w[--no-punch --http-inject-headers --header-hmac-secret-file --admin-pubkey-email --relay].each do |flag|
       assert_not_includes c, "- #{flag}\n", "#{flag} must be absent"
     end
     assert_not_includes Ztlp::GatewayInstall.script(@gw, relay_secret: RELAY, header_secret: nil), "GATEWAY_HEADER_SECRET"

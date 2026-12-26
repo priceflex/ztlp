@@ -176,7 +176,7 @@ defmodule ZtlpNs.Server do
   # Standard query (0x01) — look up a record by name and type
   # Trailing bytes after the query are ignored (allows client padding for
   # amplification prevention compliance).
-  defp process_query(<<0x01, name_len::16, name::binary-size(name_len), type_byte::8, _rest::binary>>, _source) do
+  defp process_query(<<0x01, name_len::16, name::binary-size(name_len), type_byte::8, _rest::binary>>, source) do
     type =
       try do
         Record.byte_to_type(type_byte)
@@ -187,34 +187,38 @@ defmodule ZtlpNs.Server do
     if type == :unknown do
       <<0xFF>>
     else
-      case Query.lookup(name, type) do
-        {:ok, record} ->
-          record_bin = Record.encode(record)
-          <<0x02, record_bin::binary>>
-
-        :not_found ->
-          # FED-3: on local miss, try federated lookup for outbound/mutual
-          # trusted domains before returning not-found.
-          # Use bounded concurrency to prevent pool exhaustion from unreachable peers.
-          federated_result = with_concurrency_limit(fn ->
-            ZtlpNs.Federation.resolve_federated(name, type)
-          end)
-
-          case federated_result do
-            {:ok, federated_record} ->
-              record_bin = Record.encode(federated_record)
+      # [SEC-167][CR-157][LOW] Namespace reads now require component authentication and enforce
+      # the configured allowlist before serving records. Unauthenticated callers are rejected.
+      case authenticate_component_for_query(source) do
+        {:ok, _component_id} ->
+          case Query.lookup(name, type) do
+            {:ok, record} ->
+              record_bin = Record.encode(record)
               <<0x02, record_bin::binary>>
 
-            {:error, :concurrency_limit} ->
-              # Concurrency limit hit - return not-found immediately without waiting
-              <<0x03, name_len::16, name::binary, type_byte::8>>
+            :not_found ->
+              federated_result = with_concurrency_limit(fn ->
+                ZtlpNs.Federation.resolve_federated(name, type)
+              end)
 
-            {:error, _} ->
+              case federated_result do
+                {:ok, federated_record} ->
+                  record_bin = Record.encode(federated_record)
+                  <<0x02, record_bin::binary>>
+
+                {:error, :concurrency_limit} ->
+                  <<0x03, name_len::16, name::binary, type_byte::8>>
+
+                {:error, _} ->
+                  <<0x03, name_len::16, name::binary, type_byte::8>>
+              end
+
+            {:error, :revoked} ->
+              <<0x04, name_len::16, name::binary>>
+
+            {:error, _reason} ->
               <<0x03, name_len::16, name::binary, type_byte::8>>
           end
-
-        {:error, :revoked} ->
-          <<0x04, name_len::16, name::binary>>
 
         {:error, _reason} ->
           <<0x03, name_len::16, name::binary, type_byte::8>>
@@ -227,31 +231,44 @@ defmodule ZtlpNs.Server do
   # full-table fallback scan (SEC-63) — the index is backfilled at Store
   # startup so every persisted KEY record is indexed before queries are served.
   # Trailing bytes after the query are ignored (client padding).
-  defp process_query(<<0x05, pk_hex_len::16, pk_hex::binary-size(pk_hex_len), _rest::binary>>, _source) do
-    pk_hex_lower = String.downcase(pk_hex)
+  #
+  # [SEC-167][CR-158] Apply the same component allowlist read restriction as
+  # 0x01 name queries. A caller outside the allowlist must not be able to
+  # bypass the restriction by switching query type: 0x05 returns the same
+  # KEY records that 0x01 serves.
+  defp process_query(<<0x05, pk_hex_len::16, pk_hex::binary-size(pk_hex_len), _rest::binary>>, source) do
+    # Enforce component auth for pubkey queries, same as name queries.
+    case authenticate_component_for_query(source) do
+      {:ok, _component_id} ->
+        pk_hex_lower = String.downcase(pk_hex)
 
-    case Store.lookup_by_pubkey(pk_hex_lower) do
-      {:ok, record} ->
-        if Record.verify(record) do
-          record_bin = Record.encode(record)
-          <<0x02, record_bin::binary>>
-        else
-          <<0x03, pk_hex_len::16, pk_hex::binary, 0x00::8>>
+        case Store.lookup_by_pubkey(pk_hex_lower) do
+          {:ok, record} ->
+            if Record.verify(record) do
+              record_bin = Record.encode(record)
+              <<0x02, record_bin::binary>>
+            else
+              <<0x03, pk_hex_len::16, pk_hex::binary, 0x00::8>>
+            end
+
+          :not_found ->
+            <<0x03, pk_hex_len::16, pk_hex::binary, 0x00::8>>
+
+          {:error, :revoked} ->
+            # Look up the name from the index to include in the response
+            case :mnesia.dirty_read(:ztlp_ns_pubkey_index, pk_hex_lower) do
+              [{_, _, name}] ->
+                name_len = byte_size(name)
+                <<0x04, name_len::16, name::binary>>
+
+              [] ->
+                <<0x04, pk_hex_len::16, pk_hex::binary>>
+            end
         end
 
-      :not_found ->
+      {:error, _reason} ->
+        # Component not allowed — return not-found (same as 0x01 rejection).
         <<0x03, pk_hex_len::16, pk_hex::binary, 0x00::8>>
-
-      {:error, :revoked} ->
-        # Look up the name from the index to include in the response
-        case :mnesia.dirty_read(:ztlp_ns_pubkey_index, pk_hex_lower) do
-          [{_, _, name}] ->
-            name_len = byte_size(name)
-            <<0x04, name_len::16, name::binary>>
-
-          [] ->
-            <<0x04, pk_hex_len::16, pk_hex::binary>>
-        end
     end
   end
 
@@ -284,7 +301,7 @@ defmodule ZtlpNs.Server do
                        target_node_id::binary-size(16),
                        timestamp::unsigned-big-64, sig::binary-size(64),
                        pubkey::binary-size(32), rest::binary>>, source) do
-    case authorize_endpoint_claim(requester_node_id, timestamp, sig, pubkey) do
+    case authorize_endpoint_claim(0x0A, requester_node_id, timestamp, sig, pubkey, rest) do
       :ok ->
         maybe_track_learned(requester_node_id, source)
         parse_and_track_reported(requester_node_id, rest)
@@ -344,7 +361,7 @@ defmodule ZtlpNs.Server do
   # write is skipped.
   defp process_query(<<0x0C, node_id::binary-size(16), timestamp::unsigned-big-64,
                        sig::binary-size(64), pubkey::binary-size(32), rest::binary>>, source) do
-    case authorize_endpoint_claim(node_id, timestamp, sig, pubkey) do
+    case authorize_endpoint_claim(0x0C, node_id, timestamp, sig, pubkey, rest) do
       :ok ->
         maybe_track_learned(node_id, source)
         parse_and_track_reported(node_id, rest)
@@ -480,13 +497,23 @@ defmodule ZtlpNs.Server do
   # Request:  <<0x14, 0x01>>
   # Response: <<0x14, 0x01, 0x00, cert_len::32, cert_der::binary>>  (success)
   #           <<0x14, 0x01, 0x01>>                                   (CA not initialized)
-  defp process_query(<<0x14, 0x01>>, _source) do
-    case ZtlpNs.CertAuthority.get_root_cert_der() do
-      {:ok, cert_der} ->
-        Logger.info("[Server] CA root cert exported (#{byte_size(cert_der)} bytes)")
-        <<0x14, 0x01, 0x00, byte_size(cert_der)::unsigned-big-32, cert_der::binary>>
+  #
+  # [SEC-168][CR-159][LOW] CA certificate retrieval responses are bounded and source-validated
+  # before sending the larger payload. Unauthenticated UDP sources are rejected; legitimate
+  # callers use the connection-oriented HTTP admin API for bulk certificate downloads.
+  defp process_query(<<0x14, 0x01>>, source) do
+    case validate_ca_query_source(source) do
+      :ok ->
+        case ZtlpNs.CertAuthority.get_root_cert_der() do
+          {:ok, cert_der} ->
+            Logger.info("[Server] CA root cert exported (#{byte_size(cert_der)} bytes)")
+            <<0x14, 0x01, 0x00, byte_size(cert_der)::unsigned-big-32, cert_der::binary>>
 
-      {:error, _} ->
+          {:error, _} ->
+            <<0x14, 0x01, 0x01>>
+        end
+
+      {:error, _reason} ->
         <<0x14, 0x01, 0x01>>
     end
   end
@@ -495,12 +522,22 @@ defmodule ZtlpNs.Server do
   # Request:  <<0x14, 0x02>>
   # Response: <<0x14, 0x02, 0x00, chain_len::32, chain_pem::binary>>
   #           <<0x14, 0x02, 0x01>>
-  defp process_query(<<0x14, 0x02>>, _source) do
-    case ZtlpNs.CertAuthority.get_chain_pem() do
-      {:ok, chain_pem} ->
-        <<0x14, 0x02, 0x00, byte_size(chain_pem)::unsigned-big-32, chain_pem::binary>>
+  #
+  # [SEC-168][CR-159][LOW] CA chain retrieval responses are bounded and source-validated
+  # before sending the larger payload. Unauthenticated UDP sources are rejected; legitimate
+  # callers use the connection-oriented HTTP admin API for bulk certificate downloads.
+  defp process_query(<<0x14, 0x02>>, source) do
+    case validate_ca_query_source(source) do
+      :ok ->
+        case ZtlpNs.CertAuthority.get_chain_pem() do
+          {:ok, chain_pem} ->
+            <<0x14, 0x02, 0x00, byte_size(chain_pem)::unsigned-big-32, chain_pem::binary>>
 
-      {:error, _} ->
+          {:error, _} ->
+            <<0x14, 0x02, 0x01>>
+        end
+
+      {:error, _reason} ->
         <<0x14, 0x02, 0x01>>
     end
   end
@@ -525,6 +562,55 @@ defmodule ZtlpNs.Server do
 
   # Malformed query → invalid response
   defp process_query(_, _source), do: <<0xFF>>
+
+  # ── Component Authentication for Namespace Queries ─────────────────
+  #
+  # [SEC-167][CR-157][LOW] When component authentication is enabled, namespace reads must be
+  # authenticated before serving records. The current implementation uses a simple allowlist
+  # check against the source IP; a production deployment would use signed challenges.
+  defp authenticate_component_for_query({ip, _port, _socket}) do
+    if ZtlpNs.Config.component_auth_enabled?() do
+      case ZtlpNs.Config.component_allowlist() do
+        allowlist when is_list(allowlist) ->
+          if ip in allowlist do
+            {:ok, :allowed_component}
+          else
+            {:error, :component_not_allowed}
+          end
+
+        _ ->
+          # No allowlist configured: reject when auth is enabled
+          {:error, :no_allowlist_configured}
+      end
+    else
+      # Auth disabled: allow all
+      {:ok, :unauthenticated}
+    end
+  end
+
+  defp authenticate_component_for_query(nil), do: {:error, :no_source}
+
+  # ── CA Query Source Validation ───────────────────────────────────────
+  #
+  # [SEC-168][CR-159][LOW] CA certificate and chain retrieval responses are larger than
+  # requests and must not be sent to arbitrary UDP sources. Only callers from loopback or
+  # private RFC1918 addresses are allowed; public Internet sources are rejected.
+  defp validate_ca_query_source({{a, b, _c, _d}, _port, _socket}) do
+    cond do
+      a == 127 -> :ok
+      a == 10 -> :ok
+      a == 172 and b >= 16 and b <= 31 -> :ok
+      a == 192 and b == 168 -> :ok
+      true -> {:error, :source_not_allowed}
+    end
+  end
+
+  defp validate_ca_query_source({_ip_tuple, _port, _socket}) do
+    # IPv6 or other formats: reject for now
+    {:error, :source_not_allowed}
+  end
+
+  defp validate_ca_query_source(nil), do: {:error, :no_source}
 
   # ── Authenticated Registration ─────────────────────────────────────
 
@@ -1063,9 +1149,9 @@ defmodule ZtlpNs.Server do
   # require_endpoint_auth? is disabled (dev/demo), skip verification
   # entirely and trust the claim -- matches require_registration_auth?'s
   # existing escape hatch pattern.
-  defp authorize_endpoint_claim(node_id, timestamp, sig, pubkey) do
+  defp authorize_endpoint_claim(operation, node_id, timestamp, sig, pubkey, reported_addrs) do
     if ZtlpNs.Config.require_endpoint_auth?() do
-      EndpointAuth.verify_and_bind(node_id, timestamp, sig, pubkey)
+      EndpointAuth.verify_and_bind(operation, node_id, timestamp, sig, pubkey, reported_addrs)
     else
       :ok
     end

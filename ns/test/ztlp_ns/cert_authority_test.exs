@@ -278,7 +278,7 @@ defmodule ZtlpNs.CertAuthorityTest do
   describe "persistence" do
     test "CA state survives restart", %{ca_dir: dir, pid: pid} do
       # Initialize
-      {:ok, initial} = CertAuthority.init_ca(org: "Persist Test")
+      {:ok, _initial} = CertAuthority.init_ca(org: "Persist Test")
       initial_root_fp = case CertAuthority.show() do
         {:ok, info} -> info.root.fingerprint
         _ -> nil

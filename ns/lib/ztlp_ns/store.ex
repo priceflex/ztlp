@@ -746,6 +746,24 @@ defmodule ZtlpNs.Store do
         Logger.warning("[ztlp-ns] Enrollment token pruning exited (#{kind}): #{inspect(reason)}")
     end
 
+    # [SEC-165][CR-156] Expire endpoint-auth replay entries whose timestamps
+    # can no longer pass EndpointAuth's check_timestamp/1 window. Without this
+    # the replay ETS table grows with the entire request history (a memory
+    # leak under normal keepalive traffic AND under invalid-claim floods).
+    #
+    # Size bound: if the table still exceeds @replay_table_max_entries after
+    # time-based pruning, delete the oldest-timestamp half — entries beyond
+    # the accepted window are dead weight anyway (CR-156 review).
+    try do
+      ZtlpNs.EndpointAuth.prune_replay_entries()
+    rescue
+      e ->
+        Logger.warning("[ztlp-ns] Replay-entry pruning failed: #{inspect(e)}")
+    catch
+      kind, reason ->
+        Logger.warning("[ztlp-ns] Replay-entry pruning exited (#{kind}): #{inspect(reason)}")
+    end
+
     Process.send_after(self(), :prune_enrollment_tokens, @enrollment_prune_interval_ms)
     {:noreply, state}
   end
@@ -816,6 +834,9 @@ defmodule ZtlpNs.Store do
   # Rebuild the node_id → name index from every persisted KEY/DEVICE record.
   # Called once at Store startup (after wait_for_tables) so the index is
   # complete before any endpoint-auth lookup is served.
+  #
+  # [SEC-169][CR-160][LOW] When multiple records claim the same NodeID, detect the conflict
+  # and keep only the first deterministic owner rather than selecting an arbitrary one.
   defp backfill_node_id_index do
     records =
       :mnesia.dirty_match_object({@records_table, :_, :_})
@@ -823,23 +844,55 @@ defmodule ZtlpNs.Store do
       # Only KEY and DEVICE records carry a node_id to index.
       |> Enum.filter(fn %Record{type: t} -> t in [:key, :device] end)
 
-    Enum.each(records, fn %Record{name: name, data: data} ->
-      backfill_one(name, data)
+    # Group by node_id, then for each node_id pick the first deterministic owner (by name sort order)
+    records
+    |> Enum.group_by(fn %Record{data: data} ->
+      node_id = Map.get(data, :node_id) || Map.get(data, "node_id")
+      is_binary(node_id) && node_id != "" && String.downcase(node_id)
     end)
-  end
+    |> Enum.each(fn {node_id_lower, node_records} ->
+      if node_id_lower do
+        # Deterministic selection: sort by name, pick first
+        record_to_index = Enum.min_by(node_records, fn %Record{name: name} -> name end)
 
-  defp backfill_one(name, data) do
-    node_id = Map.get(data, :node_id) || Map.get(data, "node_id")
+        try do
+          # [SEC-169] Use the same atomic ownership check as index_node_id_entry to prevent
+          # a conflict if this NodeID was already indexed by an earlier record in the batch.
+          #
+          # [CR-160 review] Same stale-owner lifecycle check as index_node_id_entry/2:
+          # only a LIVE owner blocks replacement; an expired/replaced owner's stale
+          # index entry is safely overwritten.
+          :mnesia.transaction(fn ->
+            case :mnesia.read(@node_id_index_table, node_id_lower, :write) do
+              [] ->
+                :mnesia.write({@node_id_index_table, node_id_lower, record_to_index.name})
+                :ok
 
-    if is_binary(node_id) and node_id != "" do
-      try do
-        :mnesia.dirty_write({@node_id_index_table, String.downcase(node_id), name})
-      rescue
-        _ -> :ok
-      catch
-        :exit, _ -> :ok
+              [{@node_id_index_table, _node_id, existing_name}] ->
+                cond do
+                  existing_name == record_to_index.name ->
+                    :ok
+
+                  node_id_owner_alive?(existing_name, node_id_lower) ->
+                    Logger.warning(
+                      "[ztlp-ns] NodeID conflict during rebuild: #{node_id_lower} " <>
+                        "already belongs to #{existing_name}; ignoring claim for #{record_to_index.name}"
+                    )
+
+                  true ->
+                    # Stale reservation (old owner expired/replaced) — take over.
+                    :mnesia.write({@node_id_index_table, node_id_lower, record_to_index.name})
+                    :ok
+                end
+            end
+          end)
+        rescue
+          _ -> :ok
+        catch
+          :exit, _ -> :ok
+        end
       end
-    end
+    end)
   end
 
   # SEC-63: Rebuild the pubkey → name index from every persisted KEY record.
@@ -947,13 +1000,78 @@ defmodule ZtlpNs.Store do
       node_id_lower = String.downcase(node_id)
 
       try do
-        :mnesia.dirty_write({@node_id_index_table, node_id_lower, name})
+        # [SEC-169][CR-160][LOW] Reserve each NodeID for its authorized owner atomically.
+        # Reject conflicting claims from a different name instead of silently replacing the
+        # existing association, which would let endpoint authorization trust the wrong key.
+        #
+        # [CR-160 review] A stale index entry (its owning record expired or was
+        # replaced) must NOT permanently reserve the NodeID: verify the existing
+        # owner still has a live (non-expired) KEY/DEVICE record for this NodeID
+        # before honoring the reservation. If the old owner is gone, safely
+        # replace the stale entry so the new registrant can be found by NodeID.
+        case :mnesia.transaction(fn ->
+          case :mnesia.read(@node_id_index_table, node_id_lower, :write) do
+            [] ->
+              :mnesia.write({@node_id_index_table, node_id_lower, name})
+              :ok
+
+            [{@node_id_index_table, _node_id, existing_name}] when existing_name == name ->
+              :ok
+
+            [{@node_id_index_table, _node_id, existing_name}] ->
+              if node_id_owner_alive?(existing_name, node_id_lower) do
+                :mnesia.abort({:node_id_ownership_conflict, existing_name, name})
+              else
+                # Stale reservation — the old owner has no live record for
+                # this NodeID (expired or replaced). Release it and take over.
+                :mnesia.write({@node_id_index_table, node_id_lower, name})
+                :ok
+              end
+          end
+        end) do
+          {:atomic, :ok} -> :ok
+          {:aborted, {:node_id_ownership_conflict, existing_name, claimed_name}} ->
+            Logger.warning(
+              "[ztlp-ns] NodeID ownership conflict rejected: " <>
+                "#{node_id_lower} already belongs to #{existing_name}; " <>
+                "cannot claim for #{claimed_name}"
+            )
+            :ok
+          {:aborted, reason} ->
+            Logger.warning("[ztlp-ns] Failed to index NodeID #{node_id_lower}: #{inspect(reason)}")
+            :ok
+        end
       rescue
-        _ -> :ok
+        e ->
+          Logger.warning("[ztlp-ns] NodeID index write failed for #{node_id_lower}: #{inspect(e)}")
+          :ok
       catch
-        :exit, _ -> :ok
+        kind, reason ->
+          Logger.warning("[ztlp-ns] NodeID index write exited (#{kind}): #{inspect(reason)}")
+          :ok
       end
     end
+  end
+
+  # [CR-160 review] Does `name` still hold a LIVE (non-expired) KEY or DEVICE
+  # record whose node_id equals `node_id_lower`? Used to decide whether an
+  # existing index reservation is a live owner (keep) or a stale entry from an
+  # expired/replaced record (safely replaceable).
+  defp node_id_owner_alive?(name, node_id_lower) do
+    not_expired = fn
+      %Record{} = record -> not Record.expired?(record)
+      _ -> false
+    end
+
+    Enum.any?([:key, :device], fn type ->
+      case lookup(name, type) do
+        {:ok, record} ->
+          not_expired.(record) and record_node_id_matches?(record, node_id_lower)
+
+        _ ->
+          false
+      end
+    end)
   end
 
   # When a ZTLP_REVOKE record is inserted, extract all revoked IDs

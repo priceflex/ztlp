@@ -136,7 +136,7 @@ defmodule ZtlpNs.AdminTest do
     Record.sign(record, priv)
   end
 
-  defp make_revocation(name, revoked_ids, reason \\ "test") do
+  defp make_revocation(name, revoked_ids, reason) do
     {_pub, priv} = Crypto.generate_keypair()
 
     record = %Record{
@@ -346,7 +346,7 @@ defmodule ZtlpNs.AdminTest do
 
   describe "Audit.since/1" do
     test "returns entries since timestamp" do
-      old_ts = System.system_time(:second) - 10
+      _old_ts = System.system_time(:second) - 10
 
       Audit.log(:registered, "old.ztlp", :device)
       :timer.sleep(50)

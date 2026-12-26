@@ -74,9 +74,12 @@ class GatewayInstallTest < ActiveSupport::TestCase
     assert_includes s, 'chmod 600 "$DIR/secrets/ztlp_header_hmac_secret"'
     assert_includes s, 'chown -R 1000:1000 "$DIR/secrets"'
     # CodeRabbit #11: the gateway reads the secret file only at startup, so the
-    # install script must restart the container after replacing the file —
+    # install script must force-recreate the container at the final up step —
     # `docker compose up -d` alone does not recreate an unchanged container.
-    assert_includes s, "docker compose restart"
+    assert_includes s, "docker compose up -d --force-recreate"
+    # Greptile P1: no `docker compose restart` before docker-compose.yml is
+    # written — a fresh host would abort the script before keygen/enrollment.
+    refute_includes s, "docker compose restart"
     # The command line carries only the file path.
     args = compose_args
     assert_includes args, "--header-hmac-secret-file"

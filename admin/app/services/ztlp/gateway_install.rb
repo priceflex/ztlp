@@ -96,7 +96,7 @@ module Ztlp
         [ -s data/identity.json ] || docker run --rm --user 0:0 -v "$DIR/data:/data" --entrypoint ztlp "$IMAGE" keygen --output /data/identity.json
         #{(gateway_token ? enroll_step(gateway, gateway_token) : "#{key_step(gateway)}chown -R 1000:1000 data\n").chomp}
 
-        docker compose up -d
+        docker compose up -d --force-recreate
         sleep 8
         docker compose logs --tail 40 | grep -E "QUIC cert|registered|listening|rror" || true
         echo
@@ -252,13 +252,9 @@ module Ztlp
     # secret value comes from the already-rendered .env (GATEWAY_HEADER_SECRET),
     # so it is extracted there — never interpolated into this heredoc.
     #
-    # SEC-122 (CodeRabbit #11): a restart is required after replacing the file.
-    # The CLI reads the secret file only at startup, so a running gateway retains
-    # the previous key while the panel supplies the rotated key to the backend,
-    # causing header verification to fail. `docker compose up -d` does NOT
-    # recreate a container whose configuration and image are unchanged, so an
-    # explicit `docker compose restart` forces the gateway to re-read the new
-    # secret file and pick up the rotated key.
+    # SEC-122 (CodeRabbit #11): the gateway reads the secret file only at startup.
+    # The final `docker compose up -d --force-recreate` in script() forces the
+    # gateway to re-read the secret file and pick up a rotated key.
     def self.header_secret_step
       <<~SH
         mkdir -p "$DIR/secrets"
@@ -268,9 +264,6 @@ module Ztlp
           > "$DIR/secrets/ztlp_header_hmac_secret"
         chmod 600 "$DIR/secrets/ztlp_header_hmac_secret"
         chown -R 1000:1000 "$DIR/secrets"
-        # Restart so the gateway re-reads the new secret file at startup (it
-        # reads the file only at boot; `up -d` alone would not recreate it).
-        docker compose restart
       SH
     end
     private_class_method :header_secret_step

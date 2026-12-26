@@ -20,7 +20,14 @@
 class RetireLegacyDefaultServices < ActiveRecord::Migration[7.1]
   def up
     Service.where(name: "default").find_each do |svc|
-      svc.update_columns(name: "retired-default-#{svc.id}", enabled: false)
+      # Greptile P1: pick an unused destination name per row so the rename
+      # never collides with an existing retired-default-<id> on the same
+      # gateway (idx_services_gw_name is unique per gateway+name).
+      new_name = "retired-default-#{svc.id}"
+      if Service.where(gateway_id: svc.gateway_id, name: new_name).where.not(id: svc.id).exists?
+        new_name = "retired-default-#{svc.id}-#{SecureRandom.hex(4)}"
+      end
+      svc.update_columns(name: new_name, enabled: false)
     end
   end
 

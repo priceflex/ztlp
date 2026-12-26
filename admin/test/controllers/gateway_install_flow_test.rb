@@ -15,7 +15,7 @@ class GatewayInstallFlowTest < ActionDispatch::IntegrationTest
     @zone = Zone.primary
     @zone.update!(ns_addr: "203.0.113.10:23096", relay_addrs: [ "203.0.113.10:23095" ], relay_secret_ct: RELAY)
     # SEC-122: header-injecting installs require an image that accepts
-    # --header-hmac-secret-file (v0.40.2+); the default image now meets that.
+    # --header-hmac-secret-file (v0.41.0+); the default image now meets that.
     @gw = @zone.gateways.create!(name: "www", kind: "rust_listen", status: "planned", inject_headers: true,
                                  header_secret_ct: "ab" * 32, policy_file: true)
     @svc = @gw.services.create!(name: "www", backend: "172.20.0.2:80", protocol: "http")

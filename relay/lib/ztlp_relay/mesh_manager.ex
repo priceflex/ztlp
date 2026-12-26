@@ -117,7 +117,12 @@ defmodule ZtlpRelay.MeshManager do
     # a HELLO exchange with every retained peer so each one re-establishes
     # verifiable admission provenance through the normal handshake — trust
     # is NEVER restored from registry membership alone.
-    if socket do
+    #
+    # When the registry ETS table is not up yet (MeshManager bootstrapped
+    # without RelayRegistry under a seed-ordered test run, or during a cold
+    # start), there are no retained peers to re-admit — skip the sweep
+    # instead of crashing init on RelayRegistry's ArgumentError.
+    if socket && :ets.whereis(:ztlp_relay_registry) != :undefined do
       Enum.each(RelayRegistry.get_all(), fn relay ->
         if relay.node_id != node_id do
           send_hello(socket, node_id, our_info, relay)

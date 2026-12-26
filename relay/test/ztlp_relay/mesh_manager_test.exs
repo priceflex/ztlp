@@ -219,6 +219,69 @@ defmodule ZtlpRelay.MeshManagerTest do
     end
   end
 
+  describe "MeshManager init without a registry ETS table" do
+    # Seed-order regression (reproduced with `mix test --seed 102686` in
+    # ZtlpRelay.SecurityLowFindingsTest): when MeshManager starts before
+    # RelayRegistry has created its ETS table (seed-ordered test runs or a
+    # cold start), the retained-peer re-admission sweep in init/1 called
+    # RelayRegistry.get_all/0, whose :ets.tab2list/1 raised ArgumentError on
+    # the missing :ztlp_relay_registry table and crashed init. The init
+    # sweep must tolerate an absent table.
+    test "init succeeds and get_all/0 returns [] when the registry ETS table is absent" do
+      table = :ztlp_relay_registry
+
+      # Tear down the registry set up by the outer setup/0 so the table is
+      # genuinely absent for the duration of this test.
+      reg_pid = Process.whereis(ZtlpRelay.RelayRegistry)
+
+      try do
+        if reg_pid, do: GenServer.stop(reg_pid, :normal, 5_000)
+      catch
+        :exit, _ -> :ok
+      end
+
+      if :ets.whereis(table) != :undefined do
+        :ets.delete(table)
+      end
+
+      # The registry read path must degrade to "no known relays" instead of
+      # raising ArgumentError on the absent table.
+      assert :ets.whereis(table) == :undefined
+      assert RelayRegistry.get_all() == []
+
+      # MeshManager must start cleanly with no retained-peer sweep possible.
+      # mesh_listen_port: 0 (ephemeral) keeps the test isolated; ns_server: nil
+      # skips NS registration so no external state is touched.
+      node_id = :crypto.strong_rand_bytes(16)
+
+      case Process.whereis(ZtlpRelay.MeshManager) do
+        nil -> :ok
+        pid -> GenServer.stop(pid, :normal, 5_000)
+      end
+
+      {:ok, mm_pid} =
+        MeshManager.start_link(
+          node_id: node_id,
+          relay_role: :all,
+          mesh_listen_port: 0,
+          ping_interval_ms: 60_000_000,
+          bootstrap_relays: [],
+          ns_server: nil
+        )
+
+      # init/1 completed without crashing; the mesh status is readable.
+      assert MeshManager.node_id() == node_id
+      status = MeshManager.get_mesh_status()
+      assert status.node_id == node_id
+
+      try do
+        GenServer.stop(mm_pid, :normal, 5_000)
+      catch
+        :exit, _ -> :ok
+      end
+    end
+  end
+
   describe "MeshManager restart with retained registry peers" do
     # CodeRabbit PR #210 (Major): the supervisor is :one_for_one, so
     # RelayRegistry survives an independent MeshManager restart. The

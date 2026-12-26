@@ -18,7 +18,7 @@ class GatewayInstallTokenTest < ActiveSupport::TestCase
     @zone.update!(ns_addr: "203.0.113.10:23096", relay_addrs: [ "203.0.113.10:23095" ], relay_secret_ct: RELAY,
                   enrollment_secret_ct: ENROLL_SECRET)
     # SEC-122: header-injecting installs require an image that accepts
-    # --header-hmac-secret-file (v0.40.2+). v0.40.2 is also above the
+    # --header-hmac-secret-file (v0.41.0+). v0.41.0 is also above the
     # `ztlp gateway enroll` minimum (v0.39.0), so the enroll path still works.
     @gw = @zone.gateways.create!(name: "www", kind: "rust_listen", status: "planned", inject_headers: true,
                                  header_secret_ct: HEADER, policy_file: true,

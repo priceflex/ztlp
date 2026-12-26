@@ -200,10 +200,12 @@ module Ztlp
     GATEWAY_ENROLL_MIN_VERSION = "0.39.0"
     # First release whose `ztlp listen` accepts `--header-hmac-secret-file` (SEC-122). Older releases
     # reject the unknown flag and would not start, so the flag is only written for a release image at
-    # or above this version. v0.40.2 is the current release (proto/Cargo.toml); the flag landed with
+    # or above this version. v0.41.0 is the current release (proto/Cargo.toml); the flag landed with
     # the SEC-122 secret-file work after v0.40.1 was tagged, so the first release carrying it is
-    # v0.40.2. A release BELOW the minimum never gets it: those builds reject the unknown flag.
-    HEADER_SECRET_FILE_MIN_VERSION = "0.40.2"
+    # v0.40.2, and v0.41.0 is the first tagged release whose `ztlp listen` actually has
+    # `--header-hmac-secret-file`. A release BELOW the minimum never gets it: those builds reject
+    # the unknown flag.
+    HEADER_SECRET_FILE_MIN_VERSION = "0.41.0"
     # First release whose `ztlp listen` signs with the key `ztlp keygen` writes (ed25519_seed is read as the
     # signing seed since v0.37.1). Older releases create a new signing key on first start, so the key in
     # identity.json right after keygen is NOT the one the name server must reserve.

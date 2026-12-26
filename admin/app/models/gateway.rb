@@ -37,10 +37,10 @@ class Gateway < ApplicationRecord
   validate :subject_map_lines
 
   # The gateway image new installs use unless the form overrides it.
-  # v0.40.2 is the first release whose `ztlp listen` accepts
+  # v0.41.0 is the first tagged release whose `ztlp listen` actually has
   # --header-hmac-secret-file (SEC-122); older releases reject the flag and
   # would not start, so header-injecting installs require at least this version.
-  def self.default_image = ENV.fetch("ZTLP_GATEWAY_IMAGE", "ztlp-gateway-rust:v0.40.2")
+  def self.default_image = ENV.fetch("ZTLP_GATEWAY_IMAGE", "ztlp-gateway-rust:v0.41.0")
 
   # 32 random bytes as hex: the HMAC key the gateway signs X-ZTLP-* headers with and the app verifies.
   def self.new_header_secret = SecureRandom.hex(32)

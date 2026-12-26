@@ -469,6 +469,7 @@ defmodule ZtlpGateway.Session do
     Config,
     Crypto,
     Handshake,
+    Listener,
     Packet,
     Rekey,
     Sack,
@@ -661,6 +662,25 @@ defmodule ZtlpGateway.Session do
   end
 
   @doc """
+  Child specification for Session processes.
+
+  Uses `restart: :temporary` to ensure that when a Session exits normally
+  (e.g., empty-payload HELLO rejection), it does not restart. This prevents
+  the per-source pending limit bypass where a restarted session would skip
+  Listener's pending insertion logic, allowing fresh SessionIDs to exhaust
+  the restart budget and terminate other sessions.
+  """
+  @spec child_spec(map()) :: Supervisor.child_spec()
+  def child_spec(opts) do
+    %{
+      id: __MODULE__,
+      start: {__MODULE__, :start_link, [opts]},
+      restart: :temporary,
+      type: :worker
+    }
+  end
+
+  @doc """
   Deliver a packet to this session for processing.
 
   Called by the Listener after Layer 1+2 admission passes.
@@ -684,8 +704,11 @@ defmodule ZtlpGateway.Session do
     static_priv = Map.fetch!(opts, :static_priv)
     service = Map.get(opts, :service, "default")
 
-    # Register in the session registry (with client_addr for dedup lookup)
-    :ok = SessionRegistry.register(session_id, self(), client_addr)
+    # Register in the session registry (with client_addr for dedup lookup).
+    # [SEC-159 fix] replace_addr: true removes any stale addr-index entry so
+    # the new session claims the address without destroying the old session.
+    # The old session is retired only after this replacement authenticates.
+    :ok = SessionRegistry.register(session_id, self(), client_addr, replace_addr: true)
     Stats.session_opened()
 
     # Initialize the Noise handshake as responder
@@ -814,7 +837,12 @@ defmodule ZtlpGateway.Session do
         peer_rwnd_bytes: @default_peer_rwnd * @max_payload_bytes,
         # Sticky flag: set true on the first FRAME_ACK_V2 received. Once
         # true, a session never downgrades back to V1.
-        peer_uses_v2: false
+        peer_uses_v2: false,
+        # [CodeRabbit #3 fix] Cache the serialized HELLO_ACK for retransmission.
+        # On first send, we store the exact bytes so retries resend the same
+        # response instead of generating a fresh msg2 (which would advance the
+        # handshake transcript and produce an incompatible response).
+        hello_ack_cache: nil
       }
       |> Map.merge(rekey_state)
 
@@ -868,6 +896,37 @@ defmodule ZtlpGateway.Session do
       :established ->
         handle_data_packet(packet_data, from_addr, state)
     end
+  end
+
+  def handle_cast({:resend_hello_ack, client_addr}, state) do
+    # Only resend if we're still waiting for msg3 (not already established)
+    if state.phase == :awaiting_msg3 do
+      Logger.info(
+        "[Session] Resending HELLO_ACK for retransmitted HELLO from #{inspect(client_addr)} (Greptile P1 fix)"
+      )
+
+      # [CodeRabbit #3 fix] Resend the cached HELLO_ACK instead of calling
+      # Handshake.create_msg2/2 again. Calling create_msg2 generates a fresh
+      # ephemeral keypair and advances the handshake transcript, producing an
+      # incompatible response that the client cannot use. The cached bytes are
+      # the exact response sent initially, so the client's retry will succeed.
+      case state.hello_ack_cache do
+        nil ->
+          # Fallback: cache not populated (should not happen after fix)
+          Logger.warning(
+            "[Session] HELLO_ACK cache missing for session #{Base.encode16(state.session_id)}, cannot resend"
+          )
+
+        response ->
+          result = send_udp(state, response)
+
+          Logger.info(
+            "[Session] Resent msg2 (#{byte_size(response)} bytes) to #{inspect(state.client_addr)}, result=#{inspect(result)}"
+          )
+      end
+    end
+
+    {:noreply, state}
   end
 
   # Backend sent data — enqueue for paced sending
@@ -1526,6 +1585,28 @@ defmodule ZtlpGateway.Session do
   end
 
   # Ignore stale timers
+  def handle_info({:shutdown, :replaced_by_new_session}, state) do
+    # [Greptile P1 fix] This session was replaced by a newer authenticated one.
+    # Tell the Listener to retire this session's pending entry so it stops
+    # occupying a bounded per-source slot before the process exits.
+    if ZtlpGateway.Config.get(:legacy_udp_handshakes) == :allow do
+      send(Listener, {:session_done, state.session_id})
+    end
+
+    {:stop, :normal, state}
+  end
+
+  def handle_info({:shutdown, reason}, state) do
+    # Other shutdown reasons (e.g. {:shutdown, :stall_timeout}) — log and stop.
+    Logger.info("[Session] Received shutdown signal: #{inspect(reason)}")
+
+    if ZtlpGateway.Config.get(:legacy_udp_handshakes) == :allow do
+      send(Listener, {:session_done, state.session_id})
+    end
+
+    {:stop, :normal, state}
+  end
+
   def handle_info(_msg, state) do
     {:noreply, state}
   end
@@ -1534,6 +1615,15 @@ defmodule ZtlpGateway.Session do
   def terminate(_reason, state) do
     # Clean up: unregister, close backend, log
     SessionRegistry.unregister(state.session_id, self())
+
+    # [Greptile P1 fix] Notify the Listener that this session is done so its
+    # pending entry is retired immediately, keeping the bounded per-source
+    # limit on unfinished attempts only (finished attempts never block
+    # reconnects).
+    if ZtlpGateway.Config.get(:legacy_udp_handshakes) == :allow do
+      send(Listener, {:session_done, state.session_id})
+    end
+
     Stats.session_closed()
 
     if state.backend_pid && Process.alive?(state.backend_pid) do
@@ -1593,11 +1683,37 @@ defmodule ZtlpGateway.Session do
               "[Session] Sent msg2 (#{byte_size(response)} bytes) to #{inspect(state.client_addr)}, result=#{inspect(result)}"
             )
 
-            {:noreply, %{state | handshake: hs, phase: :awaiting_msg3}}
+            # [CodeRabbit #3 fix] Cache the serialized HELLO_ACK so retries
+            # resend the exact same bytes instead of regenerating msg2.
+            {:noreply, %{state | handshake: hs, phase: :awaiting_msg3, hello_ack_cache: response}}
         end
 
       _ ->
         {:noreply, state}
+    end
+  end
+
+  # [SEC-159 fix] Retire the previous session for this client_addr after the
+  # replacement has authenticated. The old session stays intact during the
+  # handshake so a legitimate reconnection does not destroy an active session;
+  # once the replacement proves its identity the old session is no longer needed.
+  defp retire_previous_session(new_session_id, client_addr) do
+    case SessionRegistry.lookup_by_addr(client_addr) do
+      {:ok, {old_sid, old_pid}} when old_sid != new_session_id ->
+        Logger.info(
+          "[Session] Replacement authenticated — retiring previous session #{Base.encode16(old_sid)} for #{inspect(client_addr)} (SEC-159)"
+        )
+
+        # [Greptile P1 fix] Do NOT call Session.terminate/2 directly — that's the GenServer
+        # cleanup callback, not a function that stops a process. When two attempts share an address
+        # and the earlier one finishes first, calling terminate/2 would run inside that session with
+        # :replaced_by_new_session as its state, and the callback would immediately read state.session_id
+        # and raise, crashing the successful attempt.
+        # Instead, send the old session a message to gracefully stop itself.
+        send(old_pid, {:shutdown, :replaced_by_new_session})
+
+      _ ->
+        :ok
     end
   end
 
@@ -1691,6 +1807,21 @@ defmodule ZtlpGateway.Session do
                           initial_rto_ms: cc_profile.initial_rto_ms,
                           min_rto_ms: cc_profile.min_rto_ms
                       }
+
+                      # [SEC-159 fix] Retire the previous session for this
+                      # client_addr now that this replacement has authenticated.
+                      # The old session stays intact during the handshake so a
+                      # legitimate reconnection does not destroy an active
+                      # session; once the replacement proves its identity the
+                      # old session is no longer needed and is terminated.
+                      retire_previous_session(state.session_id, state.client_addr)
+
+                      # [Greptile P1 fix] This session authenticated; retire its
+                      # pending entry in the Listener immediately so finished
+                      # attempts stop occupying bounded per-source slots.
+                      if Config.get(:legacy_udp_handshakes) == :allow do
+                        send(Listener, {:session_done, state.session_id})
+                      end
 
                       # Process any packets that arrived during handshake
                       new_state =
@@ -2421,9 +2552,73 @@ defmodule ZtlpGateway.Session do
     state = process_cumulative_ack(acked_data_seq, state)
 
     # Process SACK blocks — mark those data_seqs as selectively acknowledged
+    # [SEC-162 fix] Filter SACK blocks to only those describing packets the
+    # gateway has actually transmitted (data_seqs present in send_buffer).
+    # Client-supplied ranges for sequences never sent are discarded, and the
+    # retained list is bounded so session age cannot increase ACK processing
+    # cost indefinitely.
     sack_blocks = Sack.parse_sack_blocks(sack_count, sack_data)
-    sacked_set = Sack.add_to_sacked_set(state.sacked_set, sack_blocks)
+
+    # send_buffer values are {framed, sent_at, retransmit_count, data_seq}
+    # Compute the min/max data_seq range for efficient overlap checking
+    {min_outstanding, max_outstanding} =
+      case Map.values(state.send_buffer) do
+        [] -> {0, 0}
+        values ->
+          data_seqs = Enum.map(values, fn {_f, _ts, _rc, ds} -> ds end)
+          {Enum.min(data_seqs), Enum.max(data_seqs)}
+      end
+
+    filtered_blocks =
+      if min_outstanding == 0 and max_outstanding == 0 do
+        # [review #7 fix] Empty send_buffer: reject ALL SACK ranges.
+        # The {0, 0} fallback would otherwise admit {0, large_value} through.
+        []
+      else
+        # [review #7 fix] Clip accepted ranges to the transmitted window.
+        # Previously an entire range was kept when just one part overlapped
+        # outstanding data; {100, 1_000_000} with outstanding 100-110 would
+        # suppress retries for newly sent sequences beyond 110.
+        Enum.flat_map(sack_blocks, fn {start, stop} ->
+          clipped_start = max(start, min_outstanding)
+          clipped_stop = min(stop, max_outstanding)
+
+          if clipped_start <= clipped_stop do
+            [{clipped_start, clipped_stop}]
+          else
+            []
+          end
+        end)
+      end
+
+    sacked_set = Sack.add_to_sacked_set(state.sacked_set, filtered_blocks)
     sacked_set = Sack.prune_sacked_set(sacked_set, acked_data_seq)
+
+    # [review #14 fix] Reclaim obsolete SACK ranges BEFORE applying the cap.
+    # The retransmit handler removes SACKed packets from send_buffer but leaves
+    # their ranges in sacked_set. Those stale ranges can occupy all 64 slots and
+    # exclude newer valid SACKs. Remove ranges that no longer cover outstanding
+    # packets in send_buffer, then enforce the 64-range bound.
+    outstanding_seqs =
+      state.send_buffer
+      |> Map.values()
+      |> Enum.map(fn {_f, _ts, _rc, ds} -> ds end)
+
+    sacked_set =
+      if outstanding_seqs == [] do
+        []
+      else
+        min_out = Enum.min(outstanding_seqs)
+        max_out = Enum.max(outstanding_seqs)
+
+        Enum.filter(sacked_set, fn {start, stop} ->
+          # Keep the range only if it still overlaps [min_out, max_out]
+          not (stop < min_out or start > max_out)
+        end)
+      end
+
+    # Bound the sacked_set to prevent unbounded growth from repeated small frames
+    sacked_set = Enum.take(sacked_set, 64)
     state = %{state | sacked_set: sacked_set}
 
     # ACK freed window space — try to flush more from the queue

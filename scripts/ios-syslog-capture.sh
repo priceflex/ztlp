@@ -24,15 +24,21 @@ REMOTE_FILTERED=\"\$REMOTE_TMP/ztlp-ios-syslog.filtered.log\"
 # captures the collector's own PID, not a wrapper subshell's. A wrapper exits
 # immediately, leaving the real collector running and holding open log files
 # after the kill window.
-'\$REMOTE_PMD3' --no-color syslog live --udid '\$UDID' --out \"\$REMOTE_RAW\" --label \
-    -ei 'ztlp|networkextension|packet tunnel|packettunnel|nesession|neagent|nehelper|nesm|vpn|jetsam|memorystatus|crash|exception|watchdog|termination|terminated|runningboard|assertion|com\\\\.ztlp|ZTLPTunnel' \
+# Greptile #1 fix: REMOTE_PMD3, UDID, and DURATION are local values that must
+# expand locally before being sent to the remote shell.  The previous
+# '\$REMOTE_PMD3' form sent a literal '\$REMOTE_PMD3' string to the remote
+# side, so it tried to execute a command named '\$REMOTE_PMD3' and sleep
+# rejected '\$DURATION'.  These three values now expand here; remote-only
+# variables remain escaped.
+'$REMOTE_PMD3' --no-color syslog live --udid '$UDID' --out \"\$REMOTE_RAW\" --label \\
+    -ei 'ztlp|networkextension|packet tunnel|packettunnel|nesession|neagent|nehelper|nesm|vpn|jetsam|memorystatus|crash|exception|watchdog|termination|terminated|runningboard|assertion|com\\\\.ztlp|ZTLPTunnel' \\
     > \"\$REMOTE_FILTERED\" 2>&1 &
 COLLECTOR_PID=\$!
 echo 'Started iOS syslog capture'
 echo 'PID='\"\$COLLECTOR_PID\"
 echo 'RAW='\"\$REMOTE_RAW\"
 echo 'FILTERED='\"\$REMOTE_FILTERED\"
-sleep '\$DURATION'
+sleep '$DURATION'
 # Stop the collector itself and wait for it before the trap removes the
 # directory, so no collector is left holding open log files.
 if kill -0 \"\$COLLECTOR_PID\" 2>/dev/null; then kill \"\$COLLECTOR_PID\" 2>/dev/null || true; fi

@@ -168,7 +168,7 @@ elif [[ "${BOOTSTRAP_API}" != https://* ]]; then
   fail "BOOTSTRAP_API must use HTTPS (refusing to send bearer token over plaintext): ${BOOTSTRAP_API}"
 elif [[ -z "${BOOTSTRAP_TOKEN-}" ]]; then
   warn "BOOTSTRAP_TOKEN not set, skipping benchmark API check"
-elif curl --proto '=https' -fsS -H "Authorization: Bearer ${BOOT...KEN}" "$BOOTSTRAP_API" >"$WORK_DIR/bench_api.json" 2>"$WORK_DIR/bench_api.err"; then
+elif curl --proto '=https' -fsS -H "Authorization: Bearer ${BOOTSTRAP_TOKEN}" "$BOOTSTRAP_API" >"$WORK_DIR/bench_api.json" 2>"$WORK_DIR/bench_api.err"; then
   pass "Bootstrap benchmark API reachable"
   # SEC-108: read the response from the private working directory (passed as
   # argv so no predictable shared path is ever opened).

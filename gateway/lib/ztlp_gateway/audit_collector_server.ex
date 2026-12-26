@@ -156,21 +156,27 @@ defmodule ZtlpGateway.AuditCollectorServer do
   # when no dashboard_token is configured.
   defp authorized?(headers, path_str) do
     configured_token = ZtlpGateway.Config.get(:dashboard_token)
-    require Logger
-    Logger.info("[SEC-155] token=#{inspect(configured_token)} auth_header=#{inspect(Map.get(headers, "authorization"))}")
 
     if is_binary(configured_token) and byte_size(configured_token) > 0 do
       header_ok? =
         case Map.get(headers, "authorization") do
-          "Bearer " <> provided when byte_size(provided) > 0 ->
-            secure_compare(provided, configured_token)
+          header when is_binary(header) ->
+            case String.split(header, " ", parts: 2) do
+              [scheme, token] when byte_size(token) > 0 ->
+                String.downcase(scheme) == "bearer" and secure_compare(token, configured_token)
+              _ ->
+                false
+            end
 
           _ ->
             false
         end
 
-      header_ok? or query_token_matches?(path_str, configured_token)
+      result = header_ok? or query_token_matches?(path_str, configured_token)
+      Logger.info("[SEC-155] audit auth result: #{result}")
+      result
     else
+      Logger.info("[SEC-155] audit auth result: false (no dashboard_token configured)")
       false
     end
   end

@@ -684,8 +684,11 @@ defmodule ZtlpGateway.Session do
     static_priv = Map.fetch!(opts, :static_priv)
     service = Map.get(opts, :service, "default")
 
-    # Register in the session registry (with client_addr for dedup lookup)
-    :ok = SessionRegistry.register(session_id, self(), client_addr)
+    # Register in the session registry (with client_addr for dedup lookup).
+    # [SEC-159 fix] replace_addr: true removes any stale addr-index entry so
+    # the new session claims the address without destroying the old session.
+    # The old session is retired only after this replacement authenticates.
+    :ok = SessionRegistry.register(session_id, self(), client_addr, replace_addr: true)
     Stats.session_opened()
 
     # Initialize the Noise handshake as responder
@@ -1601,6 +1604,26 @@ defmodule ZtlpGateway.Session do
     end
   end
 
+  # [SEC-159 fix] Retire the previous session for this client_addr after the
+  # replacement has authenticated. The old session stays intact during the
+  # handshake so a legitimate reconnection does not destroy an active session;
+  # once the replacement proves its identity the old session is no longer needed.
+  defp retire_previous_session(new_session_id, client_addr) do
+    case SessionRegistry.lookup_by_addr(client_addr) do
+      {:ok, {old_sid, old_pid}} when old_sid != new_session_id ->
+        Logger.info(
+          "[Session] Replacement authenticated — retiring previous session #{Base.encode16(old_sid)} for #{inspect(client_addr)} (SEC-159)"
+        )
+
+        # Terminate the old session gracefully. The registry monitor will clean
+        # up the ETS entries when the process exits.
+        ZtlpGateway.Session.terminate(old_pid, :replaced_by_new_session)
+
+      _ ->
+        :ok
+    end
+  end
+
   # ---------------------------------------------------------------------------
   # Handshake Message 3 — → s, se
   # ---------------------------------------------------------------------------
@@ -1691,6 +1714,14 @@ defmodule ZtlpGateway.Session do
                           initial_rto_ms: cc_profile.initial_rto_ms,
                           min_rto_ms: cc_profile.min_rto_ms
                       }
+
+                      # [SEC-159 fix] Retire the previous session for this
+                      # client_addr now that this replacement has authenticated.
+                      # The old session stays intact during the handshake so a
+                      # legitimate reconnection does not destroy an active
+                      # session; once the replacement proves its identity the
+                      # old session is no longer needed and is terminated.
+                      retire_previous_session(state.session_id, state.client_addr)
 
                       # Process any packets that arrived during handshake
                       new_state =
@@ -2439,14 +2470,53 @@ defmodule ZtlpGateway.Session do
       end
 
     filtered_blocks =
-      Enum.filter(sack_blocks, fn {start, stop} ->
-        # Keep the block only if it overlaps [min_outstanding, max_outstanding]
-        # This is O(1) per block instead of O(blocks × outstanding_seqs)
-        not (stop < min_outstanding or start > max_outstanding)
-      end)
+      if min_outstanding == 0 and max_outstanding == 0 do
+        # [review #7 fix] Empty send_buffer: reject ALL SACK ranges.
+        # The {0, 0} fallback would otherwise admit {0, large_value} through.
+        []
+      else
+        # [review #7 fix] Clip accepted ranges to the transmitted window.
+        # Previously an entire range was kept when just one part overlapped
+        # outstanding data; {100, 1_000_000} with outstanding 100-110 would
+        # suppress retries for newly sent sequences beyond 110.
+        Enum.flat_map(sack_blocks, fn {start, stop} ->
+          clipped_start = max(start, min_outstanding)
+          clipped_stop = min(stop, max_outstanding)
+
+          if clipped_start <= clipped_stop do
+            [{clipped_start, clipped_stop}]
+          else
+            []
+          end
+        end)
+      end
 
     sacked_set = Sack.add_to_sacked_set(state.sacked_set, filtered_blocks)
     sacked_set = Sack.prune_sacked_set(sacked_set, acked_data_seq)
+
+    # [review #14 fix] Reclaim obsolete SACK ranges BEFORE applying the cap.
+    # The retransmit handler removes SACKed packets from send_buffer but leaves
+    # their ranges in sacked_set. Those stale ranges can occupy all 64 slots and
+    # exclude newer valid SACKs. Remove ranges that no longer cover outstanding
+    # packets in send_buffer, then enforce the 64-range bound.
+    outstanding_seqs =
+      state.send_buffer
+      |> Map.values()
+      |> Enum.map(fn {_f, _ts, _rc, ds} -> ds end)
+
+    sacked_set =
+      if outstanding_seqs == [] do
+        []
+      else
+        min_out = Enum.min(outstanding_seqs)
+        max_out = Enum.max(outstanding_seqs)
+
+        Enum.filter(sacked_set, fn {start, stop} ->
+          # Keep the range only if it still overlaps [min_out, max_out]
+          not (stop < min_out or start > max_out)
+        end)
+      end
+
     # Bound the sacked_set to prevent unbounded growth from repeated small frames
     sacked_set = Enum.take(sacked_set, 64)
     state = %{state | sacked_set: sacked_set}

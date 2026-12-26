@@ -38,7 +38,42 @@ defmodule ZtlpGateway.Application do
     # retain sample web/SSH routes and allowlists).
     case ZtlpGateway.YamlConfig.load_and_apply() do
       :ok ->
-        :ok
+        # Initialize the identity cache (ETS table, not a supervised process)
+        ZtlpGateway.Identity.init_cache()
+
+        children =
+          [
+            ZtlpGateway.Stats,
+            ZtlpGateway.StatsReporter,
+            ZtlpGateway.MetricsServer,
+            ZtlpGateway.AuditLog,
+            ZtlpGateway.AuditCollector,
+            ZtlpGateway.AuditCollectorServer,
+            ZtlpGateway.SessionRegistry,
+            ZtlpGateway.HeaderSigner.NonceCache,
+            ZtlpGateway.PolicyEngine,
+            ZtlpGateway.NsClient,
+            ZtlpGateway.BackendPool,
+            {DynamicSupervisor, strategy: :one_for_one, name: ZtlpGateway.SessionSupervisor},
+          ] ++ udp_listener_children() ++ quic_children() ++ [
+            ZtlpGateway.RelayRegistrar,
+            ZtlpGateway.ServiceRegistrar,
+            ZtlpGateway.CertProvisioner,
+            ZtlpGateway.AdminDashboard
+          ] ++ tls_children()
+
+        opts = [strategy: :one_for_one, name: ZtlpGateway.Supervisor]
+        result = Supervisor.start_link(children, opts)
+
+        # Run post-startup validation (after supervision tree is running)
+        case result do
+          {:ok, _pid} ->
+            Task.start(fn -> ZtlpGateway.HeaderSigner.validate_secret!() end)
+          _ ->
+            :ok
+        end
+
+        result
 
       {:error, errors} ->
         Logger.error(
@@ -46,45 +81,8 @@ defmodule ZtlpGateway.Application do
             Enum.map_join(errors, "\n", &("  - " <> &1))
         )
 
-        {:stop, {:config_error, errors}}
+        {:error, {:config_error, errors}}
     end
-
-    # Initialize the identity cache (ETS table, not a supervised process)
-    ZtlpGateway.Identity.init_cache()
-
-    children =
-      [
-        ZtlpGateway.Stats,
-        ZtlpGateway.StatsReporter,
-        ZtlpGateway.MetricsServer,
-        ZtlpGateway.AuditLog,
-        ZtlpGateway.AuditCollector,
-        ZtlpGateway.AuditCollectorServer,
-        ZtlpGateway.SessionRegistry,
-        ZtlpGateway.HeaderSigner.NonceCache,
-        ZtlpGateway.PolicyEngine,
-        ZtlpGateway.NsClient,
-        ZtlpGateway.BackendPool,
-        {DynamicSupervisor, strategy: :one_for_one, name: ZtlpGateway.SessionSupervisor},
-      ] ++ udp_listener_children() ++ quic_children() ++ [
-        ZtlpGateway.RelayRegistrar,
-        ZtlpGateway.ServiceRegistrar,
-        ZtlpGateway.CertProvisioner,
-        ZtlpGateway.AdminDashboard
-      ] ++ tls_children()
-
-    opts = [strategy: :one_for_one, name: ZtlpGateway.Supervisor]
-    result = Supervisor.start_link(children, opts)
-
-    # Run post-startup validation (after supervision tree is running)
-    case result do
-      {:ok, _pid} ->
-        Task.start(fn -> ZtlpGateway.HeaderSigner.validate_secret!() end)
-      _ ->
-        :ok
-    end
-
-    result
   end
 
   # Legacy raw-UDP ZTLP listener (0x5A37 magic). Set ZTLP_GATEWAY_UDP_ENABLED=false

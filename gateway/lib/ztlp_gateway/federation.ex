@@ -383,20 +383,45 @@ defmodule ZtlpGateway.Federation do
     # Without this, unauthenticated hello messages could create separate peer
     # entries for arbitrary gateway IDs from a single {ip, port}, and a single
     # pong would refresh all of them, amplifying health-check work.
+    # [review #3/#11 fix] Limits apply only when the update would INCREASE the
+    # relevant count. A known peer re-sending HELLO (address or services update)
+    # must still refresh services/rebuild service_map at full tables, otherwise
+    # routing keeps stale advertisements.
+    is_new_peer? = not Map.has_key?(state.peers, gateway_id)
+
+    projected_total =
+      if is_new_peer?, do: map_size(state.peers) + 1, else: map_size(state.peers)
+
+    # Endpoint count if this peer ends up at `addr`. When the peer is known and
+    # keeps the same addr, its current entry already counts toward peers_from_addr
+    # and moving to a different addr would vacate the old bucket — but still
+    # enforce the destination endpoint limit on any new entry at that endpoint.
     peers_from_addr =
       state.peers
       |> Map.values()
       |> Enum.count(fn peer -> peer.addr == addr end)
 
+    already_at_addr? =
+      case Map.fetch(state.peers, gateway_id) do
+        {:ok, %{addr: ^addr}} -> true
+        _ -> false
+      end
+
+    projected_from_addr =
+      cond do
+        not is_new_peer? and already_at_addr? -> peers_from_addr
+        true -> peers_from_addr + 1
+      end
+
     cond do
-      map_size(state.peers) >= @max_total_peers ->
+      projected_total > @max_total_peers ->
         Logger.warning(
           "[Federation] Rejecting hello from #{format_addr(addr)}: peer limit reached (#{@max_total_peers})"
         )
 
         state
 
-      peers_from_addr >= @max_peers_per_addr ->
+      projected_from_addr > @max_peers_per_addr ->
         Logger.warning(
           "[Federation] Rejecting hello from #{format_addr(addr)}: per-endpoint peer limit reached (#{@max_peers_per_addr})"
         )
@@ -408,8 +433,6 @@ defmodule ZtlpGateway.Federation do
         # Previously every hello triggered a hello reply, including when the
         # peer was already known — two endpoints would interpret each other's
         # replies as new announcements and loop until interrupted.
-        is_new_peer? = not Map.has_key?(state.peers, gateway_id)
-
         peer = %Peer{
           gateway_id: gateway_id,
           addr: addr,

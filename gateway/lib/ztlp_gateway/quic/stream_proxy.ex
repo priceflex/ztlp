@@ -53,12 +53,38 @@ defmodule ZtlpGateway.Quic.StreamProxy do
   @spec stop(pid()) :: :ok
   def stop(pid) do
     if Process.alive?(pid) do
-      GenServer.stop(pid, :normal, 1_000)
+      try do
+        # [review #13 fix] Handle a stop timeout separately from other exits.
+        # GenServer.stop/3 can time out when the proxy is blocked in backend connect
+        # (10s timeout) while stop/3 waits only 1s. A timeout does NOT kill the proxy,
+        # so force termination and confirm process death before returning :ok.
+        GenServer.stop(pid, :normal, 1_000)
+        :ok
+      catch
+        :exit, {:timeout, {GenServer, :stop, _pid, _timeout}} ->
+          # Stop timed out — force kill and wait for the process to die.
+          Process.exit(pid, :kill)
+          wait_for_death(pid)
+          :ok
+
+        :exit, _ ->
+          :ok
+      end
     else
       :ok
     end
-  catch
-    :exit, _ -> :ok
+  end
+
+  # Wait up to 5 seconds for a process to die (poll at 50ms intervals).
+  defp wait_for_death(pid) do
+    Enum.reduce_while(1..100, :timeout, fn _i, _acc ->
+      if Process.alive?(pid) do
+        Process.sleep(50)
+        {:cont, :timeout}
+      else
+        {:halt, :ok}
+      end
+    end)
   end
 
   @impl true

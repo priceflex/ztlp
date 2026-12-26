@@ -20,7 +20,8 @@ defmodule ZtlpRelay.Stats do
           forwarded: non_neg_integer(),
           vip_packets_processed: non_neg_integer(),
           vip_connections_started: non_neg_integer(),
-          zone_precheck_denials: non_neg_integer()
+          zone_precheck_denials: non_neg_integer(),
+          dropped_no_admission: non_neg_integer()
         }
 
   @doc """
@@ -52,7 +53,8 @@ defmodule ZtlpRelay.Stats do
              :forwarded,
              :vip_packets_processed,
              :vip_connections_started,
-             :zone_precheck_denials
+             :zone_precheck_denials,
+             :dropped_no_admission
            ] do
     Agent.update(__MODULE__, fn stats ->
       Map.update!(stats, counter, &(&1 + 1))
@@ -72,7 +74,8 @@ defmodule ZtlpRelay.Stats do
              :forwarded,
              :vip_packets_processed,
              :vip_connections_started,
-             :zone_precheck_denials
+             :zone_precheck_denials,
+             :dropped_no_admission
            ] do
     Agent.update(__MODULE__, fn stats ->
       Map.update!(stats, counter, &(&1 + amount))
@@ -97,7 +100,8 @@ defmodule ZtlpRelay.Stats do
       forwarded: 0,
       vip_packets_processed: 0,
       vip_connections_started: 0,
-      zone_precheck_denials: 0
+      zone_precheck_denials: 0,
+      dropped_no_admission: 0
     }
   end
 end

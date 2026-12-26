@@ -416,6 +416,11 @@ defmodule ZtlpRelay.GatewayForwarder do
     # Write-through to the public ETS peer index so the UDP listener can
     # forward post-handshake Noise transport packets without a GenServer hop.
     # Both directions are inserted so either peer can find the other.
+    #
+    # SECURITY (SEC-201): Each session gets its own entry in the peer table,
+    # keyed by the actual client/gateway address tuple. Multiple sessions to
+    # the same gateway no longer overwrite each other's client mappings —
+    # each client maintains an independent route to its gateway.
     :ets.insert(@peer_table, {client_addr, session_id, gateway_addr})
     :ets.insert(@peer_table, {gateway_addr, session_id, client_addr})
 

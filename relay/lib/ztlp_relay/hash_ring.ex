@@ -66,18 +66,35 @@ defmodule ZtlpRelay.HashRing do
   @doc """
   Add a node to the ring dynamically.
 
+  SECURITY (SEC-202): When adding a node that already exists in the ring,
+  this updates the node's metadata without duplicating its virtual nodes.
+  This prevents unbounded ring growth from repeated HELLO messages.
+
   Returns the updated ring.
   """
   @spec add_node(ring(), node_info()) :: ring()
   def add_node(%{vnodes: vnodes, nodes: nodes, vnode_count: vnode_count} = _ring, relay) do
-    new_vnodes = build_vnodes(relay.node_id, vnode_count)
-    merged = merge_sorted(vnodes, Enum.sort(new_vnodes))
+    # If node already exists, just update its metadata without touching vnodes
+    case Map.fetch(nodes, relay.node_id) do
+      {:ok, _existing} ->
+        # Node already in ring — update metadata only, keep existing vnodes
+        %{
+          vnodes: vnodes,
+          nodes: Map.put(nodes, relay.node_id, relay),
+          vnode_count: vnode_count
+        }
 
-    %{
-      vnodes: merged,
-      nodes: Map.put(nodes, relay.node_id, relay),
-      vnode_count: vnode_count
-    }
+      :error ->
+        # New node — add its vnode set
+        new_vnodes = build_vnodes(relay.node_id, vnode_count)
+        merged = merge_sorted(vnodes, Enum.sort(new_vnodes))
+
+        %{
+          vnodes: merged,
+          nodes: Map.put(nodes, relay.node_id, relay),
+          vnode_count: vnode_count
+        }
+    end
   end
 
   @doc """

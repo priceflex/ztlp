@@ -1010,16 +1010,40 @@ fn load_agent_gateway_pins_for_ffi() -> Result<Vec<[u8; 32]>, String> {
     let mut pins = Vec::new();
     if let Some(arr) = pinned_keys.as_array() {
         for item in arr {
-            if let Some(key_str) = item.as_str() {
-                match base64::engine::general_purpose::STANDARD.decode(key_str.trim()) {
-                    Ok(bytes) if bytes.len() == 32 => {
-                        let mut key = [0u8; 32];
-                        key.copy_from_slice(&bytes);
-                        pins.push(key);
-                    }
-                    _ => {} // Skip malformed entries; agent.toml is best-effort.
-                }
+            let key_str = item.as_str().ok_or_else(|| {
+                format!(
+                    "pinned_keys entry in {} is not a string",
+                    agent_config_path.display()
+                )
+            })?;
+
+            // Use the same encoding support as deserialize_pinned_keys:
+            // standard base64, URL-safe unpadded base64, or hex
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(key_str.trim())
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(key_str.trim()))
+                .or_else(|_| hex::decode(key_str.trim()).map_err(|_| base64::DecodeError::InvalidLength(0)))
+                .map_err(|_| {
+                    format!(
+                        "pinned_keys entry in {} is not valid encoding (expected base64 or hex): {}",
+                        agent_config_path.display(),
+                        key_str
+                    )
+                })?;
+
+            if bytes.len() != 32 {
+                return Err(format!(
+                    "pinned_keys entry in {} must be 32 bytes, got {} bytes: {}",
+                    agent_config_path.display(),
+                    bytes.len(),
+                    key_str
+                ));
             }
+
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            pins.push(key);
         }
     }
     Ok(pins)

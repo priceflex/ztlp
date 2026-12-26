@@ -176,7 +176,7 @@ mod tests {
         let leftovers: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".ztlp-tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "no temp files may remain");
     }

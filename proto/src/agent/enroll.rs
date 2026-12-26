@@ -279,7 +279,17 @@ pub async fn enroll_with_token(
 
     let mut buf = vec![0u8; 65535];
     let mut reply = timeout(Duration::from_secs(10), sock.recv_from(&mut buf)).await;
-    if let Ok(Ok((len, _))) = &reply {
+    if let Ok(Ok((len, sender))) = &reply {
+        // SEC-176 (CR-167): the enrollment socket must only accept replies
+        // from the NS address we sent to. A datagram from any other sender
+        // could be injected by an unrelated local process and would be
+        // treated as authoritative enrollment configuration.
+        if sender != &ns_addr {
+            return Err(format!(
+                "enrollment reply from unexpected sender {sender}, expected {ns_addr}"
+            )
+            .into());
+        }
         if should_retry_enroll_without_signing_key(&buf[..*len]) {
             // Older NS: enroll with the legacy request (no automatic renewal).
             let legacy_body = build_enroll_packet(
@@ -293,6 +303,15 @@ pub async fn enroll_with_token(
             let legacy = [&[0x07u8][..], &legacy_body].concat();
             sock.send_to(&legacy, ns_addr).await?;
             reply = timeout(Duration::from_secs(10), sock.recv_from(&mut buf)).await;
+            // SEC-176: validate the retry reply's sender too.
+            if let Ok(Ok((_, sender))) = &reply {
+                if sender != &ns_addr {
+                    return Err(format!(
+                        "enrollment retry reply from unexpected sender {sender}, expected {ns_addr}"
+                    )
+                    .into());
+                }
+            }
         }
     }
     match reply {
@@ -308,8 +327,21 @@ pub async fn enroll_with_token(
 
                     // Parse config from response
                     let (ns_relays, gateway_addrs) = parse_enroll_config(config)?;
+                    // SEC-177 (CR-168): when the enrollment token has no NS key,
+                    // the response is UNAUTHENTICATED. An attacker on the UDP path
+                    // could inject relays/gateways that would be persisted and used
+                    // for routing. In that case, ignore the response's routing fields
+                    // and use only the token's trusted values. When the token DOES
+                    // have an ns_key, the response is verified below, so we can
+                    // trust its routing fields.
+                    let (relays_to_use, gateways_to_use) = if token.ns_key.is_some() {
+                        (ns_relays, gateway_addrs)
+                    } else {
+                        // Unauthenticated: use only token-provided routing.
+                        (Vec::new(), Vec::new())
+                    };
                     let relay_addrs =
-                        effective_relays(opts.relay.as_deref(), &ns_relays, &token.relay_addrs);
+                        effective_relays(opts.relay.as_deref(), &relays_to_use, &token.relay_addrs);
 
                     // NS-anchored gateway trust: a token minted with --ns-key
                     // makes the device trust only answers signed by that key.
@@ -380,7 +412,7 @@ pub async fn enroll_with_token(
                         &token.zone,
                         &token.ns_addr,
                         &relay_addrs,
-                        &gateway_addrs,
+                        &gateways_to_use,
                     )?;
                     ui.say(&format!(
                         "  {} Config written to {}",

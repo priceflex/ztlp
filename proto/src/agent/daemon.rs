@@ -1655,6 +1655,16 @@ pub async fn run_unenrolled_standby(
     }
 }
 
+/// SEC-173 (CR-165): pure decision for the local-TLS resolver — should the
+/// daemon attach a minting CA? Minting requires BOTH `[tls] auto_issue =
+/// true` AND the intermediate CA files to exist on disk. When either is
+/// false the resolver is disk-only: a new client-selected SNI hostname can
+/// never trigger signing + persistence. Pure so it is unit-testable without
+/// a filesystem.
+pub(crate) fn tls_resolver_should_mint(auto_issue: bool, ca_files_present: bool) -> bool {
+    auto_issue && ca_files_present
+}
+
 /// Run the agent daemon.
 ///
 /// This is the main entry point called by `ztlp agent start`.
@@ -2298,7 +2308,25 @@ pub async fn run_daemon_with_hooks(
             );
             let intermediate_pem = ca_dir.join("intermediate.pem");
             let intermediate_key = ca_dir.join("intermediate.key");
-            let resolver = if intermediate_pem.exists() && intermediate_key.exists() {
+            // SEC-173 (CR-165): the `[tls] auto_issue` flag must be
+            // honoured. When it is false the daemon must NEVER attach a
+            // minting CA — a new client-selected SNI hostname can no longer
+            // trigger signing + persistence. The resolver is built
+            // disk-only in that case, BEFORE the acceptor is constructed
+            // (so both the proxy and health listeners share the same
+            // disk-only resolver).
+            let auto_issue = cfg.tls.auto_issue;
+            let ca_files_present = intermediate_pem.exists() && intermediate_key.exists();
+            let resolver = if !tls_resolver_should_mint(auto_issue, ca_files_present) {
+                if ca_files_present {
+                    info!(
+                        "local TLS: [tls] auto_issue = false — on-demand cert \
+                         minting disabled despite CA files at {}",
+                        intermediate_pem.display()
+                    );
+                }
+                Arc::new(SniCertResolver::new(cert_dir.clone()))
+            } else {
                 match crate::agent::cert_mint::IntermediateCa::load_from_dir(&ca_dir) {
                     Ok(ca) => {
                         info!(
@@ -2359,13 +2387,6 @@ pub async fn run_daemon_with_hooks(
                         }
                     }
                 }
-            } else {
-                info!(
-                    "local TLS: no intermediate CA found at {} — \
-                 on-demand minting disabled (run `ztlp admin ca-init` first)",
-                    intermediate_pem.display()
-                );
-                Arc::new(SniCertResolver::new(cert_dir.clone()))
             };
 
             let loaded = resolver.preload_all();
@@ -4781,6 +4802,21 @@ pub fn get_agent_pid() -> Option<u32> {
 mod tests {
 
     // ── NS-anchored trust: cache + retry helpers ───────────────────────
+
+    /// SEC-173 (CR-165): the `[tls] auto_issue` flag decides whether the
+    /// daemon attaches a minting CA. Pure planner so it is testable
+    /// without a filesystem: disk-only when auto_issue is false, mint CA
+    /// when the CA files exist, disk-only otherwise.
+    #[test]
+    fn sec173_auto_issue_false_never_mints_even_with_ca_files() {
+        // auto_issue=false -> disk-only resolver regardless of CA files.
+        assert!(!super::tls_resolver_should_mint(false, true));
+        assert!(!super::tls_resolver_should_mint(false, false));
+        // auto_issue=true + CA files present -> mint.
+        assert!(super::tls_resolver_should_mint(true, true));
+        // auto_issue=true but no CA files -> disk-only.
+        assert!(!super::tls_resolver_should_mint(true, false));
+    }
 
     #[test]
     fn cache_hit_is_used_freely_on_legacy_devices() {

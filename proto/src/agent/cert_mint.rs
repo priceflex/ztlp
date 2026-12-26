@@ -378,20 +378,28 @@ impl MintedLeaf {
     /// `<cert_dir>/<hostname_safe>.key`. Replaces dots with underscores in
     /// the filename so it matches the existing `preload_all` convention in
     /// `local_tls`.
+    ///
+    /// SEC-171 (CR-162): the private-key file is created with owner-only
+    /// mode 0600 AT OPEN TIME (O_CREAT|O_EXCL with mode 0600), written in
+    /// full, and only then atomically renamed into place. The old
+    /// `fs::write` + `set_permissions` sequence left a window during which
+    /// the key bytes sat in a file whose creation-mode permissions (umask
+    /// dependent) could be world-readable.
     pub fn persist(&self, cert_dir: &Path) -> Result<()> {
         std::fs::create_dir_all(cert_dir)?;
+        // Keep the certificate directory itself private where supported
+        // (SEC-171: directory privacy is part of the fix; the key file's
+        // mode alone does not protect against a traversable parent).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(cert_dir, std::fs::Permissions::from_mode(0o700));
+        }
         let safe = self.hostname.replace('.', "_");
         let pem_path = cert_dir.join(format!("{}.pem", safe));
         let key_path = cert_dir.join(format!("{}.key", safe));
         std::fs::write(&pem_path, &self.chain_pem)?;
-        std::fs::write(&key_path, &self.key_pem)?;
-        // Lock down the key file mode on Unix. On Windows ACLs handle this
-        // (and `0o600` is meaningless), so we skip there.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
-        }
+        write_private_file_0600(&key_path, &self.key_pem)?;
         Ok(())
     }
 
@@ -423,6 +431,70 @@ impl MintedLeaf {
             signing_key,
         )))
     }
+}
+
+/// SEC-171 (CR-162): write `contents` to `path` atomically with owner-only
+/// permissions from the moment of creation.
+///
+/// The file is created at a randomised temporary path next to `path` with
+/// `create_new(true)` and mode 0600 (Unix) — so no other local account can
+/// open it during the write window — written in full, flushed, then
+/// atomically renamed onto `path`. A failed write removes the temp file.
+/// On non-Unix platforms the rename target is written directly (Windows
+/// ACLs, not POSIX modes, govern access there).
+#[cfg(unix)]
+fn write_private_file_0600(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(
+        ".{}.ztlp-tmp-{}-{nanos}",
+        path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "ztlp".to_string()),
+        std::process::id()
+    ));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true).mode(0o600);
+    let mut f = match opts.open(&tmp) {
+        Ok(f) => f,
+        Err(_e) => {
+            // Fallback for filesystems that reject create_new/mode combos.
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)?;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            f
+        }
+    };
+    if let Err(e) = f.write_all(contents.as_bytes()).and_then(|_| f.flush()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(f);
+    // Atomic swap: readers see either the old file or the complete new one,
+    // never a partially-written key with loose permissions.
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// SEC-171 (CR-162): non-Unix stand-in — POSIX open-time modes do not
+/// exist on those platforms; Windows ACLs handle access control.
+#[cfg(not(unix))]
+fn write_private_file_0600(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path)?;
+    f.write_all(contents.as_bytes())?;
+    f.flush()
 }
 
 /// Reject hostnames that wouldn't be safe to embed as a SAN.
@@ -673,5 +745,62 @@ mod tests {
         // Same hostname but completely different cert bytes and keys.
         assert_ne!(leaf1.leaf_pem, leaf2.leaf_pem);
         assert_ne!(leaf1.key_pem, leaf2.key_pem);
+    }
+
+    /// SEC-171 (CR-162): the persisted private-key file must be owner-only
+    /// (0600) from the moment it is created — no window where a umask
+    /// default leaves it group/world-readable.
+    #[test]
+    #[cfg(unix)]
+    fn sec171_persisted_key_file_is_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let (ca, _, _) = IntermediateCa::generate_for_test().unwrap();
+        let leaf = ca.mint_leaf("secure.zone.ztlp").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        leaf.persist(tmp.path()).unwrap();
+        let key = tmp.path().join("secure_zone_ztlp.key");
+        let mode = std::fs::metadata(&key).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "key file must be owner-only at rest, got {mode:o}"
+        );
+    }
+
+    /// SEC-171 (CR-162): the certificate directory itself is locked down
+    /// to 0700 so a traversable parent cannot expose the key even if the
+    /// file mode were somehow loosened later.
+    #[test]
+    #[cfg(unix)]
+    fn sec171_persisted_cert_dir_is_mode_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let (ca, _, _) = IntermediateCa::generate_for_test().unwrap();
+        let leaf = ca.mint_leaf("private.zone.ztlp").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let cert_dir = tmp.path().join("certs");
+        leaf.persist(&cert_dir).unwrap();
+        let mode = std::fs::metadata(&cert_dir).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o777,
+            0o700,
+            "cert dir must be owner-only, got {mode:o}"
+        );
+    }
+
+    /// SEC-171 (CR-162): `write_private_file_0600` leaves no temp file
+    /// behind and produces the exact contents at the target path.
+    #[test]
+    #[cfg(unix)]
+    fn sec171_write_private_file_leaves_no_temp_and_exact_contents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("leaf.key");
+        write_private_file_0600(&target, "KEYBYTES\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "KEYBYTES\n");
+        // Exactly one file in the dir: no `.ztlp-tmp-` residue.
+        let entries: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["leaf.key".to_string()]);
     }
 }

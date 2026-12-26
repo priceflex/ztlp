@@ -18,7 +18,7 @@ fn control_command_serializes_with_token() {
         cmd: "status".into(),
         name: None,
         token: Some("abc123".into()),
-
+        replace_identity: None,
         enrollment_uri: None,
         relay_secret: None,
         relay: None,
@@ -36,7 +36,7 @@ fn control_command_omits_token_when_none() {
         cmd: "status".into(),
         name: None,
         token: None,
-
+        replace_identity: None,
         enrollment_uri: None,
         relay_secret: None,
         relay: None,
@@ -54,7 +54,7 @@ fn control_command_round_trips_with_token() {
         cmd: "tunnels".into(),
         name: Some("vault.techrockstars.ztlp".into()),
         token: Some("deadbeefcafef00d".into()),
-
+        replace_identity: None,
         enrollment_uri: None,
         relay_secret: None,
         relay: None,
@@ -88,7 +88,7 @@ fn make_cmd_json(cmd: &str, token: Option<&str>) -> String {
         cmd: cmd.into(),
         name: None,
         token: token.map(String::from),
-
+        replace_identity: None,
         enrollment_uri: None,
         relay_secret: None,
         relay: None,

@@ -278,12 +278,58 @@ pub fn share_token_with_gui_if_service(token: &Path) -> Option<String> {
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim() == user)
             .unwrap_or(false);
-        if private_group {
+        // SEC-179 (CR-170): the group fallback grants read access to the
+        // user's primary group. That is only safe if NO OTHER account has
+        // that group as primary or supplementary. Check all users on the
+        // system; if any other user lists this group, fail closed.
+        let group_exclusive = if private_group {
+            // List all users (UID >= 1000 typically, or from /etc/passwd).
+            // For each, check their groups via `id -gn` (primary) and
+            // `id -Gn` (all). If any OTHER user has group == user, reject.
+            let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+            let mut exclusive = true;
+            for line in passwd.lines() {
+                let fields: Vec<&str> = line.split(':').collect();
+                if fields.len() < 1 {
+                    continue;
+                }
+                let other_user = fields[0];
+                if other_user == user {
+                    continue; // skip the target user
+                }
+                // Check primary group.
+                let primary = std::process::Command::new("id")
+                    .args(["-gn", other_user])
+                    .output()
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+                if primary.as_deref() == Some(user.as_str()) {
+                    exclusive = false;
+                    break;
+                }
+                // Check supplementary groups.
+                let all_groups = std::process::Command::new("id")
+                    .args(["-Gn", other_user])
+                    .output()
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+                if let Some(groups) = all_groups {
+                    if groups.split_whitespace().any(|g| g == user) {
+                        exclusive = false;
+                        break;
+                    }
+                }
+            }
+            exclusive
+        } else {
+            false
+        };
+        if group_exclusive {
             for c in token_share_group_fallback(&user, token) {
                 run(&c);
             }
         } else {
-            warn!("Linux: no ACL support and `{user}` has no private group; agent.token stays root-only");
+            warn!("Linux: no ACL support and `{user}`'s group is not exclusive (other accounts may belong to it); agent.token stays root-only");
             return None;
         }
     }

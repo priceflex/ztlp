@@ -1594,7 +1594,15 @@ pub async fn run_unenrolled_standby(
         }
         // Boot autostart precedes logon: keep re-applying until a console
         // user exists (and follow user switches).
-        crate::agent::windows_daemon::spawn_token_acl_refresher(token_path.to_path_buf());
+        // SEC-PR216-CR3: Use the hook version to update live_token on rotation.
+        let live = live_token.clone();
+        crate::agent::windows_daemon::spawn_token_acl_refresher_with_hook(
+            token_path.to_path_buf(),
+            move |new_token: String| {
+                let mut g = live.blocking_lock();
+                *g = Some(Arc::new(new_token));
+            },
+        );
     }
     let listener = TcpListener::bind(ipc_addr).await.map_err(|e| {
         format!(

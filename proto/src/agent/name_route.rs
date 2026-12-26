@@ -785,6 +785,11 @@ pub(crate) async fn run_listener<A, R, RFut, C, CFut>(
                 Ok(host) => resolve(host).await,
                 Err(why) => Err(why),
             };
+            // SEC-PR216-CR4: Release the admission guard after name parsing,
+            // before carrying the established connection. This allows new
+            // connections to be accepted even when existing connections are
+            // being carried.
+            drop(_admit_guard);
             match site {
                 Ok(site) => carry(stream, site, client).await,
                 Err(why) => refuse(stream, source, client, why).await,

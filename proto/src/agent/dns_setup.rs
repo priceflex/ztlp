@@ -77,7 +77,14 @@ pub fn setup_dns(
     // any backend renders it. A zone with embedded newlines or other
     // control characters could inject privileged resolver assignments
     // (e.g. a second `DNS=` line replacing the intended resolver).
-    for zone in zones {
+    // SEC-PR216-CR7: Normalize routing prefixes (~domain) before validation.
+    // systemd-resolved uses ~domain syntax, but validate_dns_zone rejects ~.
+    // Strip the prefix before checking so existing configurations keep working.
+    let normalized_zones: Vec<String> = zones
+        .iter()
+        .map(|z| z.strip_prefix('~').unwrap_or(z).to_string())
+        .collect();
+    for zone in &normalized_zones {
         validate_dns_zone(zone)?;
     }
     let backend = detect_backend();

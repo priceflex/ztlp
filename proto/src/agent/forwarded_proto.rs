@@ -77,6 +77,10 @@ enum Framing {
 pub struct ForwardedProtoStamper {
     buf: Vec<u8>,
     state: State,
+    /// SEC-PR216-CR1: buffer for incomplete chunked framing that crosses read boundaries.
+    /// When feed_chunked returns true with data left in input, we save it here.
+    /// At the start of the next feed(), we prepend this buffered data.
+    chunked_pending: Vec<u8>,
 }
 
 impl Default for ForwardedProtoStamper {
@@ -90,6 +94,7 @@ impl ForwardedProtoStamper {
         Self {
             buf: Vec::new(),
             state: State::Headers,
+            chunked_pending: Vec::new(),
         }
     }
 
@@ -98,11 +103,19 @@ impl ForwardedProtoStamper {
     /// not treat that as EOF).
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(chunk.len() + 64);
-        let mut input: Vec<u8> = chunk.to_vec();
+        // SEC-PR216-CR1: Prepend any buffered chunked framing from previous call.
+        let mut input: Vec<u8> = if !self.chunked_pending.is_empty() {
+            let mut combined = std::mem::take(&mut self.chunked_pending);
+            combined.extend_from_slice(chunk);
+            combined
+        } else {
+            chunk.to_vec()
+        };
 
         loop {
             match std::mem::replace(&mut self.state, State::Headers) {
                 State::Passthrough => {
+                    self.state = State::Passthrough;
                     out.extend_from_slice(&input);
                     return out;
                 }
@@ -134,6 +147,10 @@ impl ForwardedProtoStamper {
                         // Still inside the chunked body: restore and wait
                         // for more input.
                         self.state = State::Chunked(cs);
+                        // SEC-PR216-CR1: Save incomplete chunked framing for next call.
+                        if !input.is_empty() {
+                            self.chunked_pending.extend_from_slice(&input);
+                        }
                         return out;
                     }
                     // The chunked body ended (terminating chunk + trailers
@@ -361,7 +378,13 @@ impl ForwardedProtoStamper {
     /// Flush anything still buffered (call at EOF so a truncated head is not
     /// silently dropped).
     pub fn finish(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.buf)
+        let mut out = std::mem::take(&mut self.buf);
+        // SEC-PR216-CR1: Also flush any buffered chunked framing.
+        if !self.chunked_pending.is_empty() {
+            out.extend_from_slice(&self.chunked_pending);
+            self.chunked_pending.clear();
+        }
+        out
     }
 }
 

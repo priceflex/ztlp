@@ -283,10 +283,19 @@ pub fn share_token_with_gui_if_service(token: &Path) -> Option<String> {
         // that group as primary or supplementary. Check all users on the
         // system; if any other user lists this group, fail closed.
         let group_exclusive = if private_group {
-            // List all users (UID >= 1000 typically, or from /etc/passwd).
-            // For each, check their groups via `id -gn` (primary) and
-            // `id -Gn` (all). If any OTHER user has group == user, reject.
-            let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+            // SEC-PR216-CR6: Use `getent passwd` instead of reading /etc/passwd directly.
+            // getent queries NSS (Name Service Switch) which includes LDAP, SSSD, and other
+            // directory services. This ensures we check ALL users on the system, not just
+            // local accounts.
+            let passwd = std::process::Command::new("getent")
+                .args(["passwd"])
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+            let Some(passwd) = passwd else {
+                // Cannot establish exclusivity: getent failed.
+                return None;
+            };
             let mut exclusive = true;
             for line in passwd.lines() {
                 let fields: Vec<&str> = line.split(':').collect();

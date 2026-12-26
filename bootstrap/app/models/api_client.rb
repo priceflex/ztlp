@@ -50,7 +50,20 @@ class ApiClient < ApplicationRecord
   # SEC-141: the credential this client signs with. Nil means "not yet
   # provisioned" — the caller falls back to the legacy shared zone
   # secret. Never nil for rows created after the secret_hex column.
+  #
+  # SEC-141 (Greptile #5): the stored `secret_hex` is 64 hex chars
+  # (32 bytes). The zone-secret path (`resolve_zone_secret`) decodes
+  # that format into raw bytes via `pack("H*")` before HMAC. To keep
+  # the key bytes identical for clients following the existing
+  # convention, decode `secret_hex` here too — returning the hex TEXT
+  # would make the server HMAC over different key bytes than a client
+  # that decoded the hex, producing `bad_signature`.
   def signing_secret
+    return nil if secret_hex.blank?
+    return [secret_hex].pack("H*") if secret_hex.length == 64 && secret_hex.match?(/\A[0-9a-fA-F]+\z/)
+
+    # Legacy / non-hex secrets: pass through unchanged (matches the
+    # gateway's decoding rule for non-64-hex values).
     secret_hex
   end
 

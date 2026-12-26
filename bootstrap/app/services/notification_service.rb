@@ -49,6 +49,10 @@ class NotificationService
   # fixed domain allowlist -- any customer's arbitrary webhook receiver
   # is a legitimate target as long as it doesn't resolve to an internal
   # address.
+  # SEC-139: validate the webhook URL and RETURN the validated addresses.
+  # Callers MUST use the returned addresses for the connection — resolving
+  # again after validation opens a DNS rebinding window where the second
+  # resolution could return a different (internal) address.
   def self.validate_webhook_url!(url)
     uri = URI.parse(url)
 
@@ -78,6 +82,10 @@ class NotificationService
         raise SecurityError, "Webhook URL resolves to a private/internal address (#{ip})"
       end
     end
+
+    # Return the validated addresses so the caller can pin the connection
+    # to these exact IPs instead of re-resolving (SEC-139 DNS rebinding).
+    addrs
   rescue URI::InvalidURIError => e
     raise SecurityError, "Invalid webhook URL: #{e.message}"
   rescue Resolv::ResolvError
@@ -258,7 +266,9 @@ class NotificationService
     url = config["url"]
     raise "No webhook URL configured" if url.blank?
 
-    validate_webhook_url!(url)
+    # SEC-139: validate_webhook_url! returns the validated addresses.
+    # Use those EXACT addresses for the connection — never re-resolve.
+    validated_ips = validate_webhook_url!(url)
 
     method = (config["method"] || "POST").upcase
     headers = config["headers"] || { "Content-Type" => "application/json" }
@@ -272,14 +282,11 @@ class NotificationService
       source: "ztlp-bootstrap"
     }
 
-    # SEC-139 (DNS rebinding): validate_webhook_url! resolves the host
-    # and rejects private addresses, but the delivery below re-resolves
-    # via the hostname — a changing DNS answer (rebinding) could direct
-    # the request to an internal destination that never passed
-    # validation. Bind the connection to a validated IP while keeping
-    # the original hostname for the Host header and TLS verification.
+    # SEC-139 (DNS rebinding): bind the connection to a validated IP
+    # returned by validate_webhook_url! — the SAME resolution that was
+    # checked for private addresses. Re-resolving here would open a
+    # rebinding window where the second answer could be internal.
     uri = URI.parse(url)
-    validated_ips = validated_addresses_for(uri.host)
     pinned_ip = validated_ips.first
     raise SecurityError, "Webhook host '#{uri.host}' did not resolve to any address" if pinned_ip.nil?
 
@@ -315,7 +322,8 @@ class NotificationService
     webhook_url = config["webhook_url"]
     raise "No Slack webhook URL configured" if webhook_url.blank?
 
-    validate_webhook_url!(webhook_url)
+    # SEC-139: validate returns the addresses; use them for connection.
+    validated_ips = validate_webhook_url!(webhook_url)
 
     payload = {
       text: subject,
@@ -341,11 +349,9 @@ class NotificationService
     # Add channel override if specified
     payload[:channel] = config["channel"] if config["channel"].present?
 
-    # SEC-139: bind the Slack connection to a validated IP (same
-    # rebinding defense as deliver_webhook) — construct against the
-    # hostname, pin the TCP connect via #ipaddr=.
+    # SEC-139: bind the Slack connection to the validated IP returned
+    # by validate_webhook_url! — same resolution, no re-resolve.
     uri = URI.parse(webhook_url)
-    validated_ips = validated_addresses_for(uri.host)
     pinned_ip = validated_ips.first
     raise SecurityError, "Slack webhook host '#{uri.host}' did not resolve to any address" if pinned_ip.nil?
 

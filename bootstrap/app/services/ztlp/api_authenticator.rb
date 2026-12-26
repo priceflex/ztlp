@@ -250,20 +250,39 @@ module Ztlp
     # every ApiClient row's zone. Cached per-process; the cache resets
     # whenever a Network or ApiClient row is created/destroyed so a
     # newly-added zone is detected without a restart.
+    #
+    # Greptile #10: the cache is per-process, and the model callbacks
+    # only clear the LOCAL process. With WEB_CONCURRENCY > 1, other
+    # workers keep the stale list. To bound the staleness window we
+    # cache with a short TTL (ZONE_CACHE_TTL_SECONDS) instead of
+    # indefinitely — workers re-read the zone list at most every TTL
+    # seconds, so a newly-added colliding zone is picked up by all
+    # workers within that window even without shared invalidation.
+    ZONE_CACHE_TTL_SECONDS = 60
+
     def self.configured_zone_names
-      @configured_zone_names ||= begin
-        names = Network.distinct.pluck(:zone).compact
-        names.concat(ApiClient.distinct.pluck(:zone).compact)
-        names.uniq
-      rescue StandardError
-        []
-      end
+      return @configured_zone_names if @configured_zone_names && zone_cache_fresh?
+
+      names = Network.distinct.pluck(:zone).compact
+      names.concat(ApiClient.distinct.pluck(:zone).compact)
+      @configured_zone_names = names.uniq
+      @zone_cache_written_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      @configured_zone_names
+    rescue StandardError
+      []
     end
 
     # SEC-142: invalidate the cached zone list (called from model
     # callbacks and from tests).
     def self.reset_configured_zone_names!
       @configured_zone_names = nil
+      @zone_cache_written_at = nil
+    end
+
+    def self.zone_cache_fresh?
+      return false unless @zone_cache_written_at
+
+      (Process.clock_gettime(Process::CLOCK_MONOTONIC) - @zone_cache_written_at) < ZONE_CACHE_TTL_SECONDS
     end
 
     private
@@ -344,8 +363,9 @@ module Ztlp
     # TTL (SEC-143): the claim must outlive the FULL acceptance window
     # of the signed timestamp. A request signed at `ts` is accepted
     # while |now - ts| <= skew, i.e. from now = ts-skew to now = ts+skew
-    # (inclusive). The claim is written at now ≈ ts, so it must survive
-    # until ts+skew — that is at least @clock_skew seconds. The extra
+    # (inclusive). The claim is written at now (which may be as early as
+    # ts-skew), so it must survive until ts+skew — that is up to
+    # 2*@clock_skew seconds from write time. The extra
     # NONCE_RETENTION_MARGIN_SECONDS covers boundary rounding and
     # clock drift between the request signer and this process.
     #
@@ -355,8 +375,20 @@ module Ztlp
     # fall back to an in-process store so the race window is still
     # closed within a single test process — the semantics the
     # controller tests exercise.
+    #
+    # NOTE (SEC-143 / Greptile #3): the in-process fallback is only
+    # safe within a single process. When running with WEB_CONCURRENCY > 1,
+    # configure a SHARED cache store (Redis, Memcached, SQL) so all
+    # workers see the same nonce claims. The fallback exists for the
+    # test env (NullStore) and single-process development only.
     def claim_nonce!(nonce, ts)
-      ttl = @clock_skew + NONCE_RETENTION_MARGIN_SECONDS
+      # The claim must survive from now (write time) until ts + clock_skew
+      # (the last moment the request is still acceptable). Since now can be
+      # as early as ts - clock_skew, the TTL must be up to 2*clock_skew.
+      # We compute the exact remaining window: (ts + clock_skew) - now.
+      remaining_window = (ts + @clock_skew) - @now.to_i
+      ttl = [remaining_window + NONCE_RETENTION_MARGIN_SECONDS, @clock_skew + NONCE_RETENTION_MARGIN_SECONDS].max
+
       store = Rails.cache
       if store.respond_to?(:add)
         # `add` returns nil (or false) when the key already exists, and

@@ -420,14 +420,30 @@ class HealthChecker
     finished = waiter.join(SSH_COMMAND_TIMEOUT_SECONDS)
 
     if finished.nil?
-      # Deadline expired — close the channel so the session cannot keep
-      # it open, then surface as a timeout so check_component records
-      # it and the shared loop moves on.
+      # Greptile #9: deadline expired — clean up BEFORE raising.
+      # 1. Close the channel so the SSH session cannot keep it open.
+      # 2. Interrupt and join the waiter thread so it does not linger.
+      # 3. Close the SSH session itself (the caller's block will also
+      #    close it, but we do it here so the timeout path is self-contained).
       begin
         channel.close
       rescue StandardError
         nil
       end
+
+      begin
+        waiter.kill
+        waiter.join(1) # Give it a moment to die; don't block forever
+      rescue StandardError
+        nil
+      end
+
+      begin
+        ssh.close
+      rescue StandardError
+        nil
+      end
+
       raise HealthCheckTimeout, "SSH command exceeded #{SSH_COMMAND_TIMEOUT_SECONDS}s deadline"
     end
 

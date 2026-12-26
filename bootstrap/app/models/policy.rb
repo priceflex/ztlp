@@ -156,10 +156,11 @@ class Policy < ApplicationRecord
   # Returns a Hash of policy id => boolean for EVERY input policy
   # (false when no conflicting sibling exists).
   #
-  # The bulk query scans the candidate population ONCE, grouped by
-  # (network, subject, resource); the per-policy lookup is then an
-  # in-memory hash hit, so database work grows linearly with the page
-  # size rather than quadratically with the stored policy count.
+  # Greptile #7: fetch ALL groups' actions in ONE query using a composite
+  # WHERE clause (OR of per-group conditions), then build the flags from
+  # that result. This bounds the database work to a single round-trip
+  # regardless of how many distinct (network, subject, resource) groups
+  # the page contains.
   def self.conflict_flags_for(policies)
     policies = policies.to_a
     return {} if policies.empty?
@@ -175,16 +176,44 @@ class Policy < ApplicationRecord
       (acc[key] ||= []) << policy
     end
 
-    # One aggregate query per candidate group: the distinct actions
-    # present across the whole group. A policy conflicts when the group
-    # carries any action other than its own.
-    groups.each do |(network_id, subject_type, resource_type, resource_value, subject_value), group|
-      actions = where(network_id: network_id, subject_type: subject_type,
-                      resource_type: resource_type, resource_value: resource_value)
-        .then { |scope| subject_value.nil? ? scope.where(subject_value: [nil, ""]) : scope.where(subject_value: subject_value) }
-        .distinct
-        .pluck(:action)
+    return flags if groups.empty?
 
+    # Build ONE query that fetches the actions for ALL groups at once.
+    # Each group contributes an OR branch: (network_id = ? AND
+    # subject_type = ? AND resource_type = ? AND resource_value = ? AND
+    # subject_value IS NULL/IN (...)). The branches are combined with
+    # Arel so the database executes a single scan.
+    network_ids = groups.keys.map(&:first).uniq
+    scope = where(network_id: network_ids)
+
+    arel_conditions = groups.keys.map do |(_network_id, subject_type, resource_type, resource_value, subject_value)|
+      conds = []
+      conds << arel_table[:subject_type].eq(subject_type)
+      conds << arel_table[:resource_type].eq(resource_type)
+      conds << arel_table[:resource_value].eq(resource_value)
+      if subject_value.nil?
+        conds << arel_table[:subject_value].eq(nil).or(arel_table[:subject_value].eq(""))
+      else
+        conds << arel_table[:subject_value].eq(subject_value)
+      end
+      conds.reduce { |a, b| a.and(b) }
+    end
+
+    combined = arel_conditions.reduce { |a, b| a.or(b) }
+    matching = scope.where(combined).pluck(:network_id, :subject_type, :resource_type, :resource_value, :subject_value, :action)
+
+    # Build a hash of (group_key => Set of actions) from the query result.
+    actions_by_group = Hash.new { |h, k| h[k] = Set.new }
+    matching.each do |network_id, subject_type, resource_type, resource_value, subject_value, action|
+      normalized_subject = subject_type == "everyone" ? nil : subject_value
+      key = [network_id, subject_type, resource_type, resource_value, normalized_subject]
+      actions_by_group[key] << action if groups.key?(key)
+    end
+
+    # Now build the flags: a policy conflicts when its group carries any
+    # action other than its own.
+    groups.each do |key, group|
+      actions = actions_by_group[key]
       next if actions.length <= 1
 
       group.each do |policy|

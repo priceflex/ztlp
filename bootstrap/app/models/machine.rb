@@ -52,15 +52,29 @@ class Machine < ApplicationRecord
   def enforce_shared_immutability!(attrs)
     return unless shared? && attrs.present?
 
+    # Greptile #8: compare submitted values with stored values, only
+    # reject fields that are actually CHANGED. The edit form always
+    # submits ssh_user, ssh_port, ssh_auth_method, and roles even when
+    # unchanged — rejecting submitted KEYS would block legitimate edits
+    # (e.g. changing only the hostname).
     attempted = attrs.keys.map(&:to_sym) & SHARED_IMMUTABLE_FIELDS
     # A blank credential field means "keep the stored value" (see SEC-43)
     # and is not an attempted change.
     attempted -= SHARED_IMMUTABLE_FIELDS.select do |f|
       f.to_s.end_with?("_ciphertext") && attrs[f].blank?
     end
-    return if attempted.empty?
 
-    raise ArgumentError, "shared infrastructure machine fields are immutable: #{attempted.join(', ')}"
+    # Filter to only fields whose values actually differ from stored.
+    changed = attempted.select do |field|
+      submitted = attrs[field]
+      stored = public_send(field)
+      # Normalize for comparison: nil and "" are equivalent for string fields.
+      submitted.to_s != stored.to_s
+    end
+
+    return if changed.empty?
+
+    raise ArgumentError, "shared infrastructure machine fields are immutable: #{changed.join(', ')}"
   end
 
   def role_list

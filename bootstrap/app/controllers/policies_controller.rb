@@ -24,7 +24,14 @@ class PoliciesController < ApplicationController
     # render. The conflict flags for the displayed page are computed
     # with one bounded bulk query (Policy.conflict_flags_for) instead
     # of one existence query per policy.
+    #
+    # Greptile #6: stable ordering (policy_type, name, id) so pages do
+    # not shift when rows are created/destroyed between requests.
     page = (params[:page].presence || 1).to_i.clamp(1, 100_000)
+    total_count = @network.policies.count
+    @total_pages = [((total_count + POLICIES_PER_PAGE - 1) / POLICIES_PER_PAGE), 1].max
+    @current_page = page
+    @policies = @policies.order(:policy_type, :name, :id)
     @policies = @policies.offset((page - 1) * POLICIES_PER_PAGE).limit(POLICIES_PER_PAGE)
 
     @conflict_flags = Policy.conflict_flags_for(@policies)

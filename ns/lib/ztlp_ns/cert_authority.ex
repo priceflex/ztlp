@@ -168,6 +168,17 @@ defmodule ZtlpNs.CertAuthority do
       initialized: false
     }
 
+    # [SEC-164][CR-155] Oracle mode must be checked BEFORE loading persisted
+    # CA state. try_load_ca/1 would otherwise load the software root key and
+    # mark the CA initialized even with ZTLP_CA_MODE=oracle, and rotation
+    # could then use that software root key despite the selected mode.
+    if System.get_env("ZTLP_CA_MODE") == "oracle" do
+      raise ArgumentError, """
+      Oracle CA mode is not supported until hardware-backed root key custody is implemented.
+      Remove ZTLP_CA_MODE=oracle and use a software root key only if local custody is acceptable.
+      """
+    end
+
     # Try to load existing CA from disk
     state = try_load_ca(state)
 

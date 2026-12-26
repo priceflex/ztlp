@@ -177,7 +177,11 @@ defmodule ZtlpNs.LowSecurityCardsTest do
     end
 
     test "Server rejects unauthenticated queries when component auth is enabled" do
+      # [CR-158] Derive the name length with byte_size/1 so the full name is
+      # encoded. The old hardcoded 18 truncated "sec167.example.ztlp" (19 bytes)
+      # and left the final 'p' to be misparsed as the type byte.
       allowlist = [{203, 0, 113, 99}]
+      name = "sec167.example.ztlp"
 
       Application.put_env(:ztlp_ns, :component_auth_enabled, true)
       Application.put_env(:ztlp_ns, :component_allowlist, allowlist)
@@ -187,7 +191,7 @@ defmodule ZtlpNs.LowSecurityCardsTest do
         {_pub, priv} = Crypto.generate_keypair()
 
         record = %Record{
-          name: "sec167.example.ztlp",
+          name: name,
           type: :key,
           data: %{"public_key" => Base.encode16(<<1::256>>, case: :lower), "node_id" => "aa"},
           created_at: System.system_time(:second),
@@ -204,7 +208,8 @@ defmodule ZtlpNs.LowSecurityCardsTest do
         ns_port = Server.port()
 
         # Query from a non-allowlisted source (loopback is not in the allowlist).
-        query = <<0x01, 18::16, "sec167.example.ztlp"::binary, 1::8>>
+        # Encode the name length explicitly with byte_size/1.
+        query = <<0x01, byte_size(name)::16, name::binary, 1::8>>
         :gen_udp.send(socket, ~c"127.0.0.1", ns_port, query)
 
         {:ok, {_ip, _port, response}} = :gen_udp.recv(socket, 0, 2000)
@@ -212,6 +217,19 @@ defmodule ZtlpNs.LowSecurityCardsTest do
 
         # Must NOT be a 0x02 record-found response.
         refute match?(<<0x02, _::binary>>, response)
+
+        # [CR-158] Verify that an allowlisted source CAN retrieve the record.
+        # Use 127.0.0.1 in the allowlist and query from there.
+        Application.put_env(:ztlp_ns, :component_allowlist, [{127, 0, 0, 1} | allowlist])
+
+        {:ok, socket2} = :gen_udp.open(0, [:binary, {:active, false}])
+        :gen_udp.send(socket2, ~c"127.0.0.1", ns_port, query)
+
+        {:ok, {_ip, _port, response2}} = :gen_udp.recv(socket2, 0, 2000)
+        :gen_udp.close(socket2)
+
+        # Allowlisted source gets the record.
+        assert match?(<<0x02, _::binary>>, response2)
       after
         Application.delete_env(:ztlp_ns, :component_auth_enabled)
         Application.delete_env(:ztlp_ns, :component_allowlist)
@@ -282,6 +300,174 @@ defmodule ZtlpNs.LowSecurityCardsTest do
 
       assert {:ok, :key, found} = Store.lookup_by_node_id(node_id_hex)
       assert found.name == "sec169-same.example.ztlp"
+    end
+
+    # [CR-160 review] A stale index entry (owning record expired) must not
+    # permanently reserve the NodeID: a new registrant under a different name
+    # must be able to take over, and lookup_by_node_id/1 must find the NEW
+    # record (otherwise the new node is invisible to endpoint auth).
+    test "an expired owner's stale index entry is released to a new registrant" do
+      node_id_hex = "3f64af9d627d0d510410db4003dcafac"
+      node_id_bin = Base.decode16!(node_id_hex, case: :lower)
+
+      {_pub_a, priv_a} = Crypto.generate_keypair()
+      {_pub_b, priv_b} = Crypto.generate_keypair()
+
+      # Old owner registers with an already-expired record (created_at far in
+      # the past, short TTL). The index still gets the entry on insert.
+      old_record =
+        Record.new_key("sec169-old.example.ztlp", node_id_bin, <<2::256>>,
+          serial: 1,
+          created_at: 0,
+          ttl: 1
+        )
+
+      signed_old = Record.sign(old_record, priv_a)
+      assert :ok = Store.insert(signed_old)
+
+      # The index points at the old (now expired) owner. Since the owner is
+      # expired, lookup_by_node_id returns :not_found (the stale entry is
+      # invisible to readers).
+      assert :not_found = Store.lookup_by_node_id(node_id_hex)
+
+      # New registrant under a DIFFERENT name claims the same NodeID.
+      new_record = Record.new_key("sec169-new.example.ztlp", node_id_bin, <<3::256>>, serial: 1)
+      signed_new = Record.sign(new_record, priv_b)
+      assert :ok = Store.insert(signed_new)
+
+      # The stale reservation must have been released: lookup now resolves to
+      # the NEW record, not :not_found via the dead old entry.
+      assert {:ok, :key, found} = Store.lookup_by_node_id(node_id_hex)
+      assert found.name == "sec169-new.example.ztlp"
+    end
+  end
+
+  # ── CR-158 review: config parsing fails closed ──────────────────────
+
+  describe "CR-158: component auth config parsing" do
+    test "an unrecognized ZTLP_NS_COMPONENT_AUTH_ENABLED value fails closed (stays enabled)" do
+      try do
+        System.put_env("ZTLP_NS_COMPONENT_AUTH_ENABLED", "TRUE")
+        # "TRUE" (wrong case) used to fall through to `false`, disabling the
+        # gate. It must now fail closed: authentication stays ENABLED.
+        assert Config.component_auth_enabled?() == true
+      after
+        System.delete_env("ZTLP_NS_COMPONENT_AUTH_ENABLED")
+      end
+    end
+
+    test "explicit false values are still accepted" do
+      try do
+        System.put_env("ZTLP_NS_COMPONENT_AUTH_ENABLED", "false")
+        assert Config.component_auth_enabled?() == false
+
+        System.put_env("ZTLP_NS_COMPONENT_AUTH_ENABLED", "0")
+        assert Config.component_auth_enabled?() == false
+
+        System.put_env("ZTLP_NS_COMPONENT_AUTH_ENABLED", "no")
+        assert Config.component_auth_enabled?() == false
+      after
+        System.delete_env("ZTLP_NS_COMPONENT_AUTH_ENABLED")
+      end
+    end
+
+    test "YamlConfig parses component_auth.allowed_ips into :component_allowlist" do
+      raw = %{
+        "component_auth" => %{
+          "enabled" => true,
+          "allowed_ips" => ["127.0.0.1", "10.0.0.5", "not-an-ip"]
+        }
+      }
+
+      assert {:ok, config} = ZtlpNs.YamlConfig.validate(raw)
+      # Valid IPs parse into tuples; invalid entries are skipped.
+      assert config[:component_allowlist] == [{127, 0, 0, 1}, {10, 0, 0, 5}]
+    end
+  end
+
+  # ── CR-156 review: replay table expiry + auth-before-replay ─────────
+
+  describe "CR-156: replay table hygiene" do
+    @node_id <<0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22,
+               0x11, 0x00, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF>>
+
+    test "replay entries older than the skew window are pruned" do
+      # Insert a stale entry directly (as if recorded long ago).
+      stale_ts = System.system_time(:second) - 600
+      :ets.insert(:ztlp_ns_endpoint_auth_replay, {{@node_id, stale_ts}, true})
+
+      removed = EndpointAuth.prune_replay_entries()
+      assert removed >= 1
+
+      # The stale entry is gone.
+      refute :ets.member(:ztlp_ns_endpoint_auth_replay, {@node_id, stale_ts})
+    end
+
+    test "entries inside the skew window survive pruning" do
+      fresh_ts = System.system_time(:second)
+      :ets.insert(:ztlp_ns_endpoint_auth_replay, {{@node_id, fresh_ts}, true})
+
+      EndpointAuth.prune_replay_entries()
+
+      assert :ets.member(:ztlp_ns_endpoint_auth_replay, {@node_id, fresh_ts})
+    end
+
+    test "an invalid signature does not consume the victim's replay entry" do
+      # [CR-156] An attacker submits a bogus signature for a victim node_id
+      # with a current timestamp. The replay entry must NOT be recorded, so
+      # the real owner's subsequent valid claim for that timestamp succeeds.
+      #
+      # The attacker signs a DIFFERENT message (their own key, wrong wire) but
+      # submits it claiming the victim's node_id. The server rejects it with
+      # :invalid_signature and must NOT touch the replay table or the TOFU
+      # pin.
+      {attacker_pub, attacker_priv} = Crypto.generate_keypair()
+      {victim_pub, victim_priv} = Crypto.generate_keypair()
+      ts = System.system_time(:second)
+
+      # Attacker's signed message binds the wrong reported-address wire.
+      bogus_wire = <<9::8, 42::8>>
+      bogus_sig = signed_claim(0x0A, @node_id, ts, bogus_wire, attacker_priv)
+
+      assert {:error, :invalid_signature} =
+               EndpointAuth.verify_and_bind(0x0A, @node_id, ts, bogus_sig, attacker_pub, <<0::8>>)
+
+      # The bogus attempt must not have pinned the attacker's key for the
+      # victim's node_id.
+      refute :ets.member(:ztlp_ns_endpoint_auth_pins, @node_id)
+
+      # The victim's real claim for the same timestamp must still succeed —
+      # the bogus attempt must not have consumed the replay slot or poisoned
+      # the TOFU pin.
+      reported_wire = <<1::8, 0::8>>
+      good_sig = signed_claim(0x0A, @node_id, ts, reported_wire, victim_priv)
+
+      assert :ok =
+               EndpointAuth.verify_and_bind(0x0A, @node_id, ts, good_sig, victim_pub, reported_wire)
+    end
+  end
+
+  # ── CR-155 review: oracle mode blocks CA loading at startup ─────────
+
+  describe "CR-155: oracle mode blocks CA state loading" do
+    test "CertAuthority init raises when ZTLP_CA_MODE=oracle even with existing CA files" do
+      ca_dir =
+        Path.join(System.tmp_dir!(), "ztlp_sec164_load_#{System.unique_integer([:positive])}")
+
+      File.mkdir_p!(ca_dir)
+
+      try do
+        System.put_env("ZTLP_CA_MODE", "oracle")
+
+        # Even though ca_dir exists (potentially with persisted CA files),
+        # init/1 must refuse to load them in oracle mode.
+        assert_raise ArgumentError, fn ->
+          ZtlpNs.CertAuthority.init(ca_dir: ca_dir)
+        end
+      after
+        System.delete_env("ZTLP_CA_MODE")
+        File.rm_rf(ca_dir)
+      end
     end
   end
 end

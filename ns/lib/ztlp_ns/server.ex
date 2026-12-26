@@ -231,31 +231,44 @@ defmodule ZtlpNs.Server do
   # full-table fallback scan (SEC-63) — the index is backfilled at Store
   # startup so every persisted KEY record is indexed before queries are served.
   # Trailing bytes after the query are ignored (client padding).
-  defp process_query(<<0x05, pk_hex_len::16, pk_hex::binary-size(pk_hex_len), _rest::binary>>, _source) do
-    pk_hex_lower = String.downcase(pk_hex)
+  #
+  # [SEC-167][CR-158] Apply the same component allowlist read restriction as
+  # 0x01 name queries. A caller outside the allowlist must not be able to
+  # bypass the restriction by switching query type: 0x05 returns the same
+  # KEY records that 0x01 serves.
+  defp process_query(<<0x05, pk_hex_len::16, pk_hex::binary-size(pk_hex_len), _rest::binary>>, source) do
+    # Enforce component auth for pubkey queries, same as name queries.
+    case authenticate_component_for_query(source) do
+      {:ok, _component_id} ->
+        pk_hex_lower = String.downcase(pk_hex)
 
-    case Store.lookup_by_pubkey(pk_hex_lower) do
-      {:ok, record} ->
-        if Record.verify(record) do
-          record_bin = Record.encode(record)
-          <<0x02, record_bin::binary>>
-        else
-          <<0x03, pk_hex_len::16, pk_hex::binary, 0x00::8>>
+        case Store.lookup_by_pubkey(pk_hex_lower) do
+          {:ok, record} ->
+            if Record.verify(record) do
+              record_bin = Record.encode(record)
+              <<0x02, record_bin::binary>>
+            else
+              <<0x03, pk_hex_len::16, pk_hex::binary, 0x00::8>>
+            end
+
+          :not_found ->
+            <<0x03, pk_hex_len::16, pk_hex::binary, 0x00::8>>
+
+          {:error, :revoked} ->
+            # Look up the name from the index to include in the response
+            case :mnesia.dirty_read(:ztlp_ns_pubkey_index, pk_hex_lower) do
+              [{_, _, name}] ->
+                name_len = byte_size(name)
+                <<0x04, name_len::16, name::binary>>
+
+              [] ->
+                <<0x04, pk_hex_len::16, pk_hex::binary>>
+            end
         end
 
-      :not_found ->
+      {:error, _reason} ->
+        # Component not allowed — return not-found (same as 0x01 rejection).
         <<0x03, pk_hex_len::16, pk_hex::binary, 0x00::8>>
-
-      {:error, :revoked} ->
-        # Look up the name from the index to include in the response
-        case :mnesia.dirty_read(:ztlp_ns_pubkey_index, pk_hex_lower) do
-          [{_, _, name}] ->
-            name_len = byte_size(name)
-            <<0x04, name_len::16, name::binary>>
-
-          [] ->
-            <<0x04, pk_hex_len::16, pk_hex::binary>>
-        end
     end
   end
 

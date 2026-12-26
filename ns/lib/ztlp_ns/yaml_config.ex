@@ -138,22 +138,61 @@ defmodule ZtlpNs.YamlConfig do
     end
 
     # Component auth section
-    {config, errors} = case Map.get(raw, "component_auth", %{}) do
-      ca when is_map(ca) ->
-        {config, errors} = validate_field(config, errors, ca, "enabled", :component_auth_enabled, :boolean, false, nil)
-        {config, errors} = validate_field(config, errors, ca, "identity_key_file", :component_auth_identity_key_file, :string, nil, nil)
-        case Map.get(ca, "allowed_keys") do
-          nil -> {config, errors}
-          keys when is_list(keys) ->
-            case ZtlpNs.ComponentAuth.parse_allowed_keys(keys) do
-              {:ok, parsed} -> {Map.put(config, :component_auth_allowed_keys, parsed), errors}
-              {:error, msg} -> {config, ["component_auth.allowed_keys: #{msg}" | errors]}
+    {config, errors} =
+      case Map.get(raw, "component_auth", %{}) do
+        ca when is_map(ca) ->
+          {config, errors} = validate_field(config, errors, ca, "enabled", :component_auth_enabled, :boolean, false, nil)
+          {config, errors} = validate_field(config, errors, ca, "identity_key_file", :component_auth_identity_key_file, :string, nil, nil)
+
+          {config, errors} =
+            case Map.get(ca, "allowed_keys") do
+              nil ->
+                {config, errors}
+
+              keys when is_list(keys) ->
+                case ZtlpNs.ComponentAuth.parse_allowed_keys(keys) do
+                  {:ok, parsed} -> {Map.put(config, :component_auth_allowed_keys, parsed), errors}
+                  {:error, msg} -> {config, ["component_auth.allowed_keys: #{msg}" | errors]}
+                end
+
+              other ->
+                {config, ["component_auth.allowed_keys: expected a list, got: #{inspect(other)}" | errors]}
             end
-          other -> {config, ["component_auth.allowed_keys: expected a list, got: #{inspect(other)}" | errors]}
-        end
-      nil -> {config, errors}
-      other -> {config, ["component_auth: expected a map, got: #{inspect(other)}" | errors]}
-    end
+
+          # [SEC-167][CR-158] Support allowed_ips for namespace read gating.
+          # The demo config uses allowed_keys (public keys for component auth),
+          # but server.ex:558-565 reads component_allowlist (IP tuples). This
+          # wires the YAML config into the server's gate so demo/ns-config.yaml
+          # doesn't reject every query when component_auth.enabled=true.
+          {config, errors} =
+            case Map.get(ca, "allowed_ips") do
+              nil ->
+                {config, errors}
+
+              ips when is_list(ips) ->
+                parsed_ips =
+                  Enum.flat_map(ips, fn ip_str ->
+                    case :inet.parse_address(String.to_charlist(ip_str)) do
+                      {:ok, ip_tuple} -> [ip_tuple]
+                      {:error, _} -> []
+                    end
+                  end)
+
+                {Map.put(config, :component_allowlist, parsed_ips), errors}
+
+              other ->
+                {config,
+                 ["component_auth.allowed_ips: expected a list of IP strings, got: #{inspect(other)}" | errors]}
+            end
+
+          {config, errors}
+
+        nil ->
+          {config, errors}
+
+        other ->
+          {config, ["component_auth: expected a map, got: #{inspect(other)}" | errors]}
+      end
 
     case errors do
       [] -> {:ok, config}

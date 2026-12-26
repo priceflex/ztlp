@@ -355,9 +355,43 @@ defmodule ZtlpNs.Config do
   @spec component_auth_enabled?() :: boolean()
   def component_auth_enabled? do
     case System.get_env("ZTLP_NS_COMPONENT_AUTH_ENABLED") do
-      val when val in ["true", "1", "yes"] -> true
-      nil -> Application.get_env(:ztlp_ns, :component_auth_enabled, false)
-      _ -> false
+      nil ->
+        Application.get_env(:ztlp_ns, :component_auth_enabled, false) == true
+
+      val ->
+        case parse_bool_env(val) do
+          # Explicit true/1/yes — enforce.
+          true ->
+            true
+
+          # Explicit false/0/no — operator opted out.
+          false ->
+            false
+
+          # Unrecognized value: FAIL CLOSED. A typo like "TRUE" must not
+          # silently disable the authentication gate (CWE-863 downgrade).
+          :error ->
+            require Logger
+
+            Logger.error(
+              "[ztlp-ns] Ignoring invalid ZTLP_NS_COMPONENT_AUTH_ENABLED=#{inspect(val)}; " <>
+                "component authentication stays ENABLED (fail closed). " <>
+                "Accepted values: true/1/yes to enable, false/0/no to disable."
+            )
+
+            true
+        end
+    end
+  end
+
+  # Strict boolean parser for ZTLP_NS_COMPONENT_AUTH_ENABLED. Recognized
+  # values only; anything else is :error (handled fail-closed by the
+  # caller). Case-insensitive, trimmed.
+  defp parse_bool_env(val) when is_binary(val) do
+    case String.trim(val) |> String.downcase() do
+      v when v in ["true", "1", "yes"] -> true
+      v when v in ["false", "0", "no"] -> false
+      _ -> :error
     end
   end
 
@@ -366,12 +400,46 @@ defmodule ZtlpNs.Config do
   `component_auth_enabled?/0` is true.
 
   Returns a list of IP tuples (e.g., `{127, 0, 0, 1}` for IPv4). An empty
-  list means no components are allowed. Configure via
-  `config :ztlp_ns, :component_allowlist, [{127, 0, 0, 1}]`.
+  list means no components are allowed.
+
+  ## Sources (checked in order)
+
+  1. Env: `ZTLP_NS_COMPONENT_ALLOWLIST` — comma-separated IPv4/IPv6 addresses
+  2. App env: `config :ztlp_ns, :component_allowlist, [{127, 0, 0, 1}]`
+  3. YAML: `component_auth.allowed_ips` (parsed by `ZtlpNs.YamlConfig`)
+
+  The env var takes precedence so operators can override without editing
+  config files. The YAML value is wired through `apply_to_app_env` and
+  surfaces via `Application.get_env`. An empty list from any source means
+  "no components allowed" — the server rejects every query.
   """
   @spec component_allowlist() :: [:inet.ip_address()]
   def component_allowlist do
-    Application.get_env(:ztlp_ns, :component_allowlist, [])
+    case System.get_env("ZTLP_NS_COMPONENT_ALLOWLIST") do
+      nil ->
+        Application.get_env(:ztlp_ns, :component_allowlist, [])
+
+      env_val ->
+        parse_allowlist_env(env_val)
+    end
+  end
+
+  # Parse comma-separated IP addresses from ZTLP_NS_COMPONENT_ALLOWLIST.
+  # Invalid entries are skipped with a warning. Returns a list of IP tuples.
+  defp parse_allowlist_env(env_val) when is_binary(env_val) do
+    env_val
+    |> String.split(",", trim: true)
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.flat_map(fn ip_str ->
+      case :inet.parse_address(String.to_charlist(ip_str)) do
+        {:ok, ip_tuple} -> [ip_tuple]
+        {:error, _} ->
+          require Logger
+          Logger.warning("[ztlp-ns] Invalid IP in ZTLP_NS_COMPONENT_ALLOWLIST: #{inspect(ip_str)}")
+          []
+      end
+    end)
   end
 
   @doc """

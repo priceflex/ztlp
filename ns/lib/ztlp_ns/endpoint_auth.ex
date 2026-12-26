@@ -73,6 +73,12 @@ defmodule ZtlpNs.EndpointAuth do
   # hours/days later to re-poison a node_id's endpoint entry.
   @max_skew_seconds 120
 
+  # Hard upper bound on replay-table entries. Time-based pruning removes
+  # entries once their timestamp leaves the accepted window; this bound is
+  # the backstop against pathological growth (invalid-claim floods, clock
+  # anomalies) — see enforce_replay_size_bound/0.
+  @replay_table_max_entries 100_000
+
   @doc """
   Initialize the pin table. Called once at application startup,
   mirroring `ZtlpNs.RegistrationAuth.init_rate_limit/0`. No-op if the
@@ -106,9 +112,9 @@ defmodule ZtlpNs.EndpointAuth do
              is_integer(timestamp) and is_binary(sig) and is_binary(pubkey) and
              is_binary(reported_wire) do
     with :ok <- check_timestamp(timestamp),
-         :ok <- check_replay({operation, node_id}, timestamp),
          :ok <- check_signature(operation, node_id, timestamp, sig, pubkey, reported_wire),
-         :ok <- check_ownership(node_id, pubkey) do
+         :ok <- check_ownership(node_id, pubkey),
+         :ok <- check_replay(node_id, timestamp) do
       :ok
     end
   end
@@ -219,6 +225,76 @@ defmodule ZtlpNs.EndpointAuth do
     case :ets.insert_new(@replay_table, {key, true}) do
       true -> :ok
       false -> {:error, :replay_detected}
+    end
+  end
+
+  # ── Replay table pruning (SEC-165/SEC-166 CR-156/CR-158) ──────────
+  #
+  # Replay entries are keyed {node_id, timestamp}. Once the timestamp is
+  # older than @max_skew_seconds it can never pass check_timestamp/1
+  # again, so the entry is dead weight. This function removes those
+  # stale entries. Called periodically by the Store's maintenance timer.
+
+  @doc """
+  Prune replay entries whose timestamps are outside the accepted skew window.
+
+  Called periodically by the Store's maintenance timer. Returns the number
+  of entries removed.
+  """
+  @spec prune_replay_entries() :: non_neg_integer()
+  def prune_replay_entries do
+    now = System.system_time(:second)
+    cutoff = now - @max_skew_seconds
+
+    if :ets.whereis(@replay_table) == :undefined do
+      0
+    else
+      :ets.safe_fixtable(@replay_table, true)
+
+      removed =
+        try do
+          # Match {{node_id, timestamp}, _value} where timestamp < cutoff.
+          :ets.select_delete(@replay_table, [
+            {{{:'$1', :'$2'}, :_}, [{:<, :'$2', cutoff}], [true]}
+          ])
+        after
+          :ets.safe_fixtable(@replay_table, false)
+        end
+
+      removed + enforce_replay_size_bound()
+    end
+  end
+
+  # Hard size bound on the replay table. If time-based pruning still leaves
+  # more than @replay_table_max_entries entries, delete the oldest half by
+  # timestamp. Those entries are outside (or near the edge of) the accepted
+  # timestamp window and cannot be replayed anyway — dropping them trades a
+  # theoretical same-second replay window for bounded memory (CR-156 review:
+  # "expiry cleanup tied to the accepted timestamp window AND a size bound").
+  defp enforce_replay_size_bound do
+    size = :ets.info(@replay_table, :size)
+
+    if size > @replay_table_max_entries do
+      :ets.safe_fixtable(@replay_table, true)
+
+      try do
+        # Collect timestamps, find the median, delete everything older.
+        timestamps =
+          @replay_table
+          |> :ets.tab2list()
+          |> Enum.map(fn {{_node_id, ts}, _value} -> ts end)
+          |> Enum.sort()
+
+        delete_before = Enum.at(timestamps, div(length(timestamps), 2))
+
+        :ets.select_delete(@replay_table, [
+          {{{:'$1', :'$2'}, :_}, [{:<, :'$2', delete_before}], [true]}
+        ])
+      after
+        :ets.safe_fixtable(@replay_table, false)
+      end
+    else
+      0
     end
   end
 

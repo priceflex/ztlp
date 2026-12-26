@@ -40,7 +40,7 @@ defmodule ZtlpNs.PunchProtocolTest do
     {pub, priv}
   end
 
-  defp sign_endpoint_claim(operation, node_id, timestamp, reported \\ <<0::8>>, priv) do
+  defp sign_endpoint_claim(operation, node_id, timestamp, reported, priv) do
     # [SEC-165] The signature covers the operation byte, node_id, timestamp, and the
     # complete reported-address wire payload (count byte + entries) exactly as the
     # server reconstructs them in EndpointAuth.endpoint_action_message/4:
@@ -61,7 +61,7 @@ defmodule ZtlpNs.PunchProtocolTest do
       reported::binary>>
   end
 
-  defp build_v2_punch_report(node_id, {pub, priv}, reported \\ <<0::8>>) do
+  defp build_v2_punch_report(node_id, {pub, priv}, reported) do
     timestamp = System.system_time(:second)
     sig = sign_endpoint_claim(0x0C, node_id, timestamp, reported, priv)
 

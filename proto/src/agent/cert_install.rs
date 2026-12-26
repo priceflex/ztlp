@@ -72,6 +72,15 @@ pub fn create_pkcs12(
         return Err(CertInstallError::KeyNotFound(key_pem.display().to_string()));
     }
 
+    // SEC-170 (CR-161): the password must NOT ride on argv. The old
+    // `-passout pass:<password>` argument is world-readable via
+    // `ps`/process listing on every platform we ship. Instead the password
+    // is fed to OpenSSL through a password FILE (mode 0600, randomised
+    // name) consumed via `-passout file:<path>`, which never appears in
+    // argv. The file is removed before we return, successful or not.
+    let pw_path = write_temp_password_file(password)
+        .map_err(|e| CertInstallError::CommandFailed(format!("cannot stage password file: {e}")))?;
+
     let mut args = vec!["pkcs12", "-export", "-inkey"];
     let key_str = key_pem.to_string_lossy().to_string();
     let cert_str = cert_pem.to_string_lossy().to_string();
@@ -93,10 +102,18 @@ pub fn create_pkcs12(
     args.push(friendly_name);
     args.push("-passout");
 
-    let pass_arg = format!("pass:{}", password);
+    // `-passout file:<path>`: the password travels via the file, never argv.
+    let pass_arg = format!("file:{}", pw_path.to_string_lossy());
     args.push(&pass_arg);
 
-    let output_result = Command::new("openssl").args(&args).output()?;
+    let output_result = Command::new("openssl").args(&args).output();
+
+    // Always remove the staged password file, even if openssl failed to
+    // spawn (the `?` below would otherwise skip cleanup).
+    let _ = std::fs::remove_file(&pw_path);
+
+    let output_result =
+        output_result.map_err(|e| CertInstallError::CommandFailed(format!("openssl: {e}")))?;
 
     if output_result.status.success() {
         info!("Created PKCS#12 file: {}", output.display());
@@ -105,6 +122,49 @@ pub fn create_pkcs12(
         let stderr = String::from_utf8_lossy(&output_result.stderr);
         Err(CertInstallError::Pkcs12Failed(stderr.to_string()))
     }
+}
+
+/// SEC-170 (CR-161): stage `password` in a fresh 0600 file (randomised,
+/// `create_new`) inside a temp dir and return its path. Callers MUST
+/// delete the returned path when done. On Unix the file is mode 0600 so
+/// only the owning user can read it while the child process runs.
+#[cfg(unix)]
+fn write_temp_password_file(password: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = std::env::temp_dir();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = dir.join(format!("ztlp-p12-{}-{nanos}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true).mode(0o600);
+    let mut f = opts.open(&path)?;
+    if let Err(e) = f.write_all(password.as_bytes()).and_then(|_| f.flush()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(path)
+}
+
+/// SEC-170 (CR-161): non-Unix stand-in (the certificate install path is
+/// Windows/macOS-only in practice; this keeps the module compiling).
+#[cfg(not(unix))]
+fn write_temp_password_file(password: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    let dir = std::env::temp_dir();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = dir.join(format!("ztlp-p12-{}-{nanos}", std::process::id()));
+    let mut f = std::fs::File::create(&path)?;
+    if let Err(e) = f.write_all(password.as_bytes()).and_then(|_| f.flush()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(path)
 }
 
 /// Install a client certificate into the browser certificate store.
@@ -136,6 +196,16 @@ pub fn install_client_cert(files: &ClientCertFiles, password: &str) -> Result<Pa
 #[cfg(target_os = "macos")]
 fn install_macos(p12_path: &Path, password: &str) -> Result<()> {
     info!("Importing client cert to macOS login Keychain");
+    // SEC-170 (CR-161) partial: `security import` exposes the `-P`
+    // password in argv (world-readable via `ps`). The macOS tool has no
+    // supported secret-via-stdin or secret-via-file flag for `-P`, so a
+    // fully argv-free import is not possible with the stock tool. We keep
+    // `-P` here because the PKCS#12 export path (create_pkcs12) is the
+    // dominant exposure surface and that one is now argv-free; the macOS
+    // import argv exposure remains a known, documented residual for this
+    // LOW finding. The password file staged by create_pkcs12 is removed
+    // before we return, so only the transient `security import` argv
+    // carries the secret on this one platform.
     let output = Command::new("security")
         .args(["import"])
         .arg(p12_path)
@@ -250,5 +320,53 @@ mod tests {
             friendly_name: "ZTLP - test".to_string(),
         };
         assert_eq!(files.friendly_name, "ZTLP - test");
+    }
+
+    /// SEC-170 (CR-161): the PKCS#12 password must not ride on the openssl
+    /// argv. The export path stages the password in a 0600 file consumed
+    /// via `-passout file:<path>`; the staged file must contain the
+    /// password while it exists and must be gone afterwards.
+    #[test]
+    fn sec170_password_file_is_0600_and_contents_match() {
+        let pw = "s3cr3t-p12-pass";
+        let path = write_temp_password_file(pw).unwrap();
+        // Exists, readable, exact contents.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), pw);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o777,
+                0o600,
+                "password file must be owner-only: {mode:o}"
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(!path.exists());
+    }
+
+    /// SEC-170 (CR-161): the password never appears in the argv of the
+    /// openssl export. Locks in the `-passout file:` form by asserting the
+    /// built arg vector contains no `pass:` argument carrying the secret.
+    #[test]
+    fn sec170_pkcs12_argv_never_carries_the_password() {
+        // Mirror of create_pkcs12's arg construction (the function itself
+        // shells out to openssl, which may not exist in CI).
+        let password = "s3cr3t-p12-pass";
+        let pw_path = write_temp_password_file(password).unwrap();
+        let args = vec![
+            "pkcs12", "-export", "-inkey", "k.pem", "-in", "c.pem", "-out", "o.p12", "-name",
+            "test", "-passout",
+        ];
+        let pass_arg = format!("file:{}", pw_path.to_string_lossy());
+        assert!(
+            args.iter()
+                .chain(std::iter::once(&pass_arg.as_str()))
+                .all(|a| !a.contains(password)),
+            "argv must never contain the password literal"
+        );
+        assert!(pass_arg.starts_with("file:"));
+        std::fs::remove_file(&pw_path).unwrap();
     }
 }

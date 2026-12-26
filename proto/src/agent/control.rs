@@ -70,6 +70,13 @@ pub struct ControlCommand {
     /// token and NS carry none. Mirrors `ztlp setup --relay` (2026-10-13).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<String>,
+    /// SEC-172 (CR-164): explicit operator/app approval to REPLACE the
+    /// existing identity (`ztlp setup --force`). Required, together with an
+    /// advisory check-in report of `not_registered`/`revoked`, before the
+    /// daemon will move an existing enrollment aside. The unauthenticated
+    /// check-in state alone is never sufficient authority for replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_identity: Option<bool>,
 }
 
 /// A control response to the CLI.
@@ -841,8 +848,35 @@ pub fn build_enroll_exec_plan(cmd: &ControlCommand) -> Result<EnrollExecPlan, St
 /// `ztlp setup` would otherwise refuse with "already enrolled". `setup
 /// --force` backs the old files up to *.bak first. A failed check-in
 /// (network) or a healthy one never replaces anything.
+///
+/// SEC-172 (CR-164): the check-in state is an UNAUTHENTICATED network
+/// report (a datagram injected into the active registration-status query
+/// socket can claim "not_registered" or "revoked"). It is therefore
+/// ADVISORY only: it never by itself authorizes identity replacement.
+/// Replacement additionally requires explicit operator approval carried
+/// on the enroll request itself (`replace_identity: true`, set by a
+/// human/app that has independently verified the replacement). See
+/// [`enroll_replace_approved`].
 pub fn enroll_should_replace_identity(last_checkin_state: Option<&str>) -> bool {
     matches!(last_checkin_state, Some("not_registered") | Some("revoked"))
+}
+
+/// SEC-172 (CR-164): the FULL replacement decision. Identity replacement
+/// (`ztlp setup --force`) requires BOTH:
+///
+/// 1. an advisory check-in report saying the NS does not know this device
+///    (`not_registered` / `revoked`) — necessary but NOT sufficient, and
+/// 2. explicit approval on the enroll request itself
+///    (`ControlCommand::replace_identity == Some(true)`), which a human
+///    operator or the desktop app sets after independently confirming the
+///    replacement is intended.
+///
+/// An unauthenticated network report alone can no longer move the current
+/// enrollment aside: the stored check-in state is advisory, and the
+/// `--force` flag is only ever added when the request carries explicit
+/// approval AND the advisory state agrees.
+pub fn enroll_replace_approved(last_checkin_state: Option<&str>, cmd: &ControlCommand) -> bool {
+    cmd.replace_identity == Some(true) && enroll_should_replace_identity(last_checkin_state)
 }
 
 /// [`build_enroll_exec_plan`] with `replace_existing` -> `--force`.
@@ -978,9 +1012,12 @@ async fn cmd_enroll(cmd: &ControlCommand) -> ControlResponse {
         );
     }
     let last = crate::agent::peruser::last_checkin();
-    let replace = enroll_should_replace_identity(last.as_ref().map(|r| r.state.as_str()));
+    // SEC-172 (CR-164): replacement requires BOTH the advisory check-in
+    // report AND explicit approval on the request. The unauthenticated
+    // network report alone never authorizes `--force`.
+    let replace = enroll_replace_approved(last.as_ref().map(|r| r.state.as_str()), cmd);
     if replace {
-        info!("enroll: the name server has no record of this device — replacing the old identity (backed up to *.bak)");
+        info!("enroll: the name server has no record of this device AND the request carries explicit replacement approval — replacing the old identity (backed up to *.bak)");
     }
     let plan = match build_enroll_exec_plan_with(cmd, replace) {
         Ok(p) => p,
@@ -2069,6 +2106,7 @@ mod tests {
             enrollment_uri: enrollment_uri.map(String::from),
             relay_secret: relay_secret.map(String::from),
             relay: None,
+            replace_identity: None,
         }
     }
 
@@ -2160,6 +2198,44 @@ mod tests {
                 .contains(&"--force".to_string()));
             let err = build_enroll_exec_plan(&cmd(None, None, None)).unwrap_err();
             assert!(err.contains("enrollment_uri"));
+        });
+    }
+
+    /// SEC-172 (CR-164): an unauthenticated check-in report alone must NOT
+    /// authorize identity replacement. `--force` requires BOTH the advisory
+    /// NS report AND explicit approval on the enroll request.
+    #[test]
+    fn sec172_checkin_state_alone_never_authorizes_replacement() {
+        with_fake_state_dir(|_dir| {
+            // No explicit approval on the request -> no replacement, even
+            // when the (unauthenticated) check-in says not_registered.
+            let mut c = cmd(Some("ztlp://enroll/abc123"), None, None);
+            c.replace_identity = None;
+            assert!(!enroll_replace_approved(Some("not_registered"), &c));
+            assert!(!enroll_replace_approved(Some("revoked"), &c));
+
+            // Explicit approval + advisory report -> replacement allowed.
+            c.replace_identity = Some(true);
+            assert!(enroll_replace_approved(Some("not_registered"), &c));
+            assert!(enroll_replace_approved(Some("revoked"), &c));
+
+            // Approval without a replacement-worthy advisory state -> still
+            // no --force (a healthy device is never silently replaced).
+            assert!(!enroll_replace_approved(Some("ok"), &c));
+            assert!(!enroll_replace_approved(None, &c));
+            assert!(!enroll_replace_approved(Some("failed"), &c));
+
+            // Approval explicitly false -> never.
+            c.replace_identity = Some(false);
+            assert!(!enroll_replace_approved(Some("revoked"), &c));
+
+            // And the exec plan only carries --force when approved: the
+            // command-driven path (build_enroll_exec_plan) never forces.
+            let c2 = cmd(Some("ztlp://enroll/abc123"), None, None);
+            assert!(!build_enroll_exec_plan(&c2)
+                .unwrap()
+                .args
+                .contains(&"--force".to_string()));
         });
     }
 

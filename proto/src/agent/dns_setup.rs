@@ -73,6 +73,25 @@ pub fn setup_dns(
     listen_addr: &str,
     zones: &[String],
 ) -> Result<DnsSetupResult, Box<dyn std::error::Error>> {
+    // SEC-174 (CR-166): validate every zone at the SHARED setup API before
+    // any backend renders it. A zone with embedded newlines or other
+    // control characters could inject privileged resolver assignments
+    // (e.g. a second `DNS=` line replacing the intended resolver).
+    // SEC-PR216-CR2: Handle systemd-resolved's root routing domain (~.).
+    // The merge-base renderer accepted '~.' and emitted 'Domains=~ztlp ~.';
+    // '~.' is systemd-resolved's special root routing domain. Strip the
+    // '~' prefix for validation, then allow '.' as a special case.
+    let normalized_zones: Vec<String> = zones
+        .iter()
+        .map(|z| z.strip_prefix('~').unwrap_or(z).to_string())
+        .collect();
+    for zone in &normalized_zones {
+        // SEC-PR216-CR2: Allow '.' (root routing domain) on systemd-resolved.
+        if zone == "." {
+            continue;
+        }
+        validate_dns_zone(zone)?;
+    }
     let backend = detect_backend();
     info!("detected DNS backend: {:?}", backend);
 
@@ -120,6 +139,68 @@ pub fn teardown_dns() -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
 const RESOLVED_CONF_DIR: &str = "/etc/systemd/resolved.conf.d";
 const RESOLVED_CONF_FILE: &str = "ztlp.conf";
 
+/// SEC-174 (CR-166): validate that `zone` is a single DNS suffix safe to
+/// embed in a line-oriented resolver configuration (systemd-resolved
+/// `Domains=`, macOS `/etc/resolver/<zone>` filenames, resolv.conf).
+///
+/// Embedded newlines or other control characters would let a zone string
+/// inject additional assignments (e.g. a second `DNS=` line replacing the
+/// intended resolver and broadening routing). The zone also must be valid
+/// DNS-name syntax: labels of ASCII letters/digits/hyphens, no leading or
+/// trailing hyphen per label, no spaces, no `=` (assignment injection), no
+/// `#`/`~` (systemd-resolved directive syntax).
+///
+/// This is the shared gate for every zone entry point: the public
+/// `setup_dns` API, the CLI additional-zones flag, configured zones, and
+/// domain-map keys.
+pub fn validate_dns_zone(zone: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if zone.is_empty() {
+        return Err("DNS zone must not be empty".into());
+    }
+    if zone.len() > 253 {
+        return Err(format!("DNS zone exceeds 253 chars: {zone:?}").into());
+    }
+    // Reject ANY control character (including \n, \r, \t, NUL) and any
+    // character that could terminate or continue a configuration line.
+    for c in zone.chars() {
+        if c.is_control() {
+            return Err(format!("DNS zone contains a control character: {:?}", zone).into());
+        }
+        if matches!(c, ' ' | '\t' | '=' | '#' | '~' | '/' | '\\' | '"' | '\'') {
+            return Err(
+                format!("DNS zone contains an unsupported character {c:?}: {zone:?}").into(),
+            );
+        }
+    }
+    // Each label must be 1..=63 chars of ASCII alphanumerics + hyphen,
+    // with no leading/trailing hyphen. A trailing root dot is tolerated
+    // and stripped conceptually (we reject it here: zones are configured
+    // without one).
+    let labels: Vec<&str> = zone.split('.').collect();
+    if labels.is_empty() {
+        return Err(format!("DNS zone has no labels: {zone:?}").into());
+    }
+    for label in &labels {
+        if label.is_empty() {
+            return Err(format!("DNS zone has an empty label: {zone:?}").into());
+        }
+        if label.len() > 63 {
+            return Err(format!("DNS zone label exceeds 63 chars in {zone:?}").into());
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(format!("DNS zone label has a leading/trailing hyphen in {zone:?}").into());
+        }
+        for c in label.chars() {
+            if !(c.is_ascii_alphanumeric() || c == '-') {
+                return Err(
+                    format!("DNS zone label has a non-DNS character {c:?} in {zone:?}").into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Build the resolved.conf.d/ztlp.conf content for a given DNS listen
 /// address and zone list. Pure/testable — no filesystem or root required.
 ///
@@ -136,7 +217,24 @@ fn generate_resolved_conf(dns_ip: &str, dns_port: u16, zones: &[String]) -> Stri
     // Build domain list with ~ prefix (routing-only domains)
     let mut domain_entries = vec!["~ztlp".to_string()];
     for zone in zones {
-        let entry = format!("~{}", zone.trim_start_matches('~'));
+        // SEC-174 (CR-166): defence in depth — normalize the zone (strip
+        // any leading '~') BEFORE validation, so a caller passing
+        // '~defcon.ztlp' doesn't get rejected. The validator then checks
+        // the normalized suffix for injection safety.
+        let normalized = zone.trim_start_matches('~');
+        // SEC-PR216-CR2: allow '.' as a special-case root routing domain
+        // for systemd-resolved. This mirrors the logic in setup_dns().
+        if normalized == "." {
+            let entry = "~.".to_string();
+            if !domain_entries.contains(&entry) {
+                domain_entries.push(entry);
+            }
+            continue;
+        }
+        if validate_dns_zone(normalized).is_err() {
+            continue;
+        }
+        let entry = format!("~{}", normalized);
         if !domain_entries.contains(&entry) {
             domain_entries.push(entry);
         }
@@ -197,6 +295,66 @@ fn teardown_systemd_resolved() -> Result<Vec<PathBuf>, Box<dyn std::error::Error
         fs::remove_file(&conf_path)?;
         removed.push(conf_path);
         info!("removed systemd-resolved config");
+        // SEC-175 (CR-167): deleting the drop-in alone does NOT remove the
+        // running resolver's loaded forwarding policy — systemd-resolved
+        // keeps serving queries to the (now-released) agent endpoint until
+        // it reloads. Another local account could re-bind that endpoint and
+        // receive forwarded queries. Restart the resolver so the active
+        // policy is actually revoked BEFORE we report teardown complete.
+        // SEC-PR216-CR3: Propagate restart failures instead of logging and
+        // returning Ok(removed). The CLI prints "DNS configuration removed"
+        // even when the old policy is still active. Also preserve a retry
+        // path: if restart fails, keep the drop-in so a later teardown can
+        // retry synchronization.
+        match std::process::Command::new("systemctl")
+            .args(["restart", "systemd-resolved"])
+            .status()
+        {
+            Ok(status) if status.success() => {
+                info!("restarted systemd-resolved to revoke the active forwarding policy");
+            }
+            Ok(status) => {
+                return Err(format!(
+                    "systemd-resolved restart exited {:?} — the old forwarding policy may still be active; \
+                     run `sudo systemctl restart systemd-resolved` manually, then retry teardown",
+                    status.code()
+                )
+                .into());
+            }
+            Err(e) => {
+                return Err(format!(
+                    "could not restart systemd-resolved ({e}) — the old forwarding policy may still be active; \
+                     run `sudo systemctl restart systemd-resolved` manually, then retry teardown"
+                )
+                .into());
+            }
+        }
+    } else {
+        // SEC-PR216-CR3: Drop-in already absent but restart may have failed
+        // previously. Still attempt restart so a retry can complete synchronization.
+        match std::process::Command::new("systemctl")
+            .args(["restart", "systemd-resolved"])
+            .status()
+        {
+            Ok(status) if status.success() => {
+                info!("restarted systemd-resolved to revoke the active forwarding policy");
+            }
+            Ok(status) => {
+                return Err(format!(
+                    "systemd-resolved restart exited {:?} — the old forwarding policy may still be active; \
+                     run `sudo systemctl restart systemd-resolved` manually, then retry teardown",
+                    status.code()
+                )
+                .into());
+            }
+            Err(e) => {
+                return Err(format!(
+                    "could not restart systemd-resolved ({e}) — the old forwarding policy may still be active; \
+                     run `sudo systemctl restart systemd-resolved` manually, then retry teardown"
+                )
+                .into());
+            }
+        }
     }
 
     Ok(removed)
@@ -798,5 +956,114 @@ mod tests {
                 zone
             );
         }
+    }
+
+    // ── SEC-174 (CR-166): zone injection validation ────────────────────
+
+    #[test]
+    fn sec174_zone_with_newline_is_rejected() {
+        // The exact attack: a zone carrying a newline that would inject a
+        // second DNS= assignment into the privileged drop-in.
+        let evil = "ztlp\nDNS=203.0.113.53";
+        assert!(validate_dns_zone(evil).is_err());
+        // Carriage return, tab, NUL, vertical tab, form feed too.
+        assert!(validate_dns_zone("ztlp\rDNS=1.2.3.4").is_err());
+        assert!(validate_dns_zone("zt\tlp").is_err());
+        assert!(validate_dns_zone("ztlp\0evil").is_err());
+        assert!(validate_dns_zone("ztlp\u{b}x").is_err());
+        assert!(validate_dns_zone("ztlp\u{c}x").is_err());
+    }
+
+    #[test]
+    fn sec174_zone_with_assignment_or_directive_chars_is_rejected() {
+        // '=' would let a zone terminate/extend an assignment line.
+        assert!(validate_dns_zone("ztlp=DNS").is_err());
+        // '#' and '~' are systemd-resolved directive syntax.
+        assert!(validate_dns_zone("ztlp#comment").is_err());
+        assert!(validate_dns_zone("~ztlp").is_err());
+        // Spaces break the single-suffix guarantee.
+        assert!(validate_dns_zone("ztlp evil").is_err());
+        // Path separators (also covered by validate_zone_for_filename).
+        assert!(validate_dns_zone("a/b").is_err());
+        assert!(validate_dns_zone("a\\b").is_err());
+        // Quotes for good measure.
+        assert!(validate_dns_zone("ztlp'").is_err());
+        assert!(validate_dns_zone("ztlp\"").is_err());
+    }
+
+    #[test]
+    fn sec174_zone_must_be_valid_dns_syntax() {
+        assert!(validate_dns_zone("").is_err());
+        assert!(validate_dns_zone("a..b").is_err());
+        assert!(validate_dns_zone("-lead.ztlp").is_err());
+        assert!(validate_dns_zone("trail-.ztlp").is_err());
+        assert!(validate_dns_zone("under_score.ztlp").is_err());
+        assert!(validate_dns_zone(&format!("{}.ztlp", "a".repeat(64))).is_err());
+        assert!(validate_dns_zone(&format!("{}.ztlp", "a".repeat(250))).is_err());
+        // Legitimate zones pass.
+        assert!(validate_dns_zone("ztlp").is_ok());
+        assert!(validate_dns_zone("office.acme.ztlp").is_ok());
+        assert!(validate_dns_zone("my-zone-01.example").is_ok());
+    }
+
+    #[test]
+    fn sec174_renderer_drops_injected_zones_and_keeps_valid_ones() {
+        // Defence in depth: even a caller that bypasses setup_dns cannot
+        // get a newline-injected assignment into the drop-in.
+        let zones = vec![
+            "defcon.ztlp".to_string(),
+            "ztlp\nDNS=203.0.113.53".to_string(),
+        ];
+        let conf = generate_resolved_conf("127.0.0.53", 5353, &zones);
+        assert!(conf.contains("Domains=~ztlp ~defcon.ztlp"));
+        assert!(
+            !conf.contains("203.0.113.53"),
+            "injected DNS= must never appear in the rendered conf: {conf}"
+        );
+        // Exactly one DNS= line and one Domains= line.
+        assert_eq!(conf.lines().filter(|l| l.starts_with("DNS=")).count(), 1);
+        assert_eq!(
+            conf.lines().filter(|l| l.starts_with("Domains=")).count(),
+            1
+        );
+    }
+
+    // SEC-PR216-CR2: test that '.' (root routing domain) is correctly
+    // rendered by generate_resolved_conf() for systemd-resolved. This
+    // mirrors the logic in setup_dns() where '.' is accepted as a special case.
+    #[test]
+    fn sec_pr216_cr2_renderer_emits_root_routing_domain_dot() {
+        let zones = vec![".".to_string(), "defcon.ztlp".to_string()];
+        let conf = generate_resolved_conf("127.0.0.53", 5353, &zones);
+        let domains_line = conf
+            .lines()
+            .find(|l| l.starts_with("Domains="))
+            .expect("conf must contain a Domains= line");
+        // The renderer should emit both ~ztlp and ~. for the root domain.
+        assert!(
+            domains_line.contains("~ztlp"),
+            "Domains= line must include ~ztlp: {domains_line}"
+        );
+        assert!(
+            domains_line.contains("~."),
+            "Domains= line must include ~. for root routing: {domains_line}"
+        );
+    }
+
+    #[test]
+    fn sec_pr216_cr2_renderer_emits_tilde_prefixed_root() {
+        // Callers might pass '~.' as well — should deduplicate correctly.
+        let zones = vec!["~.".to_string(), "defcon.ztlp".to_string()];
+        let conf = generate_resolved_conf("127.0.0.53", 5353, &zones);
+        let domains_line = conf
+            .lines()
+            .find(|l| l.starts_with("Domains="))
+            .expect("conf must contain a Domains= line");
+        // Should have exactly one '~.' entry, not duplicated.
+        let tilde_dot_count = domains_line.matches("~.").count();
+        assert_eq!(
+            tilde_dot_count, 1,
+            "Domains= line must have exactly one ~. entry: {domains_line}"
+        );
     }
 }

@@ -16,7 +16,7 @@
 //! Nothing here is reachable from the macOS LaunchDaemon path or the Linux
 //! systemd installer; their behavior is byte-identical to before.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // ─── Locations ──────────────────────────────────────────────────────────────
 
@@ -149,10 +149,25 @@ pub fn nrpt_zones_with_umbrella(configured: &[String]) -> Vec<String> {
 
 /// Re-apply the token ACL every 30s while the service runs, so a user who
 /// logs on AFTER the service started (boot autostart precedes logon) still
-/// gets read access. `console_user_name()` is `None` before logon, which made
-/// the one-shot startup grant a silent no-op (PR #114 review). Single thread
-/// per process; the ACL action is idempotent. No-op off Windows.
+/// gets read access. SEC-181 (CR-172) extends this from grant-only to
+/// rotate-on-change: when the console user changes or logs out, the bearer
+/// is rotated (delete + regenerate) and the live in-memory value handed to
+/// `on_rotate` so the daemon's control gate stops accepting the old bearer
+/// immediately. Mirrors Linux SEC-77's `spawn_token_share_refresher_with_hook`.
 pub fn spawn_token_acl_refresher(token_path: std::path::PathBuf) {
+    spawn_token_acl_refresher_with_hook(token_path, |_| {});
+}
+
+/// SEC-181 (CR-172): like [`spawn_token_acl_refresher`], but invokes
+/// `on_rotate` with the NEW bearer value after every successful rotation, so
+/// the daemon can swap the live value its control gate compares against
+/// (the gate reads the in-memory bearer, not the file — without this the
+/// rotated file would not revoke anything). The hook runs on the refresher
+/// thread; it must not block.
+pub fn spawn_token_acl_refresher_with_hook(
+    token_path: std::path::PathBuf,
+    on_rotate: impl Fn(String) + Send + Sync + 'static,
+) {
     #[cfg(windows)]
     {
         static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -162,21 +177,55 @@ pub fn spawn_token_acl_refresher(token_path: std::path::PathBuf) {
         let _ = std::thread::Builder::new()
             .name("ztlp-token-acl".into())
             .spawn(move || {
-                let mut last: Option<String> = None;
+                // Mirror Linux PR #206: start at the sentinel, not None. A
+                // token file that already exists was shared with SOME user in
+                // a previous run, so the first observed user is a CHANGE.
+                let mut last: Option<String> = if token_path.exists() {
+                    Some("\u{0}unshared".to_string())
+                } else {
+                    None
+                };
                 loop {
                     let now = console_user_name();
-                    if now != last {
-                        if now.is_some() {
+                    match plan_token_session_change(last.as_deref(), now.as_deref()) {
+                        TokenSessionChange::RotateAndRegrant
+                        | TokenSessionChange::RotateAndRevoke => {
+                            match rotate_token_for_console_user_change(&token_path) {
+                                Ok(new_token) => {
+                                    on_rotate(new_token);
+                                    if now.is_some() {
+                                        token_acl_grant_for_current_console_user(&token_path);
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "Windows: token rotation on console-user change failed: {e}"
+                                    );
+                                    if now.is_some() {
+                                        // Fall back to the old re-grant so the
+                                        // new user is never locked out.
+                                        WindowsAction::TokenGuiReadable(token_path.clone())
+                                            .execute();
+                                    }
+                                }
+                            }
+                        }
+                        TokenSessionChange::GrantOnly => {
+                            // First login: no rotation needed, just grant.
                             WindowsAction::TokenGuiReadable(token_path.clone()).execute();
                         }
-                        last = now;
+                        TokenSessionChange::Nothing => {}
                     }
+                    last = now;
                     std::thread::sleep(std::time::Duration::from_secs(30));
                 }
             });
     }
     #[cfg(not(windows))]
-    let _ = token_path;
+    {
+        let _ = token_path;
+        let _ = on_rotate;
+    }
 }
 
 /// Startup actions for the UNENROLLED STANDBY service (no identity, hence
@@ -363,6 +412,132 @@ fn token_acl_grant_argv(
         }
         (None, None) => None,
     }
+}
+
+/// SEC-181 (CR-172): revoke every token ACL entry from the file before
+/// granting access to a new console user. `/reset` restores inherited ACEs,
+/// while `/inheritance:r` removes them again; `/grant:r` only replaces the
+/// explicitly named principal and otherwise leaves prior explicit user ACEs
+/// intact. Combining both resets removes former users' explicit grants.
+pub fn token_acl_reset_argv(path_str: &str) -> Vec<String> {
+    vec![
+        "icacls".to_string(),
+        path_str.to_string(),
+        "/reset".to_string(),
+        "/inheritance:r".to_string(),
+    ]
+}
+
+/// SEC-181 (CR-172): the replacement DACL for the intended principals only:
+/// LocalSystem, Administrators, and the current console user SID. This is
+/// the Windows analogue of Linux SEC-77's delete-and-regenerate rotation:
+/// the old bearer is invalidated by the daemon and every prior explicit user
+/// grant is removed with the token file / DACL reset.
+pub fn token_acl_current_user_argv(path_str: &str, current_user_sid: &str) -> Vec<String> {
+    vec![
+        "icacls".to_string(),
+        path_str.to_string(),
+        "/inheritance:r".to_string(),
+        "/grant:r".to_string(),
+        "*S-1-5-18:F".to_string(),
+        "/grant:r".to_string(),
+        "Administrators:F".to_string(),
+        "/grant:r".to_string(),
+        format!("*{current_user_sid}:R"),
+    ]
+}
+
+/// SEC-181 (CR-172): pure decision function for a console-user change.
+/// Mirrors Linux `plan_session_change`, but uses the console-user lookup
+/// result rather than a graphical-session lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenSessionChange {
+    /// Previous console user changed: rotate/revoke the old bearer and grant
+    /// only to the new user.
+    RotateAndRegrant,
+    /// Previous console user logged out: rotate/revoke the old bearer and
+    /// leave the token service-only.
+    RotateAndRevoke,
+    /// First console user seen by this process: grant to that user.
+    GrantOnly,
+    /// No console-user change.
+    Nothing,
+}
+
+pub fn plan_token_session_change(
+    previous: Option<&str>,
+    current: Option<&str>,
+) -> TokenSessionChange {
+    match (previous, current) {
+        (Some(prev), Some(cur)) if prev != cur => TokenSessionChange::RotateAndRegrant,
+        (Some(_), None) => TokenSessionChange::RotateAndRevoke,
+        (None, Some(_)) => TokenSessionChange::GrantOnly,
+        _ => TokenSessionChange::Nothing,
+    }
+}
+
+/// SEC-181 (CR-172): rotate a Windows service bearer by deleting the old
+/// file and regenerating it through the common daemon helper. This mirrors
+/// Linux `rotate_token_for_session_change`. The returned value is installed
+/// into the daemon's live expected-token mutex, so a copied bearer held by
+/// a former console user stops working immediately.
+#[cfg(windows)]
+pub fn rotate_token_for_console_user_change(token: &Path) -> Result<String, String> {
+    if token.exists() {
+        std::fs::remove_file(token)
+            .map_err(|e| format!("cannot remove old token for rotation: {e}"))?;
+    }
+    super::daemon::ensure_token_file(token).map_err(|e| format!("cannot regenerate token: {e}"))
+}
+
+/// Run a best-effort privileged argv command, logging failures without
+/// crashing the service.
+#[cfg(windows)]
+fn run_best_effort_command(argv: &[String], description: &str) -> bool {
+    use tracing::warn;
+    let (program, args) = argv.split_first().expect("argv must contain program");
+    match std::process::Command::new(program).args(args).output() {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            warn!(
+                "Windows: {description} exited {:?}: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            false
+        }
+        Err(e) => {
+            warn!("Windows: failed to spawn {description}: {e}");
+            false
+        }
+    }
+}
+
+/// SEC-181 (CR-172): replace the token DACL after rotation. Reset first,
+/// then grant SYSTEM/Administrators/current SID only.
+#[cfg(windows)]
+fn reset_and_grant_token(path: &Path, current_user_sid: &str) -> bool {
+    let path_str = path.to_string_lossy().into_owned();
+    let reset = token_acl_reset_argv(&path_str);
+    let grant = token_acl_current_user_argv(&path_str, current_user_sid);
+    run_best_effort_command(&reset, "token ACL reset")
+        && run_best_effort_command(&grant, "current-user token ACL grant")
+}
+
+/// SEC-181 (CR-172): resolve the console user's SID and reapply the file
+/// ACL. Returns `true` when the intended current-user grant was installed.
+#[cfg(windows)]
+fn token_acl_grant_for_current_console_user(path: &Path) -> bool {
+    let Some(user) = console_user_name() else {
+        return false;
+    };
+    let Some(sid) = console_user_sid(&user) else {
+        // A name-only grant cannot establish that it targets the same SID as
+        // any prior explicit grant, so fail closed rather than broadening or
+        // preserving stale access.
+        return false;
+    };
+    reset_and_grant_token(path, &sid)
 }
 
 /// Best-effort resolution of the interactive console user's `DOMAIN\User`
@@ -662,6 +837,58 @@ mod tests {
         // layout must never be chosen.
         let spoof = " USERNAME  ID  STATE\n Active  2  Disc\n";
         assert_eq!(parse_query_user_active(spoof), None);
+    }
+
+    #[test]
+    fn sec181_token_session_change_plans_rotation_and_revocation() {
+        assert_eq!(
+            plan_token_session_change(Some("alice"), Some("bob")),
+            TokenSessionChange::RotateAndRegrant
+        );
+        assert_eq!(
+            plan_token_session_change(Some("alice"), None),
+            TokenSessionChange::RotateAndRevoke
+        );
+        assert_eq!(
+            plan_token_session_change(None, Some("alice")),
+            TokenSessionChange::GrantOnly
+        );
+        assert_eq!(
+            plan_token_session_change(Some("alice"), Some("alice")),
+            TokenSessionChange::Nothing
+        );
+        assert_eq!(
+            plan_token_session_change(None, None),
+            TokenSessionChange::Nothing
+        );
+    }
+
+    #[test]
+    fn sec181_existing_token_uses_sentinel_for_first_console_user_change() {
+        // Pure sentinel decision matching the refresher's start state:
+        // an existing token on disk is treated as previously shared.
+        let sentinel = Some("\u{0}unshared");
+        assert_eq!(
+            plan_token_session_change(sentinel, Some("alice")),
+            TokenSessionChange::RotateAndRegrant
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn sec181_acl_argv_resets_and_grants_only_current_sid() {
+        let path = r"C:\ProgramData\ZTLP\.ztlp\agent.token";
+        let reset = token_acl_reset_argv(path);
+        assert!(reset.contains(&"/reset".to_string()));
+        assert!(reset.contains(&"/inheritance:r".to_string()));
+        let grant = token_acl_current_user_argv(path, "S-1-5-21-1000-1000-1000-1001");
+        assert!(grant.contains(&"*S-1-5-18:F".to_string()));
+        assert!(grant.contains(&"Administrators:F".to_string()));
+        assert!(grant.contains(&"*S-1-5-21-1000-1000-1000-1001:R".to_string()));
+        // The grant command itself must not contain any old user name.
+        assert!(!grant
+            .iter()
+            .any(|a| a.contains("alice") || a.contains("bob")));
     }
 
     #[test]

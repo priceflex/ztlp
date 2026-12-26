@@ -102,6 +102,16 @@ pub type Result<T> = std::result::Result<T, CertMintError>;
 /// a leaked leaf can't be replayed forever.
 pub const LEAF_VALIDITY_DAYS: i64 = 90;
 
+/// SEC-188: minimum requested leaf validity (days). Guards against a
+/// zero/negative/absurdly-short `--days` producing a certificate that is
+/// already expired at issuance (or a same-second validity window).
+pub const MIN_LEAF_VALIDITY_DAYS: i64 = 1;
+
+/// SEC-188: maximum requested leaf validity (days). Bounds the supported
+/// administrative lifetime; anything longer must go through an explicit
+/// operator decision, not a typo'd `--days 99999`.
+pub const MAX_LEAF_VALIDITY_DAYS: i64 = 825;
+
 /// The on-disk intermediate CA, loaded into memory and used to sign leaves.
 ///
 /// Construct via [`IntermediateCa::load_from_dir`] (production) or
@@ -276,12 +286,42 @@ impl IntermediateCa {
     /// — the intermediate key never leaves the broker. In direct mode the
     /// leaf is signed locally with `issuer_key` (single-user / admin / test).
     pub fn mint_leaf(&self, hostname: &str) -> Result<MintedLeaf> {
+        self.mint_leaf_with_validity(hostname, LEAF_VALIDITY_DAYS)
+    }
+
+    /// SEC-188: mint a leaf with an explicitly requested validity period.
+    ///
+    /// `days` is enforced against [`MIN_LEAF_VALIDITY_DAYS`] and
+    /// [`MAX_LEAF_VALIDITY_DAYS`] BEFORE signing, so a request outside the
+    /// supported bounds fails instead of silently producing a different
+    /// lifetime. The signed certificate's `not_after` is derived from
+    /// `days` — callers can read the real expiry back off the minted cert
+    /// (see [`MintedLeaf::not_after_unix`]) instead of reporting a
+    /// separately computed value.
+    ///
+    /// GH-133 broker mode: the broker mints with its own fixed validity;
+    /// a non-default `days` request in broker mode is rejected rather than
+    /// silently ignored (the broker cannot honour it).
+    pub fn mint_leaf_with_validity(&self, hostname: &str, days: i64) -> Result<MintedLeaf> {
         validate_sni_hostname(hostname)?;
+        if !(MIN_LEAF_VALIDITY_DAYS..=MAX_LEAF_VALIDITY_DAYS).contains(&days) {
+            return Err(CertMintError::InvalidHostname(format!(
+                "requested validity {days} days is outside the supported bounds \
+                 [{MIN_LEAF_VALIDITY_DAYS}, {MAX_LEAF_VALIDITY_DAYS}]"
+            )));
+        }
 
         // GH-133 broker mode: ask the root broker to sign the leaf. The
         // intermediate key stays inside the broker; only the leaf key + cert
         // PEM come back.
         if let Some(broker) = &self.broker {
+            if days != LEAF_VALIDITY_DAYS {
+                return Err(CertMintError::Pem(format!(
+                    "broker mode mints a fixed {LEAF_VALIDITY_DAYS}-day leaf; requested \
+                     {days} days cannot be honoured (SEC-188: refuse rather than silently \
+                     issue a different validity)"
+                )));
+            }
             return self.mint_via_broker(broker, hostname);
         }
 
@@ -310,19 +350,25 @@ impl IntermediateCa {
 
         let now = time::OffsetDateTime::now_utc();
         params.not_before = now - time::Duration::hours(1); // tolerance for clock skew
-        params.not_after = now + time::Duration::days(LEAF_VALIDITY_DAYS);
+                                                            // SEC-188: the REQUESTED lifetime drives the signed certificate's
+                                                            // not_after — never a hardcoded constant the caller didn't ask for.
+        params.not_after = now + time::Duration::days(days);
 
         let leaf = params.signed_by(&leaf_key, &self.issuer_cert, issuer_key)?;
 
         let leaf_pem = leaf.pem();
         let chain_pem = format!("{}{}", leaf_pem, self.issuer_pem);
         let key_pem = leaf_key.serialize_pem();
+        // rcgen 0.13: signed_by returns the Certificate itself; the validity
+        // window we just set lives on its params.
+        let not_after_unix = leaf.params().not_after.unix_timestamp();
 
         Ok(MintedLeaf {
             hostname: hostname.to_string(),
             leaf_pem,
             chain_pem,
             key_pem,
+            not_after_unix,
         })
     }
 
@@ -342,11 +388,19 @@ impl IntermediateCa {
         let (leaf_pem, key_pem) = crate::agent::port_broker::request_mint(&broker.socket, hostname)
             .map_err(|e| CertMintError::Pem(format!("broker mint: {e}")))?;
         let chain_pem = format!("{}{}", leaf_pem, self.issuer_pem);
+        // SEC-188: parse the broker-returned leaf to read its real
+        // not_after — broker mode only mints the default 90-day validity
+        // (enforced by the caller), but the index must still reflect the
+        // certificate that was actually signed, not a computed guess.
+        let not_after_unix = parse_pem_not_after_unix(&leaf_pem).unwrap_or_else(|| {
+            time::OffsetDateTime::now_utc().unix_timestamp() + LEAF_VALIDITY_DAYS * 86400
+        });
         Ok(MintedLeaf {
             hostname: hostname.to_string(),
             leaf_pem,
             chain_pem,
             key_pem,
+            not_after_unix,
         })
     }
 
@@ -371,6 +425,10 @@ pub struct MintedLeaf {
     pub chain_pem: String,
     /// PEM of the leaf's PKCS#8 EC private key.
     pub key_pem: String,
+    /// SEC-188: the signed certificate's actual `not_after` (unix seconds).
+    /// Derived from the certificate itself at mint time so callers report
+    /// the REAL expiry instead of a separately computed guess.
+    pub not_after_unix: i64,
 }
 
 impl MintedLeaf {
@@ -431,6 +489,22 @@ impl MintedLeaf {
             signing_key,
         )))
     }
+}
+
+/// SEC-188: Parse the `notAfter` of a PEM certificate and return it as
+/// unix seconds. Used by the broker-mint path (which only receives PEM
+/// bytes back) to record the certificate's REAL expiry. Returns `None`
+/// when the PEM cannot be parsed — callers decide the fallback.
+fn parse_pem_not_after_unix(pem: &str) -> Option<i64> {
+    // rcgen 0.13 has no PEM→Certificate constructor that exposes validity;
+    // parse the DER directly with x509-parser (already a declared dep).
+    let der = rustls_pemfile::certs(&mut pem.as_bytes())
+        .next()
+        .transpose()
+        .ok()??
+        .into_owned();
+    let (_remainder, cert) = x509_parser::parse_x509_certificate(&der).ok()?;
+    Some(cert.validity().not_after.to_datetime().unix_timestamp())
 }
 
 /// SEC-171 (CR-162): write `contents` to `path` atomically with owner-only

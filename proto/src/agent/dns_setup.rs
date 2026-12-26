@@ -69,10 +69,25 @@ pub struct DnsSetupResult {
 ///
 /// `listen_addr` is the agent's DNS resolver address (e.g., "127.0.0.53:5353").
 /// `zones` is the list of ZTLP zones + custom domains to forward.
+///
+/// SEC-190: Before installing the endpoint into host DNS, verifies that the
+/// configured endpoint is actually listening (i.e., the agent's resolver owns
+/// it). If another local process occupies the port, the agent's bind would
+/// have fallen back to a different port — persisting the configured endpoint
+/// would forward queries to the wrong process. Returns an error in that case
+/// so the operator can re-run dns-setup after the agent is (re)started.
+///
+/// Use [`setup_dns_prepare`] for machine startup paths that intentionally
+/// write resolver configuration before the per-user resolver has bound its
+/// endpoint.
 pub fn setup_dns(
     listen_addr: &str,
     zones: &[String],
 ) -> Result<DnsSetupResult, Box<dyn std::error::Error>> {
+    // SEC-190: Fail before mutating host DNS config if the configured
+    // endpoint is not actually served by a live resolver.
+    verify_dns_endpoint_live(listen_addr)?;
+
     // SEC-174 (CR-166): validate every zone at the SHARED setup API before
     // any backend renders it. A zone with embedded newlines or other
     // control characters could inject privileged resolver assignments
@@ -92,6 +107,43 @@ pub fn setup_dns(
         }
         validate_dns_zone(zone)?;
     }
+
+    setup_dns_internal(listen_addr, zones)
+}
+
+/// Prepare system DNS forwarding without probing a live endpoint.
+///
+/// This is the trusted installation path for machine startup. The caller is
+/// privileged and is configuring the endpoint that a later resolver process
+/// will bind; interactive DNS setup must keep using [`setup_dns`], which
+/// verifies the live endpoint before mutating host DNS.
+pub fn setup_dns_prepare(
+    listen_addr: &str,
+    zones: &[String],
+) -> Result<DnsSetupResult, Box<dyn std::error::Error>> {
+    setup_dns_internal(listen_addr, zones)
+}
+
+/// Configure system DNS without probing the endpoint first.
+///
+/// DEPRECATED: Prefer [`setup_dns_prepare`] for machine startup paths or
+/// [`setup_dns`] for interactive setup. This alias exists for callers that
+/// already own the DNS socket and need the historical name.
+#[deprecated(
+    note = "use setup_dns_prepare for machine startup, or setup_dns for interactive setup"
+)]
+pub fn setup_dns_without_probe(
+    listen_addr: &str,
+    zones: &[String],
+) -> Result<DnsSetupResult, Box<dyn std::error::Error>> {
+    setup_dns_prepare(listen_addr, zones)
+}
+
+/// Internal implementation shared by setup_dns and setup_dns_without_probe.
+fn setup_dns_internal(
+    listen_addr: &str,
+    zones: &[String],
+) -> Result<DnsSetupResult, Box<dyn std::error::Error>> {
     let backend = detect_backend();
     info!("detected DNS backend: {:?}", backend);
 
@@ -100,6 +152,113 @@ pub fn setup_dns(
         DnsBackend::ResolvConf => setup_resolv_conf(listen_addr),
         DnsBackend::MacOsResolver => setup_macos_resolver(listen_addr, zones),
         DnsBackend::Unknown => Err("cannot detect DNS backend; configure manually".into()),
+    }
+}
+
+/// SEC-190: Verify that a UDP endpoint is actually listening before it is
+/// installed into host DNS forwarding configuration.
+///
+/// Sends a minimal DNS A-query for a reserved test name to the endpoint and
+/// requires any well-formed UDP reply. A timeout or ICMP-level failure means
+/// nothing owns the endpoint (the agent's bind fell back to another port, or
+/// the resolver is not running), so installing this endpoint would forward
+/// ZTLP queries into the void — or, worse, into an unrelated local process
+/// that squatted on the port.
+///
+/// Returns `Ok(())` when the endpoint answers, `Err` with operator guidance
+/// otherwise. Pure network probe; no filesystem or root required.
+pub fn verify_dns_endpoint_live(listen_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let target = build_dns_probe_target(listen_addr)?;
+
+    // Minimal DNS query: header + QNAME for "ztlp-sec190-probe" + QTYPE A.
+    // Any reply at all (even SERVFAIL/NXDOMAIN) proves something is serving
+    // DNS on this endpoint; we do not validate the answer content.
+    let mut query: Vec<u8> = vec![
+        0xAB, 0xCD, // ID (arbitrary)
+        0x01, 0x00, // flags: standard query, recursion desired
+        0x00, 0x01, // QDCOUNT = 1
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // AN/NS/ARCOUNT = 0
+    ];
+    for label in "ztlp-sec190-probe".split('-') {
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.push(0x00); // root label
+    query.extend_from_slice(&[0x00, 0x01]); // QTYPE A
+    query.extend_from_slice(&[0x00, 0x01]); // QCLASS IN
+
+    let target = build_dns_probe_target(listen_addr)
+        .map_err(|e| format!("invalid DNS endpoint {listen_addr:?}: {e}"))?;
+
+    // Bind an ephemeral local socket in the SAME family as the target so IPv6
+    // probes work on systems where binding 0.0.0.0 prevents IPv6 replies.
+    // SEC-190 review #3 fix: use dns_probe_bind_addr instead of hardcoded
+    // "0.0.0.0:0" so the probe socket's address family matches the target.
+    let bind_addr = dns_probe_bind_addr(target);
+    let probe = std::net::UdpSocket::bind(bind_addr)
+        .map_err(|e| format!("DNS endpoint probe bind failed: {e}"))?;
+    probe
+        .set_read_timeout(Some(std::time::Duration::from_millis(750)))
+        .map_err(|e| format!("DNS endpoint probe timeout setup failed: {e}"))?;
+    probe
+        .send_to(&query, target)
+        .map_err(|e| format!("DNS endpoint probe send to {target} failed: {e}"))?;
+
+    let mut buf = [0u8; 512];
+    match probe.recv_from(&mut buf) {
+        Ok((len, from)) => {
+            // SEC-190: Verify the reply is from the expected endpoint and is a
+            // valid DNS response to our query. This prevents accepting replies
+            // from other DNS servers that might be listening on the same port.
+            // For wildcard targets (0.0.0.0 or ::), accept replies from loopback
+            // addresses since the kernel may source them from 127.0.0.1 even
+            // when we sent to the wildcard address.
+            let expected_ip = if target.ip().is_unspecified() {
+                if target.is_ipv4() {
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                } else {
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                }
+            } else {
+                target.ip()
+            };
+            if (from.ip() != expected_ip && from.ip() != target.ip())
+                || from.port() != target.port()
+            {
+                return Err(format!(
+                    "DNS endpoint probe got reply from unexpected address {from} (expected {target})"
+                )
+                .into());
+            }
+            // Validate minimum DNS response header (12 bytes) and that it's a response
+            if len < 12 {
+                return Err("DNS endpoint probe reply too short to be valid DNS".into());
+            }
+            // Check that the ID matches our query (first 2 bytes)
+            if buf[0] != 0xAB || buf[1] != 0xCD {
+                return Err("DNS endpoint probe reply ID does not match query".into());
+            }
+            // Check QR bit (response flag) - bit 15 of flags should be 1 for responses
+            if buf[2] & 0x80 == 0 {
+                return Err("DNS endpoint probe reply is not a response (QR bit not set)".into());
+            }
+            info!("SEC-190: DNS endpoint {target} verified live (reply from {from})",);
+            Ok(())
+        }
+        Err(e)
+            if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::TimedOut =>
+        {
+            Err(format!(
+                "DNS endpoint {target} did not answer within 750ms — \
+                 the agent's resolver is not listening there (port occupied? agent \
+                 fell back to another port?). Start/restart the agent, then re-run \
+                 dns-setup so host DNS points at the endpoint the agent actually \
+                 bound. (SEC-190)"
+            )
+            .into())
+        }
+        Err(e) => Err(format!("DNS endpoint probe to {target} failed: {e}").into()),
     }
 }
 
@@ -737,6 +896,50 @@ pub fn install_service(ztlp_binary: &str) -> Result<(PathBuf, String), Box<dyn s
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
+/// Build a DNS resolver target address from a listen address string.
+///
+/// SEC-190 review #3 fix: preserve IPv6 addressing by using a typed SocketAddr
+/// instead of rebuilding it without brackets. This ensures `[::1]:15353` parses
+/// correctly instead of producing the invalid `::1:15353`.
+///
+/// Also selects a matching local socket family (IPv4 vs IPv6) for the probe
+/// socket instead of always binding `0.0.0.0:0`, so IPv6 probes work on systems
+/// where binding the IPv4 wildcard prevents IPv6 replies.
+pub fn build_dns_probe_target(
+    listen_addr: &str,
+) -> Result<std::net::SocketAddr, Box<dyn std::error::Error>> {
+    // Try to parse as SocketAddr first (handles [::1]:15353, 127.0.0.1:5353)
+    if let Ok(sock_addr) = listen_addr.parse::<std::net::SocketAddr>() {
+        return Ok(sock_addr);
+    }
+
+    // Try host:port format (handles 127.0.0.53:5353, localhost:53)
+    if let Some((host, port_str)) = listen_addr.rsplit_once(':') {
+        let port: u16 = port_str.parse()?;
+        // For IPv6 without brackets, try wrapping it
+        if host.contains(':') && !host.starts_with('[') {
+            let bracketed = format!("[{host}]:{port}");
+            return Ok(bracketed.parse()?);
+        }
+        // For IPv4 or hostname, parse directly
+        return Ok(format!("{host}:{port}").parse()?);
+    }
+
+    Err(format!("cannot parse DNS endpoint: {listen_addr}").into())
+}
+
+/// Select the appropriate bind address for a DNS probe socket.
+///
+/// Returns the IPv4 or IPv6 wildcard address matching the target's family,
+/// so the probe socket can receive replies from the correct protocol family.
+pub fn dns_probe_bind_addr(target: std::net::SocketAddr) -> std::net::SocketAddr {
+    if target.is_ipv4() {
+        std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
+    } else {
+        std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
+    }
+}
+
 /// Parse a listen address string into (ip, port).
 fn parse_listen_addr(addr: &str) -> Result<(String, u16), Box<dyn std::error::Error>> {
     // Try to parse as SocketAddr first
@@ -956,6 +1159,95 @@ mod tests {
                 zone
             );
         }
+    }
+
+    // ── SEC-190: DNS endpoint ownership verification ───────────────────
+
+    /// SEC-190: Verify verify_dns_endpoint_live rejects a dead endpoint.
+    ///
+    /// We bind an ephemeral socket, get its address, then immediately drop
+    /// it. Probing that address should fail (timeout or connection refused),
+    /// proving the verification catches dead endpoints.
+    #[test]
+    fn test_sec190_verify_dns_endpoint_live_rejects_dead() {
+        // Bind an ephemeral UDP socket to get a free port, then drop it.
+        let ephemeral = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = ephemeral.local_addr().unwrap();
+        drop(ephemeral);
+
+        // Now probe the dead endpoint. It should fail (timeout).
+        let result = verify_dns_endpoint_live(&format!("127.0.0.1:{}", addr.port()));
+        assert!(
+            result.is_err(),
+            "dead endpoint {} should be rejected, got Ok",
+            addr
+        );
+    }
+
+    /// SEC-190: Verify verify_dns_endpoint_live accepts a live DNS server.
+    ///
+    /// We start a minimal UDP "DNS server" that echoes any datagram back,
+    /// then verify the probe succeeds.
+    #[test]
+    fn test_sec190_verify_dns_endpoint_live_accepts_live() {
+        use std::net::UdpSocket;
+
+        // Start a minimal UDP server that echoes back.
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        // Spawn a thread to echo one datagram.
+        // SEC-190: The echo server must return a valid DNS response (with QR bit set)
+        // to pass the probe's response validation.
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            if let Ok((n, src)) = server.recv_from(&mut buf) {
+                if n >= 12 {
+                    // Set QR bit (bit 15 of flags) to indicate this is a response.
+                    // Flags are at bytes 2-3; QR bit is the high bit of byte 2.
+                    buf[2] |= 0x80;
+                    let _ = server.send_to(&buf[..n], src);
+                }
+            }
+        });
+
+        // Give the server a moment to start.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // Probe the live endpoint.
+        let result = verify_dns_endpoint_live(&format!("127.0.0.1:{}", server_addr.port()));
+        assert!(
+            result.is_ok(),
+            "live endpoint {} should be accepted, got Err: {:?}",
+            server_addr,
+            result.err()
+        );
+
+        let _ = handle.join();
+    }
+
+    /// SEC-190: Verify setup_dns calls verify_dns_endpoint_live before mutating.
+    ///
+    /// This is a structural test: we verify the function exists and is called
+    /// at the top of setup_dns. (We can't easily test the full setup_dns path
+    /// without root or mocking the filesystem, but we can verify the gate
+    /// function is wired in by checking it rejects a dead endpoint.)
+    #[test]
+    fn test_sec190_setup_dns_gates_on_endpoint_verification() {
+        // Use a definitely-dead endpoint (port 1 on loopback, nothing listening).
+        let result = setup_dns("127.0.0.1:1", &["ztlp".to_string()]);
+        assert!(
+            result.is_err(),
+            "setup_dns with dead endpoint should fail at verification gate"
+        );
+        // The error should mention the endpoint or SEC-190.
+        let err_msg = format!("{}", result.unwrap_err());
+        assert!(
+            err_msg.contains("127.0.0.1:1")
+                || err_msg.contains("SEC-190")
+                || err_msg.contains("did not answer"),
+            "error should reference the dead endpoint or SEC-190, got: {err_msg}"
+        );
     }
 
     // ── SEC-174 (CR-166): zone injection validation ────────────────────

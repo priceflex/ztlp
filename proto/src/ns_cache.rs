@@ -93,16 +93,129 @@ fn serial_path(dir: &Path, name: &str, type_byte: u8) -> PathBuf {
 }
 
 /// Write via a temp file + rename so a crash never leaves a half file.
+///
+/// SEC-194: the temp file name includes the calling thread's id AND a
+/// process-unique counter, so two concurrent writers (threads or
+/// processes) never collide on the same temp path — a collision would
+/// let one writer rename away the other's in-flight temp file.
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!(
+        "tmp-{}-{}-{:?}",
+        std::process::id(),
+        seq,
+        std::thread::current().id()
+    ));
+    // SEC-194 review fix: clean up temp file on ANY failure (write OR rename).
+    // Previously only rename errors were cleaned up, so write failures leaked
+    // unique temp files on every retry.
+    std::fs::write(&tmp, bytes).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
 }
 
+/// SEC-194: serialize one cache slot's compare-and-replace across threads
+/// and processes.
+///
+/// Acquires an EXCLUSIVE advisory lock (`flock(LOCK_EX)`) on
+/// `<dir>/<stem>.lock` for the duration of the critical section. The lock
+/// file is advisory: it serializes cooperating writers on this host, which
+/// is exactly the rollback race (two concurrent lookups for the same
+/// name/type comparing the watermark before either writes). The lock is
+/// released when the returned guard is dropped.
+///
+/// Implementation note: the actual `flock` calls live in the `slot_lock`
+/// submodule below, which carries `#[allow(unsafe_code)]` to lift the
+/// crate-level deny for this bounded, documented unsafe surface only.
+mod slot_lock {
+    #![allow(unsafe_code)]
+
+    use std::path::Path;
+
+    /// RAII guard holding the locked file. Dropping it releases the lock
+    /// (best-effort; the fd close releases it regardless).
+    pub(crate) struct SlotLock {
+        #[allow(dead_code)] // held alive for the lock's duration
+        file: std::fs::File,
+    }
+
+    impl Drop for SlotLock {
+        fn drop(&mut self) {
+            // Best-effort unlock; the fd close releases the lock anyway.
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                // SAFETY: `self.file` is a valid open fd for the duration of
+                // this method; `LOCK_UN` on it can only fail (e.g. EBADF if
+                // someone closed it behind us), which we ignore — the fd close
+                // that follows releases the lock regardless.
+                let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+            }
+        }
+    }
+
+    /// Acquire an exclusive advisory lock for one cache slot.
+    #[cfg(unix)]
+    pub(crate) fn lock_slot_exclusive(
+        dir: &Path,
+        name: &str,
+        type_byte: u8,
+    ) -> std::io::Result<SlotLock> {
+        use std::os::fd::AsRawFd;
+        std::fs::create_dir_all(dir)?;
+        let lock_path = dir.join(format!("{}.lock", crate::ns_cache::stem(name, type_byte)));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        // Blocking exclusive advisory lock: blocks until acquired, then held
+        // until the guard drops.
+        // SAFETY: `file` is a valid open fd obtained immediately above; flock
+        // takes no memory the caller must keep alive beyond the fd.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(SlotLock { file })
+    }
+
+    /// Non-Unix fallback — no advisory flock available, so the lock guard is
+    /// a no-op (single-process semantics; the unique temp-file names in
+    /// `write_atomic` still prevent temp collisions).
+    #[cfg(not(unix))]
+    pub(crate) fn lock_slot_exclusive(
+        dir: &Path,
+        name: &str,
+        type_byte: u8,
+    ) -> std::io::Result<SlotLock> {
+        std::fs::create_dir_all(dir)?;
+        let lock_path = dir.join(format!("{}.lock", crate::ns_cache::stem(name, type_byte)));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        Ok(SlotLock { file })
+    }
+}
+
+use slot_lock::lock_slot_exclusive;
+
 /// Verify `raw` (`Record.encode` bytes) and store it, refusing a lower
 /// serial than one already accepted for the same name and type.
+///
+/// SEC-194: the watermark comparison AND both file replacements happen
+/// under one slot lock, so a concurrent older insertion that passed the
+/// comparison before a newer one cannot finish afterwards and restore the
+/// older watermark + record (rollback). The lock is held across the whole
+/// critical section; temp files are unique per writer (see
+/// [`write_atomic`]).
 pub fn put(
     dir: &Path,
     raw: &[u8],
@@ -111,6 +224,13 @@ pub fn put(
 ) -> Result<VerifiedRecord, CacheError> {
     let parsed = ns_verify::parse_signed_record(raw).map_err(CacheError::Verify)?;
     let rec = ns_verify::verify(&parsed, anchors, now).map_err(CacheError::Verify)?;
+
+    // SEC-194 review fix: check the readable watermark BEFORE acquiring the
+    // lock. If the lock fails to open, we still reject replayed older records
+    // instead of returning CacheError::Io (which the caller treats as
+    // "keep the record we have", accepting serial 4 over stored serial 5).
+    // The lock is still held for the compare-and-replace to prevent concurrent
+    // rollback races.
     if let Some(stored) = highest_serial_seen(dir, &rec.name, rec.type_byte) {
         if rec.serial < stored {
             return Err(CacheError::Replay {
@@ -119,7 +239,19 @@ pub fn put(
             });
         }
     }
-    std::fs::create_dir_all(dir)?;
+
+    // Serialize the compare-and-replace for this (name, type) slot.
+    let _lock = lock_slot_exclusive(dir, &rec.name, rec.type_byte)?;
+
+    // Re-check watermark under lock to prevent concurrent rollback.
+    if let Some(stored) = highest_serial_seen(dir, &rec.name, rec.type_byte) {
+        if rec.serial < stored {
+            return Err(CacheError::Replay {
+                stored,
+                offered: rec.serial,
+            });
+        }
+    }
     // Watermark first: if the record write fails, a replay is still refused.
     write_atomic(
         &serial_path(dir, &rec.name, rec.type_byte),
@@ -131,6 +263,11 @@ pub fn put(
 
 /// Cached record for `name`/`type_byte`, verified again against `anchors`
 /// at `now`. Expired or tampered entries return `None` and are deleted.
+///
+/// SEC-194: a cached record whose serial is BELOW the accepted watermark
+/// for the slot is refused even if it otherwise verifies — the watermark
+/// is monotonic, so a lower serial is a stale/rolled-back copy (e.g. a
+/// torn concurrent write), never a newer answer.
 pub fn get(
     dir: &Path,
     name: &str,
@@ -140,19 +277,28 @@ pub fn get(
 ) -> Option<VerifiedRecord> {
     let path = rec_path(dir, name, type_byte);
     let raw = std::fs::read(&path).ok()?;
-    let ok = ns_verify::parse_signed_record(&raw)
+    let parsed = ns_verify::parse_signed_record(&raw)
         .ok()
-        .filter(|p| p.name == name && p.type_byte == type_byte)
-        .map(|p| ns_verify::verify(&p, anchors, now));
+        .filter(|p| p.name == name && p.type_byte == type_byte);
+    let Some(parsed) = parsed else {
+        // Unparseable, or a record for a DIFFERENT name/type that shares
+        // this slot's stem: not ours to verify or delete.
+        return None;
+    };
+    // SEC-194: refuse records below the monotonic watermark.
+    if let Some(watermark) = highest_serial_seen(dir, name, type_byte) {
+        if parsed.serial < watermark {
+            return None;
+        }
+    }
+    let ok = ns_verify::verify(&parsed, anchors, now);
     match ok {
-        Some(Ok(rec)) => Some(rec),
+        Ok(rec) => Some(rec),
         // Untrusted signer: trust was withdrawn, but the bytes are genuine;
         // keep the file (trust may come back) and report a miss.
-        Some(Err(ns_verify::NsVerifyError::UntrustedSigner)) => None,
-        // Another name in this slot: not ours to delete.
-        None if ns_verify::parse_signed_record(&raw).is_ok() => None,
+        Err(ns_verify::NsVerifyError::UntrustedSigner) => None,
         // Expired, tampered, or unparseable: delete.
-        _ => {
+        Err(_) => {
             let _ = std::fs::remove_file(&path);
             None
         }

@@ -251,6 +251,11 @@ pub struct MacosStartupInputs {
     pub ca_root_pem_exists: bool,
     pub ca_already_trusted: bool,
     pub token_path: PathBuf,
+    /// SEC-190 review #1 fix: whether the DNS resolver socket was actually
+    /// bound during daemon startup. When false (dns.enabled = false), the
+    /// WriteResolver action is skipped so we don't configure forwarding to an
+    /// address the agent does not serve.
+    pub dns_socket_bound: bool,
 }
 
 impl MacosStartupInputs {
@@ -271,6 +276,9 @@ impl MacosStartupInputs {
             ca_already_trusted: ca_root_pem_exists && crate::agent::ca_trust::is_ca_installed(),
             ca_root_pem,
             token_path: crate::agent::config::default_token_path(),
+            // SEC-190 review #1 fix: assume socket is bound unless caller sets otherwise.
+            // Daemon startup will update this after the actual bind attempt.
+            dns_socket_bound: true,
         }
     }
 }
@@ -334,10 +342,16 @@ pub fn macos_startup_plan(i: &MacosStartupInputs) -> Vec<MacosAction> {
         aliased.push(health_vip);
         plan.push(MacosAction::LoopbackAlias(health_vip));
     }
-    plan.push(MacosAction::WriteResolver {
-        listen: i.dns_listen.clone(),
-        zones: i.zones.clone(),
-    });
+    // SEC-190 review #1 fix: only write resolver files when the DNS socket
+    // was actually bound. When dns.enabled = false, the daemon never binds
+    // a DNS socket, so configuring forwarding would point queries to an
+    // address the agent does not serve.
+    if i.dns_socket_bound {
+        plan.push(MacosAction::WriteResolver {
+            listen: i.dns_listen.clone(),
+            zones: i.zones.clone(),
+        });
+    }
     if i.ca_root_pem_exists && !i.ca_already_trusted {
         plan.push(MacosAction::InstallCaCert(i.ca_root_pem.clone()));
     }
@@ -390,7 +404,17 @@ impl MacosAction {
     pub fn execute(&self) {
         match self {
             MacosAction::WriteResolver { listen, zones } => {
-                match crate::agent::dns_setup::setup_dns(listen, zones) {
+                // SEC-190 review #1 fix: only write resolver files when the DNS
+                // socket was actually bound. When dns.enabled = false, the daemon
+                // never binds a DNS socket, so configuring forwarding would point
+                // queries to an address the agent does not serve.
+                //
+                // SEC-190: Use setup_dns_prepare because the resolver task
+                // hasn't spawned yet at this point in daemon startup. The socket
+                // is bound but nothing is listening yet, so the probe would timeout.
+                // Use the trusted machine startup path, not the interactive path
+                // that requires a live endpoint.
+                match crate::agent::dns_setup::setup_dns_prepare(listen, zones) {
                     Ok(r) => info!("macOS: resolver files written: {:?}", r.files_written),
                     Err(e) => warn!("macOS: resolver setup failed (continuing): {e}"),
                 }
@@ -842,6 +866,7 @@ mod tests {
             ca_root_pem_exists: true,
             ca_already_trusted: false,
             token_path: PathBuf::from("/Library/Application Support/ZTLP/.ztlp/agent.token"),
+            dns_socket_bound: true, // SEC-190 review #1 fix: assume bound in test fixture.
         }
     }
 

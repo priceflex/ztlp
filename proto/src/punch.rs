@@ -1003,9 +1003,16 @@ pub async fn query_ns_for_relays(
 
     let mut buf = vec![0u8; 4096];
 
+    // SEC-198: only accept the relay listing from the SELECTED name server.
+    // Any reachable sender could otherwise supply the first well-formed
+    // packet and have its relay addresses/region labels returned as that
+    // server's discovery result (attacker-chosen relay destinations).
     let recv_loop = async {
         loop {
-            let (n, _from) = sock.recv_from(&mut buf).await?;
+            let (n, from) = sock.recv_from(&mut buf).await?;
+            if from != ns_addr {
+                continue; // unrelated sender — not our answer
+            }
             if n >= 1 && buf[0] == NS_LIST_RELAYS {
                 return Ok::<&[u8], std::io::Error>(&buf[..n]);
             }

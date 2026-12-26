@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.41.0 — 2026-12-26
+
+- **Encrypted Enrollment Wire Protocol (SEC-226, SEC-73, SEC-89):**
+  - Added encrypted `0x26`/`0x27` enrollment wire protocol across NS (Elixir) and proto (Rust) so enrollment handshakes are confidentiality-protected end-to-end.
+- **Anti-Copy-Off Identity Sealing (SEC-227):**
+  - `identity.json` is now sealed with TPM 2.0 on Windows (CNG/PCP), preventing identity file copy-off to other machines.
+  - Added writer audit logging and a new `ztlp identity status` command to surface sealing state and key provenance.
+- **Security Hardening Sweep (PRs #196–#218):**
+  - Resolved 204 MEDIUM and LOW security findings across `proto`, `ns`, `relay`, `gateway`, `admin`, `bootstrap`, `ztlp.net`, `sdk/go`, and `ops/scripts`.
+
 ## v0.40.2 — 2026-12-24
 
 - **Zero-Config Hardware Identity Auto-Enrollment (#195):**

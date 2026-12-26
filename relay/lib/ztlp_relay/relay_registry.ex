@@ -112,8 +112,17 @@ defmodule ZtlpRelay.RelayRegistry do
   """
   @spec get_all() :: [relay_info()]
   def get_all do
-    :ets.tab2list(@table_name)
-    |> Enum.map(&entry_to_map/1)
+    case :ets.whereis(@table_name) do
+      :undefined ->
+        # Table not created yet (cold start / registry not started): treat
+        # as "no known relays" instead of crashing the caller with an
+        # ArgumentError from :ets.tab2list/1.
+        []
+
+      _tid ->
+        :ets.tab2list(@table_name)
+        |> Enum.map(&entry_to_map/1)
+    end
   end
 
   @doc """

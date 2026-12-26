@@ -11696,7 +11696,21 @@ async fn gateway_enroll_exchange(
         "",
         Some(&signing_pubkey),
     );
-    let packet = [&[0x07u8][..], &body].concat();
+    // SEC-226 (SEC-73 + SEC-89): with a pinned NS key (flag 0x10) the gateway
+    // enrollment rides the authenticated encrypted channel (0x26) instead of
+    // plaintext 0x07, so the one-time token (which may embed the reusable
+    // relay registration secret) is never readable on the wire.
+    let (packet, eph_pub, eph_scalar) = match token.ns_key {
+        Some(ns_key) => {
+            let (pkt, pub_, scalar) = ztlp_proto::enroll_crypto::seal_encrypted_enroll_request(
+                &mut rand::thread_rng(),
+                &body,
+                &ns_key,
+            )?;
+            (pkt, Some(pub_), Some(scalar))
+        }
+        None => ([&[0x07u8][..], &body].concat(), None, None),
+    };
     let sock = UdpSocket::bind(if ns_addr.is_ipv6() {
         "[::]:0"
     } else {
@@ -11706,10 +11720,34 @@ async fn gateway_enroll_exchange(
     sock.connect(ns_addr).await?;
     sock.send(&packet).await?;
     let mut buf = vec![0u8; 65535];
-    let reply = match timeout(Duration::from_secs(timeout_secs), sock.recv(&mut buf)).await {
-        Ok(Ok(n)) => &buf[..n],
-        _ => &[][..],
+    let received = match timeout(Duration::from_secs(timeout_secs), sock.recv(&mut buf)).await {
+        Ok(Ok(n)) => n,
+        _ => 0,
     };
+    // Decrypt the 0x27 reply back into the plaintext 0x08 body that
+    // gateway_enroll_outcome/0x07 mapping already understands.
+    //
+    // CodeRabbit #1/#8: when `token.ns_key` is present (the pinned-key path),
+    // a failed `open_encrypted_enroll_response` is an authentication failure
+    // and MUST NOT fall back to parsing the raw bytes. A plaintext `0x08 0x00`
+    // reply would otherwise map to `Reserved` and exit successfully, making
+    // enrollment appear successful even when no reservation was saved. Return
+    // an error instead. Keep raw-response handling only for the unpinned legacy
+    // path (no `ns_key`).
+    let decrypted: Vec<u8> = match (received, eph_pub, eph_scalar, token.ns_key) {
+        (n, Some(pub_), Some(scalar), Some(ns_key)) if n > 0 => {
+            ztlp_proto::enroll_crypto::open_encrypted_enroll_response(
+                &buf[..n],
+                &pub_,
+                &scalar,
+                &ns_key,
+            )
+            .map_err(|e| format!("encrypted enrollment response verification failed: {e}"))?
+        }
+        (n, _, _, _) if n > 0 => buf[..n].to_vec(),
+        _ => vec![],
+    };
+    let reply: &[u8] = &decrypted;
     Ok(gateway_enroll_outcome(reply))
 }
 

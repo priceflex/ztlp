@@ -106,6 +106,11 @@ pub mod dial_orchestrator;
 pub mod enrollment;
 pub mod error;
 pub mod fec;
+// SEC-226 (SEC-73 + SEC-89): encrypted enrollment wire crypto for the
+// 0x26 ENCRYPTED_ENROLL / 0x27 ENCRYPTED_ENROLL_RESPONSE exchange. Pure
+// crypto (no runtime deps beyond the crates already in Cargo.toml), so it is
+// available on every target the lib builds for.
+pub mod enroll_crypto;
 #[allow(unsafe_code)]
 pub mod ffi;
 pub mod gateway_ns_verify;

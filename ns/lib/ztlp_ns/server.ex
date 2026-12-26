@@ -59,7 +59,7 @@ defmodule ZtlpNs.Server do
   use GenServer
   require Logger
 
-  alias ZtlpNs.{Audit, Crypto, EndpointAuth, EndpointStore, Enrollment, NameValidator, Query, Record, RegistrationAuth, RegistrationError, Store, StructuredLog}
+  alias ZtlpNs.{Audit, Crypto, EndpointAuth, EndpointStore, Enrollment, EnrollCrypto, NameValidator, Query, Record, RegistrationAuth, RegistrationError, Store, StructuredLog}
 
   # ── Public API ─────────────────────────────────────────────────────
 
@@ -137,12 +137,19 @@ defmodule ZtlpNs.Server do
               # the rate-limit / oversized-packet silent-drop policy).
               try do
                 reply = process_query(data, {ip, port, socket})
-                # Amplification prevention: for unauthenticated name queries
-                # (0x01), cap response size to request size. Pubkey queries
-                # (0x05) are exempt — they require knowledge of a valid
-                # 32-byte key and are not viable amplification vectors.
-                reply = maybe_truncate_reply(data, reply, request_size)
-                :gen_udp.send(socket, ip, port, reply)
+                
+                # SEC-226 silent-drop contract: an empty reply (<<>> from rejected
+                # encrypted enroll packets) means DO NOT SEND a datagram. An empty
+                # UDP packet is still a reply and would defeat the silent-drop
+                # policy. Skip the send when the handler explicitly drops.
+                if byte_size(reply) > 0 do
+                  # Amplification prevention: for unauthenticated name queries
+                  # (0x01), cap response size to request size. Pubkey queries
+                  # (0x05) are exempt — they require knowledge of a valid
+                  # 32-byte key and are not viable amplification vectors.
+                  reply = maybe_truncate_reply(data, reply, request_size)
+                  :gen_udp.send(socket, ip, port, reply)
+                end
               rescue
                 e ->
                   StructuredLog.debug(
@@ -560,8 +567,88 @@ defmodule ZtlpNs.Server do
     <<0x14, 0x03, 0x03>>
   end
 
+  #  SEC-226 (SEC-73 + SEC-89): Encrypted enrollment (0x26) — the authenticated
+  # encrypted twin of 0x07. The client wraps the EXACT 0x07 body in a
+  # ChaCha20-Poly1305 envelope negotiated against this NS's Ed25519
+  # registration key (ephemeral X25519 ECDH via the Ed25519->Montgomery
+  # birational map). We decrypt, run the unchanged 0x07 enrollment logic, and
+  # re-seal the 0x08 reply as 0x27. A packet that fails authentication is
+  # dropped silently (no token is consumed, no oracle is given).
+  #
+  # Opcode note: 0x09 (signed REGISTER) and 0x0A (PEER_ENDPOINTS) are taken
+  # above; 0x24/0x25 are the gateway federation wire protocol. 0x26/0x27 are
+  # unused on this UDP wire protocol (see ZtlpNs.EnrollCrypto).
+  defp process_query(<<0x26, _rest::binary>> = packet, _source) do
+    case handle_encrypted_enroll(packet) do
+      {:ok, response} -> response
+      :drop -> <<>>  # Silent drop for rejected packets
+    end
+  end
+
   # Malformed query → invalid response
   defp process_query(_, _source), do: <<0xFF>>
+
+  # ── Encrypted Enrollment Helpers (SEC-226) ─────────────────────────
+
+  # Decrypt a 0x26 ENCRYPTED_ENROLL packet, run the legacy 0x07 enrollment on
+  # the recovered body, and seal the 0x08 reply back as 0x27. Returns
+  # {:ok, packet} with the full 0x27 wire packet, or :drop for a silent drop
+  # (auth failure, missing key material, or unexpected enrollment shape). A
+  # dropped request MUST produce no datagram — never an empty one.
+  defp handle_encrypted_enroll(packet) do
+    ns_seed = registration_seed()
+
+    if ns_seed do
+      ns_pub = EnrollCrypto.ed25519_public_from_seed(ns_seed)
+
+      with {:ok, body} <- EnrollCrypto.open_encrypted_enroll_request(packet, ns_seed),
+           {:ok, eph_pub} <- eph_pub_of(packet),
+           {:ok, resp_body} <- enrollment_reply(body) do
+        # CodeRabbit #4 (fresh response nonce): generate a NEW random nonce
+        # per sealed response instead of reusing the request nonce. Enrollment
+        # state can change the response body, and ChaCha20-Poly1305 requires
+        # nonce uniqueness under one key even across distinct seal operations.
+        # The response packet carries its nonce (the Rust reader reads it from
+        # the packet), so a fresh nonce is fully compatible with clients.
+        nonce = :crypto.strong_rand_bytes(12)
+
+        case EnrollCrypto.seal_encrypted_enroll_response(eph_pub, ns_pub, ns_seed, resp_body, nonce) do
+          {:ok, pkt} -> {:ok, pkt}
+          {:error, _} -> :drop
+        end
+      else
+        _ -> :drop
+      end
+    else
+      :drop
+    end
+  end
+
+  # Run the unchanged 0x07 enrollment logic on the recovered body. Only the
+  # 0x08 success shape is re-sealed and returned; every other shape (or a
+  # crash inside enrollment) is a silent drop.
+  defp enrollment_reply(body) do
+    case Enrollment.process_enroll(body) do
+      <<0x08, _::binary>> = resp -> {:ok, resp}
+      _ -> :drop
+    end
+  rescue
+    _ -> :drop
+  end
+
+  # Extract the client's ephemeral public key (bytes 1..33) from a 0x26 packet.
+  defp eph_pub_of(<<0x26, eph_pub::binary-size(32), _::binary>>), do: {:ok, eph_pub}
+  defp eph_pub_of(_), do: :error
+
+  # The NS's Ed25519 registration seed (32 bytes). The registration private key
+  # in Application.env is OTP's 64-byte Ed25519 private key; its first 32 bytes
+  # are the seed (RFC 8032). Returns nil when no key is configured.
+  defp registration_seed do
+    case Application.get_env(:ztlp_ns, :registration_private_key) do
+      <<seed::binary-size(32), _::binary>> -> seed
+      _ -> nil
+    end
+  end
 
   # ── Component Authentication for Namespace Queries ─────────────────
   #
@@ -611,7 +698,6 @@ defmodule ZtlpNs.Server do
   end
 
   defp validate_ca_query_source(nil), do: {:error, :no_source}
-
   # ── Authenticated Registration ─────────────────────────────────────
 
   defp handle_authenticated_registration(name, type, _type_byte, data_bin, _data_len, sig, pubkey) do

@@ -40,6 +40,10 @@ class Network < ApplicationRecord
 
   after_create_commit :seed_shared_machines!, if: :seed_shared_machines_on_create?
 
+  # SEC-142: keep the API authenticator's zone-slug collision cache fresh
+  # when zone-bearing rows change.
+  after_commit :reset_zone_slug_cache, on: %i[create update destroy]
+
   def enrollment_secret
     # The column is named enrollment_secret_ciphertext but encrypts makes it
     # auto-decrypt on read. We alias for clarity.
@@ -71,6 +75,13 @@ class Network < ApplicationRecord
     end
   rescue => e
     Rails.logger.warn("[Network##{id}] shared-machine seeding crashed: #{e.class}: #{e.message}")
+  end
+
+  # SEC-142: invalidate the API authenticator's cached zone list so a
+  # newly-added (or removed) zone is reflected in slug-collision
+  # detection without a process restart.
+  def reset_zone_slug_cache
+    Ztlp::ApiAuthenticator.reset_configured_zone_names!
   end
 
   def roles_in_use

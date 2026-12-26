@@ -28,7 +28,7 @@ defmodule ZtlpRelay.ZonePrecheckTest do
   """
   use ExUnit.Case, async: false
 
-  alias ZtlpRelay.{GatewayForwarder, UdpListener, Stats}
+  alias ZtlpRelay.{GatewayForwarder, UdpListener, Stats, HmacSecrets}
 
   @zone_a "zone-a.example.ztlp"
   @zone_b "zone-b.example.ztlp"
@@ -40,18 +40,24 @@ defmodule ZtlpRelay.ZonePrecheckTest do
   setup do
     Stats.reset()
 
+    # Compute env var names using the current slugify scheme
+    zone_a_slug = HmacSecrets.slugify_zone(@zone_a)
+    zone_b_slug = HmacSecrets.slugify_zone(@zone_b)
+    env_a = "ZTLP_HMAC_SECRET_#{zone_a_slug}"
+    env_b = "ZTLP_HMAC_SECRET_#{zone_b_slug}"
+
     saved = %{
       mode: System.get_env("ZTLP_RELAY_HMAC_MODE"),
-      secret_a: System.get_env("ZTLP_HMAC_SECRET_ZONE_A_EXAMPLE_ZTLP"),
-      secret_b: System.get_env("ZTLP_HMAC_SECRET_ZONE_B_EXAMPLE_ZTLP"),
+      secret_a: System.get_env(env_a),
+      secret_b: System.get_env(env_b),
       legacy: System.get_env("ZTLP_RELAY_REGISTRATION_SECRET")
     }
 
     on_exit(fn ->
       for {name, val} <- [
             {"ZTLP_RELAY_HMAC_MODE", saved.mode},
-            {"ZTLP_HMAC_SECRET_ZONE_A_EXAMPLE_ZTLP", saved.secret_a},
-            {"ZTLP_HMAC_SECRET_ZONE_B_EXAMPLE_ZTLP", saved.secret_b},
+            {env_a, saved.secret_a},
+            {env_b, saved.secret_b},
             {"ZTLP_RELAY_REGISTRATION_SECRET", saved.legacy}
           ] do
         case val do
@@ -68,9 +74,15 @@ defmodule ZtlpRelay.ZonePrecheckTest do
     secret_a = :crypto.strong_rand_bytes(32)
     secret_b = :crypto.strong_rand_bytes(32)
     secret_legacy_alias = :crypto.strong_rand_bytes(32)
-    System.put_env("ZTLP_HMAC_SECRET_ZONE_A_EXAMPLE_ZTLP", Base.encode16(secret_a))
-    System.put_env("ZTLP_HMAC_SECRET_ZONE_B_EXAMPLE_ZTLP", Base.encode16(secret_b))
-    System.put_env("ZTLP_HMAC_SECRET_LEGACY_ALIAS", Base.encode16(secret_legacy_alias))
+    
+    # SEC-203: Compute env var names using current slugify scheme
+    zone_a_slug = HmacSecrets.slugify_zone(@zone_a)
+    zone_b_slug = HmacSecrets.slugify_zone(@zone_b)
+    legacy_alias_slug = HmacSecrets.slugify_zone("legacy-alias")
+    
+    System.put_env("ZTLP_HMAC_SECRET_#{zone_a_slug}", Base.encode16(secret_a))
+    System.put_env("ZTLP_HMAC_SECRET_#{zone_b_slug}", Base.encode16(secret_b))
+    System.put_env("ZTLP_HMAC_SECRET_#{legacy_alias_slug}", Base.encode16(secret_legacy_alias))
 
     ensure_forwarder()
     GatewayForwarder.clear_all()
@@ -1106,7 +1118,10 @@ defmodule ZtlpRelay.ZonePrecheckTest do
       # Sign with the legacy-alias zone secret (not secret_a) so verification
       # succeeds and verified_zone = "legacy-alias" (the derived zone_id).
       signed = <<0x0B, node_n::binary, svc_len::8, service_name::binary, ts_client::64-signed>>
-      legacy_alias_secret = System.get_env("ZTLP_HMAC_SECRET_LEGACY_ALIAS")
+      
+      # SEC-203: Use dynamic slug computation for env var name
+      legacy_alias_slug = HmacSecrets.slugify_zone("legacy-alias")
+      legacy_alias_secret = System.get_env("ZTLP_HMAC_SECRET_#{legacy_alias_slug}")
       hmac_client = :crypto.mac(:hmac, :sha256, Base.decode16!(legacy_alias_secret), signed)
 
       packet_client =

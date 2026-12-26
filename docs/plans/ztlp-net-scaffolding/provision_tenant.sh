@@ -114,7 +114,20 @@ echo "[*] Stack definition saved."
 # The `expires` field is hardcoded to 1 hour from now.
 TOKEN_ID=$(openssl rand -hex 4)
 EXPIRES=$(date -d "+1 hour" +%s)
-URI="ztlp://enroll/?zone=$TENANT_DOMAIN&ns=$(curl -s ifconfig.me):$NS_PORT&relay=$(curl -s ifconfig.me):$RELAY_PORT&token=$TOKEN_ID&expires=$EXPIRES"
+# SEC-148: HTTPS only — no plaintext fallback. An on-path attacker could
+# substitute a malicious IP via unauthenticated HTTP. Fail closed if HTTPS
+# discovery fails. Operators can set ZTLP_NS_IP to bypass discovery.
+NS_IP="${ZTLP_NS_IP:-}"
+if [[ -z "$NS_IP" ]]; then
+    NS_IP=$(curl -fsS https://ifconfig.me 2>/dev/null) || NS_IP=""
+fi
+if [[ ! "$NS_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "[!] ERROR: Could not determine valid public IP for NS discovery." >&2
+    echo "    Provisioning stopped. Set ZTLP_NS_IP environment variable to override." >&2
+    exit 1
+fi
+RELAY_IP="$NS_IP"  # Same host for this scaffold
+URI="ztlp://enroll/?zone=$TENANT_DOMAIN&ns=$NS_IP:$NS_PORT&relay=$RELAY_IP:$RELAY_PORT&token=$TOKEN_ID&expires=$EXPIRES"
 
 echo "================================================="
 echo " SUCCESS! TENANT IS READY."

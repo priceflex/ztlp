@@ -313,6 +313,18 @@ class DevicePickupTest < ActiveSupport::TestCase
     assert_nil @zone.devices.find_by(name: "heidy-mba")
   end
 
+  # SEC-121: a suspended (disabled or revoked) owner's pending enrollments are
+  # not usable — pickup refuses them instead of activating the owner later.
+  test "SEC-121: a disabled user's pending token is not picked up" do
+    @heidy.update!(status: "disabled")
+    ns = FakeNs.new([ @name, "key" ] => key_rec(@name, node: "3f" * 16, pub: "0e" * 32,
+                                                       created_at: @enr.created_at.to_i + 5))
+    assert_equal :suspended_user, Ztlp::DevicePickup.check(@enr.reload, ns_client: ns)
+    assert_nil @zone.devices.find_by(name: "heidy-mba")
+    assert_equal "pending", @enr.reload.status
+    assert_equal "disabled", @heidy.reload.status, "the owner is never activated by a pickup"
+  end
+
   test "the job keeps going when one token's pickup fails with a database error" do
     second = @zone.enrollments.create!(kind: "user_device", user: @heidy, device_name: "heidy-ipad", status: "pending",
                                        expires_at: 1.hour.from_now, token_id: "ab" * 16, created_by_admin: @admin)
@@ -405,6 +417,49 @@ class DevicePickupTest < ActiveSupport::TestCase
     ns = FakeNs.new
     EnrollmentPickupJob.new.perform(ns_client: ns)
     assert_empty ns.registered
+  end
+
+  # SEC-125: a DISABLED device whose restrictive (owner-less) payload was
+  # never acknowledged is retried here — its old access-bearing record is
+  # still live on the NS until the removal lands, so excluding the row would
+  # leave it unusable for repair forever. The republished payload carries no
+  # owner (Records.device_data drops it while the device is suspended), so the
+  # retry never re-enables the device. A revoked device is excluded: its
+  # removal is a permanent REVOKE record, never a republish.
+  test "SEC-125: the retry republishes a DISABLED device with an owner-less payload" do
+    authority!
+    suspended = @zone.devices.create!(name: "heidy-off", user: @heidy, status: "disabled",
+                                      node_id_hex: "44" * 16, noise_pubkey_hex: "55" * 32,
+                                      enrolled_at: 10.minutes.ago, ns_published_at: nil)
+    revoked = @zone.devices.create!(name: "heidy-gone", user: @heidy, status: "revoked",
+                                    node_id_hex: "46" * 16, noise_pubkey_hex: "57" * 32,
+                                    enrolled_at: 10.minutes.ago, ns_published_at: nil)
+    ns = FakeNs.new
+    Ztlp::DevicePickup.publish_pending!(ns_client: ns)
+    devices = ns.registered.select { |r| r[:type] == "device" }
+    assert_includes devices.map { |r| r[:name] }, suspended.ns_name,
+                    "a disabled device with an unacked removal must stay in the repair set"
+    refute_includes devices.map { |r| r[:name] }, revoked.ns_name,
+                    "a revoked device is never republished (its removal is a permanent REVOKE)"
+    payload = devices.find { |r| r[:name] == suspended.ns_name }[:data]
+    assert_equal "", payload["owner"], "the republished payload carries no owner: the retry never re-enables"
+    assert_not_nil suspended.reload.ns_published_at
+  end
+
+  test "SEC-125: a device disabled between selection and publication publishes owner-less" do
+    authority!
+    dev = @zone.devices.create!(name: "heidy-race", user: @heidy, status: "enrolled",
+                                node_id_hex: "48" * 16, noise_pubkey_hex: "59" * 32,
+                                enrolled_at: 5.minutes.ago, ns_published_at: nil)
+    # The disable commits after publish_pending! selected the row but before
+    # publish_owner_stale_retry rebuilds the payload: the publisher reloads
+    # under its lock, so the NS receives the restrictive (owner-less) record.
+    dev.update!(status: "disabled")
+    ns = FakeNs.new
+    result = Ztlp::DevicePickup.publish_owner_stale_retry(dev.reload, ns)
+    assert_equal :published, result
+    payload = ns.registered.find { |r| r[:type] == "device" }[:data]
+    assert_equal "", payload["owner"]
   end
 
   # --- adopt an already-enrolled device by name (no re-key) -----------------------------------

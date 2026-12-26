@@ -160,8 +160,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/up":
             return self._send(200, "text/plain", "ok\n")
         who = verify(self.headers)
+        # SEC-152: Escape control characters in path to prevent terminal injection
+        safe_path = repr(path)
         sys.stderr.write(
-            f"[whoami] {path} via_ztlp={who['via_ztlp']} verified={who['verified']} "
+            f"[whoami] {safe_path} via_ztlp={who['via_ztlp']} verified={who['verified']} "
             f"person={who['person']!r} device={who['device']!r} reason={who['reason']!r}\n"
         )
         if path == "/who.json":

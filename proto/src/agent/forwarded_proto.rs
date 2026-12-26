@@ -25,6 +25,15 @@
 /// against a client that never finishes a head).
 const MAX_HEAD: usize = 64 * 1024;
 
+/// Cap on a single chunk-size line (SEC-178). A chunk size is a hex number;
+/// anything longer is hostile or broken framing.
+const MAX_CHUNK_LINE: usize = 16;
+
+/// SEC-PR216-CR4: Cap on incomplete chunk extensions and trailer lines.
+/// These are text (not hex), so the 16-byte hex limit is too strict.
+/// A valid trailer like `X-Trail: 1234567890` needs more than 16 bytes.
+const MAX_FRAME_LINE: usize = 1024;
+
 /// The header the agent adds to every request on a TLS-terminated connection.
 pub const FORWARDED_PROTO_HEADER: &str = "X-Forwarded-Proto: https";
 
@@ -33,20 +42,50 @@ enum State {
     Headers,
     /// Passing through `n` more body bytes of the current request.
     Body(usize),
-    /// No more parsing (chunked, upgrade, not HTTP, or malformed framing).
+    /// SEC-178 (CR-169): inside a chunked body. `ChunkState` tracks where
+    /// we are in the chunk framing so that, once the terminating `0` chunk
+    /// (and any trailers) have passed, we resume request-head parsing and
+    /// keep stamping `X-Forwarded-Proto` on later requests instead of
+    /// falling into permanent passthrough.
+    Chunked(ChunkState),
+    /// No more parsing (upgrade, CONNECT, not HTTP, or malformed framing).
     Passthrough,
+}
+
+/// SEC-178 (CR-169): progress through a chunked transfer body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkState {
+    /// Expecting a chunk-size line (hex digits, optional chunk-extensions
+    /// after `;`, ended by CRLF).
+    SizeLine,
+    /// Passing through `n` bytes of chunk data (excluding the trailing CRLF
+    /// the sender must append after each chunk's data).
+    Data(usize),
+    /// Expecting the CRLF that terminates a chunk's data.
+    DataCrlf,
+    /// A `0`-size chunk was seen: expecting optional trailer headers, then
+    /// the final CRLF that ends the chunked body.
+    Trailers,
 }
 
 /// How the body of a request is framed, from its head.
 enum Framing {
     Length(usize),
-    /// Chunked or upgrade/CONNECT-style: stop parsing after this head.
+    /// SEC-178 (CR-169): chunked — the stamper now TRACKS the chunk
+    /// framing (see [`State::Chunked`]) so it can resume stamping after
+    /// the terminating chunk instead of going to permanent passthrough.
+    Chunked,
+    /// Upgrade/CONNECT-style: stop parsing after this head.
     Opaque,
 }
 
 pub struct ForwardedProtoStamper {
     buf: Vec<u8>,
     state: State,
+    /// SEC-PR216-CR1: buffer for incomplete chunked framing that crosses read boundaries.
+    /// When feed_chunked returns true with data left in input, we save it here.
+    /// At the start of the next feed(), we prepend this buffered data.
+    chunked_pending: Vec<u8>,
 }
 
 impl Default for ForwardedProtoStamper {
@@ -60,6 +99,7 @@ impl ForwardedProtoStamper {
         Self {
             buf: Vec::new(),
             state: State::Headers,
+            chunked_pending: Vec::new(),
         }
     }
 
@@ -68,27 +108,64 @@ impl ForwardedProtoStamper {
     /// not treat that as EOF).
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(chunk.len() + 64);
-        let mut input: Vec<u8> = chunk.to_vec();
+        // SEC-PR216-CR1: Prepend any buffered chunked framing from previous call.
+        let mut input: Vec<u8> = if !self.chunked_pending.is_empty() {
+            let mut combined = std::mem::take(&mut self.chunked_pending);
+            combined.extend_from_slice(chunk);
+            combined
+        } else {
+            chunk.to_vec()
+        };
 
         loop {
-            match self.state {
+            match std::mem::replace(&mut self.state, State::Headers) {
                 State::Passthrough => {
+                    self.state = State::Passthrough;
                     out.extend_from_slice(&input);
                     return out;
                 }
-                State::Body(ref mut remaining) => {
-                    if input.len() <= *remaining {
-                        *remaining -= input.len();
-                        out.extend_from_slice(&input);
-                        return out;
-                    }
-                    let rest = input.split_off(*remaining);
-                    out.extend_from_slice(&input);
-                    self.state = State::Headers;
-                    input = rest;
+                State::Body(mut remaining) => {
+                    let consumed = input.len().min(remaining);
+                    remaining -= consumed;
+                    out.extend_from_slice(&input[..consumed]);
+                    input.drain(..consumed);
+                    // Update state: if body fully consumed, go to Headers;
+                    // else stay in Body with updated remaining count.
+                    self.state = if remaining == 0 {
+                        State::Headers
+                    } else {
+                        State::Body(remaining)
+                    };
+                    // If no input left, return; else continue loop to process
+                    // any leftover bytes (which may start the next request).
                     if input.is_empty() {
                         return out;
                     }
+                }
+                State::Chunked(mut cs) => {
+                    // SEC-178 (CR-169): track the chunked body framing.
+                    // The state was moved out by the `mem::replace` above,
+                    // so `feed_chunked` can mutate it (and `self.state`)
+                    // freely; we restore it on the still-in-body path.
+                    let body_done = self.feed_chunked(&mut cs, &mut input, &mut out);
+                    if body_done {
+                        // Still inside the chunked body: restore and wait
+                        // for more input.
+                        self.state = State::Chunked(cs);
+                        // SEC-PR216-CR1: Save incomplete chunked framing for next call.
+                        if !input.is_empty() {
+                            self.chunked_pending.extend_from_slice(&input);
+                        }
+                        return out;
+                    }
+                    // The chunked body ended (terminating chunk + trailers
+                    // consumed); `input` now holds bytes that may start the
+                    // NEXT request head. Resume head parsing.
+                    self.state = State::Headers;
+                    if input.is_empty() {
+                        return out;
+                    }
+                    // Loop continues: State::Headers will process `input`.
                 }
                 State::Headers => {
                     self.buf.extend_from_slice(&input);
@@ -140,6 +217,15 @@ impl ForwardedProtoStamper {
                                     self.state = State::Passthrough;
                                     return out;
                                 }
+                                Framing::Chunked => {
+                                    // SEC-178: enter chunk tracking with the
+                                    // bytes that followed the head.
+                                    self.state = State::Chunked(ChunkState::SizeLine);
+                                    if rest.is_empty() {
+                                        return out;
+                                    }
+                                    input = rest;
+                                }
                                 Framing::Length(n) => {
                                     self.state = State::Body(n);
                                     if rest.is_empty() {
@@ -163,15 +249,197 @@ impl ForwardedProtoStamper {
         }
     }
 
+    /// SEC-178 (CR-169): advance the chunked-body tracker over as much of
+    /// `input` as the current [`ChunkState`] allows, forwarding bytes to
+    /// `out` verbatim. Returns `true` when the stream ended mid-body (the
+    /// caller should return), `false` when the terminating chunk + trailers
+    /// were consumed and `input` now holds post-body bytes (the caller
+    /// resumes head parsing with the remainder).
+    ///
+    /// On broken framing (malformed size line, missing CRLF) the tracker is
+    /// abandoned, `input` is flushed to `out`, and `self.state` is set to
+    /// `State::Passthrough` so the caller must stop tracking.
+    fn feed_chunked(
+        &mut self,
+        cs: &mut ChunkState,
+        input: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        // SEC-PR216-CR5: Use offset instead of repeated drains to avoid
+        // quadratic copying. Each drain shifts the unread remainder, so
+        // processing many small chunks performs O(n²) work. Instead, track
+        // a cursor and copy only incomplete framing into chunked_pending.
+        let mut offset = 0;
+        loop {
+            let remaining = &input[offset..];
+            match *cs {
+                ChunkState::SizeLine => {
+                    // Need a CRLF-terminated size line.
+                    let Some(nl) = remaining.iter().position(|b| *b == b'\n') else {
+                        // Incomplete size line: hold it in `input` for the
+                        // next feed. Bound the line so a hostile sender
+                        // cannot make us buffer forever.
+                        if remaining.len() > MAX_CHUNK_LINE {
+                            // Hostile/broken: abandon chunk tracking.
+                            out.extend_from_slice(&input[offset..]);
+                            offset = input.len();
+                            self.state = State::Passthrough;
+                            // Trim input to unconsumed portion (empty).
+                            input.drain(..offset);
+                            return false;
+                        }
+                        // Trim input to unconsumed portion for next feed.
+                        input.drain(..offset);
+                        return true;
+                    };
+                    let line = &remaining[..nl];
+                    let size_text = line.split(|b| *b == b';').next().unwrap_or(line);
+                    let size_text = size_text.strip_suffix(b"\r").unwrap_or(size_text);
+                    let Ok(size) = parse_hex_usize(size_text) else {
+                        // Malformed chunk size: abandon tracking, passthrough.
+                        out.extend_from_slice(&input[offset..]);
+                        offset = input.len();
+                        self.state = State::Passthrough;
+                        input.drain(..offset);
+                        return false;
+                    };
+                    let consumed = nl + 1;
+                    // The size line itself is part of the framing: emit it.
+                    out.extend_from_slice(&input[offset..offset + consumed]);
+                    offset += consumed;
+                    if size == 0 {
+                        *cs = ChunkState::Trailers;
+                        continue;
+                    }
+                    *cs = ChunkState::Data(size);
+                    // fall through to Data
+                }
+                ChunkState::Data(n) => {
+                    let remaining = &input[offset..];
+                    let take = n.min(remaining.len());
+                    out.extend_from_slice(&remaining[..take]);
+                    offset += take;
+                    if take == n {
+                        // Full chunk data consumed: next comes the trailing CRLF.
+                        *cs = ChunkState::DataCrlf;
+                    }
+                    if offset == input.len() {
+                        input.drain(..offset);
+                        return true;
+                    }
+                    continue;
+                }
+                ChunkState::DataCrlf => {
+                    // Expect exactly CRLF terminating the chunk data.
+                    let remaining = &input[offset..];
+                    if remaining.is_empty() {
+                        input.drain(..offset);
+                        return true;
+                    }
+                    if remaining[0] != b'\r' {
+                        // Not CRLF: broken framing. Abandon tracking.
+                        out.extend_from_slice(&input[offset..]);
+                        offset = input.len();
+                        self.state = State::Passthrough;
+                        input.drain(..offset);
+                        return false;
+                    }
+                    if remaining.len() == 1 {
+                        input.drain(..offset);
+                        return true; // wait for the second CRLF byte
+                    }
+                    if remaining[1] != b'\n' {
+                        out.extend_from_slice(&input[offset..]);
+                        offset = input.len();
+                        self.state = State::Passthrough;
+                        input.drain(..offset);
+                        return false;
+                    }
+                    // Emit the CRLF (part of the framing).
+                    out.extend_from_slice(&input[offset..offset + 2]);
+                    offset += 2;
+                    *cs = ChunkState::SizeLine;
+                    continue;
+                }
+                ChunkState::Trailers => {
+                    // After the 0-size chunk: optional trailer headers, then
+                    // a final CRLF ends the chunked body.
+                    let remaining = &input[offset..];
+                    if remaining.is_empty() {
+                        input.drain(..offset);
+                        return true;
+                    }
+                    if remaining.len() >= 2 && remaining[0] == b'\r' && remaining[1] == b'\n' {
+                        // Final CRLF: chunked body complete. Emit it.
+                        out.extend_from_slice(&input[offset..offset + 2]);
+                        offset += 2;
+                        input.drain(..offset);
+                        return false;
+                    }
+                    // A trailer line (or the start of one). Trailers pass
+                    // through verbatim; scan for the terminating CRLF.
+                    match remaining.iter().position(|b| *b == b'\n') {
+                        Some(nl) => {
+                            out.extend_from_slice(&input[offset..offset + nl + 1]);
+                            offset += nl + 1;
+                            // keep scanning for the final CRLF
+                        }
+                        None => {
+                            // Incomplete trailer line: hold.
+                            // SEC-PR216-CR4: Use MAX_FRAME_LINE (1024) instead of
+                            // MAX_CHUNK_LINE (16) for trailer text, which can be longer.
+                            if remaining.len() > MAX_FRAME_LINE {
+                                out.extend_from_slice(&input[offset..]);
+                                offset = input.len();
+                                self.state = State::Passthrough;
+                                input.drain(..offset);
+                                return false;
+                            }
+                            input.drain(..offset);
+                            return true;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+    }
+
     /// Flush anything still buffered (call at EOF so a truncated head is not
     /// silently dropped).
     pub fn finish(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.buf)
+        let mut out = std::mem::take(&mut self.buf);
+        // SEC-PR216-CR1: Also flush any buffered chunked framing.
+        if !self.chunked_pending.is_empty() {
+            out.extend_from_slice(&self.chunked_pending);
+            self.chunked_pending.clear();
+        }
+        out
     }
 }
 
 fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+/// SEC-178 (CR-169): parse a chunk-size line's hex number. Rejects empty
+/// input, non-hex characters, and anything that overflows `usize` (a
+/// hostile sender must not be able to claim an absurd chunk size).
+fn parse_hex_usize(text: &[u8]) -> Result<usize, ()> {
+    if text.is_empty() || text.len() > MAX_CHUNK_LINE {
+        return Err(());
+    }
+    let mut n: usize = 0;
+    for &b in text {
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as usize,
+            b'a'..=b'f' => (b - b'a' + 10) as usize,
+            b'A'..=b'F' => (b - b'A' + 10) as usize,
+            _ => return Err(()),
+        };
+        n = n.checked_mul(16).and_then(|v| v.checked_add(d)).ok_or(())?;
+    }
+    Ok(n)
 }
 
 /// Cheap "could this be the start of an HTTP/1.x request?" check on the bytes
@@ -245,6 +513,10 @@ fn stamp_head(head: &[u8]) -> Option<(Vec<u8>, Framing)> {
     let mut dropping = false;
     let mut content_lengths: Vec<&str> = Vec::new();
     let mut opaque = method.eq_ignore_ascii_case("CONNECT");
+    // SEC-178 (CR-169): a chunked request is no longer "opaque" — the
+    // stamper now tracks the chunk framing and resumes stamping after the
+    // terminating chunk. Only upgrade/CONNECT keep the opaque treatment.
+    let mut chunked = false;
 
     for line in lines {
         // Obsolete line folding: a continuation belongs to the previous header.
@@ -262,9 +534,11 @@ fn stamp_head(head: &[u8]) -> Option<(Vec<u8>, Framing)> {
         }
         if name.eq_ignore_ascii_case("content-length") {
             content_lengths.push(value);
-        } else if (name.eq_ignore_ascii_case("transfer-encoding")
-            && value.to_ascii_lowercase().contains("chunked"))
-            || name.eq_ignore_ascii_case("upgrade")
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+        {
+            chunked = true;
+        } else if name.eq_ignore_ascii_case("upgrade")
             || (name.eq_ignore_ascii_case("connection")
                 && value.to_ascii_lowercase().contains("upgrade"))
         {
@@ -275,6 +549,8 @@ fn stamp_head(head: &[u8]) -> Option<(Vec<u8>, Framing)> {
 
     let framing = if opaque {
         Framing::Opaque
+    } else if chunked {
+        Framing::Chunked
     } else {
         match content_lengths.as_slice() {
             [] => Framing::Length(0),
@@ -401,7 +677,15 @@ mod tests {
 
     #[test]
     fn output_is_identical_however_the_input_is_chunked() {
-        let mut req = b"POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello".to_vec();
+        // Body carries a fake request line inside it (10 bytes cannot be
+        // mistaken for a head on its own — it lacks the CRLFCRLF terminator).
+        let body = "GET /x HT\r\n"; // looks like a head prefix, but no terminator
+        let mut req = format!(
+            "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .into_bytes();
         req.extend_from_slice(GET);
         let whole = stamp_all(&req);
 
@@ -420,7 +704,11 @@ mod tests {
             let mut out = s.feed(&req[..cut]);
             out.extend(s.feed(&req[cut..]));
             out.extend(s.finish());
-            assert_eq!(String::from_utf8(out).unwrap(), whole, "cut at {cut}");
+            let got = String::from_utf8(out).unwrap();
+            if got != whole {
+                eprintln!("cut at {cut}\n got: {got:?}\nwant: {whole:?}");
+            }
+            assert_eq!(got, whole, "cut at {cut}");
         }
     }
 
@@ -430,11 +718,18 @@ mod tests {
         let out = stamp_all(req);
         assert_eq!(count(&out, "X-Forwarded-Proto: https\r\n"), 1, "{out:?}");
         assert!(out.ends_with("\r\n\r\n5\r\nhello\r\n0\r\n\r\n"), "{out:?}");
-        // a second request-looking blob after a chunked body must NOT be touched
+        // SEC-178 (CR-169): after the chunked body completes, the stamper
+        // RESUMES head parsing — a second request on the same connection is
+        // stamped, not passed through unmarked.
         let mut s = ForwardedProtoStamper::new();
         let _ = s.feed(req);
         let later = s.feed(GET);
-        assert_eq!(later, GET, "passthrough after a chunked request");
+        let later_text = String::from_utf8_lossy(&later);
+        assert_eq!(
+            count(&later_text, "X-Forwarded-Proto: https\r\n"),
+            1,
+            "request after a chunked body must be stamped (SEC-178), got: {later_text:?}"
+        );
     }
 
     #[test]
@@ -601,6 +896,92 @@ mod tests {
         );
         // and once released it stays out of the way
         assert_eq!(s.feed(GET), GET);
+    }
+
+    /// SEC-178 (CR-169) regression: after a chunked request completes, the
+    /// stamper must RESUME stamping subsequent request heads on the same
+    /// keep-alive connection instead of falling into permanent passthrough.
+    #[test]
+    fn chunked_body_then_keep_alive_request_is_stamped() {
+        let req = b"POST /u HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let mut s = ForwardedProtoStamper::new();
+        let first = s.feed(req);
+        let first_text = String::from_utf8_lossy(&first);
+        assert_eq!(
+            count(&first_text, "X-Forwarded-Proto: https\r\n"),
+            1,
+            "chunked head must be stamped: {first_text:?}"
+        );
+        // The next request on the same connection MUST be stamped too.
+        let later = s.feed(GET);
+        let later_text = String::from_utf8_lossy(&later);
+        assert_eq!(
+            count(&later_text, "X-Forwarded-Proto: https\r\n"),
+            1,
+            "request after a chunked body must be stamped, got: {later_text:?}"
+        );
+        assert!(later_text.starts_with("GET /up HTTP/1.1\r\n"));
+    }
+
+    /// SEC-178 (CR-169): chunked body with trailers — the final CRLF after
+    /// the trailer section ends the body and stamping resumes.
+    #[test]
+    fn chunked_with_trailers_resumes_stamping() {
+        let req = b"POST /u HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Trail: yes\r\n\r\n";
+        let mut s = ForwardedProtoStamper::new();
+        let first = s.feed(req);
+        let first_text = String::from_utf8_lossy(&first);
+        assert_eq!(count(&first_text, "X-Forwarded-Proto: https\r\n"), 1);
+        assert!(
+            first_text.contains("X-Trail: yes\r\n"),
+            "trailer must pass through: {first_text:?}"
+        );
+        let later = s.feed(GET);
+        let later_text = String::from_utf8_lossy(&later);
+        assert_eq!(
+            count(&later_text, "X-Forwarded-Proto: https\r\n"),
+            1,
+            "request after a chunked+trailer body must be stamped: {later_text:?}"
+        );
+    }
+
+    /// SEC-178 (CR-169): multiple chunked requests in sequence on one
+    /// connection are all stamped.
+    #[test]
+    fn multiple_chunked_requests_are_all_stamped() {
+        let req1 = b"POST /a HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n";
+        let req2 =
+            b"POST /b HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n!\r\n0\r\n\r\n";
+        let mut s = ForwardedProtoStamper::new();
+        let o1 = s.feed(req1);
+        let o2 = s.feed(req2);
+        for (i, o) in [o1, o2].into_iter().enumerate() {
+            let t = String::from_utf8(o).unwrap();
+            assert_eq!(
+                count(&t, "X-Forwarded-Proto: https\r\n"),
+                1,
+                "chunked request #{i} must be stamped: {t:?}"
+            );
+        }
+    }
+
+    /// SEC-178 (CR-169): a malformed chunk size line must not wedge the
+    /// stamper — it falls back to passthrough (same as the old behaviour
+    /// for unparseable framing) rather than mis-framing the stream.
+    #[test]
+    fn malformed_chunk_size_falls_back_to_passthrough() {
+        let req = b"POST /u HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nZZZ\r\n";
+        let mut s = ForwardedProtoStamper::new();
+        let out = s.feed(req);
+        // The head is still stamped (it parsed fine); the bad chunk line
+        // ends up in passthrough. The important property: no panic, and the
+        // bytes are not lost.
+        let text = String::from_utf8_lossy(&out);
+        assert_eq!(count(&text, "X-Forwarded-Proto: https\r\n"), 1);
+        assert!(
+            text.contains("ZZZ\r\n"),
+            "bad chunk line must not be dropped: {text:?}"
+        );
     }
 
     #[test]

@@ -239,6 +239,9 @@ defmodule ZtlpGateway.AuditCollectorTest do
   # ── Test 9: HTTP API returns JSON for /audit/events ──
 
   test "HTTP API returns JSON for /audit/events" do
+    # SEC-155: audit endpoints now require operator auth
+    Application.put_env(:ztlp_gateway, :dashboard_token, "test-audit-token")
+
     AuditCollector.log_event(%{
       event: "test.http",
       component: "gateway",
@@ -250,7 +253,7 @@ defmodule ZtlpGateway.AuditCollectorTest do
 
     if port do
       {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
-      :gen_tcp.send(socket, "GET /audit/events?component=gateway HTTP/1.1\r\nHost: localhost\r\n\r\n")
+      :gen_tcp.send(socket, "GET /audit/events?component=gateway HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-audit-token\r\n\r\n")
 
       {:ok, response} = :gen_tcp.recv(socket, 0, 5_000)
       :gen_tcp.close(socket)
@@ -265,6 +268,9 @@ defmodule ZtlpGateway.AuditCollectorTest do
   # ── Test 10: HTTP API returns JSON for /audit/stats ──
 
   test "HTTP API returns JSON for /audit/stats" do
+    # SEC-155: audit endpoints now require operator auth
+    Application.put_env(:ztlp_gateway, :dashboard_token, "test-audit-token")
+
     AuditCollector.log_event(%{
       event: "test.stats",
       component: "ns",
@@ -275,7 +281,7 @@ defmodule ZtlpGateway.AuditCollectorTest do
 
     if port do
       {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
-      :gen_tcp.send(socket, "GET /audit/stats HTTP/1.1\r\nHost: localhost\r\n\r\n")
+      :gen_tcp.send(socket, "GET /audit/stats HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-audit-token\r\n\r\n")
 
       {:ok, response} = :gen_tcp.recv(socket, 0, 5_000)
       :gen_tcp.close(socket)

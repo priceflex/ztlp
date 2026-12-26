@@ -25,13 +25,17 @@ defmodule ZtlpRelay.MetricsServerSecurityTest do
     Application.delete_env(:ztlp_relay, :metrics_max_connections)
     Application.delete_env(:ztlp_relay, :metrics_max_requests_per_ip)
     Application.delete_env(:ztlp_relay, :metrics_rate_window_seconds)
-    :persistent_term.erase({ZtlpRelay.MetricsServer, :conns})
+    # Erase the ACTUAL persistent_term keys the MetricsServer uses
+    # (:conn_counter and :burst_counters — see metrics_server.ex). The
+    # old :conns key never existed, so stale connection counters leaked
+    # across tests and made the SEC-99 poll loop flaky on slow runners.
+    :persistent_term.erase({ZtlpRelay.MetricsServer, :conn_counter})
     :persistent_term.erase({ZtlpRelay.MetricsServer, :burst_counters})
     :ok
   end
 
   setup do
-    :persistent_term.erase({ZtlpRelay.MetricsServer, :conns})
+    :persistent_term.erase({ZtlpRelay.MetricsServer, :conn_counter})
     :persistent_term.erase({ZtlpRelay.MetricsServer, :burst_counters})
     {:ok, []}
   end
@@ -79,13 +83,24 @@ defmodule ZtlpRelay.MetricsServerSecurityTest do
           end
         end)
 
-        :timer.sleep(200)
+        # Wait for connection handlers to complete and decrement the counter.
+        # Use a bounded poll loop instead of a fixed sleep to avoid timing flakes
+        # when handlers are slow to run their cleanup (CI timing variance).
+        # Poll up to 100 times with 50ms intervals = 5 seconds max, so slow
+        # GitHub Actions runners still get enough time for handler cleanup
+        # while the test stays bounded.
+        conn_count =
+          Enum.reduce_while(1..100, nil, fn attempt, _acc ->
+            conn_ref = :persistent_term.get({ZtlpRelay.MetricsServer, :conn_counter}, nil)
+            count = if conn_ref, do: :counters.get(conn_ref, 1), else: 0
 
-        # Verify that the global connection count is balanced (should be 0)
-        # after all rejected connections have been closed
-        # SEC-102 fix: Use :conn_counter (not :conns) to verify no connection slot leaks
-        conn_ref = :persistent_term.get({ZtlpRelay.MetricsServer, :conn_counter})
-        conn_count = if conn_ref, do: :counters.get(conn_ref, 1), else: 0
+            if count == 0 do
+              {:halt, count}
+            else
+              :timer.sleep(50)
+              if attempt == 100, do: {:halt, count}, else: {:cont, nil}
+            end
+          end)
 
         # At least some should have been rate-limited
         rate_limited_count = Enum.count(results, &(&1 == :rate_limited))

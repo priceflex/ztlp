@@ -10,6 +10,14 @@ require "json"
 class HealthChecker
   class HealthCheckError < StandardError; end
 
+  # SEC-136: hard deadline for a single remote command's SSH channel.
+  # Shared health monitoring checks machines serially, so one configured
+  # SSH server that keeps its channel open (a stalled or hostile
+  # endpoint) would otherwise block every later machine and every
+  # subsequent periodic cycle. When the deadline expires we close the
+  # channel/session, record the timeout, and continue.
+  SSH_COMMAND_TIMEOUT_SECONDS = 30
+
   Result = Struct.new(:machine, :component, :status, :details, :metrics, :container_state,
                        :error_message, :response_time_ms, keyword_init: true)
 
@@ -373,6 +381,16 @@ class HealthChecker
     opts
   end
 
+  # SEC-136: the shared monitoring loop must never hang on one remote
+  # command. Bound each command with an explicit wall-clock deadline:
+  # run `channel.wait` on a worker thread and join with a timeout, so
+  # a stalled or hostile SSH endpoint cannot block every later machine
+  # and every subsequent periodic cycle. When the deadline expires we
+  # close the channel/session, record the timeout, and continue.
+  #
+  # NOTE: Net::SSH::Connection::Channel#wait takes no timeout argument
+  # in net-ssh 7.x, so the deadline is enforced here rather than via
+  # `wait(timeout)`.
   def exec_ssh(ssh, command)
     stdout = +""
     stderr = +""
@@ -386,10 +404,74 @@ class HealthChecker
         ch.on_request("exit-status") { |_, buf| exit_status = buf.read_long }
       end
     end
-    channel.wait
+
+    # open_channel returns the channel once the session acknowledges it;
+    # a nil return (mocked or broken transport) means there is nothing to
+    # wait on — surface immediately instead of raising NoMethodError in
+    # the waiter thread (which would kill it with report_on_exception).
+    if channel.nil?
+      return { stdout: "", stderr: "no SSH channel", exit_status: 1 }
+    end
+
+    # SEC-136: run the wait on a worker thread and join with a deadline.
+    # The worker only blocks on the SSH event loop; the main thread
+    # stays responsive and can abandon a stalled channel.
+    waiter = Thread.new { channel.wait }
+    finished = waiter.join(SSH_COMMAND_TIMEOUT_SECONDS)
+
+    if finished.nil?
+      # Greptile #9: deadline expired — clean up BEFORE raising.
+      # 1. Close the channel so the SSH session cannot keep it open.
+      # 2. Interrupt and join the waiter thread so it does not linger.
+      # 3. Close the SSH session itself (the caller's block will also
+      #    close it, but we do it here so the timeout path is self-contained).
+      begin
+        channel.close
+      rescue StandardError
+        nil
+      end
+
+      begin
+        waiter.kill
+        waiter.join(1) # Give it a moment to die; don't block forever
+      rescue StandardError
+        nil
+      end
+
+      begin
+        ssh.close
+      rescue StandardError
+        nil
+      end
+
+      raise HealthCheckTimeout, "SSH command exceeded #{SSH_COMMAND_TIMEOUT_SECONDS}s deadline"
+    end
+
+    # Propagate anything the waiter raised (Net::SSH errors, etc.) so
+    # check_component's rescue records it as a down result.
+    if waiter.value.is_a?(Exception)
+      raise waiter.value
+    end
 
     { stdout: stdout, stderr: stderr, exit_status: exit_status || 0 }
+  rescue HealthCheckTimeout
+    raise
+  rescue Net::SSH::Exception => e
+    # The channel died mid-command — surface as a timeout so
+    # check_component records it and the shared loop moves on. Close
+    # the channel so the session cannot keep it open.
+    begin
+      channel&.close
+    rescue StandardError
+      nil
+    end
+    raise HealthCheckTimeout, "SSH command exceeded #{SSH_COMMAND_TIMEOUT_SECONDS}s deadline: #{e.message}"
   end
+
+  # Raised when a remote SSH command exceeds its deadline (SEC-136).
+  # Subclass of HealthCheckError so existing rescue paths still catch
+  # it, with a distinguishable class for timeout-specific handling.
+  class HealthCheckTimeout < HealthCheckError; end
 
   def elapsed_ms(start_time)
     ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - start_time) * 1000).to_i

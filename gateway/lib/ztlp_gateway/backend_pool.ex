@@ -238,7 +238,16 @@ defmodule ZtlpGateway.BackendPool do
       # The Conn process transfers socket ownership to us (pool GenServer).
       case ZtlpGateway.BackendPool.Conn.detach(pid, self()) do
         {:ok, socket, key} ->
-          return_socket_to_pool(socket, key, state)
+          # [SEC-156 fix] Never pool a socket whose previous exchange completion
+          # is unproven. A multiplexed client stream closing with a response still
+          # in flight would leak that response to the next owner of the same
+          # {host, port} socket. Raw TCP pooling cannot prove exchange completion,
+          # so close the socket instead of returning it to the pool. Pooling is
+          # retained only for future protocol-aware code that can demonstrate the
+          # exchange is complete and connection-scoped client state is removed.
+          :gen_tcp.close(socket)
+          Logger.debug("[BackendPool] Closed socket for #{inspect(key)} on checkin (SEC-156: no raw TCP pooling)")
+          {:noreply, %{state | total_checkins: state.total_checkins + 1}}
 
         {:error, _reason} ->
           {:noreply, state}
@@ -349,30 +358,11 @@ defmodule ZtlpGateway.BackendPool do
     end
   end
 
-  defp return_socket_to_pool(socket, {_host, _port} = key, state) do
-    # Verify socket is still alive
-    case :inet.peername(socket) do
-      {:ok, _} ->
-        pool_size = ZtlpGateway.Config.pool_size()
-        current_count = length(:ets.lookup(@table, key))
-
-        if current_count < pool_size do
-          now = System.monotonic_time(:millisecond)
-          :ets.insert(@table, {key, socket, now})
-          Logger.debug("[BackendPool] Checked in socket for #{inspect(key)}, pool size: #{current_count + 1}")
-        else
-          # Pool full — close the socket
-          :gen_tcp.close(socket)
-          Logger.debug("[BackendPool] Pool full for #{inspect(key)} (#{current_count}/#{pool_size}), closed socket")
-        end
-
-      {:error, _} ->
-        # Socket is dead, just close it
-        :gen_tcp.close(socket)
-    end
-
-    {:noreply, %{state | total_checkins: state.total_checkins + 1}}
-  end
+  # [SEC-156 fix] return_socket_to_pool/3 is no longer called — raw TCP sockets
+  # are closed on checkin because pooling them without proving exchange
+  # completion leaks the previous client's response to the next owner. Removed
+  # entirely to avoid dead-code warnings; pooling is retained only for future
+  # protocol-aware code that can demonstrate the exchange is complete.
 
   # Try to find a healthy connection from the pool for the given key.
   # Performs health check: try a zero-byte recv — if the peer has closed,

@@ -193,6 +193,15 @@ defmodule ZtlpRelay.YamlParser do
 
   # ── Scalar parsing ───────────────────────────────────────────────────
 
+  # SECURITY (SEC-200): Support empty flow-sequence syntax `key: []`.
+  # The shipped operator template uses `bootstrap: []` to mean "no
+  # bootstrap relays"; previously this parsed as the string "[]" and
+  # failed validation, which (because startup ignored the error) caused
+  # the whole file — including a restrictive bind address — to be
+  # discarded. An empty flow list is unambiguous YAML and now parses to
+  # the empty list.
+  defp parse_scalar("[]"), do: []
+
   defp parse_scalar(""), do: nil
   defp parse_scalar("~"), do: nil
   defp parse_scalar("null"), do: nil

@@ -30,6 +30,14 @@ defmodule ZtlpGateway.Federation do
   @peer_timeout_ms 15_000
   @discovery_interval_ms 60_000
 
+  # [SEC-157 fix] Bound peer admission to prevent amplification attacks.
+  # Unauthenticated hello messages could create separate peer entries for
+  # arbitrary IDs from a single endpoint, and a single pong would refresh
+  # all of them, allowing small maintenance packets to sustain much larger
+  # recurring health-check work.
+  @max_total_peers 64
+  @max_peers_per_addr 4
+
   defstruct [
     :gateway_id,
     :socket,
@@ -371,31 +379,90 @@ defmodule ZtlpGateway.Federation do
     {services, load} = parse_hello_payload(rest)
     now = System.monotonic_time(:millisecond)
 
-    peer = %Peer{
-      gateway_id: gateway_id,
-      addr: addr,
-      services: services,
-      load_percent: load,
-      last_seen: now,
-      rtt_ms: nil,
-      status: :healthy
-    }
+    # [SEC-157 fix] Bound peer admission: cap total peers and per-endpoint peers.
+    # Without this, unauthenticated hello messages could create separate peer
+    # entries for arbitrary gateway IDs from a single {ip, port}, and a single
+    # pong would refresh all of them, amplifying health-check work.
+    # [review #3/#11 fix] Limits apply only when the update would INCREASE the
+    # relevant count. A known peer re-sending HELLO (address or services update)
+    # must still refresh services/rebuild service_map at full tables, otherwise
+    # routing keeps stale advertisements.
+    is_new_peer? = not Map.has_key?(state.peers, gateway_id)
 
-    peers = Map.put(state.peers, gateway_id, peer)
-    service_map = rebuild_service_map(peers, state.local_services)
+    projected_total =
+      if is_new_peer?, do: map_size(state.peers) + 1, else: map_size(state.peers)
 
-    short_id =
-      gateway_id
-      |> Base.encode16(case: :lower)
-      |> binary_part(0, 12)
+    # Endpoint count if this peer ends up at `addr`. When the peer is known and
+    # keeps the same addr, its current entry already counts toward peers_from_addr
+    # and moving to a different addr would vacate the old bucket — but still
+    # enforce the destination endpoint limit on any new entry at that endpoint.
+    peers_from_addr =
+      state.peers
+      |> Map.values()
+      |> Enum.count(fn peer -> peer.addr == addr end)
 
-    Logger.info(
-      "[Federation] Peer joined: #{short_id}... services=#{inspect(services)}"
-    )
+    already_at_addr? =
+      case Map.fetch(state.peers, gateway_id) do
+        {:ok, %{addr: ^addr}} -> true
+        _ -> false
+      end
 
-    send_hello(state.socket, addr, state)
+    projected_from_addr =
+      cond do
+        not is_new_peer? and already_at_addr? -> peers_from_addr
+        true -> peers_from_addr + 1
+      end
 
-    %{state | peers: peers, service_map: service_map}
+    cond do
+      projected_total > @max_total_peers ->
+        Logger.warning(
+          "[Federation] Rejecting hello from #{format_addr(addr)}: peer limit reached (#{@max_total_peers})"
+        )
+
+        state
+
+      projected_from_addr > @max_peers_per_addr ->
+        Logger.warning(
+          "[Federation] Rejecting hello from #{format_addr(addr)}: per-endpoint peer limit reached (#{@max_peers_per_addr})"
+        )
+
+        state
+
+      true ->
+        # [SEC-158 fix] Only send hello reply to NEW peers, not known ones.
+        # Previously every hello triggered a hello reply, including when the
+        # peer was already known — two endpoints would interpret each other's
+        # replies as new announcements and loop until interrupted.
+        peer = %Peer{
+          gateway_id: gateway_id,
+          addr: addr,
+          services: services,
+          load_percent: load,
+          last_seen: now,
+          rtt_ms: nil,
+          status: :healthy
+        }
+
+        peers = Map.put(state.peers, gateway_id, peer)
+        service_map = rebuild_service_map(peers, state.local_services)
+
+        short_id =
+          gateway_id
+          |> Base.encode16(case: :lower)
+          |> binary_part(0, 12)
+
+        if is_new_peer? do
+          Logger.info(
+            "[Federation] Peer joined: #{short_id}... services=#{inspect(services)}"
+          )
+
+          send_hello(state.socket, addr, state)
+        else
+          Logger.debug("[Federation] Peer updated: #{short_id}... (no hello reply — SEC-158)")
+        end
+
+        %{state | peers: peers, service_map: service_map}
+    end
   end
 
   defp handle_peer_message(<<@peer_ping, timestamp::64>>, {ip, port}, state) do

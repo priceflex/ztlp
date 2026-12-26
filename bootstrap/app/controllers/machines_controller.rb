@@ -7,9 +7,10 @@ class MachinesController < ApplicationController
   before_action :require_write_access, only: [:create, :update, :destroy, :provision, :test_connection, :health_check, :check_ztlp_tunnel]
   # Block destructive / SSH-driven actions on shared-infrastructure machines
   # (auto-seeded by Ztlp::EnsureSharedMachines for the production NS+Relay).
-  # `update` is allowed so operators can still rename / add notes; the role
-  # and IP are immutable through this controller anyway because the form
-  # path renders read-only fields for shared machines (see views).
+  # `update` is allowed for descriptive fields only; SEC-133 additionally
+  # enforces field-level immutability inside #update via
+  # Machine#enforce_shared_immutability! so the protection-marker
+  # (`ssh_user` / `shared_infrastructure`) can never be overwritten.
   before_action :block_if_shared, only: [:destroy, :provision, :test_connection]
   def index
     @machines = @network.machines.includes(:deployments)
@@ -49,6 +50,18 @@ class MachinesController < ApplicationController
     end
     if attrs[:ssh_password_ciphertext].blank? && @machine.ssh_password_ciphertext.present?
       attrs = attrs.except(:ssh_password_ciphertext)
+    end
+
+    # SEC-133: shared-infrastructure machines keep their shared identity
+    # fields immutable. The protection marker (`ssh_user`) and the
+    # server-controlled `shared_infrastructure` flag are not part of the
+    # permitted params, but defense-in-depth: reject any attempted change
+    # to the immutable field set BEFORE persisting.
+    begin
+      @machine.enforce_shared_immutability!(attrs)
+    rescue ArgumentError => e
+      redirect_to network_machine_path(@network, @machine), alert: e.message
+      return
     end
 
     if @machine.update(attrs)
@@ -192,4 +205,11 @@ class MachinesController < ApplicationController
       :roles, :notes, :gateway_backends, :gateway_policies
     )
   end
+
+  # SEC-133: the shared_infrastructure flag is server-controlled — it is
+  # NEVER accepted from machine params, so an update cannot clear shared
+  # protection. The marker fields remain permitted for non-shared rows
+  # (operators legitimately configure their own machines) but the
+  # model-level enforce_shared_immutability! guard rejects changes on
+  # shared rows.
 end

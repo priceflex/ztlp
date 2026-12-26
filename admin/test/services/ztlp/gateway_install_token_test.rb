@@ -17,9 +17,12 @@ class GatewayInstallTokenTest < ActiveSupport::TestCase
     @zone = Zone.primary
     @zone.update!(ns_addr: "203.0.113.10:23096", relay_addrs: [ "203.0.113.10:23095" ], relay_secret_ct: RELAY,
                   enrollment_secret_ct: ENROLL_SECRET)
+    # SEC-122: header-injecting installs require an image that accepts
+    # --header-hmac-secret-file (v0.40.2+). v0.40.2 is also above the
+    # `ztlp gateway enroll` minimum (v0.39.0), so the enroll path still works.
     @gw = @zone.gateways.create!(name: "www", kind: "rust_listen", status: "planned", inject_headers: true,
                                  header_secret_ct: HEADER, policy_file: true,
-                                 image_tag: "ztlp-gateway-rust:v#{Ztlp::GatewayInstall::GATEWAY_ENROLL_MIN_VERSION}")
+                                 image_tag: "ztlp-gateway-rust:v#{Ztlp::GatewayInstall::HEADER_SECRET_FILE_MIN_VERSION}")
     @gw.services.create!(name: "www", backend: "172.20.0.2:80", protocol: "http")
   end
 
@@ -160,7 +163,8 @@ class GatewayInstallTokenTest < ActiveSupport::TestCase
   end
 
   test "without a token: today's script plus the key and the filled-in backup command" do
-    @gw.update!(image_tag: "ztlp-gateway-rust:v0.37.2")
+    # Older image: no --header-hmac-secret-file support, so headers are off for this script test.
+    @gw.update!(image_tag: "ztlp-gateway-rust:v0.37.2", inject_headers: false)
     s = script
     refute_includes s, "gateway enroll"
     refute_includes s, "gateway.token"
@@ -173,7 +177,7 @@ class GatewayInstallTokenTest < ActiveSupport::TestCase
   end
 
   test "the backup block reads the key keygen writes and never fails the script" do
-    @gw.update!(image_tag: "ztlp-gateway-rust:v0.37.2")
+    @gw.update!(image_tag: "ztlp-gateway-rust:v0.37.2", inject_headers: false)
     block = script[/^GW_KEY=.*?or paste the key on this service's page in the panel\."\n/m]
     assert block, "backup block not found"
     key = "5f9412dd" + "0a" * 28
@@ -198,7 +202,7 @@ class GatewayInstallTokenTest < ActiveSupport::TestCase
   # Releases before v0.37.1 do not read keygen's ed25519_seed: `ztlp listen` makes a NEW signing key on
   # first start, so the key keygen printed is not the one the name server must reserve.
   test "an image older than v0.37.1 does not print keygen's key as the reservation key" do
-    @gw.update!(image_tag: "ztlp-gateway-rust:v0.36.0")
+    @gw.update!(image_tag: "ztlp-gateway-rust:v0.36.0", inject_headers: false)
     s = script
     refute_includes s, "--allow-gateway www.#{@zone.name}=${GW_KEY}"
     assert_match(/creates its signing key on first start/, s)

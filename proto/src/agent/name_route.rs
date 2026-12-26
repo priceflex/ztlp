@@ -38,6 +38,11 @@ const IDLE_BEFORE_FIRST_BYTE: Duration = Duration::from_secs(60);
 /// Connections whose first bytes are being examined at the same time; the
 /// rest wait. Bounds the scratch memory of this step to about 1 MiB.
 const MAX_SNIFFERS: usize = 64;
+/// Maximum number of connections queued for parsing before the listener
+/// starts refusing new sockets (SEC-180 CR-171). Prevents unbounded
+/// resource consumption when a local process floods with partial HTTP/TLS
+/// data and closes the connections quickly.
+pub(crate) const MAX_PENDING_SNIFFS: usize = 128;
 /// Upper bound for one name-server lookup made for a connection.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Sites remembered at once (positive and negative entries together).
@@ -47,6 +52,12 @@ pub(crate) const MAX_SITES: usize = 64;
 pub(crate) const SITE_TTL: Duration = Duration::from_secs(300);
 /// How long "this name does not resolve" is remembered.
 pub(crate) const NEGATIVE_TTL: Duration = Duration::from_secs(10);
+
+/// SEC-180 (CR-171): the absolute budget from TCP acceptance through name
+/// parsing. Permit acquisition cannot start a fresh five-second budget.
+pub(crate) fn sniff_admission_timeout() -> Duration {
+    IDLE_BEFORE_FIRST_BYTE + SNIFF_TIMEOUT
+}
 
 /// Result of looking for a site name in the bytes received so far.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -633,6 +644,74 @@ async fn refuse(mut stream: TcpStream, source: NameSource, client: SocketAddr, w
     .await;
 }
 
+/// SEC-180 (CR-171): the name-sniff admission controller.
+///
+/// A local process can open connections, send an incomplete HTTP/TLS
+/// prefix and drop the socket. The per-connection sniff semaphore bounds
+/// active parsers, but NOT connections accepted and waiting to reach it;
+/// without an admission bound the listener can queue an unbounded number
+/// of sockets. `AdmissionController::try_admit` gives every connection a
+/// permit, refuses excess sockets immediately, and keeps the permit until
+/// the connection finishes.
+#[derive(Debug)]
+pub(crate) struct AdmissionController {
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+    limit: usize,
+}
+
+impl AdmissionController {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            limit,
+        }
+    }
+
+    /// Returns `Some(guard)` when the connection may proceed, or `None`
+    /// when the admission limit is already reached. The permit is released
+    /// when the returned guard is dropped (including on panic or cancellation).
+    pub(crate) fn try_admit(&self) -> Option<AdmissionGuard> {
+        loop {
+            let n = self.pending.load(std::sync::atomic::Ordering::Acquire);
+            if n >= self.limit {
+                return None;
+            }
+            match self.pending.compare_exchange_weak(
+                n,
+                n + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(AdmissionGuard {
+                        pending: self.pending.clone(),
+                    })
+                }
+                Err(_) => continue,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending(&self) -> usize {
+        self.pending.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// RAII permit returned by [`AdmissionController::try_admit`]. Dropping it
+/// releases one admission slot.
+#[derive(Debug)]
+pub(crate) struct AdmissionGuard {
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        self.pending
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// Accept loop of one single-address listener.
 ///
 /// For every connection: `admit` (the VIP listeners' local-client and
@@ -654,6 +733,7 @@ pub(crate) async fn run_listener<A, R, RFut, C, CFut>(
     CFut: Future<Output = ()> + Send,
 {
     let sniffers = Arc::new(tokio::sync::Semaphore::new(MAX_SNIFFERS));
+    let admission = Arc::new(AdmissionController::new(MAX_PENDING_SNIFFS));
     loop {
         let (stream, client) = match listener.accept().await {
             Ok(s) => s,
@@ -663,6 +743,18 @@ pub(crate) async fn run_listener<A, R, RFut, C, CFut>(
                 continue;
             }
         };
+        // SEC-180 (CR-171): bound every connection accepted but not yet
+        // finished. Admission is taken BEFORE parsing permits so a burst of
+        // closed connections carrying an incomplete prefix cannot leave an
+        // unbounded set of server-side sockets queued.
+        let Some(admit_guard) = admission.try_admit() else {
+            drop(stream);
+            warn!(
+                "single-address: admission limit ({MAX_PENDING_SNIFFS}) reached; \
+                 closing connection from {client}"
+            );
+            continue;
+        };
         if !admit(&stream, client) {
             continue;
         }
@@ -670,13 +762,21 @@ pub(crate) async fn run_listener<A, R, RFut, C, CFut>(
         let resolve = resolve.clone();
         let carry = carry.clone();
         tokio::spawn(async move {
+            // Keep the admission permit for the connection's whole lifetime.
+            let _admit_guard = admit_guard;
+            // The absolute sniff deadline starts at acceptance: idle time,
+            // permit acquisition and parsing share one budget. A closed
+            // connection with buffered partial bytes therefore cannot get a
+            // fresh five-second window after the sender has released it.
+            let deadline = tokio::time::Instant::now() + sniff_admission_timeout();
             // Nothing is allocated for a connection until it sends.
-            match tokio::time::timeout(IDLE_BEFORE_FIRST_BYTE, stream.readable()).await {
+            match tokio::time::timeout_at(deadline, stream.readable()).await {
                 Ok(Ok(())) => {}
                 _ => return,
             }
             let host = {
-                let Ok(_permit) = sniffers.acquire().await else {
+                let Ok(_permit) = tokio::time::timeout_at(deadline, sniffers.acquire()).await
+                else {
                     return;
                 };
                 peek_name(&stream, source, SNIFF_TIMEOUT).await
@@ -685,6 +785,11 @@ pub(crate) async fn run_listener<A, R, RFut, C, CFut>(
                 Ok(host) => resolve(host).await,
                 Err(why) => Err(why),
             };
+            // SEC-PR216-CR4: Release the admission guard after name parsing,
+            // before carrying the established connection. This allows new
+            // connections to be accepted even when existing connections are
+            // being carried.
+            drop(_admit_guard);
             match site {
                 Ok(site) => carry(stream, site, client).await,
                 Err(why) => refuse(stream, source, client, why).await,
@@ -1371,6 +1476,79 @@ mod tests {
             "no certificate is minted for a refused name"
         );
         task.abort();
+    }
+
+    // ── SEC-180: bounded name-sniff admission ──────────────────────────
+
+    #[test]
+    fn admission_controller_bounds_pending_connections_and_releases_permits() {
+        let controller = AdmissionController::new(3);
+
+        let first = controller.try_admit().expect("first admission");
+        let second = controller.try_admit().expect("second admission");
+        assert_eq!(controller.pending(), 2);
+
+        drop(first);
+        assert_eq!(controller.pending(), 1);
+        // Limit is 3. After dropping `first`, pending=1. Admit two more
+        // to reach pending=3 (the limit), then a fourth must fail.
+        let third = controller.try_admit().expect("third admission");
+        assert_eq!(controller.pending(), 2);
+        let fourth = controller.try_admit().expect("fourth admission");
+        assert_eq!(controller.pending(), 3);
+        assert!(
+            controller.try_admit().is_none(),
+            "excess connection must be refused"
+        );
+        drop(fourth);
+        drop(third);
+        assert_eq!(controller.pending(), 1);
+        drop(second);
+        assert_eq!(controller.pending(), 0);
+        assert!(controller.try_admit().is_some());
+    }
+
+    #[tokio::test]
+    async fn admission_controller_is_saturated_by_closed_partial_connections() {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let controller = Arc::new(AdmissionController::new(2));
+
+        let accept_task = {
+            let controller = controller.clone();
+            tokio::spawn(async move {
+                let mut accepted = Vec::new();
+                let mut guards = Vec::new();
+                while guards.len() < 2 {
+                    let (stream, _client) = listener.accept().await.unwrap();
+                    if let Some(guard) = controller.try_admit() {
+                        accepted.push(stream);
+                        guards.push(guard);
+                    }
+                }
+                (accepted, guards)
+            })
+        };
+
+        let mut clients = Vec::new();
+        for _ in 0..2 {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            // The finding's exact shape: incomplete buffered prefix followed
+            // by peer close, which still consumes a parsing permit.
+            client.write_all(b"GET / HTTP/1.1\r\nHos").await.unwrap();
+            client.flush().await.unwrap();
+            clients.push(client);
+        }
+        let (accepted, guards) = accept_task.await.unwrap();
+        assert_eq!(accepted.len(), 2);
+        assert_eq!(guards.len(), 2);
+        assert!(controller.try_admit().is_none());
+
+        drop(clients);
+        drop(guards);
+        drop(accepted);
+        assert_eq!(controller.pending(), 0);
     }
 
     // ── reject log ──────────────────────────────────────────────────────

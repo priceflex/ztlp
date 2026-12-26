@@ -673,8 +673,18 @@ enum Commands {
 
         /// Shared HMAC-SHA256 secret used to sign injected `X-ZTLP-*` headers.
         /// Must match the secret configured in the upstream HeaderVerifier.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "header_hmac_secret_file")]
         header_hmac_secret: Option<String>,
+
+        /// File containing the header-signing secret (SEC-122; contents
+        /// trimmed). Preferred over `--header-hmac-secret`: argv is readable
+        /// by any local account via `ps`/`/proc/<pid>/cmdline` on hosts
+        /// permitting cross-user inspection, so the secret must never ride on
+        /// the command line. The admin panel's generated compose passes
+        /// `--header-hmac-secret-file ${ZTLP_HEADER_SECRET_FILE}` pointing at
+        /// a mode-600 file mounted read-only into the container.
+        #[arg(long, value_name = "PATH")]
+        header_hmac_secret_file: Option<PathBuf>,
 
         /// Map a peer Noise static-public-key hex to an admin email.
         /// Repeatable. Format: `HEX=email@example.com`.
@@ -1027,6 +1037,20 @@ enum Commands {
     /// Manage the ZTLP agent daemon
     #[command(subcommand)]
     Agent(AgentCommands),
+
+    /// Inspect identity file sealing status and metadata
+    ///
+    /// Shows the sealing tier (windows-tpm-cng, windows-dpapi, macos-keychain,
+    /// linux-tpm2, linux-machine-hkdf, or legacy-plaintext) and hardware-key
+    /// status for an identity file.
+    #[command(after_help = "EXAMPLES:\n  \
+            ztlp identity status\n  \
+            ztlp identity status --path ~/.ztlp/identity.json\n  \
+            ztlp identity status --json")]
+    Identity {
+        #[command(subcommand)]
+        command: IdentityCommands,
+    },
 }
 
 /// Agent daemon management subcommands.
@@ -1193,6 +1217,29 @@ enum AgentCommands {
         /// Path to the root CA cert (default: ~/.ztlp/ca/root.pem).
         #[arg(long)]
         cert: Option<PathBuf>,
+    },
+}
+
+/// Identity inspection subcommands.
+#[derive(Subcommand)]
+enum IdentityCommands {
+    /// Show identity file sealing status and metadata
+    ///
+    /// Displays the sealing tier (windows-tpm-cng, windows-dpapi, macos-keychain,
+    /// linux-tpm2, linux-machine-hkdf, or legacy-plaintext) and hardware-key
+    /// status for an identity file.
+    #[command(after_help = "EXAMPLES:\n  \
+            ztlp identity status\n  \
+            ztlp identity status --path ~/.ztlp/identity.json\n  \
+            ztlp identity status --json")]
+    Status {
+        /// Path to identity file (default: ~/.ztlp/identity.json)
+        #[arg(long)]
+        path: Option<PathBuf>,
+
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -2818,6 +2865,92 @@ fn cmd_keygen(
         c_cyan("Ed25519 Public:"),
         hex::encode(&ed25519_public[..])
     );
+
+    Ok(())
+}
+
+/// `ztlp identity status` — Show identity file sealing status and metadata
+fn cmd_identity_status(
+    path: Option<&PathBuf>,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use ztlp_proto::identity_store::inspect_identity_file;
+
+    // Default to ~/.ztlp/identity.json if no path specified
+    let identity_path = match path {
+        Some(p) => p.clone(),
+        None => {
+            let ztlp_dir = get_ztlp_dir()?;
+            ztlp_dir.join("identity.json")
+        }
+    };
+
+    let inspection = match inspect_identity_file(&identity_path)? {
+        Some(insp) => insp,
+        None => {
+            if json {
+                let output = serde_json::json!({
+                    "error": "identity file not found",
+                    "path": identity_path.display().to_string(),
+                });
+                println!("{}", serde_json::to_string_pretty(&output)?);
+            } else {
+                eprintln!(
+                    "{} Identity file not found: {}",
+                    c_yellow("warning:"),
+                    identity_path.display()
+                );
+            }
+            return Ok(());
+        }
+    };
+
+    if json {
+        let output = serde_json::json!({
+            "path": identity_path.display().to_string(),
+            "envelope_version": inspection.envelope_version,
+            "sealer": inspection.sealer_name,
+            "is_encrypted": inspection.is_encrypted,
+            "is_hardware_sealed": inspection.is_hardware_sealed,
+        });
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        eprintln!("{}", c_bold("Identity File Status"));
+        eprintln!("  {}: {}", c_cyan("Path"), identity_path.display());
+        eprintln!(
+            "  {}: {}",
+            c_cyan("Sealing Tier"),
+            if inspection.is_encrypted {
+                inspection.sealer_name.clone()
+            } else {
+                "legacy-plaintext".to_string()
+            }
+        );
+        eprintln!(
+            "  {}: {}",
+            c_cyan("Encrypted"),
+            if inspection.is_encrypted { "yes" } else { "no" }
+        );
+        eprintln!(
+            "  {}: {}",
+            c_cyan("Hardware-Sealed"),
+            if inspection.is_hardware_sealed {
+                "yes"
+            } else {
+                "no"
+            }
+        );
+
+        if !inspection.is_encrypted {
+            eprintln!(
+                "\n{}",
+                c_yellow(
+                    "Warning: This identity file is stored as plaintext JSON. \
+                     Run any ztlp command that loads it to migrate to encrypted storage."
+                )
+            );
+        }
+    }
 
     Ok(())
 }
@@ -16637,6 +16770,7 @@ format. Use only while upgrading peers."
             ns_register_name,
             http_inject_headers,
             header_hmac_secret,
+            header_hmac_secret_file,
             admin_pubkey_email,
             ns_key,
             quic,
@@ -16667,6 +16801,52 @@ format. Use only while upgrading peers."
                 eprintln!("{} {}", c_red("error:"), e);
                 std::process::exit(2);
             }
+            // SEC-122: the header-signing secret may arrive as a FILE instead
+            // of a command-line argument. argv is world-readable via
+            // ps//proc/<pid>/cmdline on hosts permitting cross-user
+            // inspection, so the file form is the only one production should
+            // use (the admin panel's generated compose passes
+            // --header-hmac-secret-file ${ZTLP_HEADER_SECRET_FILE}). Read it
+            // here, once, at startup — fail closed on an unreadable or empty
+            // file, never silently fall back to the empty-string secret.
+            let header_hmac_secret: Option<String> = match (
+                header_hmac_secret,
+                header_hmac_secret_file,
+            ) {
+                (Some(_), Some(_)) => {
+                    eprintln!(
+                        "{} --header-hmac-secret and --header-hmac-secret-file are mutually exclusive",
+                        c_red("error:")
+                    );
+                    std::process::exit(2);
+                }
+                (None, Some(path)) => {
+                    let contents = match std::fs::read_to_string(path) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            eprintln!(
+                                "{} cannot read --header-hmac-secret-file {}: {}",
+                                c_red("error:"),
+                                path.display(),
+                                e
+                            );
+                            std::process::exit(2);
+                        }
+                    };
+                    let secret = contents.trim().to_string();
+                    if secret.is_empty() {
+                        eprintln!(
+                            "{} --header-hmac-secret-file {} is empty",
+                            c_red("error:"),
+                            path.display()
+                        );
+                        std::process::exit(2);
+                    }
+                    Some(secret)
+                }
+                (Some(s), None) => Some(s.clone()),
+                (None, None) => None,
+            };
             // H10 (v0.30.12): when --ns-server is set, --punch auto-flips
             // to ON unless --no-punch is passed. Gateways don't fail over
             // (they ARE the destination), so we only resolve the punch
@@ -17130,6 +17310,10 @@ format. Use only while upgrading peers."
             #[cfg(not(unix))]
             AgentCommands::Install { binary } => cmd_agent_install_windows(binary).await,
             AgentCommands::Uninstall => cmd_agent_uninstall().await,
+        },
+
+        Commands::Identity { command } => match command {
+            IdentityCommands::Status { path, json } => cmd_identity_status(path.as_ref(), *json),
         },
     };
 
@@ -17845,6 +18029,61 @@ mod tests {
                 }
                 _ => panic!("wrong subcommand"),
             }
+        }
+
+        // ── SEC-122: `ztlp listen --header-hmac-secret-file` clap wiring ──
+        //
+        // The file form keeps the header-signing secret off the command line
+        // (argv is world-readable via ps//proc on hosts permitting
+        // cross-user inspection). Mirrors `relay_secret_file`: read the file,
+        // trim it, refuse an empty file.
+
+        #[test]
+        fn listen_header_hmac_secret_file_parses() {
+            let dir = std::env::temp_dir().join("ztlp-cli-sec122-test");
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            let secret_file = dir.join("header_secret");
+            std::fs::write(&secret_file, "  s3cr3t-not-a-process-arg  \n")
+                .expect("write secret file");
+
+            let cli = Cli::try_parse_from([
+                "ztlp",
+                "listen",
+                "--header-hmac-secret-file",
+                secret_file.to_str().unwrap(),
+            ])
+            .expect("parses");
+            match cli.command {
+                Commands::Listen {
+                    header_hmac_secret,
+                    header_hmac_secret_file,
+                    ..
+                } => {
+                    assert!(
+                        header_hmac_secret.is_none(),
+                        "the inline flag must stay unset"
+                    );
+                    assert_eq!(
+                        header_hmac_secret_file.as_deref(),
+                        Some(secret_file.as_path())
+                    );
+                }
+                _ => panic!("wrong subcommand"),
+            }
+
+            // The two forms are mutually exclusive: clap rejects the pair.
+            assert!(Cli::try_parse_from([
+                "ztlp",
+                "listen",
+                "--header-hmac-secret",
+                "inline",
+                "--header-hmac-secret-file",
+                secret_file.to_str().unwrap(),
+            ])
+            .is_err());
+
+            std::fs::remove_file(&secret_file).ok();
+            std::fs::remove_dir(&dir).ok();
         }
 
         // ── wire exchange against a fake NS ──

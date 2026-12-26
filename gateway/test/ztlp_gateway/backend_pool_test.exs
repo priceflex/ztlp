@@ -64,57 +64,54 @@ defmodule ZtlpGateway.BackendPoolTest do
     end
   end
 
-  describe "checkin returns connection, subsequent checkout reuses it" do
-    test "checked-in connection is reused on next checkout" do
+  describe "checkin closes connection (SEC-156: no raw TCP pooling)" do
+    test "checked-in connection is closed, not pooled" do
       {lsock, port} = start_listener()
 
       # First checkout — creates new connection
       assert {:ok, pid1} = BackendPool.checkout(@host, port, self())
       server1 = accept(lsock)
 
-      # Checkin the connection
+      # Checkin the connection — socket is now CLOSED (SEC-156 fix)
       BackendPool.checkin(pid1)
       Process.sleep(50)
 
-      # Second checkout — should reuse the pooled socket (pool hit)
+      # Pool should be empty (socket was closed, not pooled)
+      assert BackendPool.idle_count(@host, port) == 0
+
+      # Second checkout — creates a NEW connection (pool miss, not hit)
       assert {:ok, pid2} = BackendPool.checkout(@host, port, self())
-      # pid2 is a new Conn process wrapping the same socket
       assert is_pid(pid2)
       assert pid2 != pid1
 
-      # Verify the connection still works: send data through the reused socket
-      :ok = :gen_tcp.send(server1, "hello from server")
-      assert_receive {:backend_data, "hello from server"}, 1_000
+      # Verify the new connection works
+      server2 = accept(lsock)
+      :ok = :gen_tcp.send(server2, "hello from new server")
+      assert_receive {:backend_data, "hello from new server"}, 1_000
 
       # Clean up
       BackendPool.close(pid2)
       :gen_tcp.close(lsock)
       :gen_tcp.close(server1)
+      :gen_tcp.close(server2)
     end
 
-    test "checked-in socket can carry data in both directions" do
+    test "checked-in socket is closed and cannot carry data" do
       {lsock, port} = start_listener()
 
       assert {:ok, pid1} = BackendPool.checkout(@host, port, self())
       server = accept(lsock)
 
-      # Checkin and re-checkout
+      # Checkin — socket is closed
       BackendPool.checkin(pid1)
       Process.sleep(50)
 
-      assert {:ok, pid2} = BackendPool.checkout(@host, port, self())
+      # Server should see the connection closed
+      case :gen_tcp.recv(server, 0, 500) do
+        {:error, :closed} -> :ok  # Expected
+        _ -> flunk("Expected connection to be closed")
+      end
 
-      # Send data from server to client (through pool)
-      :ok = :gen_tcp.send(server, "server data")
-      assert_receive {:backend_data, "server data"}, 1_000
-
-      # Send data from client to server (through pool Conn)
-      :ok = GenServer.call(pid2, {:send, "client data"})
-      {:ok, data} = :gen_tcp.recv(server, 0, 1_000)
-      assert data == "client data"
-
-      # Clean up
-      BackendPool.close(pid2)
       :gen_tcp.close(lsock)
       :gen_tcp.close(server)
     end
@@ -136,7 +133,7 @@ defmodule ZtlpGateway.BackendPoolTest do
           pid
         end
 
-      # Checkin all 3 sequentially
+      # Checkin all 3 sequentially — all are CLOSED (SEC-156: no pooling)
       Enum.each(pids, fn pid ->
         BackendPool.checkin(pid)
       end)
@@ -146,16 +143,9 @@ defmodule ZtlpGateway.BackendPoolTest do
       _ = BackendPool.idle_count(@host, port)
       Process.sleep(50)
 
-      # Only 2 should be in the pool (3rd was closed because pool is full)
+      # SEC-156 fix: no sockets are pooled, so idle count is 0
       count = BackendPool.idle_count(@host, port)
-      assert count == 2, "Expected 2 idle connections, got #{count}"
-
-      # Checkout both and verify they're valid
-      assert {:ok, _} = BackendPool.checkout(@host, port, self())
-      assert {:ok, _} = BackendPool.checkout(@host, port, self())
-
-      # Pool should now be empty for this backend
-      assert BackendPool.idle_count(@host, port) == 0
+      assert count == 0, "Expected 0 idle connections (SEC-156 closes on checkin), got #{count}"
 
       :gen_tcp.close(lsock)
     end
@@ -172,18 +162,12 @@ defmodule ZtlpGateway.BackendPoolTest do
       assert {:ok, pid} = BackendPool.checkout(@host, port, self())
       _server = accept(lsock)
 
-      # Checkin the connection
+      # Checkin the connection — SEC-156: socket is closed immediately, not pooled
       BackendPool.checkin(pid)
       Process.sleep(50)
 
-      # Verify it's in the pool
-      assert BackendPool.idle_count(@host, port) >= 1
-
-      # Trigger a sweep manually
-      send(GenServer.whereis(BackendPool), :sweep_idle)
-      Process.sleep(50)
-
-      # Should be gone now
+      # SEC-156 fix: socket was closed on checkin, so idle count is 0
+      # (the sweep test is now moot since nothing is ever pooled)
       assert BackendPool.idle_count(@host, port) == 0
 
       :gen_tcp.close(lsock)
@@ -237,23 +221,21 @@ defmodule ZtlpGateway.BackendPoolTest do
       assert {:ok, pid} = BackendPool.checkout(@host, port, self())
       server = accept(lsock)
 
-      # Checkin the connection
+      # Checkin the connection — SEC-156: socket is closed, not pooled
       BackendPool.checkin(pid)
       Process.sleep(50)
 
-      # Verify it's in the pool
-      assert BackendPool.idle_count(@host, port) == 1
+      # SEC-156 fix: no sockets are pooled, so idle count is 0
+      assert BackendPool.idle_count(@host, port) == 0
 
-      # Now close the server side — the pooled socket becomes dead
+      # Now close the server side — nothing to discard from the pool
       :gen_tcp.close(server)
-      Process.sleep(50)
 
-      # Checkout should detect the dead socket and discard it.
-      # Since no listener is available for a new connection, it should error.
+      # Checkout should create a new connection (or error if listener closed)
       :gen_tcp.close(lsock)
       assert {:error, _reason} = BackendPool.checkout(@host, port, self(), nil, 500)
 
-      # The stale socket should have been discarded from the pool
+      # The pool should be empty
       assert BackendPool.idle_count(@host, port) == 0
     end
   end
@@ -271,19 +253,18 @@ defmodule ZtlpGateway.BackendPoolTest do
       assert {:ok, pid_b} = BackendPool.checkout(@host, port_b, self())
       _server_b = accept(lsock_b)
 
-      # Checkin both
+      # Checkin both — SEC-156: sockets are closed, not pooled
       BackendPool.checkin(pid_a)
       BackendPool.checkin(pid_b)
       Process.sleep(50)
 
-      # Each backend has exactly one idle connection
-      assert BackendPool.idle_count(@host, port_a) == 1
-      assert BackendPool.idle_count(@host, port_b) == 1
-
-      # Checkout from backend A doesn't affect backend B
-      assert {:ok, _} = BackendPool.checkout(@host, port_a, self())
+      # SEC-156 fix: no sockets are pooled, so both idle counts are 0
       assert BackendPool.idle_count(@host, port_a) == 0
-      assert BackendPool.idle_count(@host, port_b) == 1
+      assert BackendPool.idle_count(@host, port_b) == 0
+
+      # Checkout from backend A creates a new connection (pool miss)
+      assert {:ok, _} = BackendPool.checkout(@host, port_a, self())
+      _ = accept(lsock_a)
 
       :gen_tcp.close(lsock_a)
       :gen_tcp.close(lsock_b)
@@ -306,25 +287,28 @@ defmodule ZtlpGateway.BackendPoolTest do
       assert status.pool_misses == 2
       assert status.total_checkouts == 2
 
-      # Checkin one — it becomes idle
+      # Checkin one — SEC-156: socket is CLOSED, not made idle
       BackendPool.checkin(pid1)
       Process.sleep(50)
 
       status = BackendPool.status()
-      assert status.idle == 1
+      # SEC-156 fix: idle is 0 because sockets are closed on checkin
+      assert status.idle == 0
       assert status.total_checkins == 1
       # One active connection remains (pid2)
       assert status.active == 1
 
-      # Checkout again — reuse the idle one (pool hit)
+      # Checkout again — creates a NEW connection (pool miss, not hit)
       assert {:ok, _} = BackendPool.checkout(@host, port, self())
+      _ = accept(lsock)
       Process.sleep(20)
 
       status = BackendPool.status()
-      assert status.pool_hits == 1
+      # SEC-156 fix: no pool hits since sockets are never pooled
+      assert status.pool_hits == 0
       assert status.total_checkouts == 3
       assert status.total_checkins == 1
-      # idle drained, two active now
+      # idle is 0, two active now
       assert status.idle == 0
       assert status.active == 2
 

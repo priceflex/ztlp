@@ -31,3 +31,9 @@ component_auth:
   enabled: true
   allowed_keys:
     - "cb49ea0f8d0dead28ced384261d6a8f0f678eee8031b76724068daa9d232b8a1"
+  # [SEC-167][CR-158] allowed_ips gates namespace reads (0x01) by source IP.
+  # When component_auth.enabled=true, the server enforces this allowlist.
+  # The demo gateway runs on localhost, so we allow 127.0.0.1 and ::1.
+  allowed_ips:
+    - "127.0.0.1"
+    - "::1"

@@ -31,10 +31,24 @@ defmodule ZtlpRelay.YamlConfig do
 
   Called from Application.start/2 before the supervision tree starts.
   Returns :ok on success, {:error, reasons} on validation failure.
+
+  ## Security (SEC-200)
+
+  Distinguishes between two cases:
+
+    * The **default** config path (`/etc/ztlp/relay.yaml`) is absent →
+      this is an intentionally optional file; the relay continues with
+      compiled-in defaults and returns `:ok`.
+    * An **explicitly selected** config path (via `ZTLP_RELAY_CONFIG`)
+      fails to load or fails validation → the error is propagated so the
+      caller can abort startup. Silently reverting to defaults would
+      discard operator-selected restrictions (e.g. a restrictive bind
+      address) and open listeners with weaker defaults.
   """
   @spec load_and_apply() :: :ok | {:error, [String.t()]}
   def load_and_apply do
     path = config_path()
+    explicit? = explicit_config_selected?()
 
     case read_config(path) do
       {:ok, :empty} ->
@@ -49,14 +63,28 @@ defmodule ZtlpRelay.YamlConfig do
             :ok
 
           {:error, errors} ->
-            Logger.error("[ztlp-relay] Config validation failed:\n" <>
-              Enum.map_join(errors, "\n", &("  - " <> &1)))
+            Logger.error(
+              "[ztlp-relay] Config validation failed:\n" <>
+                Enum.map_join(errors, "\n", &("  - " <> &1))
+            )
+
             {:error, errors}
         end
 
       {:error, :not_found} ->
-        Logger.info("[ztlp-relay] No config file found (checked #{path}), using defaults")
-        :ok
+        if explicit? do
+          # SECURITY (SEC-200): an explicitly selected config file that
+          # cannot be read is a hard error — never silently fall back to
+          # defaults, which would drop the operator's restrictions.
+          Logger.error(
+            "[ztlp-relay] FATAL: explicitly selected config file not found: #{path}"
+          )
+
+          {:error, ["Config file not found (explicitly selected): #{path}"]}
+        else
+          Logger.info("[ztlp-relay] No config file found (checked #{path}), using defaults")
+          :ok
+        end
 
       {:error, reason} ->
         Logger.error("[ztlp-relay] Failed to read config #{path}: #{inspect(reason)}")
@@ -203,6 +231,16 @@ defmodule ZtlpRelay.YamlConfig do
 
   defp config_path do
     System.get_env("ZTLP_RELAY_CONFIG") || @default_path
+  end
+
+  # SECURITY (SEC-200): True when the operator explicitly selected a
+  # config file via ZTLP_RELAY_CONFIG. A missing explicitly-selected
+  # file is a hard error; a missing default file is optional.
+  defp explicit_config_selected? do
+    case System.get_env("ZTLP_RELAY_CONFIG") do
+      nil -> false
+      value -> String.trim(value) != ""
+    end
   end
 
   defp read_config(path) do

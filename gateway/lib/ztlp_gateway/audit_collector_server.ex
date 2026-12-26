@@ -106,11 +106,24 @@ defmodule ZtlpGateway.AuditCollectorServer do
   defp handle_request(socket) do
     case :gen_tcp.recv(socket, 0, 5_000) do
       {:ok, {:http_request, :GET, {:abs_path, path}, _}} ->
-        drain_headers(socket)
-        handle_path(socket, path)
+        headers = drain_headers(socket, %{})
+        # [SEC-155 fix] Audit read endpoints (/audit/events, /audit/stats) now
+        # require the same operator authentication as the admin dashboard:
+        # `Authorization: Bearer <***` or `?token=***` where the token is
+        # ZtlpGateway.Config.get(:dashboard_token). Fail-closed: if no token is
+        # configured, every request is rejected with 401. Previously these
+        # endpoints returned stored events and aggregate statistics to any
+        # unprivileged process that could reach the loopback listener.
+        path_str = if is_list(path), do: List.to_string(path), else: path
+
+        if authorized?(headers, path_str) do
+          handle_path(socket, path)
+        else
+          send_response(socket, 401, ~s({"error":"unauthorized"}\n), "application/json")
+        end
 
       {:ok, {:http_request, _, _, _}} ->
-        drain_headers(socket)
+        drain_headers(socket, %{})
         send_response(socket, 405, "Method Not Allowed\n")
 
       _ ->
@@ -120,12 +133,78 @@ defmodule ZtlpGateway.AuditCollectorServer do
     :gen_tcp.close(socket)
   end
 
-  defp drain_headers(socket) do
+  defp drain_headers(socket, acc) do
     case :gen_tcp.recv(socket, 0, 2_000) do
-      {:ok, :http_eoh} -> :ok
-      {:ok, {:http_header, _, _, _, _}} -> drain_headers(socket)
-      _ -> :ok
+      {:ok, :http_eoh} ->
+        acc
+
+      {:ok, {:http_header, _, field, _, value}} ->
+        key =
+          field
+          |> to_string()
+          |> String.downcase()
+
+        drain_headers(socket, Map.put(acc, key, value))
+
+      _ ->
+        acc
     end
+  end
+
+  # [SEC-155 fix] Same operator-auth pattern as AdminDashboard: Bearer token
+  # header or ?token=*** query param, constant-time comparison, fail-closed
+  # when no dashboard_token is configured.
+  defp authorized?(headers, path_str) do
+    configured_token = ZtlpGateway.Config.get(:dashboard_token)
+
+    if is_binary(configured_token) and byte_size(configured_token) > 0 do
+      header_ok? =
+        case Map.get(headers, "authorization") do
+          header when is_binary(header) ->
+            case String.split(header, " ", parts: 2) do
+              [scheme, token] when byte_size(token) > 0 ->
+                String.downcase(scheme) == "bearer" and secure_compare(token, configured_token)
+              _ ->
+                false
+            end
+
+          _ ->
+            false
+        end
+
+      result = header_ok? or query_token_matches?(path_str, configured_token)
+      Logger.info("[SEC-155] audit auth result: #{result}")
+      result
+    else
+      Logger.info("[SEC-155] audit auth result: false (no dashboard_token configured)")
+      false
+    end
+  end
+
+  defp query_token_matches?(path_str, configured_token) do
+    case String.split(path_str, "?", parts: 2) do
+      [_base, query] ->
+        query
+        |> URI.decode_query()
+        |> Map.get("token")
+        |> case do
+          token when is_binary(token) and byte_size(token) > 0 ->
+            secure_compare(token, configured_token)
+
+          _ ->
+            false
+        end
+
+      _ ->
+        false
+    end
+  end
+
+  # Constant-time comparison — avoids leaking token length/prefix via timing.
+  defp secure_compare(a, b) when byte_size(a) != byte_size(b), do: false
+
+  defp secure_compare(a, b) do
+    :crypto.hash_equals(a, b)
   end
 
   defp handle_path(socket, path) do
@@ -174,6 +253,7 @@ defmodule ZtlpGateway.AuditCollectorServer do
     status_text =
       case status do
         200 -> "OK"
+        401 -> "Unauthorized"
         404 -> "Not Found"
         405 -> "Method Not Allowed"
         _ -> "Error"

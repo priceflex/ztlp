@@ -20,6 +20,18 @@ module Ztlp
     # Returns :no_authority (nothing written) when the zone has no authority seed yet,
     # otherwise { ok: <count>, failed: [<ns names>] }. One rejected write (rate limit,
     # timeout) is audited by Publisher and does NOT stop the remaining writes.
+    # SEC-125: a DISABLED device is included in the repair set until its
+    # restrictive (owner-less) payload is acknowledged: disabling commits the
+    # local status before the NS write, so a failed removal must not drop the
+    # row from every retry path while its old access-bearing record is still
+    # live on the NS. The payload carries no owner (Records.device_data drops
+    # it for suspended devices), so republishing never re-enables the device.
+    # A revoked device is excluded: its removal is a permanent REVOKE record,
+    # not a republish.
+    def self.republishable_devices(zone)
+      zone.devices.where(status: %w[enrolled disabled]).order(:name).to_a
+    end
+
     def self.run(zone, admin: nil, publisher: nil, sleep: nil)
       return :no_authority unless zone.authority_configured?
 
@@ -31,7 +43,14 @@ module Ztlp
         writes << [ u.ns_name, -> { publisher.publish_user!(u, admin: admin) } ]
       end
       zone.groups.order(:name).each { |g| writes << [ g.ns_name, -> { publisher.publish_group!(g, admin: admin) } ] }
-      zone.devices.where(status: "enrolled").order(:name).each do |d|
+      republishable_devices(zone).each do |d|
+        # SEC-125/CodeRabbit #10: a device queued for repair may be revoked
+        # between selection and this write (the 6-hourly cycle selects the
+        # whole set up front). Re-check the current status before publishing:
+        # a revoked device's removal is a permanent REVOKE record, never a
+        # republish, so skip it here too (mirrors publish_owner_stale_retry).
+        next if d.reload.revoked?
+
         writes << [ d.ns_name, -> { publisher.publish_device!(d, admin: admin) } ]
       end
       # GW-KEY-1 fix: renew every reserved gateway KEY so a name reservation (TTL 24 h on the
@@ -70,7 +89,7 @@ module Ztlp
       1 + # authority KEY
         zone.users.where(status: "active").count +
         zone.groups.count +
-        zone.devices.where(status: "enrolled").count +
+        republishable_devices(zone).count +
         zone.gateways.where.not(reservation_key_hex: nil).count # reserved gateway KEY renewals
     end
 

@@ -241,7 +241,11 @@ defmodule ZtlpGateway.Quic.Connection do
            backend: state.backend,
            identity: state.identity,
            service: state.service,
-           session_id: state.session_id
+           session_id: state.session_id,
+           # [SEC-160 fix] Pass the parent connection pid so the proxy can
+           # monitor it and stop when the connection ends, preventing leaked
+           # backend sockets when handoff fails or the connection dies.
+           parent: self()
          }) do
       {:ok, pid} ->
         # Hand the stream to the proxy; buffer any signals arriving meanwhile.
@@ -251,7 +255,12 @@ defmodule ZtlpGateway.Quic.Connection do
             %{state | proxies: Map.put(state.proxies, ref, pid)}
 
           {:error, reason} ->
-            Logger.warning("[Quic] stream handoff failed: #{inspect(reason)}")
+            # [SEC-160 fix] Handoff failed — stop the proxy we just started.
+            # Previously the proxy was abandoned (unlinked, unmonitored) and
+            # its backend TCP socket leaked until the proxy's own lifecycle
+            # stopped it, which never happened because nothing told it to.
+            Logger.warning("[Quic] stream handoff failed: #{inspect(reason)} — stopping proxy")
+            StreamProxy.stop(pid)
             :quicer.async_shutdown_stream(stream, 6, 0)
             state
         end

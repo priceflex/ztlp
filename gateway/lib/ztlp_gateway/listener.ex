@@ -100,7 +100,11 @@ defmodule ZtlpGateway.Listener do
            port: actual_port,
            static_pub: static_pub,
            static_priv: static_priv,
-           legacy_refused: 0
+           legacy_refused: 0,
+           # [SEC-159 review fix] Pending replacements bounded per UDP source.
+           # Each entry: {session_id, pid, addr, deadline_ms}. The listener retires
+           # the previous session only after a replacement authenticates.
+           pending: []
          }}
 
       {:error, reason} ->
@@ -147,6 +151,15 @@ defmodule ZtlpGateway.Listener do
     {:noreply, state}
   end
 
+  @impl true
+  def handle_info({:session_done, session_id}, state) do
+    # [Greptile P1 fix] Session signalled it finished (authenticated or
+    # terminated). Retire its pending entry so completed attempts stop
+    # occupying bounded per-source slots and a third fresh connection from the
+    # same address is not rejected while stale entries live out their deadline.
+    {:noreply, retire_pending(session_id, state)}
+  end
+
   def handle_info(_msg, state) do
     {:noreply, state}
   end
@@ -160,8 +173,12 @@ defmodule ZtlpGateway.Listener do
   defp maybe_start_new_session(data, {ip, port} = client_addr, state) do
     case Config.get(:legacy_udp_handshakes) do
       :allow ->
+        # [CodeRabbit #2 fix] Propagate the updated Listener state through the
+        # :allow branch. start_new_session may add pending entries (for new
+        # sessions) or leave state unchanged (for retransmissions/rejections).
+        # Returning the original state would discard the pending entry, allowing
+        # unbounded unauthenticated sessions from a single source (CWE-770).
         start_new_session(data, client_addr, state)
-        state
 
       :refuse ->
         refused = Map.get(state, :legacy_refused, 0) + 1
@@ -179,29 +196,85 @@ defmodule ZtlpGateway.Listener do
     end
   end
 
+  # Remove a session's pending entry once the attempt is no longer unfinished
+  # (authenticated or terminated). Keeps the per-source limit on in-flight
+  # attempts only, so finished attempts never block reconnects (Greptile P1).
+  defp retire_pending(session_id, state) do
+    %{state | pending: Enum.reject(state.pending, fn {sid, _pid, _addr, _deadline} -> sid == session_id end)}
+  end
+
   defp start_new_session(packet_data, client_addr, state) do
     # Check session limit
     current = SessionRegistry.count()
     max = Config.get(:max_sessions)
 
-    if current < max do
-      # Session deduplication: if an existing session is already registered
-      # from this client address, terminate it before creating a new one.
-      # This prevents session accumulation when VPN extensions reconnect
-      # frequently (new handshake from same {ip, port}).
-      case SessionRegistry.lookup_by_addr(client_addr) do
-        {:ok, {old_sid, old_pid}} ->
-          Logger.info("[Listener] Replacing session #{Base.encode16(old_sid)} from #{inspect(client_addr)} — new HELLO received")
-          # Unregister first so stale routing/cleanup from the old session cannot poison
-          # the replacement session that is about to claim the same client_addr.
-          SessionRegistry.unregister(old_sid, old_pid)
-          # Use DynamicSupervisor.terminate_child for clean shutdown under supervision tree
-          DynamicSupervisor.terminate_child(ZtlpGateway.SessionSupervisor, old_pid)
+    # [CodeRabbit #1 fix] Check for retransmitted HELLO BEFORE capacity check.
+    # A retransmitted HELLO for an already-registered SessionID does not need
+    # capacity (resend_hello_ack just casts to the existing session), so the
+    # lookup must happen before the max_sessions check.
+    case Packet.extract_session_id(packet_data) do
+      {:ok, sid} ->
+        case SessionRegistry.lookup(sid) do
+          {:ok, old_pid} ->
+            # Retransmitted HELLO for existing session: resend HELLO_ACK and
+            # retire this session's pending entry. The session is registered,
+            # so the attempt is no longer an unfinished handshake; keeping the
+            # entry would let two attempts from the same address fill both
+            # bounded slots and reject a third fresh connection (Greptile P1).
+            retire_pending(sid, state)
+            resend_hello_ack(old_pid, packet_data, client_addr)
+            state
 
-        :error ->
-          :ok
-      end
+          :error ->
+            # New session: enforce capacity limit
+            if current < max do
+              start_replacement(packet_data, client_addr, state)
+            else
+              Logger.warning("[Listener] Max sessions (#{max}) reached, rejecting HELLO")
+              state
+            end
+        end
 
+      _ ->
+        # New session (no SessionID or invalid): enforce capacity limit
+        if current < max do
+          start_replacement(packet_data, client_addr, state)
+        else
+          Logger.warning("[Listener] Max sessions (#{max}) reached, rejecting HELLO")
+          state
+        end
+    end
+  end
+
+  # Retransmitted HELLO (same SessionID): resend the pending session's
+  # HELLO_ACK so the client's retry loop recovers when the first ACK is lost.
+  # The original registration is reused; no replacement child is started.
+  defp resend_hello_ack(old_pid, _packet_data, client_addr) do
+    Logger.info(
+      "[Listener] Retransmitted HELLO for existing session — resending HELLO_ACK (SEC-159 review fix)"
+    )
+
+    # [Greptile P1 fix] When the first HELLO_ACK is lost, the Rust client retransmits
+    # the same HELLO packet. The session is in :awaiting_msg3, so treating this as message 3
+    # would cause it to stop on error. Instead, we need to resend the original HELLO_ACK
+    # without advancing the handshake. The session already has the HELLO_ACK stored in its
+    # handshake state; we'll send it to the client again.
+    GenServer.cast(old_pid, {:resend_hello_ack, client_addr})
+  end
+
+  # Fresh HELLO: start a replacement session under bounded pending state.
+  defp start_replacement(packet_data, client_addr, state) do
+    now = System.monotonic_time(:millisecond)
+
+    # Prune expired pending entries before counting.
+    pending = Enum.reject(state.pending, fn {_sid, _pid, _addr, deadline} -> now >= deadline end)
+
+    pending_from_source =
+      Enum.count(pending, fn {_sid, _pid, addr, _deadline} -> addr == client_addr end)
+
+    max_pending_per_source = 2
+
+    if pending_from_source < max_pending_per_source do
       # Use the client's SessionID from the HELLO packet (echoed in HELLO_ACK)
       session_id =
         case Packet.extract_session_id(packet_data) do
@@ -229,14 +302,26 @@ defmodule ZtlpGateway.Listener do
              {Session, opts}
            ) do
         {:ok, pid} ->
+          # Track this as a pending replacement; retire the previous session only
+          # after this one authenticates (see Session notify_listener_replacement).
+          timeout_ms = Config.get(:session_timeout_ms)
+          deadline = now + timeout_ms + 5_000
+          pending = [{session_id, pid, client_addr, deadline} | pending]
+
           # Forward the HELLO packet to the new session
           Session.handle_packet(pid, packet_data, client_addr)
+          %{state | pending: pending}
 
         {:error, reason} ->
           Logger.warning("[Listener] Failed to start session: #{inspect(reason)}")
+          state
       end
     else
-      Logger.warning("[Listener] Max sessions (#{max}) reached, rejecting HELLO")
+      Logger.warning(
+        "[Listener] Too many pending replacements from #{inspect(client_addr)} — rejecting (CWE-770 bound)"
+      )
+
+      state
     end
   end
 end

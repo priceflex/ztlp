@@ -41,7 +41,15 @@ module Api
       rejection = nil # [error message, status] when the tx rolls back
 
       EnrollmentToken.transaction do
-        token.use!
+        # SEC-132: Re-check token usability INSIDE the transaction to
+        # prevent a concurrent confirmation from exhausting the token
+        # between the initial check and this consumption. If use! fails
+        # (token no longer usable), reject the entire transaction
+        # without persisting any device.
+        unless token.use!
+          rejection = ["Token is no longer usable", :unprocessable_entity]
+          raise ActiveRecord::Rollback
+        end
 
         device_name = params[:name].presence || "device-#{params[:node_id][0..7]}"
 

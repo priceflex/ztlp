@@ -100,7 +100,7 @@ defmodule ZtlpRelay.HmacSecrets do
     * "." (dot)    → "_DOT_"
     * "-" (dash)   → "_DASH_"
     * "_" (underscore) → "_UNDER_"
-    * other non-alphanumeric → "_X##_" where ## is the hex codepoint
+    * other non-alphanumeric → "_X{hex}_" where {hex} is the hex codepoint
 
   This ensures that zones with different separators get different
   credential slots even when their alphanumeric segments match.
@@ -112,24 +112,49 @@ defmodule ZtlpRelay.HmacSecrets do
 
       iex> ZtlpRelay.HmacSecrets.slugify_zone("tech-rockstars.ztlp")
       "TECH_DASH_ROCKSTARS_DOT_ZTLP"
+      
+      iex> ZtlpRelay.HmacSecrets.slugify_zone("acme-dash-corp.ztlp")
+      "ACME_DASH_DASH_CORP_DOT_ZTLP"
+      
+      iex> ZtlpRelay.HmacSecrets.slugify_zone("acme---corp.ztlp")
+      "ACME_DASH_X2D_DASH_CORP_DOT_ZTLP"
   """
   @spec slugify_zone(zone_id()) :: String.t()
   def slugify_zone(zone_id) when is_binary(zone_id) do
     zone_id
     |> String.upcase()
     |> encode_separators()
-    |> String.replace(~r/[^A-Z0-9_]+/, "_")
+    |> String.replace(~r/[^A-Z0-9_]+/, fn match ->
+      # For any remaining non-alphanumeric characters, encode as hex to preserve uniqueness
+      "_X" <> (match |> String.to_charlist() |> Enum.map_join("", &Integer.to_string(&1, 16) <> "-")) <> "_"
+    end)
     |> String.replace(~r/_+/, "_")  # Collapse multiple underscores
     |> String.trim("_")
   end
 
   # Encode punctuation as distinct tokens to prevent collisions
   # Order matters: replace _ first, then ., then - to avoid double-encoding
+  # Multiple consecutive dashes are encoded distinctly to preserve uniqueness
   defp encode_separators(str) do
     str
     |> String.replace("_", "_UNDER_")
     |> String.replace(".", "_DOT_")
-    |> String.replace("-", "_DASH_")
+    # Encode each dash individually, but track consecutive dashes with hex encoding
+    |> encode_consecutive_dashes()
+  end
+  
+  # Encode dashes, preserving distinction between single and consecutive dashes
+  defp encode_consecutive_dashes(str) do
+    # Replace sequences of dashes with encoded forms that preserve the count
+    Regex.replace(~r/-+/, str, fn match ->
+      dash_count = String.length(match)
+      if dash_count == 1 do
+        "_DASH_"
+      else
+        # Multiple dashes: encode as DASH followed by count in hex
+        "_DASH_X" <> Integer.to_string(dash_count, 16) <> "_"
+      end
+    end)
   end
 
   @doc """

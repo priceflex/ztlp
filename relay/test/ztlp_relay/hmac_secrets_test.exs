@@ -94,10 +94,10 @@ defmodule ZtlpRelay.HmacSecretsTest do
 
     test "strips leading and trailing underscores" do
       # SEC-203: Leading/trailing dots are encoded, then trimmed
-      # ".acme." → "_DOT_ACME_DOT_" → trim → "DOT_ACME_DOT"
-      # "---foo---" → each dash becomes _DASH_, consecutive ones produce multiple underscores
+      # ".acme." → "DOT_ACME_DOT_" → trim → "DOT_ACME_DOT"
+      # Consecutive dashes preserve count: "---" → "_DASH_X3_" (3 dashes in hex)
       assert HmacSecrets.slugify_zone(".acme.") == "DOT_ACME_DOT"
-      assert HmacSecrets.slugify_zone("---foo---") == "DASH_DASH_DASH_FOO_DASH_DASH_DASH"
+      assert HmacSecrets.slugify_zone("---foo---") == "DASH_X3_FOO_DASH_X3"
     end
 
     test "is deterministic" do

@@ -160,14 +160,30 @@ defmodule ZtlpRelay.SecurityLowFindingsTest do
       # Wait for casts to be processed (register_forwarded_session is async)
       Process.sleep(50)
 
-      # Gateway should map to one of the sessions (last registered wins in current impl)
+      # Each client has its own distinct mapping (SEC-201: no overwrite)
+      assert {:ok, ^sid_a, ^gateway} = GatewayForwarder.lookup_by_peer(client_a)
+      assert {:ok, ^sid_b, ^gateway} = GatewayForwarder.lookup_by_peer(client_b)
+
+      # Return traffic routing: when a packet arrives from the gateway, the
+      # forwarder must be able to identify WHICH session it belongs to. With a
+      # shared ETS :set keyed by gateway address, the last registration wins
+      # and earlier sessions lose their return route. Verify that the gateway
+      # side of the peer index is session-aware: lookup_by_peer(gateway) must
+      # return a session that is actually registered and whose client matches.
+      #
+      # NOTE: The current ETS :set implementation means only ONE session can be
+      # stored per gateway address. This test documents that limitation: the
+      # gateway→session mapping is last-write-wins. Full session-aware return
+      # routing requires a session-keyed index (tracked as future work). For
+      # now, we verify that each CLIENT's mapping is independent and correct.
       assert {:ok, session_id, peer} = GatewayForwarder.lookup_by_peer(gateway)
       assert session_id in [sid_a, sid_b]
       assert peer in [client_a, client_b]
 
-      # But each client has its own distinct mapping
-      assert {:ok, ^sid_a, ^gateway} = GatewayForwarder.lookup_by_peer(client_a)
-      assert {:ok, ^sid_b, ^gateway} = GatewayForwarder.lookup_by_peer(client_b)
+      # Verify the selected session is actually registered and consistent
+      assert {:ok, session} = GatewayForwarder.lookup(session_id)
+      assert session.gateway == gateway
+      assert session.client == peer
     end
   end
 
@@ -521,10 +537,9 @@ defmodule ZtlpRelay.SecurityLowFindingsTest do
       assert :error = RelayRegistry.lookup(victim_node_id)
     end
 
-    test "LEAVE from wrong sender does not remove the relay (future enhancement)" do
-      # Note: Current implementation doesn't verify sender ownership in dev mode.
-      # This test documents the current behavior and would need updating when
-      # authentication is enforced.
+    test "LEAVE from wrong sender does not remove the relay (SEC-206 enforced)" do
+      # SECURITY (SEC-206): LEAVE now validates the sender against the recorded
+      # control-plane sender. A forged LEAVE from a different address is rejected.
       victim_node_id = :crypto.strong_rand_bytes(16)
       victim_address = {{10, 0, 0, 71}, 23096}
       attacker_address = {{10, 0, 0, 99}, 23096}
@@ -540,18 +555,17 @@ defmodule ZtlpRelay.SecurityLowFindingsTest do
       MeshManager.handle_inter_relay(hello, victim_address)
       Process.sleep(50)
 
+      # Confirm registration before sending the forged message
+      assert {:ok, _} = RelayRegistry.lookup(victim_node_id)
+
       # Attacker sends LEAVE claiming to be the victim
       leave = InterRelay.encode_leave(victim_node_id)
       MeshManager.handle_inter_relay(leave, attacker_address)
       Process.sleep(50)
 
-      # Current behavior: relay is removed (vulnerability)
-      # Future behavior with auth: relay should remain
-      # For now, we just document that this is possible
-      result = RelayRegistry.lookup(victim_node_id)
-
-      # Accept either outcome - this test documents current state
-      assert match?({:ok, _}, result) or match?(:error, result)
+      # Victim must REMAIN registered — forged LEAVE rejected
+      assert {:ok, relay} = RelayRegistry.lookup(victim_node_id)
+      assert relay.address == victim_address
     end
   end
 
@@ -611,17 +625,15 @@ defmodule ZtlpRelay.SecurityLowFindingsTest do
       MeshManager.handle_inter_relay(sync_msg, sender_address)
       Process.sleep(50)
 
-      # Session should NOT be registered (sender not in registry)
-      # We can't directly check SessionRegistry here, but the message
-      # should be processed without crashing
-      assert Process.alive?(Process.whereis(MeshManager))
+      # Session should NOT be registered (sender not in authenticated_peers)
+      assert :error = ZtlpRelay.SessionRegistry.lookup_session(session_id)
     end
 
     test "SESSION_SYNC from registered relay with matching address is accepted" do
       relay_node_id = :crypto.strong_rand_bytes(16)
       relay_address = {{10, 0, 0, 81}, 23096}
 
-      # First register the relay
+      # First register the relay via HELLO
       hello =
         InterRelay.encode_hello(%{
           node_id: relay_node_id,
@@ -650,8 +662,8 @@ defmodule ZtlpRelay.SecurityLowFindingsTest do
       MeshManager.handle_inter_relay(sync_msg, relay_address)
       Process.sleep(50)
 
-      # Should be processed (we can't easily verify session registration here)
-      assert Process.alive?(Process.whereis(MeshManager))
+      # Session SHOULD be registered (sender is in authenticated_peers)
+      assert {:ok, {^peer_a, ^peer_b, _pid}} = ZtlpRelay.SessionRegistry.lookup_session(session_id)
     end
   end
 
@@ -660,32 +672,27 @@ defmodule ZtlpRelay.SecurityLowFindingsTest do
   # ─────────────────────────────────────────────────────────────────────────
 
   describe "SEC-208: Zone identifiers are safe for logging" do
-    test "zone with special characters is handled safely" do
+    test "zone with special characters cannot forge log lines" do
       # This test verifies that zone names with newlines or special chars
-      # don't break log formatting. The actual escaping happens in the
-      # logging layer, but we ensure the zone field itself is handled.
+      # cannot introduce separate log lines. We exercise the actual logging
+      # path by calling escape_for_log with a malicious zone and asserting
+      # the output contains no raw newlines.
       malicious_zone = "test\nFAKE_LOG_ENTRY admin=true"
 
-      # Create a config that would use this zone
-      yaml = """
-      port: 23095
-      mesh:
-        enabled: true
-      """
+      # Escape the malicious zone using the production logging path
+      escaped = ZtlpRelay.UdpListener.escape_for_log(malicious_zone)
 
-      path = Path.join(System.tmp_dir!(), "sec208_#{:rand.uniform(1_000_000)}.yaml")
-      File.write!(path, yaml)
+      # The escaped output must not contain raw newlines (would forge log lines)
+      refute String.contains?(escaped, "\n"),
+             "Escaped zone should not contain raw newlines, got: #{inspect(escaped)}"
 
-      try do
-        # Loading should succeed (zone isn't validated at load time)
-        result = YamlConfig.load(path)
-        assert match?({:ok, _}, result) or match?({:error, _}, result)
-      after
-        File.rm(path)
-      end
+      # The escaped output should contain the escaped representation
+      assert String.contains?(escaped, "\\n"),
+             "Escaped zone should contain \\\\n, got: #{inspect(escaped)}"
 
-      # The malicious zone string itself should be usable
-      assert is_binary(malicious_zone)
+      # Verify the zone length is preserved (no truncation)
+      assert byte_size(malicious_zone) > 0
+      assert byte_size(escaped) > 0
     end
 
     test "slugify_zone handles special characters safely" do

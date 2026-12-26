@@ -243,6 +243,25 @@ defmodule ZtlpRelay.Session do
   defp cancel_timer(ref), do: Process.cancel_timer(ref)
 
   defp cleanup(state) do
-    ZtlpRelay.SessionRegistry.unregister_session(state.session_id)
+    # SECURITY (SEC-201 double-session fix): Only unregister if this Session process
+    # still owns the registry entry. When a transit HELLO is upgraded to a
+    # gateway-forwarded session, the old half-open Session's timer may expire
+    # AFTER the replacement Session has registered. Unconditionally deleting
+    # the session_id would then remove the NEW session's registry entry.
+    #
+    # Check that the stored pid matches this process before unregistering.
+    case ZtlpRelay.SessionRegistry.lookup_session(state.session_id) do
+      {:ok, {_peer_a, _peer_b, stored_pid}} when is_pid(stored_pid) and stored_pid == self() ->
+        ZtlpRelay.SessionRegistry.unregister_session(state.session_id)
+
+      {:ok, {_peer_a, _peer_b, nil}} ->
+        # Externally registered (no pid stored) — safe to unregister if this process is closing
+        ZtlpRelay.SessionRegistry.unregister_session(state.session_id)
+
+      _ ->
+        # Session was replaced by another process, or never registered — do not
+        # delete someone else's entry.
+        :ok
+    end
   end
 end

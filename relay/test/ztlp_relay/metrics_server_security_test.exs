@@ -79,13 +79,22 @@ defmodule ZtlpRelay.MetricsServerSecurityTest do
           end
         end)
 
-        :timer.sleep(200)
+        # Wait for connection handlers to complete and decrement the counter.
+        # Use a bounded poll loop instead of a fixed sleep to avoid timing flakes
+        # when handlers are slow to run their cleanup (CI timing variance).
+        # Poll up to 60 times with 50ms intervals = 3 seconds max.
+        conn_count =
+          Enum.reduce_while(1..60, nil, fn attempt, _acc ->
+            conn_ref = :persistent_term.get({ZtlpRelay.MetricsServer, :conn_counter})
+            count = if conn_ref, do: :counters.get(conn_ref, 1), else: 0
 
-        # Verify that the global connection count is balanced (should be 0)
-        # after all rejected connections have been closed
-        # SEC-102 fix: Use :conn_counter (not :conns) to verify no connection slot leaks
-        conn_ref = :persistent_term.get({ZtlpRelay.MetricsServer, :conn_counter})
-        conn_count = if conn_ref, do: :counters.get(conn_ref, 1), else: 0
+            if count == 0 do
+              {:halt, count}
+            else
+              :timer.sleep(50)
+              if attempt == 60, do: {:halt, count}, else: {:cont, nil}
+            end
+          end)
 
         # At least some should have been rate-limited
         rate_limited_count = Enum.count(results, &(&1 == :rate_limited))

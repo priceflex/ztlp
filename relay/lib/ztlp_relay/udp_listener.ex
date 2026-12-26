@@ -782,7 +782,7 @@ defmodule ZtlpRelay.UdpListener do
       {:ok, :unverified_dev} ->
         Logger.debug(
           "[UdpListener] Accepting unverified GATEWAY_REGISTER_V2 from #{inspect(sender)} " <>
-            "zone=#{escape_for_log(zone_id)} (mode=dev) routing_key=#{v2_routing_key}"
+            "zone=#{escape_for_log(zone_id)} (mode=dev) routing_key=#{escape_for_log(v2_routing_key)}"
         )
 
         do_register_gateway(sender, node_id, v2_routing_key, ttl)
@@ -791,7 +791,7 @@ defmodule ZtlpRelay.UdpListener do
         Logger.warning(
           "[UdpListener] [STAGING] Accepting unverified GATEWAY_REGISTER_V2 from " <>
             "#{inspect(sender)} service=#{escape_for_log(service_name)} zone=#{escape_for_log(zone_id)} " <>
-            "routing_key=#{v2_routing_key} — " <>
+            "routing_key=#{escape_for_log(v2_routing_key)} — " <>
             "configure ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)} " <>
             "before promoting to prod."
         )
@@ -2049,9 +2049,32 @@ defmodule ZtlpRelay.UdpListener do
   # Forward a HELLO packet to a gateway (when gateway forwarding is enabled)
   # or create a half-open session (when gateway forwarding is disabled).
   # Used by the transit admission path to avoid double-registration.
+  #
+  # SECURITY (SEC-201 double-session fix): When called from the transit path
+  # (after Transit.accept_packet?/2 has already registered a half-open session),
+  # we must NOT register a second session or start a second Session process for
+  # the same SessionID. The old half-open Session's 30-second timer would then
+  # expire and delete the registry entry, including the newer gateway session.
+  #
+  # Instead, reuse the existing session: update its peer_b to the gateway
+  # address and forward the HELLO. The existing Session process remains the
+  # owner of the registry entry.
   defp maybe_forward_hello(session_id, data, sender, parsed, state) do
     if GatewayForwarder.enabled?() do
-      forward_hello_to_gateway(session_id, data, sender, parsed, state)
+      # Check if Transit already created a half-open session
+      case SessionRegistry.lookup_session(session_id) do
+        {:ok, {_peer_a, nil, pid}} when is_pid(pid) ->
+          # Session exists and is half-open — upgrade it to gateway-forwarded
+          Logger.debug(
+            "Transit: upgrading half-open session #{Base.encode16(session_id)} to gateway-forwarded"
+          )
+
+          forward_hello_to_gateway_existing_session(session_id, data, sender, parsed, state, pid)
+
+        _ ->
+          # No existing session — create one via the normal path
+          forward_hello_to_gateway(session_id, data, sender, parsed, state)
+      end
     else
       # Session already registered by Transit.accept_packet?/2 — just log
       Logger.debug("Transit: session #{Base.encode16(session_id)} established via RAT")
@@ -2151,6 +2174,7 @@ defmodule ZtlpRelay.UdpListener do
   end
 
   # Forward a HELLO to a configured gateway.
+  # Used when no session exists yet — creates a new session.
   defp forward_hello_to_gateway(session_id, data, client_addr, parsed, state) do
     # Wire-decoupling Option C: `dst_svc_id` is now a 16-byte truncated
     # SHA-256 of the canonicalised service name — NOT zero-padded ASCII.
@@ -2182,6 +2206,54 @@ defmodule ZtlpRelay.UdpListener do
       :error ->
         # No gateways available, fall back to half-open session
         create_half_open_session(session_id, client_addr)
+    end
+  end
+
+  # Forward a HELLO to a gateway when the session already exists (half-open).
+  # Used by the transit path to avoid double-registration: the existing Session
+  # process is reused, its peer_b updated to the gateway, and the HELLO forwarded.
+  #
+  # This prevents the old half-open Session's 30-second timer from deleting the
+  # registry entry after the replacement gateway session has been established.
+  defp forward_hello_to_gateway_existing_session(session_id, data, client_addr, parsed, state, existing_pid) do
+    dst_svc_id = Map.get(parsed, :dst_svc_id)
+
+    pick_result =
+      case dst_svc_id do
+        nil -> GatewayForwarder.pick_gateway()
+        <<0::128>> -> GatewayForwarder.pick_gateway()
+        <<hash::binary-size(16)>> -> GatewayForwarder.pick_gateway_for_service(hash)
+        _ -> GatewayForwarder.pick_gateway()
+      end
+
+    case pick_result do
+      {:ok, gateway_addr} ->
+        Logger.info(
+          "[GatewayFwd] Forwarding HELLO for session #{Base.encode16(session_id)} " <>
+            "from #{inspect(client_addr)} to gateway #{inspect(gateway_addr)} (existing session)"
+        )
+
+        # Register with GatewayForwarder for response routing
+        GatewayForwarder.register_forwarded_session(session_id, client_addr, gateway_addr)
+
+        # Update the existing session's peer_b to the gateway address
+        SessionRegistry.update_peer_b(session_id, gateway_addr)
+
+        # Update the existing Session process (transition from HALF_OPEN to ESTABLISHED)
+        if is_pid(existing_pid) do
+          Session.set_peer_b(existing_pid, gateway_addr)
+        end
+
+        # Forward the HELLO to the gateway
+        {dest_ip, dest_port} = gateway_addr
+        :gen_udp.send(state.socket, dest_ip, dest_port, data)
+        Stats.increment(:forwarded)
+
+      :error ->
+        # No gateways available — keep the existing half-open session
+        Logger.debug(
+          "[GatewayFwd] No gateway available for session #{Base.encode16(session_id)}, keeping half-open"
+        )
     end
   end
 

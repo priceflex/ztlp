@@ -38,7 +38,8 @@ defmodule ZtlpRelay.MeshManager do
           scores: %{binary() => PathScore.metrics()},
           ping_sent_at: %{binary() => integer()},
           probe_states: %{binary() => probe_state()},
-          authenticated_peers: MapSet.t(binary())
+          authenticated_peers: MapSet.t(binary()),
+          control_senders: %{binary() => {:inet.ip_address(), :inet.port_number()}}
         }
 
   def start_link(opts \\ []) do
@@ -117,7 +118,8 @@ defmodule ZtlpRelay.MeshManager do
       scores: %{},
       ping_sent_at: %{},
       probe_states: %{},
-      authenticated_peers: MapSet.new()
+      authenticated_peers: MapSet.new(),
+      control_senders: %{}
     }
 
     if socket do
@@ -348,7 +350,7 @@ defmodule ZtlpRelay.MeshManager do
     end
   end
 
-  defp handle_decoded_message({:relay_hello, sender_node_id, _ts, payload}, _sender, state) do
+  defp handle_decoded_message({:relay_hello, sender_node_id, _ts, payload}, sender, state) do
     # SECURITY (SEC-204): When component authentication or TLS is enabled,
     # reject unauthenticated HELLO messages. The mesh_signing_key check
     # already happens in handle_message_with_auth, but we also verify that
@@ -370,6 +372,12 @@ defmodule ZtlpRelay.MeshManager do
       # exchange so SESSION_SYNC will trust it (in unkeyed mode).
       authenticated_peers = MapSet.put(state.authenticated_peers, sender_node_id)
 
+      # SECURITY (SEC-206): Record the control-plane sender (the UDP source
+      # tuple that sent this HELLO) separately from the advertised address in
+      # the payload. LEAVE validation uses this recorded sender, not the
+      # client-facing routing address (which may differ from the mesh socket).
+      control_senders = Map.put(state.control_senders, sender_node_id, sender)
+
       if state.socket do
         our_info = %{
           node_id: state.node_id,
@@ -383,21 +391,36 @@ defmodule ZtlpRelay.MeshManager do
         :gen_udp.send(state.socket, ip, port, ack_data)
       end
 
-      %{state | ring: ring, authenticated_peers: authenticated_peers}
+      %{state | ring: ring, authenticated_peers: authenticated_peers, control_senders: control_senders}
     end
   end
 
-  defp handle_decoded_message({:relay_hello_ack, sender_node_id, _ts, payload}, _sender, state) do
-    Logger.debug("Received RELAY_HELLO_ACK from \#{inspect(sender_node_id)}")
-    relay_info = %{node_id: sender_node_id, address: payload.address, role: payload.role}
-    RelayRegistry.register(relay_info)
-    ring = HashRing.add_node(state.ring, relay_info)
+  defp handle_decoded_message({:relay_hello_ack, sender_node_id, _ts, payload}, sender, state) do
+    # SECURITY (SEC-204): Apply the same authentication policy check to HELLO_ACK
+    # as HELLO. Without this, an attacker can send an unsolicited HELLO_ACK to
+    # register itself and gain SESSION_SYNC trust even when authentication is required.
+    if state.mesh_signing_key == nil and requires_authentication?() do
+      Logger.warning(
+        "[mesh] Rejecting unauthenticated HELLO_ACK from #{inspect(sender_node_id)} — " <>
+          "authentication policy enabled but no signing key configured"
+      )
 
-    # SECURITY (SEC-207): Record this peer as having completed a HELLO_ACK
-    # exchange so SESSION_SYNC will trust it (in unkeyed mode).
-    authenticated_peers = MapSet.put(state.authenticated_peers, sender_node_id)
+      state
+    else
+      Logger.debug("Received RELAY_HELLO_ACK from \#{inspect(sender_node_id)}")
+      relay_info = %{node_id: sender_node_id, address: payload.address, role: payload.role}
+      RelayRegistry.register(relay_info)
+      ring = HashRing.add_node(state.ring, relay_info)
 
-    %{state | ring: ring, authenticated_peers: authenticated_peers}
+      # SECURITY (SEC-207): Record this peer as having completed a HELLO_ACK
+      # exchange so SESSION_SYNC will trust it (in unkeyed mode).
+      authenticated_peers = MapSet.put(state.authenticated_peers, sender_node_id)
+
+      # SECURITY (SEC-206): Record the control-plane sender for LEAVE validation.
+      control_senders = Map.put(state.control_senders, sender_node_id, sender)
+
+      %{state | ring: ring, authenticated_peers: authenticated_peers, control_senders: control_senders}
+    end
   end
 
   defp handle_decoded_message({:relay_ping, sender_node_id, _ts, payload}, _sender, state) do
@@ -500,14 +523,18 @@ defmodule ZtlpRelay.MeshManager do
     # without establishing that the sender owns that identity. This allowed peer
     # impersonation: an unauthenticated sender could remove any registered peer.
     #
-    # Fix: require that the sender's UDP address matches the registered address
-    # for the claimed node_id before removing it. This binds the authenticated
-    # sender (the UDP source tuple) to the affected peer identity. In keyless mode
-    # this is the strongest available binding — the XDP identifier lookup remains
-    # a preliminary traffic filter, not an authorization decision.
-    case RelayRegistry.lookup(sender_node_id) do
-      {:ok, relay} when relay.address == sender ->
-        # Sender address matches the registered address for this node_id — accept
+    # Fix: require that the sender's UDP address matches the control-plane
+    # sender recorded when this peer completed its HELLO/HELLO_ACK exchange
+    # before removing it. The control-plane sender is the actual UDP source
+    # tuple that sent the mesh message, NOT the client-facing routing address
+    # advertised in the HELLO payload (which may differ when the peer uses a
+    # separate mesh socket). This binds the authenticated sender (the UDP
+    # source tuple) to the affected peer identity. In keyless mode this is the
+    # strongest available binding — the XDP identifier lookup remains a
+    # preliminary traffic filter, not an authorization decision.
+    case Map.fetch(state.control_senders, sender_node_id) do
+      {:ok, recorded_sender} when recorded_sender == sender ->
+        # Sender address matches the recorded control-plane sender — accept
         Logger.info("Relay \#{inspect(sender_node_id)} leaving mesh (address-verified)")
 
         RelayRegistry.unregister(sender_node_id)
@@ -515,20 +542,35 @@ defmodule ZtlpRelay.MeshManager do
         ring = HashRing.remove_node(state.ring, sender_node_id)
         scores = Map.delete(state.scores, sender_node_id)
         probe_states = Map.delete(state.probe_states, sender_node_id)
-        %{state | ring: ring, scores: scores, probe_states: probe_states}
 
-      {:ok, relay} ->
+        # SECURITY (SEC-208 follow-up): Remove the departed peer from the
+        # authenticated-peers set and control-sender map so the sets stay
+        # aligned with peer expiry and do not retain historical IDs forever.
+        authenticated_peers = MapSet.delete(state.authenticated_peers, sender_node_id)
+        control_senders = Map.delete(state.control_senders, sender_node_id)
+
+        %{
+          state
+          | ring: ring,
+            scores: scores,
+            probe_states: probe_states,
+            authenticated_peers: authenticated_peers,
+            control_senders: control_senders
+        }
+
+      {:ok, recorded_sender} ->
         # Sender claims to be sender_node_id but its UDP address does not match
-        # the registered address — reject as potential impersonation.
+        # the recorded control-plane sender — reject as potential impersonation.
         Logger.warning(
           "[mesh] Rejecting LEAVE from \#{inspect(sender_node_id)} at #{inspect(sender)} — " <>
-            "sender address does not match registered address #{inspect(relay.address)}"
+            "sender address does not match recorded control-plane sender #{inspect(recorded_sender)}"
         )
 
         state
 
       :error ->
-        # Unknown node_id — nothing to remove, but log for visibility
+        # Unknown node_id or no recorded control-plane sender — nothing to
+        # remove, but log for visibility.
         Logger.debug(
           "[mesh] Received LEAVE for unknown relay \#{inspect(sender_node_id)} at #{inspect(sender)}"
         )

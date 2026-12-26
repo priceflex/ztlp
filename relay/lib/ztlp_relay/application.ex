@@ -25,9 +25,6 @@ defmodule ZtlpRelay.Application do
     # when the selected configuration is invalid, preventing listeners from
     # opening with default restrictions when an operator-supplied config fails.
     case ZtlpRelay.YamlConfig.load_and_apply() do
-      :ok ->
-        :ok
-
       {:error, errors} ->
         require Logger
 
@@ -36,56 +33,61 @@ defmodule ZtlpRelay.Application do
             Enum.map_join(errors, "\n", &"  - " <> &1)
         )
 
-        # Return error to prevent supervision tree from starting
-        {:stop, {:config_validation_failed, errors}}
-    end
+        # SECURITY (SEC-200): Return {:error, ...} to prevent OTP from starting
+        # the supervision tree. Previously this returned {:stop, ...} which only
+        # ended the case expression, allowing execution to fall through and start
+        # listeners with default restrictions even when the operator-supplied
+        # config failed validation.
+        {:error, {:config_validation_failed, errors}}
 
-    base_children = [
-      ZtlpRelay.Stats,
-      ZtlpRelay.Drain,
-      ZtlpRelay.SignalHandler,
-      ZtlpRelay.StatsReporter,
-      ZtlpRelay.MetricsServer,
-      ZtlpRelay.SessionRegistry,
-      {DynamicSupervisor, strategy: :one_for_one, name: ZtlpRelay.SessionSupervisor}
-    ]
+      :ok ->
+        base_children = [
+          ZtlpRelay.Stats,
+          ZtlpRelay.Drain,
+          ZtlpRelay.SignalHandler,
+          ZtlpRelay.StatsReporter,
+          ZtlpRelay.MetricsServer,
+          ZtlpRelay.SessionRegistry,
+          {DynamicSupervisor, strategy: :one_for_one, name: ZtlpRelay.SessionSupervisor}
+        ]
 
-    mesh_children =
-      if ZtlpRelay.Config.mesh_enabled?() do
-        ns_children =
-          if ZtlpRelay.Config.ns_server() do
-            [ZtlpRelay.NsClient]
+        mesh_children =
+          if ZtlpRelay.Config.mesh_enabled?() do
+            ns_children =
+              if ZtlpRelay.Config.ns_server() do
+                [ZtlpRelay.NsClient]
+              else
+                []
+              end
+
+            [ZtlpRelay.RelayRegistry, ZtlpRelay.ForwardingTable] ++
+              ns_children ++ [ZtlpRelay.MeshManager]
           else
             []
           end
 
-        [ZtlpRelay.RelayRegistry, ZtlpRelay.ForwardingTable] ++
-          ns_children ++ [ZtlpRelay.MeshManager]
-      else
-        []
-      end
+        # GatewayForwarder is always started to support both static config
+        # (ZTLP_RELAY_GATEWAYS) and dynamic registration from gateways.
+        gateway_children = [ZtlpRelay.GatewayForwarder]
 
-    # GatewayForwarder is always started to support both static config
-    # (ZTLP_RELAY_GATEWAYS) and dynamic registration from gateways.
-    gateway_children = [ZtlpRelay.GatewayForwarder]
+        # VIP TCP termination components (only when VIP mode is enabled)
+        vip_children =
+          if ZtlpRelay.Config.vip_enabled?() do
+            [ZtlpRelay.VipServiceTable, ZtlpRelay.VipTcpTerminator]
+          else
+            []
+          end
 
-    # VIP TCP termination components (only when VIP mode is enabled)
-    vip_children =
-      if ZtlpRelay.Config.vip_enabled?() do
-        [ZtlpRelay.VipServiceTable, ZtlpRelay.VipTcpTerminator]
-      else
-        []
-      end
+        children = base_children ++ mesh_children ++ gateway_children ++ vip_children ++ [ZtlpRelay.UdpListener]
 
-    children = base_children ++ mesh_children ++ gateway_children ++ vip_children ++ [ZtlpRelay.UdpListener]
+        opts = [strategy: :one_for_one, name: ZtlpRelay.Supervisor]
 
-    opts = [strategy: :one_for_one, name: ZtlpRelay.Supervisor]
-    
-    # Initialize stats and necessary ETS tables on application start
-    if :ets.info(:ztlp_forwarded_sessions, :name) == :undefined do
-      :ets.new(:ztlp_forwarded_sessions, [:named_table, :public, :set, read_concurrency: true])
+        # Initialize stats and necessary ETS tables on application start
+        if :ets.info(:ztlp_forwarded_sessions, :name) == :undefined do
+          :ets.new(:ztlp_forwarded_sessions, [:named_table, :public, :set, read_concurrency: true])
+        end
+
+        Supervisor.start_link(children, opts)
     end
-    
-    Supervisor.start_link(children, opts)
   end
 end

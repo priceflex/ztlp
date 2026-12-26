@@ -76,6 +76,10 @@ pub struct DnsSetupResult {
 /// have fallen back to a different port — persisting the configured endpoint
 /// would forward queries to the wrong process. Returns an error in that case
 /// so the operator can re-run dns-setup after the agent is (re)started.
+///
+/// Use [`setup_dns_prepare`] for machine startup paths that intentionally
+/// write resolver configuration before the per-user resolver has bound its
+/// endpoint.
 pub fn setup_dns(
     listen_addr: &str,
     zones: &[String],
@@ -87,20 +91,32 @@ pub fn setup_dns(
     setup_dns_internal(listen_addr, zones)
 }
 
-/// Configure system DNS without probing the endpoint first.
+/// Prepare system DNS forwarding without probing a live endpoint.
 ///
-/// Use this when the caller already owns the DNS socket (e.g., the daemon
-/// startup path where the resolver task hasn't spawned yet). The probe would
-/// timeout because nothing is listening on the socket yet, even though the
-/// socket is bound and will be served momentarily.
-///
-/// SEC-190: Skips the live-endpoint verification gate. Only use this when
-/// you have independent confirmation that the endpoint will be served.
-pub fn setup_dns_without_probe(
+/// This is the trusted installation path for machine startup. The caller is
+/// privileged and is configuring the endpoint that a later resolver process
+/// will bind; interactive DNS setup must keep using [`setup_dns`], which
+/// verifies the live endpoint before mutating host DNS.
+pub fn setup_dns_prepare(
     listen_addr: &str,
     zones: &[String],
 ) -> Result<DnsSetupResult, Box<dyn std::error::Error>> {
     setup_dns_internal(listen_addr, zones)
+}
+
+/// Configure system DNS without probing the endpoint first.
+///
+/// DEPRECATED: Prefer [`setup_dns_prepare`] for machine startup paths or
+/// [`setup_dns`] for interactive setup. This alias exists for callers that
+/// already own the DNS socket and need the historical name.
+#[deprecated(
+    note = "use setup_dns_prepare for machine startup, or setup_dns for interactive setup"
+)]
+pub fn setup_dns_without_probe(
+    listen_addr: &str,
+    zones: &[String],
+) -> Result<DnsSetupResult, Box<dyn std::error::Error>> {
+    setup_dns_prepare(listen_addr, zones)
 }
 
 /// Internal implementation shared by setup_dns and setup_dns_without_probe.
@@ -132,7 +148,7 @@ fn setup_dns_internal(
 /// Returns `Ok(())` when the endpoint answers, `Err` with operator guidance
 /// otherwise. Pure network probe; no filesystem or root required.
 pub fn verify_dns_endpoint_live(listen_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let (ip, port) = parse_listen_addr(listen_addr)?;
+    let target = build_dns_probe_target(listen_addr)?;
 
     // Minimal DNS query: header + QNAME for "ztlp-sec190-probe" + QTYPE A.
     // Any reply at all (even SERVFAIL/NXDOMAIN) proves something is serving
@@ -151,12 +167,15 @@ pub fn verify_dns_endpoint_live(listen_addr: &str) -> Result<(), Box<dyn std::er
     query.extend_from_slice(&[0x00, 0x01]); // QTYPE A
     query.extend_from_slice(&[0x00, 0x01]); // QCLASS IN
 
-    let target: std::net::SocketAddr = format!("{ip}:{port}")
-        .parse()
+    let target = build_dns_probe_target(listen_addr)
         .map_err(|e| format!("invalid DNS endpoint {listen_addr:?}: {e}"))?;
 
-    // Bind an ephemeral local socket for the probe (no privileges needed).
-    let probe = std::net::UdpSocket::bind("0.0.0.0:0")
+    // Bind an ephemeral local socket in the SAME family as the target so IPv6
+    // probes work on systems where binding 0.0.0.0 prevents IPv6 replies.
+    // SEC-190 review #3 fix: use dns_probe_bind_addr instead of hardcoded
+    // "0.0.0.0:0" so the probe socket's address family matches the target.
+    let bind_addr = dns_probe_bind_addr(target);
+    let probe = std::net::UdpSocket::bind(bind_addr)
         .map_err(|e| format!("DNS endpoint probe bind failed: {e}"))?;
     probe
         .set_read_timeout(Some(std::time::Duration::from_millis(750)))
@@ -171,7 +190,21 @@ pub fn verify_dns_endpoint_live(listen_addr: &str) -> Result<(), Box<dyn std::er
             // SEC-190: Verify the reply is from the expected endpoint and is a
             // valid DNS response to our query. This prevents accepting replies
             // from other DNS servers that might be listening on the same port.
-            if from.ip() != target.ip() || from.port() != target.port() {
+            // For wildcard targets (0.0.0.0 or ::), accept replies from loopback
+            // addresses since the kernel may source them from 127.0.0.1 even
+            // when we sent to the wildcard address.
+            let expected_ip = if target.ip().is_unspecified() {
+                if target.is_ipv4() {
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                } else {
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                }
+            } else {
+                target.ip()
+            };
+            if (from.ip() != expected_ip && from.ip() != target.ip())
+                || from.port() != target.port()
+            {
                 return Err(format!(
                     "DNS endpoint probe got reply from unexpected address {from} (expected {target})"
                 )
@@ -703,6 +736,50 @@ pub fn install_service(ztlp_binary: &str) -> Result<(PathBuf, String), Box<dyn s
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
+
+/// Build a DNS resolver target address from a listen address string.
+///
+/// SEC-190 review #3 fix: preserve IPv6 addressing by using a typed SocketAddr
+/// instead of rebuilding it without brackets. This ensures `[::1]:15353` parses
+/// correctly instead of producing the invalid `::1:15353`.
+///
+/// Also selects a matching local socket family (IPv4 vs IPv6) for the probe
+/// socket instead of always binding `0.0.0.0:0`, so IPv6 probes work on systems
+/// where binding the IPv4 wildcard prevents IPv6 replies.
+pub fn build_dns_probe_target(
+    listen_addr: &str,
+) -> Result<std::net::SocketAddr, Box<dyn std::error::Error>> {
+    // Try to parse as SocketAddr first (handles [::1]:15353, 127.0.0.1:5353)
+    if let Ok(sock_addr) = listen_addr.parse::<std::net::SocketAddr>() {
+        return Ok(sock_addr);
+    }
+
+    // Try host:port format (handles 127.0.0.53:5353, localhost:53)
+    if let Some((host, port_str)) = listen_addr.rsplit_once(':') {
+        let port: u16 = port_str.parse()?;
+        // For IPv6 without brackets, try wrapping it
+        if host.contains(':') && !host.starts_with('[') {
+            let bracketed = format!("[{host}]:{port}");
+            return Ok(bracketed.parse()?);
+        }
+        // For IPv4 or hostname, parse directly
+        return Ok(format!("{host}:{port}").parse()?);
+    }
+
+    Err(format!("cannot parse DNS endpoint: {listen_addr}").into())
+}
+
+/// Select the appropriate bind address for a DNS probe socket.
+///
+/// Returns the IPv4 or IPv6 wildcard address matching the target's family,
+/// so the probe socket can receive replies from the correct protocol family.
+pub fn dns_probe_bind_addr(target: std::net::SocketAddr) -> std::net::SocketAddr {
+    if target.is_ipv4() {
+        std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
+    } else {
+        std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
+    }
+}
 
 /// Parse a listen address string into (ip, port).
 fn parse_listen_addr(addr: &str) -> Result<(String, u16), Box<dyn std::error::Error>> {

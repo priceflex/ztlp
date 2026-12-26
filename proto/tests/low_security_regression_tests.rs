@@ -228,9 +228,11 @@ mod sec_187_ca_key_permissions {
 // production bounds are enforced.
 
 mod sec_188_cert_validity_enforcement {
+    #[cfg(feature = "tokio-runtime")]
     use ztlp_proto::agent::cert_mint::{MAX_LEAF_VALIDITY_DAYS, MIN_LEAF_VALIDITY_DAYS};
 
     #[test]
+    #[cfg(feature = "tokio-runtime")]
     fn test_validity_bounds_enforced() {
         // Verify the production bounds are 1-825 as documented in cert_mint.rs.
         // SEC-188: The minter rejects requests outside these bounds.
@@ -243,6 +245,7 @@ mod sec_188_cert_validity_enforcement {
     }
 
     #[test]
+    #[cfg(feature = "tokio-runtime")]
     fn test_validity_rejects_out_of_bounds() {
         // Verify that values outside the bounds would be rejected.
         // The actual rejection happens in mint_leaf_with_validity, but we
@@ -289,6 +292,7 @@ mod sec_189_cert_revocation_propagation {
 // Tested in agent/dns_setup.rs unit tests (test_sec190_*).
 
 mod sec_190_dns_port_ownership {
+    #[cfg(all(unix, feature = "tokio-runtime"))]
     #[test]
     fn test_dns_port_ownership_verified() {
         // The production code (agent/dns_setup.rs setup_dns) calls
@@ -482,6 +486,7 @@ mod sec_196_packet_router_flow_limits {
 // Tested in punch_agent.rs unit tests.
 
 mod sec_197_punch_notify_sender_validation {
+    #[cfg(feature = "tokio-runtime")]
     #[tokio::test]
     async fn test_punch_notify_validates_sender() {
         // The production code (punch_agent.rs start_dispatcher) only

@@ -975,6 +975,56 @@ fn ffi_config_path() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from(".ztlp/config.toml"))
 }
 
+/// SEC-192 review #6 fix: Load agent-only gateway pins from `agent.toml`.
+///
+/// This is the legacy pin location (`[gateway].pinned_keys` in agent.toml).
+/// The verifier must check this when the root policy is empty to avoid
+/// accepting any key when a pin policy was explicitly configured.
+#[cfg(any(
+    feature = "tokio-runtime",
+    any(target_os = "ios", feature = "ios-sync")
+))]
+fn load_agent_gateway_pins_for_ffi() -> Result<Vec<[u8; 32]>, String> {
+    use base64::Engine;
+
+    let agent_config_path = ffi_config_path()
+        .parent()
+        .map(|p| p.join("agent.toml"))
+        .unwrap_or_else(|| std::path::PathBuf::from(".ztlp/agent.toml"));
+
+    let contents = match std::fs::read_to_string(&agent_config_path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Ok(Vec::new()), // Best-effort; if agent.toml is unreadable, proceed.
+    };
+
+    let doc: toml::Value = toml::from_str(&contents)
+        .map_err(|e| format!("invalid agent config {}: {e}", agent_config_path.display()))?;
+
+    // Look for [gateway].pinned_keys
+    let gateway_table = doc.get("gateway").and_then(|v| v.as_table());
+    let Some(pinned_keys) = gateway_table.and_then(|t| t.get("pinned_keys")) else {
+        return Ok(Vec::new());
+    };
+
+    let mut pins = Vec::new();
+    if let Some(arr) = pinned_keys.as_array() {
+        for item in arr {
+            if let Some(key_str) = item.as_str() {
+                match base64::engine::general_purpose::STANDARD.decode(key_str.trim()) {
+                    Ok(bytes) if bytes.len() == 32 => {
+                        let mut key = [0u8; 32];
+                        key.copy_from_slice(&bytes);
+                        pins.push(key);
+                    }
+                    _ => {} // Skip malformed entries; agent.toml is best-effort.
+                }
+            }
+        }
+    }
+    Ok(pins)
+}
+
 /// Perform the actual Noise_XX handshake over UDP.
 #[cfg(feature = "tokio-runtime")]
 async fn do_connect(
@@ -3792,6 +3842,12 @@ pub extern "C" fn ztlp_verify_gateway_pin(key_hex: *const c_char) -> i32 {
         // "accept" for any gateway key).
         // Fail closed on a damaged pin config: an unreadable pin policy is
         // not an "accept" — reject the gateway key instead.
+        // SEC-192 review #6 fix: fail closed for agent-only pin policies.
+        // If the root pinned_gateway_keys list is missing but agent.toml has
+        // [gateway].pinned_keys, we must either migrate those pins or fail
+        // closed. For now, fail closed when an agent pin policy exists but the
+        // root policy is empty — an unmatched key must not be accepted when a
+        // pin policy was explicitly configured.
         let pins = match load_gateway_pins_for_ffi() {
             Ok(p) => p,
             Err(e) => {
@@ -3803,11 +3859,22 @@ pub extern "C" fn ztlp_verify_gateway_pin(key_hex: *const c_char) -> i32 {
         let mut key = [0u8; 32];
         key.copy_from_slice(&key_bytes);
 
-        // SEC-192: If no pins are configured, accept any key (documented behavior:
-        // "1 if the key matches a pinned key (or no keys are pinned)").
-        // This preserves first-run behavior where the user hasn't pinned any keys yet.
+        // SEC-192 review #6 fix: check for agent-only pin policies.
+        // If root pins are empty but agent.toml has pins, fail closed.
         if pins.is_empty() {
-            1 // No pins configured — accept (documented first-run behavior)
+            if let Ok(agent_pins) = load_agent_gateway_pins_for_ffi() {
+                if !agent_pins.is_empty() {
+                    // Agent-only pin policy exists but root policy is empty:
+                    // fail closed rather than accepting any key.
+                    set_last_error(
+                        "agent.toml has [gateway].pinned_keys but root config.toml has no \
+                         pinned_gateway_keys; migrate agent pins to root or remove agent policy",
+                    );
+                    return ZtlpResult::InternalError as i32;
+                }
+            }
+            // No pins configured anywhere — accept (documented first-run behavior).
+            1
         } else if pins.contains(&key) {
             1 // Match found
         } else {

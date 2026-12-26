@@ -108,7 +108,12 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         seq,
         std::thread::current().id()
     ));
-    std::fs::write(&tmp, bytes)?;
+    // SEC-194 review fix: clean up temp file on ANY failure (write OR rename).
+    // Previously only rename errors were cleaned up, so write failures leaked
+    // unique temp files on every retry.
+    std::fs::write(&tmp, bytes).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
@@ -220,9 +225,25 @@ pub fn put(
     let parsed = ns_verify::parse_signed_record(raw).map_err(CacheError::Verify)?;
     let rec = ns_verify::verify(&parsed, anchors, now).map_err(CacheError::Verify)?;
 
+    // SEC-194 review fix: check the readable watermark BEFORE acquiring the
+    // lock. If the lock fails to open, we still reject replayed older records
+    // instead of returning CacheError::Io (which the caller treats as
+    // "keep the record we have", accepting serial 4 over stored serial 5).
+    // The lock is still held for the compare-and-replace to prevent concurrent
+    // rollback races.
+    if let Some(stored) = highest_serial_seen(dir, &rec.name, rec.type_byte) {
+        if rec.serial < stored {
+            return Err(CacheError::Replay {
+                stored,
+                offered: rec.serial,
+            });
+        }
+    }
+
     // Serialize the compare-and-replace for this (name, type) slot.
     let _lock = lock_slot_exclusive(dir, &rec.name, rec.type_byte)?;
 
+    // Re-check watermark under lock to prevent concurrent rollback.
     if let Some(stored) = highest_serial_seen(dir, &rec.name, rec.type_byte) {
         if rec.serial < stored {
             return Err(CacheError::Replay {

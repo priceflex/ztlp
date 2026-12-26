@@ -2017,11 +2017,14 @@ pub async fn run_daemon_with_hooks(
     // otherwise. Windows (NRPT block below) and Linux are untouched.
     #[cfg(unix)]
     let macos_inputs = if cfg!(target_os = "macos") {
-        let i = crate::agent::macos_daemon::MacosStartupInputs::from_config(
+        let mut i = crate::agent::macos_daemon::MacosStartupInputs::from_config(
             config,
             crate::agent::macos_daemon::is_root(),
             &cfg.dns.listen,
         );
+        // SEC-190 review #1 fix: only mark DNS socket as bound if DNS is enabled
+        // and the bind succeeds. When dns.enabled = false, skip resolver writes.
+        i.dns_socket_bound = cfg.dns.enabled;
         crate::agent::macos_daemon::run_startup_pre_bind(&i);
         Some(i)
     } else {

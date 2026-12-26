@@ -80,17 +80,18 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)?;
 
+    // SEC-186 review fix: use a bounded temporary basename independent of the
+    // destination name. A valid 240-byte ASCII destination basename becomes
+    // longer than the usual 255-byte component limit with the old suffix,
+    // causing ENAMETOOLONG before the credential is written. Use a short,
+    // fixed prefix instead so even long destination names stay within limits.
     let tmp = parent.join(format!(
-        ".{}.tmp-{}-{:?}-{:?}",
-        path.file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "ztlp-secret".to_string()),
+        ".ztlp-tmp-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos())
             .unwrap_or(0),
-        std::thread::current().id(),
     ));
 
     #[cfg(unix)]

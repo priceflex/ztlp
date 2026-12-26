@@ -14402,10 +14402,13 @@ async fn cmd_admin_cert_revoke(
     }
 
     if found {
-        // SEC-189: update the local index AND publish the revocation to
-        // the NS so verifiers can enforce it. Report enforcement success
-        // only after the revocation state has been updated where it is
-        // actually checked.
+        // SEC-189 review #5 fix: limit the success message to confirming NS
+        // publication, not gateway enforcement. The read-back only verifies
+        // the serial appears in the NS record; it does not confirm the gateway
+        // TLS session actually rejects the certificate (that depends on whether
+        // the gateway's CrlServer reads this revocation state). Do not report
+        // "enforcement" or "verified" unless the verifier reads the published
+        // state — limit the claim to publication.
         std::fs::write(&index_path, serde_json::to_string_pretty(&certs)?)?;
         let display_id = serial.as_deref().or(hostname.as_deref()).unwrap_or("?");
 
@@ -14460,14 +14463,19 @@ async fn cmd_admin_cert_revoke(
                 // the ACK means the revocation is checkable.
                 match ns_revokes_serial(display_id, cert_serial, &ns_addr).await {
                     Ok(Some(true)) => {
+                        // SEC-189 review #5 fix: the read-back confirms the serial
+                        // is in the NS revocation record. It does NOT confirm the
+                        // gateway TLS session rejects the certificate — that depends
+                        // on whether the gateway's CrlServer reads this state. Limit
+                        // the claim to publication, not enforcement.
                         if json_output {
                             println!(
-                                "{{\"status\":\"ok\",\"revoked\":\"{}\",\"reason\":\"{}\",\"published\":true,\"verified\":true}}",
+                                "{{\"status\":\"ok\",\"revoked\":\"{}\",\"reason\":\"{}\",\"published\":true,\"verified\":false,\"note\":\"serial appears in NS revocation record; gateway TLS enforcement depends on gateway CRL configuration\"}}",
                                 display_id, reason
                             );
                         } else {
                             eprintln!(
-                                "  {} Revoked: {} (reason: {}) — published to NS and verified",
+                                "  {} Revoked: {} (reason: {}) — published to NS; gateway enforcement depends on CRL configuration",
                                 c_green("✓"),
                                 display_id,
                                 reason

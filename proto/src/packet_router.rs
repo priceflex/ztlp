@@ -2410,6 +2410,10 @@ mod tests {
     /// instead of allocating more flow state. This prevents a SYN flood
     /// from growing the table without bound and amplifying the cost of
     /// routine maintenance scans.
+    ///
+    /// SEC-196 review #9 fix: drain earlier SYN-ACK packets before the
+    /// overflow SYN, then assert the rejection queues exactly one RST|ACK
+    /// with acknowledgment 1001 and the reversed address and port tuple.
     #[test]
     fn test_sec196_flow_admission_limit() {
         let mut router = PacketRouter::new(Ipv4Addr::new(10, 122, 0, 100));
@@ -2428,6 +2432,8 @@ mod tests {
                 1,
                 "SYN from port {port} should create a flow"
             );
+            // Drain the SYN-ACK packets so the outbound queue is empty.
+            router.drain_outbound();
         }
 
         assert_eq!(
@@ -2449,6 +2455,40 @@ mod tests {
             router.flow_count(),
             super::MAX_CONCURRENT_FLOWS as usize,
             "flow table should still be at capacity after rejected SYN"
+        );
+
+        // SEC-196 review #9 fix: assert the rejection queues exactly one RST|ACK
+        // with acknowledgment 1001 (client_seq + 1) and the reversed address/port tuple.
+        let outbound = router.drain_outbound();
+        assert_eq!(
+            outbound.len(),
+            1,
+            "rejection should queue exactly one packet, got {}",
+            outbound.len()
+        );
+        let rst_pkt = &outbound[0];
+        let ip_hdr = parse_ipv4(rst_pkt).expect("rejection packet should be valid IPv4");
+        assert_eq!(
+            ip_hdr.src_ip, service_ip,
+            "RST source should be service VIP"
+        );
+        assert_eq!(ip_hdr.dst_ip, client_ip, "RST dest should be client");
+
+        let tcp_data = &rst_pkt[ip_hdr.header_len()..];
+        let tcp_hdr = parse_tcp(tcp_data).expect("rejection packet should have TCP header");
+        assert!(tcp_hdr.is_rst(), "rejection should have RST flag set");
+        assert!(tcp_hdr.is_ack(), "rejection should have ACK flag set");
+        assert_eq!(
+            tcp_hdr.src_port, 80,
+            "RST source port should be service port"
+        );
+        assert_eq!(
+            tcp_hdr.dst_port, overflow_port,
+            "RST dest port should be overflow client port"
+        );
+        assert_eq!(
+            tcp_hdr.ack, 1001,
+            "RST ACK should be client_seq + 1 (1000 + 1)"
         );
     }
 

@@ -241,9 +241,13 @@ class ImpairmentProxy:
         self.server_port = server_port
         self.engine = ImpairmentEngine()
         self.delayed = DelayedQueue()
-        
-        # Track client addresses (we learn them from incoming packets)
-        self._client_addrs: dict = {}  # addr -> last_seen_time
+
+        # SEC-223 (CWE-407): track ONLY the most recent client address. The
+        # old code kept an unbounded dict of every observed UDP source tuple
+        # and linear-searched it per reply, so a sender could build persistent
+        # state with small packets and slow all later reply processing.
+        # Constant-time selection of the latest client is sufficient here.
+        self._latest_client_addr: Optional[tuple] = None
         
         # Sockets
         self.client_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -288,15 +292,16 @@ class ImpairmentProxy:
                 
                 if sock is self.client_sock:
                     # Client → Server (upstream)
-                    self._client_addrs[addr] = time.monotonic()
+                    # SEC-223: remember ONLY the latest client (O(1), no
+                    # unbounded state growth from unauthenticated sources).
+                    self._latest_client_addr = addr
                     self._process_packet(data, (self.server_addr, self.server_port),
                                         self.server_sock, is_upstream=True)
                 else:
                     # Server → Client (downstream)
-                    # Forward to the most recent client
-                    if self._client_addrs:
-                        client_addr = max(self._client_addrs, key=self._client_addrs.get)
-                        self._process_packet(data, client_addr,
+                    # Forward to the most recent client (constant time).
+                    if self._latest_client_addr is not None:
+                        self._process_packet(data, self._latest_client_addr,
                                             self.client_sock, is_upstream=False)
             
             # Flush delayed packets

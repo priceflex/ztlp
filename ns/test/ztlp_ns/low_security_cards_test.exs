@@ -383,6 +383,21 @@ defmodule ZtlpNs.LowSecurityCardsTest do
       # Valid IPs parse into tuples; invalid entries are skipped.
       assert config[:component_allowlist] == [{127, 0, 0, 1}, {10, 0, 0, 5}]
     end
+
+    test "YamlConfig rejects a null entry in component_auth.allowed_ips" do
+      # Regression: Enum.find/2 returns nil for a null item, which was
+      # indistinguishable from "no invalid items" and crashed
+      # String.to_charlist(nil). The validator must return a config error.
+      raw = %{
+        "component_auth" => %{
+          "enabled" => true,
+          "allowed_ips" => ["127.0.0.1", nil]
+        }
+      }
+
+      assert {:error, errors} = ZtlpNs.YamlConfig.validate(raw)
+      assert Enum.any?(errors, &(&1 =~ "component_auth.allowed_ips"))
+    end
   end
 
   # ── CR-156 review: replay table expiry + auth-before-replay ─────────
@@ -404,7 +419,7 @@ defmodule ZtlpNs.LowSecurityCardsTest do
       assert removed >= 1
 
       # The stale entry is gone.
-      refute :ets.member(:ztlp_ns_endpoint_auth_replay, {{@node_id, stale_ts, 0x0A}})
+      refute :ets.member(:ztlp_ns_endpoint_auth_replay, {@node_id, stale_ts, 0x0A})
     end
 
     test "entries inside the skew window survive pruning" do
@@ -416,7 +431,7 @@ defmodule ZtlpNs.LowSecurityCardsTest do
 
       EndpointAuth.prune_replay_entries()
 
-      assert :ets.member(:ztlp_ns_endpoint_auth_replay, {{@node_id, fresh_ts, 0x0A}})
+      assert :ets.member(:ztlp_ns_endpoint_auth_replay, {@node_id, fresh_ts, 0x0A})
     end
 
     test "an invalid signature does not consume the victim's replay entry" do

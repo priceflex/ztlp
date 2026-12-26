@@ -59,7 +59,7 @@ defmodule ZtlpNs.Server do
   use GenServer
   require Logger
 
-  alias ZtlpNs.{Audit, Crypto, EndpointAuth, EndpointStore, Enrollment, NameValidator, Query, Record, RegistrationAuth, RegistrationError, Store, StructuredLog}
+  alias ZtlpNs.{Audit, Crypto, EndpointAuth, EndpointStore, Enrollment, EnrollCrypto, NameValidator, Query, Record, RegistrationAuth, RegistrationError, Store, StructuredLog}
 
   # ── Public API ─────────────────────────────────────────────────────
 
@@ -523,8 +523,88 @@ defmodule ZtlpNs.Server do
     <<0x14, 0x03, 0x03>>
   end
 
+  # SEC-226 (SEC-73 + SEC-89): Encrypted enrollment (0x26) — the authenticated
+  # encrypted twin of 0x07. The client wraps the EXACT 0x07 body in a
+  # ChaCha20-Poly1305 envelope negotiated against this NS's Ed25519
+  # registration key (ephemeral X25519 ECDH via the Ed25519->Montgomery
+  # birational map). We decrypt, run the unchanged 0x07 enrollment logic, and
+  # re-seal the 0x08 reply as 0x27. A packet that fails authentication is
+  # dropped silently (no token is consumed, no oracle is given).
+  #
+  # Opcode note: 0x09 (signed REGISTER) and 0x0A (PEER_ENDPOINTS) are taken
+  # above; 0x24/0x25 are the gateway federation wire protocol. 0x26/0x27 are
+  # unused on this UDP wire protocol (see ZtlpNs.EnrollCrypto).
+  defp process_query(<<0x26, _rest::binary>> = packet, _source) do
+    handle_encrypted_enroll(packet)
+  end
+
   # Malformed query → invalid response
   defp process_query(_, _source), do: <<0xFF>>
+
+  # ── Encrypted Enrollment Helpers (SEC-226) ─────────────────────────
+
+  # Decrypt a 0x26 ENCRYPTED_ENROLL packet, run the legacy 0x07 enrollment on
+  # the recovered body, and seal the 0x08 reply back as 0x27. Returns the full
+  # 0x27 wire packet, or an empty binary (silent drop) on any failure.
+  defp handle_encrypted_enroll(packet) do
+    ns_seed = registration_seed()
+
+    if ns_seed do
+      ns_pub = EnrollCrypto.ed25519_public_from_seed(ns_seed)
+
+      with {:ok, body} <- EnrollCrypto.open_encrypted_enroll_request(packet, ns_seed),
+           {:ok, eph_pub} <- eph_pub_of(packet) do
+        # Run the UNCHANGED 0x07 enrollment logic on the recovered body.
+        case Enrollment.process_enroll(body) do
+          <<0x08, _::binary>> = resp_body ->
+            # Reuse the request's nonce for the reply (the client needs it to
+            # open the 0x27; reusing it is safe because the response key and
+            # AAD differ from the request's).
+            case nonce_of(packet) do
+              {:ok, nonce} ->
+                case EnrollCrypto.seal_encrypted_enroll_response(eph_pub, ns_pub, ns_seed, resp_body, nonce) do
+                  {:ok, pkt} ->
+                    pkt
+
+                  {:error, _} ->
+                    <<>>
+                end
+
+              :error ->
+                <<>>
+            end
+
+          _other ->
+            # Enrollment returned a non-0x08 shape (shouldn't happen); drop.
+            <<>>
+        end
+      else
+        _ -> <<>>
+      end
+    else
+      <<>>
+    end
+  end
+
+  # Extract the client's ephemeral public key (bytes 1..33) from a 0x26 packet.
+  defp eph_pub_of(<<0x26, eph_pub::binary-size(32), _::binary>>), do: {:ok, eph_pub}
+  defp eph_pub_of(_), do: :error
+
+  # Extract the 12-byte nonce from a 0x26 packet (bytes 33..45).
+  defp nonce_of(<<0x26, _eph::binary-size(32), nonce::binary-size(12), _::binary>>),
+    do: {:ok, nonce}
+
+  defp nonce_of(_), do: :error
+
+  # The NS's Ed25519 registration seed (32 bytes). The registration private key
+  # in Application.env is OTP's 64-byte Ed25519 private key; its first 32 bytes
+  # are the seed (RFC 8032). Returns nil when no key is configured.
+  defp registration_seed do
+    case Application.get_env(:ztlp_ns, :registration_private_key) do
+      <<seed::binary-size(32), _::binary>> -> seed
+      _ -> nil
+    end
+  end
 
   # ── Authenticated Registration ─────────────────────────────────────
 

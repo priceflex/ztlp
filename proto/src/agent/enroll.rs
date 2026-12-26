@@ -274,7 +274,30 @@ pub async fn enroll_with_token(
         addr_str,
         Some(&signing_pubkey),
     );
-    let packet = [&[0x07u8][..], &enroll_body].concat();
+
+    // SEC-226 (SEC-73 + SEC-89): when the token pins the NS registration key
+    // (`ns_key`, flag 0x10), send the enrollment over the authenticated
+    // encrypted channel (0x26 ENCRYPTED_ENROLL) instead of plaintext 0x07, so
+    // an on-path attacker cannot read or steal the one-time token (which may
+    // embed the reusable relay registration secret) or race their own ENROLL.
+    // Tokens without `ns_key` keep the legacy plaintext path.
+    let mut encrypted = false;
+    let mut eph_pub = [0u8; 32];
+    let mut eph_scalar = [0u8; 32];
+    let packet = match token.ns_key {
+        Some(ns_key) => {
+            let (pkt, pub_, scalar) = crate::enroll_crypto::seal_encrypted_enroll_request(
+                &mut rand::thread_rng(),
+                &enroll_body,
+                &ns_key,
+            )?;
+            eph_pub = pub_;
+            eph_scalar = scalar;
+            encrypted = true;
+            pkt
+        }
+        None => [&[0x07u8][..], &enroll_body].concat(),
+    };
     sock.send_to(&packet, ns_addr).await?;
 
     let mut buf = vec![0u8; 65535];
@@ -290,14 +313,37 @@ pub async fn enroll_with_token(
                 addr_str,
                 None,
             );
-            let legacy = [&[0x07u8][..], &legacy_body].concat();
+            let legacy = if encrypted {
+                let (pkt, pub_, scalar) = crate::enroll_crypto::seal_encrypted_enroll_request(
+                    &mut rand::thread_rng(),
+                    &legacy_body,
+                    &token.ns_key.unwrap(),
+                )?;
+                eph_pub = pub_;
+                eph_scalar = scalar;
+                pkt
+            } else {
+                [&[0x07u8][..], &legacy_body].concat()
+            };
             sock.send_to(&legacy, ns_addr).await?;
             reply = timeout(Duration::from_secs(10), sock.recv_from(&mut buf)).await;
         }
     }
+    // Decrypt the 0x0A reply back into the plaintext 0x08 body the rest of
+    // enrollment already understands.
+    let resp: Vec<u8> = match &reply {
+        Ok(Ok((len, _))) if encrypted => crate::enroll_crypto::open_encrypted_enroll_response(
+            &buf[..*len],
+            &eph_pub,
+            &eph_scalar,
+            &token.ns_key.unwrap(),
+        )?,
+        Ok(Ok((len, _))) => buf[..*len].to_vec(),
+        Ok(Err(_)) | Err(_) => vec![],
+    };
     match reply {
-        Ok(Ok((len, _))) => {
-            let resp = &buf[..len];
+        Ok(Ok((_len, _))) => {
+            let resp = &resp[..];
             match resp {
                 [0x08, 0x00, config @ ..] => {
                     ui.say(&format!(

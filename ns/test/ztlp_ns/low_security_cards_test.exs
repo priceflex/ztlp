@@ -392,24 +392,31 @@ defmodule ZtlpNs.LowSecurityCardsTest do
                0x11, 0x00, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF>>
 
     test "replay entries older than the skew window are pruned" do
+      EndpointAuth.init()
+      EndpointAuth.clear_pins()
+      
       # Insert a stale entry directly (as if recorded long ago).
+      # Use operation 0x0A (PEER_ENDPOINTS) in the replay key.
       stale_ts = System.system_time(:second) - 600
-      :ets.insert(:ztlp_ns_endpoint_auth_replay, {{@node_id, stale_ts}, true})
+      :ets.insert(:ztlp_ns_endpoint_auth_replay, {{@node_id, stale_ts, 0x0A}, true})
 
       removed = EndpointAuth.prune_replay_entries()
       assert removed >= 1
 
       # The stale entry is gone.
-      refute :ets.member(:ztlp_ns_endpoint_auth_replay, {@node_id, stale_ts})
+      refute :ets.member(:ztlp_ns_endpoint_auth_replay, {{@node_id, stale_ts, 0x0A}})
     end
 
     test "entries inside the skew window survive pruning" do
+      EndpointAuth.init()
+      EndpointAuth.clear_pins()
+      
       fresh_ts = System.system_time(:second)
-      :ets.insert(:ztlp_ns_endpoint_auth_replay, {{@node_id, fresh_ts}, true})
+      :ets.insert(:ztlp_ns_endpoint_auth_replay, {{@node_id, fresh_ts, 0x0A}, true})
 
       EndpointAuth.prune_replay_entries()
 
-      assert :ets.member(:ztlp_ns_endpoint_auth_replay, {@node_id, fresh_ts})
+      assert :ets.member(:ztlp_ns_endpoint_auth_replay, {{@node_id, fresh_ts, 0x0A}})
     end
 
     test "an invalid signature does not consume the victim's replay entry" do

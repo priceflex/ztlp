@@ -114,7 +114,7 @@ defmodule ZtlpNs.EndpointAuth do
     with :ok <- check_timestamp(timestamp),
          :ok <- check_signature(operation, node_id, timestamp, sig, pubkey, reported_wire),
          :ok <- check_ownership(node_id, pubkey),
-         :ok <- check_replay(node_id, timestamp) do
+         :ok <- check_replay(node_id, timestamp, operation) do
       :ok
     end
   end
@@ -219,8 +219,13 @@ defmodule ZtlpNs.EndpointAuth do
   end
 
   @doc false
-  def check_replay(node_id, timestamp) do
-    key = {node_id, timestamp}
+  def check_replay(node_id, timestamp, operation) do
+    # Include operation in the replay key so PEER_ENDPOINTS (0x0A) and
+    # PUNCH_REPORT (0x0C) can legitimately occur in the same second without
+    # the second request being rejected as a replay. Both operations share
+    # the same timestamp granularity (whole seconds), but they are distinct
+    # signed actions with different semantics (address updates vs punch reports).
+    key = {node_id, timestamp, operation}
 
     case :ets.insert_new(@replay_table, {key, true}) do
       true -> :ok
@@ -253,9 +258,9 @@ defmodule ZtlpNs.EndpointAuth do
 
       removed =
         try do
-          # Match {{node_id, timestamp}, _value} where timestamp < cutoff.
+          # Match {{node_id, timestamp, operation}, _value} where timestamp < cutoff.
           :ets.select_delete(@replay_table, [
-            {{{:'$1', :'$2'}, :_}, [{:<, :'$2', cutoff}], [true]}
+            {{{:'$1', :'$2', :'$3'}, :_}, [{:<, :'$2', cutoff}], [true]}
           ])
         after
           :ets.safe_fixtable(@replay_table, false)
@@ -282,13 +287,13 @@ defmodule ZtlpNs.EndpointAuth do
         timestamps =
           @replay_table
           |> :ets.tab2list()
-          |> Enum.map(fn {{_node_id, ts}, _value} -> ts end)
+          |> Enum.map(fn {{_node_id, ts, _operation}, _value} -> ts end)
           |> Enum.sort()
 
         delete_before = Enum.at(timestamps, div(length(timestamps), 2))
 
         :ets.select_delete(@replay_table, [
-          {{{:'$1', :'$2'}, :_}, [{:<, :'$2', delete_before}], [true]}
+          {{{:'$1', :'$2', :'$3'}, :_}, [{:<, :'$2', delete_before}], [true]}
         ])
       after
         :ets.safe_fixtable(@replay_table, false)

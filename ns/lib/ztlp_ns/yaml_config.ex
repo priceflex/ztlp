@@ -170,15 +170,25 @@ defmodule ZtlpNs.YamlConfig do
                 {config, errors}
 
               ips when is_list(ips) ->
-                parsed_ips =
-                  Enum.flat_map(ips, fn ip_str ->
-                    case :inet.parse_address(String.to_charlist(ip_str)) do
-                      {:ok, ip_tuple} -> [ip_tuple]
-                      {:error, _} -> []
-                    end
-                  end)
+                # Validate each item is a binary before converting to charlist.
+                # YAML items like true, null, or integers would crash String.to_charlist/1.
+                case Enum.find(ips, &(!is_binary(&1))) do
+                  nil ->
+                    # All items are valid strings, proceed with IP parsing.
+                    parsed_ips =
+                      Enum.flat_map(ips, fn ip_str ->
+                        case :inet.parse_address(String.to_charlist(ip_str)) do
+                          {:ok, ip_tuple} -> [ip_tuple]
+                          {:error, _} -> []
+                        end
+                      end)
 
-                {Map.put(config, :component_allowlist, parsed_ips), errors}
+                    {Map.put(config, :component_allowlist, parsed_ips), errors}
+
+                  bad_item ->
+                    {config,
+                     ["component_auth.allowed_ips: expected a list of IP strings, got non-string item: #{inspect(bad_item)}" | errors]}
+                end
 
               other ->
                 {config,

@@ -16,19 +16,77 @@ mkdir -p "$OUT"
 echo "capture_dir=$OUT"
 date -u +%FT%TZ > "$OUT/capture-start-utc.txt"
 
-# Phone app-group log via Steve's Mac.
-ssh "$MAC" "rm -f /tmp/ztlp-phone.log; xcrun devicectl device copy from --device $PHONE_UDID --domain-type appGroupDataContainer --domain-identifier group.com.ztlp.shared --source ztlp.log --destination /tmp/ztlp-phone.log >/tmp/ztlp-devcopy.out 2>&1; echo COPY_STATUS=\$?; cat /tmp/ztlp-devcopy.out" > "$OUT/phone-copy.txt" 2>&1 || true
-scp "$MAC:/tmp/ztlp-phone.log" "$OUT/ztlp-phone.log" >/dev/null 2>&1 || true
+# SEC-104: Do not use predictable shared /tmp paths on the remote hosts.
+# Another local user could preplant a symlink there and redirect this
+# operator's truncating writes into a different file. Each remote command
+# creates a private directory with mktemp -d, keeps all diagnostic artifacts
+# inside it, and removes it (exit trap) after the data is streamed back.
+# Phone app-group log via the Mac: copy status + phone log in one session.
+ssh "$MAC" "set -eu
+REMOTE_TMP=\$(mktemp -d)
+chmod 700 \"\$REMOTE_TMP\"
+trap 'rm -rf \"\$REMOTE_TMP\"' EXIT
+xcrun devicectl device copy from --device '$PHONE_UDID' --domain-type appGroupDataContainer --domain-identifier group.com.ztlp.shared --source ztlp.log --destination \"\$REMOTE_TMP/ztlp-phone.log\" > \"\$REMOTE_TMP/devcopy.out\" 2>&1
+echo COPY_STATUS=\$?
+cat \"\$REMOTE_TMP/devcopy.out\"
+if [ -f \"\$REMOTE_TMP/ztlp-phone.log\" ]; then
+  echo '-----BEGIN PHONE LOG-----'
+  cat \"\$REMOTE_TMP/ztlp-phone.log\"
+fi" > "$OUT/phone-copy.txt" 2>&1 || true
+# Split the phone log out of the capture for the summary step.
+# The marker starts with dashes, so `--` is required to stop grep treating
+# it as an option (SEC-XX review: without it the check always fails and the
+# phone log is never extracted).
+if grep -q -- '-----BEGIN PHONE LOG-----' "$OUT/phone-copy.txt" 2>/dev/null; then
+  sed -n '/-----BEGIN PHONE LOG-----/,$p' "$OUT/phone-copy.txt" | sed '1d' > "$OUT/ztlp-phone.log"
+fi
 
 # Server logs. Do not restart anything here.
 ssh "$GATEWAY" "docker logs --since '$SINCE' ztlp-gateway 2>&1" > "$OUT/gateway.log" 2>&1 || true
 ssh "$RELAY" "docker logs --since '$SINCE' ztlp-relay 2>&1" > "$OUT/relay.log" 2>&1 || true
 
 if [[ "$TCPDUMP_SECONDS" != "0" ]]; then
-  ssh "$GATEWAY" "sudo timeout $TCPDUMP_SECONDS tcpdump -i any -n -tttt -s 200 udp port 23097 -w /tmp/ztlp-gw-vault.pcap" > "$OUT/gateway-tcpdump.txt" 2>&1 || true
-  scp "$GATEWAY:/tmp/ztlp-gw-vault.pcap" "$OUT/ztlp-gw-vault.pcap" >/dev/null 2>&1 || true
-  ssh "$RELAY" "sudo timeout $TCPDUMP_SECONDS tcpdump -i any -n -tttt -s 200 udp port 23095 -w /tmp/ztlp-relay-vault.pcap" > "$OUT/relay-tcpdump.txt" 2>&1 || true
-  scp "$RELAY:/tmp/ztlp-relay-vault.pcap" "$OUT/ztlp-relay-vault.pcap" >/dev/null 2>&1 || true
+  # SEC-104: tcpdump writes into a private remote directory created with
+  # mktemp -d; the pcap is streamed back over the same session and the
+  # directory removed by an exit trap. No predictable shared /tmp paths.
+  # SEC-XX: `timeout` exits 124 when the requested duration elapses — under
+  # remote `set -e` that aborted the shell before base64 ran, and `2>&1`
+  # mixed tcpdump diagnostics into the encoded payload. Handle 124 as the
+  # expected stop condition and keep diagnostics out of the encoded stream.
+  ssh "$GATEWAY" "set -u
+REMOTE_TMP=\$(mktemp -d)
+chmod 700 \"\$REMOTE_TMP\"
+trap 'rm -rf \"\$REMOTE_TMP\"' EXIT
+sudo timeout $TCPDUMP_SECONDS tcpdump -i any -n -tttt -s 200 udp port 23097 -w \"\$REMOTE_TMP/gw.pcap\" 2>\"\$REMOTE_TMP/tcpdump.err\"
+rc=\$?
+if [ \"\$rc\" -ne 0 ] && [ \"\$rc\" -ne 124 ]; then
+  echo \"tcpdump failed rc=\$rc\" >&2
+  cat \"\$REMOTE_TMP/tcpdump.err\" >&2
+fi
+if [ -s \"\$REMOTE_TMP/gw.pcap\" ]; then
+  cat \"\$REMOTE_TMP/gw.pcap\" | base64
+fi" > "$OUT/gateway-tcpdump.b64" 2>"$OUT/gateway-tcpdump.err" || true
+  if [[ -s "$OUT/gateway-tcpdump.b64" ]]; then
+    base64 -d "$OUT/gateway-tcpdump.b64" > "$OUT/ztlp-gw-vault.pcap" 2>/dev/null || true
+    rm -f "$OUT/gateway-tcpdump.b64"
+  fi
+  ssh "$RELAY" "set -u
+REMOTE_TMP=\$(mktemp -d)
+chmod 700 \"\$REMOTE_TMP\"
+trap 'rm -rf \"\$REMOTE_TMP\"' EXIT
+sudo timeout $TCPDUMP_SECONDS tcpdump -i any -n -tttt -s 200 udp port 23095 -w \"\$REMOTE_TMP/relay.pcap\" 2>\"\$REMOTE_TMP/tcpdump.err\"
+rc=\$?
+if [ \"\$rc\" -ne 0 ] && [ \"\$rc\" -ne 124 ]; then
+  echo \"tcpdump failed rc=\$rc\" >&2
+  cat \"\$REMOTE_TMP/tcpdump.err\" >&2
+fi
+if [ -s \"\$REMOTE_TMP/relay.pcap\" ]; then
+  cat \"\$REMOTE_TMP/relay.pcap\" | base64
+fi" > "$OUT/relay-tcpdump.b64" 2>"$OUT/relay-tcpdump.err" || true
+  if [[ -s "$OUT/relay-tcpdump.b64" ]]; then
+    base64 -d "$OUT/relay-tcpdump.b64" > "$OUT/ztlp-relay-vault.pcap" 2>/dev/null || true
+    rm -f "$OUT/relay-tcpdump.b64"
+  fi
 fi
 
 python3 - "$OUT" > "$OUT/summary.txt" <<'PY'

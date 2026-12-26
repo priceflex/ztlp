@@ -199,6 +199,12 @@ defmodule ZtlpGateway.YamlParser do
   defp parse_scalar("true"), do: true
   defp parse_scalar("false"), do: false
 
+  # [SEC-154 fix] Empty flow list syntax: "[]" parses as empty list, not string.
+  # The installation template ships `policies: []` and `backends: []` to express
+  # "no policies/backends" — without this, the string "[]" was parsed and then
+  # rejected by yaml_config validation, causing startup to retain sample rules.
+  defp parse_scalar("[]"), do: []
+
   # Quoted strings
   defp parse_scalar("\"" <> _ = s) do
     s

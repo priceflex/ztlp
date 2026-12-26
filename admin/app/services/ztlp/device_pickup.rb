@@ -79,7 +79,10 @@ module Ztlp
     def self.check(enrollment, ns_client: NsClient)
       return :not_pending unless enrollment.pending? && !enrollment.expired?
       return :no_device_name if enrollment.device_name.blank? && enrollment.token_ref.blank?
+      # SEC-121: a suspended (disabled or revoked) owner's pending enrollments are
+      # not usable — pickup refuses them instead of activating the owner later.
       return :revoked_user if enrollment.user&.revoked?
+      return :suspended_user if enrollment.user&.disabled?
 
       zone = enrollment.zone
       return :no_ns_key if zone.ns_pubkey_hex.blank?
@@ -131,8 +134,19 @@ module Ztlp
           raise StaleRedemption, "the enrollment changed while the name server was being queried"
         end
 
+        # SEC-121: lock and re-check the owner INSIDE the transaction, as the
+        # API redeem path does. An unlocked read of fresh.user can see "invited"
+        # while an administrator's disable commits right after it; the activation
+        # write below would then overwrite the suspension. Under the row lock the
+        # suspension serializes against this redemption instead.
+        owner = fresh.user
+        owner = User.lock.find_by(id: owner.id) if owner
+        if owner && %w[disabled revoked].include?(owner.status)
+          raise StaleRedemption, "the enrollment owner was suspended while the name server was being queried"
+        end
+
         d = begin
-          upsert_device!(zone, fresh.user, name, rec, enrollment: fresh)
+          upsert_device!(zone, owner, name, rec, enrollment: fresh)
         rescue DeviceNameConflict
           # SEC-24: an established device owns this name. Leave the token
           # pending and surface the collision; the device keeps its keys.
@@ -216,7 +230,18 @@ module Ztlp
       raise NotFound, "no KEY record for #{name}.#{zone.name} on the name server" unless rec
 
       Device.transaction do
-        device = upsert_device!(zone, user, name, rec)
+        # CodeRabbit #7: acquire the OWNER lock before the device write, matching
+        # redemption's owner-to-device order. Without this, pickup/adoption hold
+        # the device lock while waiting for the owner lock held by a concurrent
+        # redemption, which holds the owner lock while waiting for the device
+        # lock — a deadlock MySQL must abort. Both paths now serialize on the
+        # same owner-first order.
+        locked_owner = user ? User.lock.find_by(id: user.id) : nil
+        if locked_owner && %w[disabled revoked].include?(locked_owner.status)
+          raise NotFound, "#{locked_owner.display_name} is #{locked_owner.status}; a suspended user cannot get devices"
+        end
+
+        device = upsert_device!(zone, locked_owner || user, name, rec)
         AuditLog.record!("device.adopt", admin: admin, target: device, status: "ok",
                                          details: { device: device.ns_name, user: user&.username,
                                                     node_id: device.node_id_hex })
@@ -224,14 +249,20 @@ module Ztlp
       end
     end
 
-    # Owned, enrolled devices whose DEVICE record never reached the NS since their last enrollment
+    # Owned devices whose DEVICE record never reached the NS since their last enrollment
     # (a failed publish during pickup, or a re-key): publish them now. Recent enrollments only, and
     # only in zones that can publish at all, so a zone without an authority is not retried forever.
+    #
+    # SEC-125: a DISABLED device whose restrictive (owner-less) payload was never acknowledged is
+    # also retried here — its old access-bearing record is still live on the NS until the removal
+    # lands, and excluding the row would leave it unusable for repair forever. The republished
+    # payload carries no owner (Records.device_data drops it while the device is suspended), so the
+    # retry never re-enables the device.
     RETRY_WINDOW = 1.day
 
     def self.publish_pending!(ns_client: NsClient)
       Device.joins(:zone).includes(:zone, :user)
-            .where(status: "enrolled").where.not(user_id: nil)
+            .where(status: %w[enrolled disabled]).where.not(user_id: nil)
             .where.not(zones: { authority_seed_ct: [ nil, "" ] })
             .where("devices.enrolled_at > ?", RETRY_WINDOW.ago)
             .where("devices.ns_published_at IS NULL OR devices.ns_published_at < devices.enrolled_at")
@@ -242,13 +273,29 @@ module Ztlp
     # A delayed retry may see the device with owner A cached, then assign_owner changes owner to C.
     # Reload inside the lock and check ns_published_at is still stale/nil BEFORE building the NS payload,
     # so the retry never publishes stale owner A over newly committed owner C.
+    #
+    # SEC-125: a DISABLED device is retried like an enrolled one until its restrictive payload is
+    # acknowledged; the publisher rebuilds the payload from the locked row, so a device disabled
+    # between selection and publication publishes owner-less (never re-enabling it).
     def self.publish_owner_stale_retry(device, ns_client)
       return :no_owner if device.user.nil?
       return :no_authority unless device.zone.authority_configured?
+      # SEC-125: only enrolled and disabled devices are in the repair set (see
+      # publish_pending!); a revoked device's removal is a permanent REVOKE record,
+      # never a republish, so a stray revoked row is skipped rather than rewritten.
+      return :revoked if device.revoked?
 
       result = :published
       # Reload inside the lock to get current owner (assign_owner may have committed while we waited).
       Publisher.serialized_device!(device) do |locked_device|
+        # SEC-125/CodeRabbit #10: a revocation can commit after the repair set
+        # was selected but before this retry takes the row lock. The selected
+        # instance still says "disabled"; the freshly locked row may now be
+        # "revoked". Check the locked row's current status before publishing:
+        # a revoked device's removal is a permanent REVOKE record, never a
+        # republish, so return :revoked instead of attempting publication.
+        next result = :revoked if locked_device.revoked?
+
         # Only republish if the marker is still stale/nil; a newer ACK may have marked it published.
         next result = :already_published unless locked_device.ns_published_at.nil? ||
                                                  locked_device.ns_published_at < locked_device.enrolled_at

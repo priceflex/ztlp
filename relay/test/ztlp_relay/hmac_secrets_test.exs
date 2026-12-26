@@ -83,18 +83,60 @@ defmodule ZtlpRelay.HmacSecretsTest do
     end
 
     test "replaces non-alphanumeric runs with single underscore" do
-      assert HmacSecrets.slugify_zone("acme.ztlp") == "ACME_ZTLP"
-      assert HmacSecrets.slugify_zone("tech-rockstars.ztlp") == "TECH_ROCKSTARS_ZTLP"
-      assert HmacSecrets.slugify_zone("foo..bar") == "FOO_BAR"
+      # SEC-203: slugify_zone now encodes punctuation distinctly to prevent collisions.
+      # "acme.ztlp" → "ACME_DOT_ZTLP" (not "ACME_ZTLP")
+      # "tech-rockstars.ztlp" → "TECH_DASH_ROCKSTARS_DOT_ZTLP"
+      # Consecutive dots produce _DOT__DOT_ which collapses to _DOT_DOT_
+      assert HmacSecrets.slugify_zone("acme.ztlp") == "ACME_DOT_ZTLP"
+      assert HmacSecrets.slugify_zone("tech-rockstars.ztlp") == "TECH_DASH_ROCKSTARS_DOT_ZTLP"
+      assert HmacSecrets.slugify_zone("foo..bar") == "FOO_DOT_DOT_BAR"
     end
 
     test "strips leading and trailing underscores" do
-      assert HmacSecrets.slugify_zone(".acme.") == "ACME"
-      assert HmacSecrets.slugify_zone("---foo---") == "FOO"
+      # SEC-203: Leading/trailing dots are encoded, then trimmed
+      # ".acme." → "DOT_ACME_DOT_" → trim → "DOT_ACME_DOT"
+      # Consecutive dashes preserve count: "---" → "_DASH_X3_" (3 dashes in hex)
+      assert HmacSecrets.slugify_zone(".acme.") == "DOT_ACME_DOT"
+      assert HmacSecrets.slugify_zone("---foo---") == "DASH_X3_FOO_DASH_X3"
     end
 
     test "is deterministic" do
       assert HmacSecrets.slugify_zone("Acme.Ztlp") == HmacSecrets.slugify_zone("ACME.ZTLP")
+    end
+
+    test "documents the dash-run encoding examples used by operators" do
+      # CodeRabbit PR #210: the @doc examples must match the implementation.
+      # A single dash adds _DASH_; a run of N dashes adds _DASH_X<hex N>_.
+      assert HmacSecrets.slugify_zone("acme-dash-corp.ztlp") ==
+               "ACME_DASH_DASH_DASH_CORP_DOT_ZTLP"
+
+      assert HmacSecrets.slugify_zone("acme---corp.ztlp") ==
+               "ACME_DASH_X3_CORP_DOT_ZTLP"
+    end
+
+    test "does not crash on invalid UTF-8 zone bytes (Greptile P1)" do
+      # GATEWAY_REGISTER_V2 passes raw wire bytes through with only a
+      # length check. String.to_charlist/1 would raise UnicodeConversionError
+      # and crash the shared UdpListener. slugify_zone must instead return
+      # a deterministic, collision-free token so the lookup simply misses
+      # (fail-closed) without taking down the listener.
+      invalid = <<255, 254, 65, 0xBF, 0xBF>>
+      slug = HmacSecrets.slugify_zone(invalid)
+      assert is_binary(slug)
+      # Deterministic across calls
+      assert slug == HmacSecrets.slugify_zone(invalid)
+      # Never collides with a slug built from valid zone bytes
+      refute slug == HmacSecrets.slugify_zone("acme.ztlp")
+      refute slug == HmacSecrets.slugify_zone("A")
+    end
+
+    test "invalid UTF-8 zone never resolves a configured secret (fail-closed)" do
+      # End-to-end: even with a secret configured for a real zone, a
+      # garbage zone must not resolve it.
+      with_env([{"ZTLP_HMAC_SECRET_ACME_DOT_ZTLP", Base.encode16(:crypto.strong_rand_bytes(32))}], fn ->
+        assert {:error, :not_configured} = HmacSecrets.primary_secret(<<255, 254, 253>>)
+        assert [] == HmacSecrets.verifying_secrets(<<255, 254, 253>>)
+      end)
     end
   end
 
@@ -355,11 +397,15 @@ defmodule ZtlpRelay.HmacSecretsTest do
       data = "signed"
       hmac_with_a = :crypto.mac(:hmac, :sha256, secret_a, data)
 
+      # SEC-203: Use dynamic slug computation for env var names
+      tenant_a_slug = HmacSecrets.slugify_zone("tenant-a")
+      tenant_b_slug = HmacSecrets.slugify_zone("tenant-b")
+
       with_env(
         [
           {"ZTLP_RELAY_HMAC_MODE", "prod"},
-          {"ZTLP_HMAC_SECRET_TENANT_A", Base.encode16(secret_a)},
-          {"ZTLP_HMAC_SECRET_TENANT_B", Base.encode16(:crypto.strong_rand_bytes(32))},
+          {"ZTLP_HMAC_SECRET_#{tenant_a_slug}", Base.encode16(secret_a)},
+          {"ZTLP_HMAC_SECRET_#{tenant_b_slug}", Base.encode16(:crypto.strong_rand_bytes(32))},
           {"ZTLP_RELAY_REGISTRATION_SECRET", nil}
         ],
         fn ->

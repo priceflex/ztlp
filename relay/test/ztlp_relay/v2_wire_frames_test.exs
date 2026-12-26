@@ -32,7 +32,10 @@ defmodule ZtlpRelay.V2WireFramesTest do
   """
   use ExUnit.Case, async: false
 
-  alias ZtlpRelay.{GatewayForwarder, UdpListener}
+  alias ZtlpRelay.{GatewayForwarder, UdpListener, HmacSecrets}
+  # Dynamic env var name helpers (SEC-203: slugify_zone changed)
+  defp env_for(zone), do: "ZTLP_HMAC_SECRET_" <> HmacSecrets.slugify_zone(zone)
+
 
   # ---------------------------------------------------------------------------
   # Wire-format unit tests (no UDP, no env vars)
@@ -132,7 +135,7 @@ defmodule ZtlpRelay.V2WireFramesTest do
       System.put_env("ZTLP_RELAY_HMAC_MODE", "prod")
       zone_id = "acme.ztlp"
       acme_secret = :crypto.strong_rand_bytes(32)
-      System.put_env("ZTLP_HMAC_SECRET_ACME_ZTLP", Base.encode16(acme_secret))
+      System.put_env(env_for("acme.ztlp"), Base.encode16(acme_secret))
       System.delete_env("ZTLP_RELAY_REGISTRATION_SECRET")
 
       node_id = send_gateway_register_v2(zone_id, "gw-acme", acme_secret)
@@ -154,7 +157,7 @@ defmodule ZtlpRelay.V2WireFramesTest do
       System.put_env("ZTLP_RELAY_HMAC_MODE", "prod")
       zone_id = "techrockstars.ztlp"
       secret = :crypto.strong_rand_bytes(32)
-      System.put_env("ZTLP_HMAC_SECRET_TECHROCKSTARS_ZTLP", Base.encode16(secret))
+      System.put_env(env_for("techrockstars.ztlp"), Base.encode16(secret))
       System.delete_env("ZTLP_RELAY_REGISTRATION_SECRET")
 
       # Gateway sends V1 service_name = "gw-tech-rockst" (the legacy
@@ -179,8 +182,8 @@ defmodule ZtlpRelay.V2WireFramesTest do
       System.put_env("ZTLP_RELAY_HMAC_MODE", "prod")
       tr_secret = :crypto.strong_rand_bytes(32)
       tr_test_secret = :crypto.strong_rand_bytes(32)
-      System.put_env("ZTLP_HMAC_SECRET_TECHROCKSTARS_ZTLP", Base.encode16(tr_secret))
-      System.put_env("ZTLP_HMAC_SECRET_TEST_ZTLP", Base.encode16(tr_test_secret))
+      System.put_env(env_for("techrockstars.ztlp"), Base.encode16(tr_secret))
+      System.put_env(env_for("test.ztlp"), Base.encode16(tr_test_secret))
       System.delete_env("ZTLP_RELAY_REGISTRATION_SECRET")
 
       # Both tenants — same V1 truncated service_name, different zones.
@@ -204,8 +207,8 @@ defmodule ZtlpRelay.V2WireFramesTest do
       System.put_env("ZTLP_RELAY_HMAC_MODE", "prod")
       acme_secret = :crypto.strong_rand_bytes(32)
       evil_secret = :crypto.strong_rand_bytes(32)
-      System.put_env("ZTLP_HMAC_SECRET_ACME_ZTLP", Base.encode16(acme_secret))
-      System.put_env("ZTLP_HMAC_SECRET_EVIL_ZTLP", Base.encode16(evil_secret))
+      System.put_env(env_for("acme.ztlp"), Base.encode16(acme_secret))
+      System.put_env(env_for("evil.ztlp"), Base.encode16(evil_secret))
       System.delete_env("ZTLP_RELAY_REGISTRATION_SECRET")
 
       # Sign with EVIL's secret but claim the zone_id field is "acme.ztlp".
@@ -220,7 +223,7 @@ defmodule ZtlpRelay.V2WireFramesTest do
 
     test "prod mode + no secret configured for the claimed zone REJECTS" do
       System.put_env("ZTLP_RELAY_HMAC_MODE", "prod")
-      System.delete_env("ZTLP_HMAC_SECRET_ACME_ZTLP")
+      System.delete_env(env_for("acme.ztlp"))
       System.delete_env("ZTLP_RELAY_REGISTRATION_SECRET")
 
       # Sign with anything — the verifier rejects pre-HMAC because the
@@ -237,7 +240,7 @@ defmodule ZtlpRelay.V2WireFramesTest do
       grace = :crypto.strong_rand_bytes(32)
 
       System.put_env(
-        "ZTLP_HMAC_SECRET_ACME_ZTLP",
+        env_for("acme.ztlp"),
         Base.encode16(primary) <> "," <> Base.encode16(grace)
       )
 
@@ -254,7 +257,7 @@ defmodule ZtlpRelay.V2WireFramesTest do
 
     test "dev mode accepts any HMAC (backward-compat with V1 dev mode)" do
       System.put_env("ZTLP_RELAY_HMAC_MODE", "dev")
-      System.delete_env("ZTLP_HMAC_SECRET_ACME_ZTLP")
+      System.delete_env(env_for("acme.ztlp"))
       System.delete_env("ZTLP_RELAY_REGISTRATION_SECRET")
 
       node_id = send_gateway_register_v2("acme.ztlp", "gw-acme", :crypto.strong_rand_bytes(32))
@@ -278,6 +281,55 @@ defmodule ZtlpRelay.V2WireFramesTest do
       # Listener must still be alive and accepting packets afterwards.
       assert is_pid(GenServer.whereis(ZtlpRelay.UdpListener))
     end
+
+    test "invalid UTF-8 zone bytes in V2 frame do not crash the listener (Greptile P1)" do
+      System.put_env("ZTLP_RELAY_HMAC_MODE", "dev")
+      port = UdpListener.get_port()
+
+      # The V2 parser only length-checks the zone field — raw invalid
+      # UTF-8 bytes reach HmacSecrets.slugify_zone/1 (via secret lookup).
+      # String.to_charlist/1 inside slugify_zone would raise
+      # UnicodeConversionError and take down the shared UdpListener.
+      original_pid = Process.whereis(UdpListener)
+      invalid_zone = <<255, 254, 253, 65, 0xC0, 0x80>>
+      zone_len = byte_size(invalid_zone)
+
+      node_id = :crypto.strong_rand_bytes(16)
+      service_raw = pad16("gw-acme")
+      ttl = 60
+      timestamp = System.system_time(:second)
+      hmac = :crypto.mac(:hmac, :sha256, :crypto.strong_rand_bytes(32), <<>>)
+
+      frame =
+        <<0x5A, 0x37, 0x0E, zone_len::8, invalid_zone::binary-size(zone_len),
+          node_id::binary-size(16), service_raw::binary-size(16), ttl::32, timestamp::64,
+          hmac::binary-size(32)>>
+
+      {:ok, sock} = :gen_udp.open(0, [:binary])
+      :gen_udp.send(sock, {127, 0, 0, 1}, port, frame)
+      :gen_udp.close(sock)
+      Process.sleep(100)
+
+      # Listener PID must survive (not merely be alive — a supervised
+      # restart would produce a new PID).
+      assert Process.whereis(UdpListener) == original_pid,
+             "Listener PID should survive invalid UTF-8 zone bytes"
+      assert Process.alive?(Process.whereis(UdpListener))
+
+      # Secret lookup for the garbage zone must MISS (fail-closed): the
+      # _BAD_ slug can never match an operator-configured env var, so no
+      # per-zone secret is ever resolved for invalid UTF-8 zones. (In dev
+      # mode the frame may still register as unverified — that is the
+      # documented dev-mode behavior, not a security hole.)
+      assert [] == HmacSecrets.verifying_secrets(invalid_zone)
+      assert {:error, :not_configured} = HmacSecrets.primary_secret(invalid_zone)
+
+      # And a follow-up valid frame still processes normally.
+      node_id2 = send_gateway_register_v2("acme.ztlp", "gw-acme", :crypto.strong_rand_bytes(32))
+      assert is_pid(GenServer.whereis(ZtlpRelay.UdpListener))
+      assert Process.alive?(Process.whereis(ZtlpRelay.UdpListener))
+      _ = node_id2
+    end
   end
 
   describe "CLIENT_ROUTE_V2 over the wire" do
@@ -286,7 +338,7 @@ defmodule ZtlpRelay.V2WireFramesTest do
     test "prod mode + matching per-zone secret installs the client_map entry" do
       System.put_env("ZTLP_RELAY_HMAC_MODE", "prod")
       acme_secret = :crypto.strong_rand_bytes(32)
-      System.put_env("ZTLP_HMAC_SECRET_ACME_ZTLP", Base.encode16(acme_secret))
+      System.put_env(env_for("acme.ztlp"), Base.encode16(acme_secret))
       System.delete_env("ZTLP_RELAY_REGISTRATION_SECRET")
 
       # Register a fake backend gateway for the target service first so
@@ -313,8 +365,8 @@ defmodule ZtlpRelay.V2WireFramesTest do
       System.put_env("ZTLP_RELAY_HMAC_MODE", "prod")
       acme_secret = :crypto.strong_rand_bytes(32)
       evil_secret = :crypto.strong_rand_bytes(32)
-      System.put_env("ZTLP_HMAC_SECRET_ACME_ZTLP", Base.encode16(acme_secret))
-      System.put_env("ZTLP_HMAC_SECRET_EVIL_ZTLP", Base.encode16(evil_secret))
+      System.put_env(env_for("acme.ztlp"), Base.encode16(acme_secret))
+      System.put_env(env_for("evil.ztlp"), Base.encode16(evil_secret))
       System.delete_env("ZTLP_RELAY_REGISTRATION_SECRET")
 
       gw_addr = {{10, 0, 0, 99}, 23097}
@@ -341,18 +393,23 @@ defmodule ZtlpRelay.V2WireFramesTest do
   # ---------------------------------------------------------------------------
 
   defp reset_env(_ctx) do
+    acme_slug = HmacSecrets.slugify_zone("acme.ztlp")
+    evil_slug = HmacSecrets.slugify_zone("evil.ztlp")
+    env_acme = "ZTLP_HMAC_SECRET_#{acme_slug}"
+    env_evil = "ZTLP_HMAC_SECRET_#{evil_slug}"
+
     saved = %{
       mode: System.get_env("ZTLP_RELAY_HMAC_MODE"),
-      acme: System.get_env("ZTLP_HMAC_SECRET_ACME_ZTLP"),
-      evil: System.get_env("ZTLP_HMAC_SECRET_EVIL_ZTLP"),
+      acme: System.get_env(env_acme),
+      evil: System.get_env(env_evil),
       legacy: System.get_env("ZTLP_RELAY_REGISTRATION_SECRET")
     }
 
     on_exit(fn ->
       for {name, val} <- [
             {"ZTLP_RELAY_HMAC_MODE", saved.mode},
-            {"ZTLP_HMAC_SECRET_ACME_ZTLP", saved.acme},
-            {"ZTLP_HMAC_SECRET_EVIL_ZTLP", saved.evil},
+            {env_acme, saved.acme},
+            {env_evil, saved.evil},
             {"ZTLP_RELAY_REGISTRATION_SECRET", saved.legacy}
           ] do
         case val do

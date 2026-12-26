@@ -18,11 +18,17 @@ Canonical string format (must match gateway/lib/ztlp_gateway/header_signer.ex
 exactly): all x-ztlp-* headers EXCEPT x-ztlp-signature, lowercased name,
 sorted by name, rendered "name:value", joined by "\n", no trailing newline.
 """
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import HTTPServer, BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
 import json, datetime, html, os, socket, hashlib, hmac
 
 HISTORY = []
 MAX_HISTORY = 50
+
+# SEC-44: bound per-connection I/O so an idle or incomplete request cannot
+# monopolise request handling. Headers must arrive within this many seconds
+# and each socket read/write has the same deadline.
+CONN_READ_TIMEOUT = 10
 
 # Replay defence: remember nonces we've already honoured.
 SEEN_NONCES = set()
@@ -30,6 +36,47 @@ MAX_NONCES = 5000
 
 # How much clock skew / travel time we tolerate on X-ZTLP-Timestamp.
 MAX_AGE_SECONDS = 300
+
+# SEC-XX: Bound concurrent worker threads to prevent connection-exhaustion DoS
+# where clients open connections faster than timeouts close them.
+MAX_WORKERS = 64
+_worker_semaphore = threading.Semaphore(MAX_WORKERS)
+
+
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with a hard cap on concurrent worker threads."""
+
+    def process_request(self, request, client_address):
+        """Cap live handler threads; reject with 503 when at capacity."""
+        # request is a socket from accept(); send 503 + close at capacity
+        if not _worker_semaphore.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n")  # pyright: ignore[reportAttributeAccessIssue]
+            except OSError:
+                pass
+            finally:
+                try:
+                    request.close()  # pyright: ignore[reportAttributeAccessIssue]
+                except OSError:
+                    pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            _worker_semaphore.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        # SEC-44: release the worker permit when the handler finishes.
+        # process_request() above acquires one permit per connection;
+        # without this override the permit leaks on every completed or
+        # timed-out request, so after MAX_WORKERS *accepted* connections
+        # (not concurrent ones) the server rejects every later connection
+        # until restart.
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            _worker_semaphore.release()
 
 
 def get_flag():
@@ -127,6 +174,14 @@ def verify_identity(ztlp_headers):
 
 
 class Handler(BaseHTTPRequestHandler):
+    # SEC-44: per-connection read deadline. BaseHTTPRequestHandler reads the
+    # request line/headers through self.rfile; setting a socket timeout means
+    # an idle or partial request raises instead of blocking the handler
+    # thread forever.
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(CONN_READ_TIMEOUT)
+
     def record_event(self, verified, reason):
         entry = {
             "time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -229,13 +284,31 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(h.encode())
 
+    def handle_one_request(self):
+        # SEC-44: a stalled/incomplete request must terminate this connection
+        # instead of holding a worker thread (and, on a single-threaded server,
+        # every other connection) indefinitely.
+        try:
+            super().handle_one_request()
+        except (socket.timeout, TimeoutError, ConnectionResetError, BrokenPipeError):
+            self.close_connection = True
+
     def log_message(self, format, *args):
         pass
+
+
+def make_server(addr, handler_cls=Handler):
+    """SEC-44: bounded concurrent worker server (thread per connection) so one
+    idle/incomplete client cannot block other users. SEC-XX: the Bounded
+    variant also caps the number of simultaneous worker threads so a flood of
+    fast-cycling connections cannot exhaust the process's thread/memory budget
+    (socket timeouts alone do not bound the handler count)."""
+    return BoundedThreadingHTTPServer(addr, handler_cls)
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8420"))
     mode = "HMAC-VERIFIED" if SIGNING_SECRET else "UNVERIFIED (no secret!)"
-    server = HTTPServer(("0.0.0.0", port), Handler)
+    server = make_server(("0.0.0.0", port))
     print(f"CTF Dashboard on 0.0.0.0:{port} [{mode}]", flush=True)
     server.serve_forever()

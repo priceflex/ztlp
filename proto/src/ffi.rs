@@ -46,8 +46,23 @@ pub(crate) fn ios_log(msg: &str) {
             // kCFStringEncodingUTF8 = 0x08000100
             let cfstr = CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), 0x08000100);
             if !cfstr.is_null() {
-                // NSLog(@"%@", cfstr) — but simpler: NSLog(cfstr) since it's the format
-                NSLog(cfstr);
+                // SEC-191: the message must NEVER be the format string.
+                // `msg` can contain untrusted resolver names whose `%`
+                // directives would make NSLog consume variadic arguments
+                // that were never supplied (invalid native memory access).
+                // Use a constant `%@` format and pass the message as the
+                // variadic object argument instead.
+                let fmt = CFStringCreateWithCString(
+                    std::ptr::null(),
+                    b"%@\0".as_ptr() as *const c_char,
+                    0x08000100,
+                );
+                if fmt.is_null() {
+                    CFRelease(cfstr);
+                    return;
+                }
+                NSLog(fmt, cfstr as *const c_void);
+                CFRelease(fmt);
                 CFRelease(cfstr);
             }
         }
@@ -958,6 +973,80 @@ fn ffi_config_path() -> std::path::PathBuf {
 
     home.map(|h| h.join(".ztlp").join("config.toml"))
         .unwrap_or_else(|| std::path::PathBuf::from(".ztlp/config.toml"))
+}
+
+/// SEC-192 review #6 fix: Load agent-only gateway pins from `agent.toml`.
+///
+/// This is the legacy pin location (`[gateway].pinned_keys` in agent.toml).
+/// The verifier must check this when the root policy is empty to avoid
+/// accepting any key when a pin policy was explicitly configured.
+#[cfg(any(
+    feature = "tokio-runtime",
+    any(target_os = "ios", feature = "ios-sync")
+))]
+fn load_agent_gateway_pins_for_ffi() -> Result<Vec<[u8; 32]>, String> {
+    use base64::Engine;
+
+    let agent_config_path = ffi_config_path()
+        .parent()
+        .map(|p| p.join("agent.toml"))
+        .unwrap_or_else(|| std::path::PathBuf::from(".ztlp/agent.toml"));
+
+    let contents = match std::fs::read_to_string(&agent_config_path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Ok(Vec::new()), // Best-effort; if agent.toml is unreadable, proceed.
+    };
+
+    let doc: toml::Value = toml::from_str(&contents)
+        .map_err(|e| format!("invalid agent config {}: {e}", agent_config_path.display()))?;
+
+    // Look for [gateway].pinned_keys
+    let gateway_table = doc.get("gateway").and_then(|v| v.as_table());
+    let Some(pinned_keys) = gateway_table.and_then(|t| t.get("pinned_keys")) else {
+        return Ok(Vec::new());
+    };
+
+    let mut pins = Vec::new();
+    if let Some(arr) = pinned_keys.as_array() {
+        for item in arr {
+            let key_str = item.as_str().ok_or_else(|| {
+                format!(
+                    "pinned_keys entry in {} is not a string",
+                    agent_config_path.display()
+                )
+            })?;
+
+            // Use the same encoding support as deserialize_pinned_keys:
+            // standard base64, URL-safe unpadded base64, or hex
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(key_str.trim())
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(key_str.trim()))
+                .or_else(|_| hex::decode(key_str.trim()).map_err(|_| base64::DecodeError::InvalidLength(0)))
+                .map_err(|_| {
+                    format!(
+                        "pinned_keys entry in {} is not valid encoding (expected base64 or hex): {}",
+                        agent_config_path.display(),
+                        key_str
+                    )
+                })?;
+
+            if bytes.len() != 32 {
+                return Err(format!(
+                    "pinned_keys entry in {} must be 32 bytes, got {} bytes: {}",
+                    agent_config_path.display(),
+                    bytes.len(),
+                    key_str
+                ));
+            }
+
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            pins.push(key);
+        }
+    }
+    Ok(pins)
 }
 
 /// Perform the actual Noise_XX handshake over UDP.
@@ -3768,21 +3857,49 @@ pub extern "C" fn ztlp_verify_gateway_pin(key_hex: *const c_char) -> i32 {
             return ZtlpResult::InvalidArgument as i32;
         }
 
-        // Load pinned keys from agent config. Best-effort: a malformed
-        // `agent.toml` here means "no pins configured" (fail-open for this
-        // FFI helper, not for the daemon's startup path).
-        let agent_config = crate::agent::config::AgentConfig::load().unwrap_or_default();
-        let pinned_keys = &agent_config.gateway.pinned_keys;
-
-        if pinned_keys.is_empty() {
-            // No pins configured — accept all
-            return 1;
-        }
+        // SEC-192: verify against the SAME pin policy the public writer
+        // (`ztlp_pin_gateway_key` -> `enrollment::pin_gateway_key`) writes:
+        // the root `pinned_gateway_keys` in `~/.ztlp/config.toml`. The
+        // pre-fix code read `agent.toml`'s `gateway.pinned_keys` instead —
+        // a different file and schema — so a successful pin write did not
+        // constraint this verifier (and an empty agent pin list returned
+        // "accept" for any gateway key).
+        // Fail closed on a damaged pin config: an unreadable pin policy is
+        // not an "accept" — reject the gateway key instead.
+        // SEC-192 review #6 fix: fail closed for agent-only pin policies.
+        // If the root pinned_gateway_keys list is missing but agent.toml has
+        // [gateway].pinned_keys, we must either migrate those pins or fail
+        // closed. For now, fail closed when an agent pin policy exists but the
+        // root policy is empty — an unmatched key must not be accepted when a
+        // pin policy was explicitly configured.
+        let pins = match load_gateway_pins_for_ffi() {
+            Ok(p) => p,
+            Err(e) => {
+                set_last_error(&format!("gateway pin config error: {e}"));
+                return ZtlpResult::InternalError as i32;
+            }
+        };
 
         let mut key = [0u8; 32];
         key.copy_from_slice(&key_bytes);
 
-        if pinned_keys.contains(&key) {
+        // SEC-192 review #6 fix: check for agent-only pin policies.
+        // If root pins are empty but agent.toml has pins, fail closed.
+        if pins.is_empty() {
+            if let Ok(agent_pins) = load_agent_gateway_pins_for_ffi() {
+                if !agent_pins.is_empty() {
+                    // Agent-only pin policy exists but root policy is empty:
+                    // fail closed rather than accepting any key.
+                    set_last_error(
+                        "agent.toml has [gateway].pinned_keys but root config.toml has no \
+                         pinned_gateway_keys; migrate agent pins to root or remove agent policy",
+                    );
+                    return ZtlpResult::InternalError as i32;
+                }
+            }
+            // No pins configured anywhere — accept (documented first-run behavior).
+            1
+        } else if pins.contains(&key) {
             1 // Match found
         } else {
             0 // No match
@@ -6423,9 +6540,21 @@ fn do_ns_resolve_sync(
         socket.set_read_timeout(Some(timeout_remaining)).ok();
 
         match socket.recv_from(&mut buf) {
-            Ok((len, _addr)) => {
+            // SEC-193: only accept responses FROM the selected NS endpoint.
+            // A reply injected by an unrelated sender must not replace the
+            // lookup result (the caller trusts the returned records to
+            // supply service/relay destinations).
+            Ok((len, from)) if from == ns_addr => {
                 let data = &buf[..len];
                 if let Some(record) = crate::ns_cbor::parse_ns_record(data) {
+                    // SEC-193: the record's name and type must match the
+                    // pending query — a structurally valid record for a
+                    // DIFFERENT name/type is not an answer to this lookup.
+                    if record.status == crate::ns_cbor::NsResponseStatus::Found
+                        && (record.name != name || record.record_type != record_type)
+                    {
+                        continue;
+                    }
                     match record.status {
                         crate::ns_cbor::NsResponseStatus::Found => {
                             all_records.push(record);
@@ -6441,6 +6570,14 @@ fn do_ns_resolve_sync(
                     }
                 }
                 // If parse fails, skip and keep reading
+            }
+            Ok((_len, from)) => {
+                // Unrelated sender: ignore, keep waiting within the deadline.
+                diag_log!(
+                    "[ZTLP] ns_resolve_sync: dropping reply from unrelated sender {} (expected {})",
+                    from,
+                    ns_addr
+                );
             }
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::WouldBlock

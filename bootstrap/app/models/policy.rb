@@ -149,6 +149,81 @@ class Policy < ApplicationRecord
     conflicting_policies.exists?
   end
 
+  # SEC-135: compute conflict flags for a collection of policies with a
+  # single bounded bulk query instead of one conflict-existence query
+  # per policy (quadratic when many policies share subject+resource+action).
+  #
+  # Returns a Hash of policy id => boolean for EVERY input policy
+  # (false when no conflicting sibling exists).
+  #
+  # Greptile #7: fetch ALL groups' actions in ONE query using a composite
+  # WHERE clause (OR of per-group conditions), then build the flags from
+  # that result. This bounds the database work to a single round-trip
+  # regardless of how many distinct (network, subject, resource) groups
+  # the page contains.
+  def self.conflict_flags_for(policies)
+    policies = policies.to_a
+    return {} if policies.empty?
+
+    flags = policies.index_with(false)
+
+    # Group the candidate population once, keyed the same way
+    # conflicting_policies matches (subject_value nil-normalized for
+    # "everyone", exact otherwise).
+    groups = policies.each_with_object({}) do |policy, acc|
+      subject_value = policy.subject_type == "everyone" ? nil : policy.subject_value
+      key = [policy.network_id, policy.subject_type, policy.resource_type, policy.resource_value, subject_value]
+      (acc[key] ||= []) << policy
+    end
+
+    return flags if groups.empty?
+
+    # Build ONE query that fetches the actions for ALL groups at once.
+    # Each group contributes an OR branch: (network_id = ? AND
+    # subject_type = ? AND resource_type = ? AND resource_value = ? AND
+    # subject_value IS NULL/IN (...)). The branches are combined with
+    # Arel so the database executes a single scan.
+    network_ids = groups.keys.map(&:first).uniq
+    scope = where(network_id: network_ids)
+
+    arel_conditions = groups.keys.map do |(_network_id, subject_type, resource_type, resource_value, subject_value)|
+      conds = []
+      conds << arel_table[:subject_type].eq(subject_type)
+      conds << arel_table[:resource_type].eq(resource_type)
+      conds << arel_table[:resource_value].eq(resource_value)
+      if subject_value.nil?
+        conds << arel_table[:subject_value].eq(nil).or(arel_table[:subject_value].eq(""))
+      else
+        conds << arel_table[:subject_value].eq(subject_value)
+      end
+      conds.reduce { |a, b| a.and(b) }
+    end
+
+    combined = arel_conditions.reduce { |a, b| a.or(b) }
+    matching = scope.where(combined).distinct.pluck(:network_id, :subject_type, :resource_type, :resource_value, :subject_value, :action)
+
+    # Build a hash of (group_key => Set of actions) from the query result.
+    actions_by_group = Hash.new { |h, k| h[k] = Set.new }
+    matching.each do |network_id, subject_type, resource_type, resource_value, subject_value, action|
+      normalized_subject = subject_type == "everyone" ? nil : subject_value
+      key = [network_id, subject_type, resource_type, resource_value, normalized_subject]
+      actions_by_group[key] << action if groups.key?(key)
+    end
+
+    # Now build the flags: a policy conflicts when its group carries any
+    # action other than its own.
+    groups.each do |key, group|
+      actions = actions_by_group[key]
+      next if actions.length <= 1
+
+      group.each do |policy|
+        flags[policy.id] = actions.any? { |a| a != policy.action }
+      end
+    end
+
+    flags
+  end
+
   # Resolve the effective users this policy applies to
   def effective_users
     case subject_type

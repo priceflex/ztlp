@@ -29,11 +29,13 @@ defmodule ZtlpNs.EndpointAuthTest do
 
   @node_id :binary.decode_hex("82abae07daadbaf003a84b96d7de8dc6")
 
-  # The message the NS reconstructs from a (node_id, timestamp) pair and
-  # verifies the signature against — must match ZtlpNs.EndpointAuth
-  # `check_signature/4` byte-for-byte.
-  defp claim_message(node_id, timestamp),
-    do: <<node_id::binary-size(16), timestamp::unsigned-big-64>>
+  # The message the NS reconstructs from a (operation, node_id, timestamp, reported_wire) tuple
+  # and verifies the signature against — must match ZtlpNs.EndpointAuth
+  # `endpoint_action_message/4` byte-for-byte. `reported_wire` is the raw wire
+  # payload: count byte followed by the address entries.
+  defp claim_message(operation, node_id, timestamp, reported_wire \\ <<0::8>>),
+    do: <<operation::8, node_id::binary-size(16), timestamp::unsigned-big-64,
+          byte_size(reported_wire)::unsigned-big-16>> <> reported_wire
 
   setup do
     Store.clear()
@@ -67,9 +69,9 @@ defmodule ZtlpNs.EndpointAuthTest do
       {pub, priv} = Crypto.generate_keypair()
       register_key(pub)
       ts = System.system_time(:second)
-      sig = Crypto.sign(claim_message(@node_id, ts), priv)
+      sig = Crypto.sign(claim_message(0x0A, @node_id, ts), priv)
 
-      assert :ok = EndpointAuth.verify_and_bind(@node_id, ts, sig, pub)
+      assert :ok = EndpointAuth.verify_and_bind(0x0A, @node_id, ts, sig, pub, <<0::8>>)
     end
 
     test "rejects a claim signed by a DIFFERENT key as :not_key_owner (the original bug)" do
@@ -83,10 +85,10 @@ defmodule ZtlpNs.EndpointAuthTest do
       ts = System.system_time(:second)
       # A VALID signature from the imposter's own key — passes check_signature,
       # so the rejection must come from check_ownership, not the sig check.
-      sig = Crypto.sign(claim_message(@node_id, ts), imposter_priv)
+      sig = Crypto.sign(claim_message(0x0A, @node_id, ts), imposter_priv)
 
       assert {:error, :not_key_owner} =
-               EndpointAuth.verify_and_bind(@node_id, ts, sig, imposter_pub)
+               EndpointAuth.verify_and_bind(0x0A, @node_id, ts, sig, imposter_pub, <<0::8>>)
     end
   end
 
@@ -94,7 +96,7 @@ defmodule ZtlpNs.EndpointAuthTest do
     test "rejects a tampered signature as :invalid_signature (TOFU path)" do
       {pub, priv} = Crypto.generate_keypair()
       ts = System.system_time(:second)
-      good_sig = Crypto.sign(claim_message(@node_id, ts), priv)
+      good_sig = Crypto.sign(claim_message(0x0A, @node_id, ts), priv)
       # Flip the very first byte — always changes the signature, so it can
       # never accidentally remain a valid signature.
       <<first_byte::8, rest::binary>> = good_sig
@@ -102,17 +104,17 @@ defmodule ZtlpNs.EndpointAuthTest do
       tampered = <<flipped, rest::binary>>
 
       assert {:error, :invalid_signature} =
-               EndpointAuth.verify_and_bind(@node_id, ts, tampered, pub)
+               EndpointAuth.verify_and_bind(0x0A, @node_id, ts, tampered, pub, <<0::8>>)
     end
 
     test "rejects a signature over the wrong timestamp" do
       {pub, priv} = Crypto.generate_keypair()
       ts = System.system_time(:second)
       # Sign a different timestamp than the one claimed in the request.
-      sig = Crypto.sign(claim_message(@node_id, ts + 1), priv)
+      sig = Crypto.sign(claim_message(0x0A, @node_id, ts + 1), priv)
 
       assert {:error, :invalid_signature} =
-               EndpointAuth.verify_and_bind(@node_id, ts, sig, pub)
+               EndpointAuth.verify_and_bind(0x0A, @node_id, ts, sig, pub, <<0::8>>)
     end
   end
 
@@ -122,19 +124,19 @@ defmodule ZtlpNs.EndpointAuthTest do
       # A timestamp 10 minutes in the past is outside @max_skew_seconds (120s),
       # so it fails before the signature is even considered.
       stale = System.system_time(:second) - 600
-      sig = Crypto.sign(claim_message(@node_id, stale), priv)
+      sig = Crypto.sign(claim_message(0x0A, @node_id, stale), priv)
 
       assert {:error, :stale_timestamp} =
-               EndpointAuth.verify_and_bind(@node_id, stale, sig, pub)
+               EndpointAuth.verify_and_bind(0x0A, @node_id, stale, sig, pub, <<0::8>>)
     end
 
     test "accepts a timestamp within the allowed skew window" do
       {pub, priv} = Crypto.generate_keypair()
       # 60s in the past is within the 120s skew window.
       ts = System.system_time(:second) - 60
-      sig = Crypto.sign(claim_message(@node_id, ts), priv)
+      sig = Crypto.sign(claim_message(0x0A, @node_id, ts), priv)
 
-      assert :ok = EndpointAuth.verify_and_bind(@node_id, ts, sig, pub)
+      assert :ok = EndpointAuth.verify_and_bind(0x0A, @node_id, ts, sig, pub, <<0::8>>)
     end
   end
 
@@ -142,30 +144,32 @@ defmodule ZtlpNs.EndpointAuthTest do
     test "pins the first pubkey seen, then accepts the same key" do
       {pub, priv} = Crypto.generate_keypair()
       ts = System.system_time(:second)
-      sig = Crypto.sign(claim_message(@node_id, ts), priv)
+      sig = Crypto.sign(claim_message(0x0A, @node_id, ts), priv)
 
       # First claim: no record, no pin -> pins pub, returns :ok.
-      assert :ok = EndpointAuth.verify_and_bind(@node_id, ts, sig, pub)
+      assert :ok = EndpointAuth.verify_and_bind(0x0A, @node_id, ts, sig, pub, <<0::8>>)
 
-      # Second claim with the same pinned key: still :ok.
-      ts2 = System.system_time(:second)
-      sig2 = Crypto.sign(claim_message(@node_id, ts2), priv)
-      assert :ok = EndpointAuth.verify_and_bind(@node_id, ts2, sig2, pub)
+      # Second claim with the same pinned key but a DIFFERENT timestamp (avoids replay
+      # detection): still :ok because the pin matches.
+      ts2 = ts + 1
+      sig2 = Crypto.sign(claim_message(0x0A, @node_id, ts2), priv)
+      assert :ok = EndpointAuth.verify_and_bind(0x0A, @node_id, ts2, sig2, pub, <<0::8>>)
     end
 
     test "rejects a later claim with a DIFFERENT pubkey as :pubkey_mismatch" do
       {first_pub, first_priv} = Crypto.generate_keypair()
       ts = System.system_time(:second)
-      sig = Crypto.sign(claim_message(@node_id, ts), first_priv)
-      assert :ok = EndpointAuth.verify_and_bind(@node_id, ts, sig, first_pub)
+      sig = Crypto.sign(claim_message(0x0A, @node_id, ts), first_priv)
+      assert :ok = EndpointAuth.verify_and_bind(0x0A, @node_id, ts, sig, first_pub, <<0::8>>)
 
       # A second, different key trying to take over the same node_id:
       # check_ownership sees a pin with a different pubkey -> rejected.
+      # Use a different timestamp to avoid replay detection masking the pubkey check.
       {other_pub, other_priv} = Crypto.generate_keypair()
-      ts2 = System.system_time(:second)
-      sig2 = Crypto.sign(claim_message(@node_id, ts2), other_priv)
+      ts2 = ts + 1
+      sig2 = Crypto.sign(claim_message(0x0A, @node_id, ts2), other_priv)
       assert {:error, :pubkey_mismatch} =
-               EndpointAuth.verify_and_bind(@node_id, ts2, sig2, other_pub)
+               EndpointAuth.verify_and_bind(0x0A, @node_id, ts2, sig2, other_pub, <<0::8>>)
     end
   end
 
@@ -173,10 +177,10 @@ defmodule ZtlpNs.EndpointAuthTest do
     test "rejects a node_id that is not exactly 16 bytes as :malformed" do
       {pub, priv} = Crypto.generate_keypair()
       ts = System.system_time(:second)
-      sig = Crypto.sign(claim_message(@node_id, ts), priv)
+      sig = Crypto.sign(claim_message(0x0A, @node_id, ts), priv)
 
       assert {:error, :malformed} =
-               EndpointAuth.verify_and_bind(@node_id <> <<0x00>>, ts, sig, pub)
+               EndpointAuth.verify_and_bind(0x0A, @node_id <> <<0x00>>, ts, sig, pub, <<0::8>>)
     end
   end
 
@@ -235,8 +239,8 @@ defmodule ZtlpNs.EndpointAuthTest do
 
       # Full strict path still works:
       ts = System.system_time(:second)
-      sig = Crypto.sign(claim_message(@node_id, ts), priv)
-      assert :ok = EndpointAuth.verify_and_bind(@node_id, ts, sig, pub)
+      sig = Crypto.sign(claim_message(0x0A, @node_id, ts), priv)
+      assert :ok = EndpointAuth.verify_and_bind(0x0A, @node_id, ts, sig, pub, <<0::8>>)
     end
   end
 

@@ -23,6 +23,22 @@ from typing import Callable, Dict, Iterable, Optional, Tuple
 from urllib.parse import parse_qs
 from wsgiref.simple_server import make_server, WSGIRequestHandler
 
+# SEC-224/225 fix: trusted proxy configuration. When the app runs behind a
+# reverse proxy (nginx, Cloudflare, ALB, etc.), the proxy sets
+# X-Forwarded-Proto and X-Forwarded-For headers that should be trusted to
+# reflect the real client connection. Without this configuration, any peer
+# can spoof these headers to bypass HTTPS enforcement or onboarding quotas.
+#
+# Configuration: Set LAUNCH_TRUSTED_PROXIES to a comma-separated list of
+# CIDR blocks (e.g. "127.0.0.1/32,10.0.0.0/8"). When REMOTE_ADDR matches
+# one of these, the app trusts forwarded headers. When it doesn't match,
+# the app ignores forwarded headers and uses only direct connection values.
+#
+# Default: empty (no trusted proxies), meaning forwarded headers are never
+# trusted. This is the safe default — deployments behind a reverse proxy
+# must explicitly configure the proxy's IP range.
+LAUNCH_TRUSTED_PROXIES = os.environ.get("LAUNCH_TRUSTED_PROXIES", "").strip()
+
 DEFAULT_DB_PATH = os.environ.get(
     "LAUNCH_DB_PATH",
     os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data", "launch.sqlite3")),
@@ -248,6 +264,7 @@ class LaunchApp:
         require_pow: bool = LAUNCH_REQUIRE_POW_DEFAULT,
         referral_codes: Optional[Iterable[str]] = None,
         referrals_required: bool = LAUNCH_REFERRAL_REQUIRED_DEFAULT,
+        trusted_proxies: Optional[str] = None,
     ) -> None:
         self.db_path = db_path
         self.environment = (environment or "development").lower()
@@ -270,12 +287,96 @@ class LaunchApp:
         else:
             self.referral_codes = {c.strip().upper() for c in referral_codes if c and c.strip()}
         self.referrals_required = bool(referrals_required)
+        
+        # SEC-224/225 fix: trusted proxy configuration. When set, the app
+        # only trusts X-Forwarded-Proto and X-Forwarded-For headers from
+        # peers whose REMOTE_ADDR matches one of the configured CIDR blocks.
+        # None = fall back to module-level LAUNCH_TRUSTED_PROXIES env var.
+        if trusted_proxies is None:
+            self.trusted_proxies = self._parse_trusted_proxies(LAUNCH_TRUSTED_PROXIES)
+        else:
+            self.trusted_proxies = self._parse_trusted_proxies(trusted_proxies)
+        
         self.ensure_schema()
+
+    def _parse_trusted_proxies(self, config: str) -> list:
+        """Parse trusted proxy configuration into a list of (network, prefix) tuples.
+
+        SEC-224/225 fix: The configuration is a comma-separated list of IP
+        addresses or CIDR blocks (e.g. "127.0.0.1,10.0.0.0/8"). Returns a
+        list of tuples suitable for ipaddress.ip_network().
+        """
+        import ipaddress
+        result = []
+        if not config or not config.strip():
+            return result
+        
+        for item in config.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            try:
+                # Try as CIDR first
+                if "/" in item:
+                    net = ipaddress.ip_network(item, strict=False)
+                    result.append(net)
+                else:
+                    # Single IP, convert to /32 or /128
+                    ip = ipaddress.ip_address(item)
+                    if ip.version == 4:
+                        net = ipaddress.ip_network(f"{item}/32", strict=False)
+                    else:
+                        net = ipaddress.ip_network(f"{item}/128", strict=False)
+                    result.append(net)
+            except ValueError:
+                # Invalid CIDR or IP, skip
+                continue
+        
+        return result
+
+    def _is_trusted_proxy(self, remote_addr: str) -> bool:
+        """Check if REMOTE_ADDR is from a trusted proxy.
+
+        SEC-224/225 fix: Returns True if the peer's IP address falls within
+        any of the configured trusted proxy CIDR blocks. When no trusted
+        proxies are configured, always returns False (safe default).
+        """
+        if not self.trusted_proxies:
+            return False
+        
+        if not remote_addr or not remote_addr.strip():
+            return False
+        
+        import ipaddress
+        try:
+            ip = ipaddress.ip_address(remote_addr.strip())
+        except ValueError:
+            return False
+        
+        # Check if the IP falls within any trusted proxy network
+        for net in self.trusted_proxies:
+            if ip.version == net.version and ip in net:
+                return True
+        
+        return False
 
     def __call__(self, environ: dict, start_response: Callable) -> Iterable[bytes]:
         # Strict HTTPS Enforce
-        forwarded_proto = environ.get("HTTP_X_FORWARDED_PROTO", "").split(",")[0].strip().lower()
-        scheme = forwarded_proto or environ.get("wsgi.url_scheme", "http").lower()
+        # SEC-224 fix: Only trust X-Forwarded-Proto when the peer is a trusted proxy.
+        # Without this check, an attacker on a plaintext connection can spoof
+        # X-Forwarded-Proto: https to bypass the HTTPS redirect.
+        remote_addr = environ.get("REMOTE_ADDR", "")
+        is_trusted = self._is_trusted_proxy(remote_addr)
+        
+        if is_trusted:
+            # Peer is a trusted proxy — accept its forwarded protocol claim.
+            forwarded_proto = environ.get("HTTP_X_FORWARDED_PROTO", "").split(",")[0].strip().lower()
+            scheme = forwarded_proto or environ.get("wsgi.url_scheme", "http").lower()
+        else:
+            # Peer is NOT trusted — ignore forwarded headers, use actual connection scheme.
+            forwarded_proto = ""
+            scheme = environ.get("wsgi.url_scheme", "http").lower()
+        
         # [CWE-295 ooa-bhoa] Was `["production", "staging" "launch"]` --
         # missing comma between "staging" and "launch" caused Python's
         # adjacent-string-literal concatenation to silently collapse
@@ -2435,20 +2536,109 @@ class LaunchApp:
     def download_url(self, filename: str) -> str:
         return f"{RELEASE_BASE_URL.rstrip('/')}/{filename}"
 
+    def _parse_forwarded_hop(self, value: str) -> str:
+        """Parse one X-Forwarded-For hop into a bare IP string, or "" on failure.
+
+        Trusted proxies are not uniform about the hop shape they emit. Plain
+        nginx/HAProxy usually emit a bare IP, but load balancers that preserve
+        client source ports emit ``IP:port`` (and some emit bracketed IPv6
+        ``[IP]:port``). Accept those forms before checking whether the hop is a
+        trusted proxy. Returns "" when the hop cannot be parsed into an IP — the
+        caller must then STOP traversal rather than crossing a malformed hop.
+        """
+        if not value:
+            return ""
+        hop = value.strip()
+        if not hop:
+            return ""
+        import ipaddress
+        # Bracketed IPv6 with optional port: [2001:db8::1]:443 or [2001:db8::1]
+        if hop.startswith("["):
+            end = hop.find("]")
+            if end != -1:
+                try:
+                    return str(ipaddress.ip_address(hop[1:end]))
+                except ValueError:
+                    return ""
+        # Bare IPv4/IPv6, or IPv4:port. Try the literal first (a bare IPv6 has
+        # many colons, so an rsplit would corrupt it), then the port form.
+        candidates = [hop]
+        if hop.count(":") == 1:
+            candidates.append(hop.rsplit(":", 1)[0])
+        for candidate in candidates:
+            try:
+                return str(ipaddress.ip_address(candidate.strip()))
+            except ValueError:
+                continue
+        return ""
+
     def client_ip(self, environ: dict) -> str:
-        """Resolve the client IP, preferring X-Forwarded-For when behind a reverse proxy.
+        """Resolve the client IP, preferring X-Forwarded-For when behind a trusted reverse proxy.
+
+        SEC-225 fix: Only trust HTTP_X_FORWARDED_FOR when REMOTE_ADDR is from
+        a trusted proxy. Without this check, an attacker can spoof X-Forwarded-For
+        to bypass onboarding IP quotas or pollute audit logs with forged IPs.
+
+        SEC-225 review (P1): Walk X-Forwarded-For from right to left, skipping
+        only trusted proxies, to find the first untrusted client address. This
+        prevents attackers from forging the first XFF value to bypass quotas.
+
+        Hops may carry an ``IP:port`` (or bracketed ``[IP]:port``) shape emitted
+        by proxies that preserve the client source port; those are normalized to
+        the bare IP before the trust check. A hop that still cannot be parsed is
+        a HARD STOP — traversal halts and falls back to REMOTE_ADDR rather than
+        continuing to an earlier, attacker-influenceable entry. REMOTE_ADDR is
+        the conservative fallback: affected clients share the proxy's quota
+        bucket instead of a spoofable per-request key.
 
         Production runs behind a reverse proxy that sets HTTP_X_FORWARDED_FOR.
-        The first value in the list is the original client. Fall back to
-        REMOTE_ADDR for direct connections, then to 'unknown'.
+        The rightmost untrusted value in the list is the original client. Fall
+        back to REMOTE_ADDR for direct connections or untrusted peers, then to
+        'unknown'.
         """
-        xff = environ.get("HTTP_X_FORWARDED_FOR", "")
-        if xff:
-            first = xff.split(",")[0].strip()
-            if first:
-                return first
-        remote = environ.get("REMOTE_ADDR", "").strip()
-        return remote or "unknown"
+        remote_addr = environ.get("REMOTE_ADDR", "").strip()
+        is_trusted = self._is_trusted_proxy(remote_addr)
+        
+        if is_trusted:
+            # Peer is a trusted proxy — walk XFF from right to left, skipping
+            # trusted proxies, to find the first untrusted client address.
+            xff = environ.get("HTTP_X_FORWARDED_FOR", "")
+            if xff:
+                # Split into individual hops and walk from right to left.
+                raw_hops = [addr.strip() for addr in xff.split(",")]
+                
+                # Walk backwards through the chain
+                for raw_hop in reversed(raw_hops):
+                    if not raw_hop:
+                        # Empty hop (e.g. trailing comma) carries no claim; skip.
+                        continue
+                    
+                    # Normalize the hop (strip a proxy's optional port suffix)
+                    # BEFORE the trust check so a trusted LB's ``IP:port`` form
+                    # is not misread as an untrusted hop.
+                    addr = self._parse_forwarded_hop(raw_hop)
+                    
+                    # A hop we could not parse is a hard stop: returning an
+                    # earlier entry would honor an attacker-controlled value.
+                    # Fall through to REMOTE_ADDR instead.
+                    if not addr:
+                        break
+                    
+                    # Check if this address is a trusted proxy
+                    if self._is_trusted_proxy(addr):
+                        # Trusted proxy in the chain — keep walking leftward.
+                        continue
+                    
+                    # This is the first untrusted address — it's the real client.
+                    # _parse_forwarded_hop already guarantees a bare IP here (or
+                    # we would have broken out above), so it is safe to return.
+                    return addr
+                    
+                # All addresses in XFF were trusted proxies — fall through to
+                # REMOTE_ADDR (no untrusted client to attribute the request to).
+        
+        # Peer is NOT trusted, or no XFF header — use direct connection address.
+        return remote_addr or "unknown"
 
     def record_rate_attempt(self, scope: str, key: str, occurred_at: dt.datetime) -> None:
         with self.connect() as conn:

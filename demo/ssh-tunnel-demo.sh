@@ -45,6 +45,16 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 umask 077
 DEMO_DIR=$(mktemp -d)
 chmod 700 "$DEMO_DIR"
+# SEC-46: Demonstration identities must never live in the invoking account's
+# shared user-state directory (~/.ztlp/users). Preexisting credentials there
+# are unrelated to this run and cleanup must not touch them. All demo
+# user/device identities go into a private state directory inside $DEMO_DIR.
+DEMO_STATE_DIR="$DEMO_DIR/ztlp-state"
+mkdir -p "$DEMO_STATE_DIR"
+chmod 700 "$DEMO_STATE_DIR"
+# Point the ztlp CLI at the private state dir for every invocation below.
+export ZTLP_STATE_DIR="$DEMO_STATE_DIR"
+export ZTLP_HOME="$DEMO_STATE_DIR"
 # SEC-12: workspace marker — proves this directory was created by this script.
 # The cleanup guard refuses to rm -rf any directory without this marker.
 DEMO_WORKSPACE_MARKER=".ztlp-demo-workspace"
@@ -157,11 +167,11 @@ for arg in "$@"; do
                 grep -v "ztlp-demo-temp" "$HOME/.ssh/authorized_keys" > "$HOME/.ssh/authorized_keys.tmp" 2>/dev/null || true
                 mv "$HOME/.ssh/authorized_keys.tmp" "$HOME/.ssh/authorized_keys" 2>/dev/null || true
             fi
-            # Remove user key files created by create-user during demo
-            if [[ -d "$HOME/.ztlp/users" ]]; then
-                rm -rf "$HOME/.ztlp/users"
-                echo "✓ Cleaned up $HOME/.ztlp/users"
-            fi
+            # SEC-46: never delete ~/.ztlp/users. Demo identities now live in
+            # the per-run private workspace (ZTLP_HOME=$DEMO_DIR/ztlp-state),
+            # which the workspace cleanup below removes. Preexisting user
+            # credentials in the shared state dir are unrelated to this demo
+            # and must be preserved on every cleanup path.
             # SEC-12: Clean up private demo workspace
             if [[ -n "${DEMO_DIR:-}" && -d "$DEMO_DIR" ]]; then
                 if assert_safe_workspace "$DEMO_DIR" "private demo workspace"; then
@@ -271,11 +281,9 @@ cleanup() {
         mv "$HOME/.ssh/authorized_keys.tmp" "$HOME/.ssh/authorized_keys" 2>/dev/null || true
         echo -e "  ${GREEN}✓${RESET} Removed demo SSH key from authorized_keys"
     fi
-    # Remove user key files created by create-user during demo
-    if [[ -d "$HOME/.ztlp/users" ]]; then
-        rm -rf "$HOME/.ztlp/users"
-        echo -e "  ${GREEN}✓${RESET} Cleaned up ~/.ztlp/users"
-    fi
+    # SEC-46: never delete ~/.ztlp/users. Demo identities live in the
+    # per-run private workspace (ZTLP_HOME=$DEMO_DIR/ztlp-state), removed
+    # with the workspace below. Shared user credentials must be preserved.
 # SEC-12: Clean up private demo workspace (validated: real dir, owned, not $HOME//, has marker)
 if [[ -n "${DEMO_DIR:-}" && -d "$DEMO_DIR" ]]; then
     if assert_safe_workspace "$DEMO_DIR" "private demo workspace"; then

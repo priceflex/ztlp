@@ -4,6 +4,10 @@ class HealthCheckerTest < ActiveSupport::TestCase
   setup do
     @machine = machines(:relay1)
     @checker = HealthChecker.new(@machine)
+    # SEC-136: Stub notification delivery to prevent HTTP/SMTP timeouts
+    # during tests. HealthCheck's after_create_commit callback triggers
+    # notifications for down/degraded statuses.
+    NotificationService.stubs(:deliver)
   end
 
   test "check_component returns result struct for healthy component" do
@@ -62,7 +66,8 @@ class HealthCheckerTest < ActiveSupport::TestCase
     results.each { |r| assert_equal "down", r.status }
 
     # Should have stored health checks
-    assert machine.health_checks.where("checked_at >= ?", 1.minute.ago).count >= 2
+    health_checks = machine.health_checks.where("checked_at >= ?", 1.minute.ago).count
+    assert_operator health_checks, :>=, 2, "Expected at least 2 health checks, got #{health_checks}"
   end
 
   test "check_all updates machine last_health_check_at" do

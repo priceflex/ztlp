@@ -139,6 +139,8 @@ class ServicesController < ApplicationController
     # (header-secret rotation, install_shown_at). A refusal must not leave
     # the panel with a rotated secret the running gateway never sees.
     Ztlp::GatewayInstall.verify_ns_key_support!(gw)
+    # SEC-122: same preflight for the --header-hmac-secret-file flag gate.
+    Ztlp::GatewayInstall.verify_header_secret_file_support!(gw)
 
     gw.rotate_header_secret! if gw.inject_headers && (@regenerated || gw.header_secret_ct.blank?)
     gw.update!(install_shown_at: Time.current) if @regenerated || gw.install_shown_at.nil?

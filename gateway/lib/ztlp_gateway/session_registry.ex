@@ -38,15 +38,27 @@ defmodule ZtlpGateway.SessionRegistry do
 
   Accepts an optional `client_addr` ({ip, port}) to enable address-based
   lookup for session deduplication.
+
+  When `replace_addr: true`, any prior entry for the same client_addr is
+  replaced (the old pid is demoted to a pending replacement — the listener
+  bounds those per UDP source). This lets a legitimate reconnection take
+  over the address index while the old session is retired only after the
+  replacement authenticates.
   """
   @spec register(binary(), pid()) :: :ok | {:error, :already_registered}
   def register(session_id, pid) when byte_size(session_id) == 12 do
-    GenServer.call(__MODULE__, {:register, session_id, pid, nil})
+    GenServer.call(__MODULE__, {:register, session_id, pid, nil, false})
   end
 
   @spec register(binary(), pid(), {tuple(), non_neg_integer()} | nil) :: :ok | {:error, :already_registered}
   def register(session_id, pid, client_addr) when byte_size(session_id) == 12 do
-    GenServer.call(__MODULE__, {:register, session_id, pid, client_addr})
+    GenServer.call(__MODULE__, {:register, session_id, pid, client_addr, false})
+  end
+
+  @spec register(binary(), pid(), {tuple(), non_neg_integer()} | nil, keyword()) :: :ok | {:error, :already_registered}
+  def register(session_id, pid, client_addr, opts) when byte_size(session_id) == 12 do
+    replace_addr? = Keyword.get(opts, :replace_addr, false)
+    GenServer.call(__MODULE__, {:register, session_id, pid, client_addr, replace_addr?})
   end
 
   @doc """
@@ -120,12 +132,22 @@ defmodule ZtlpGateway.SessionRegistry do
   end
 
   @impl true
-  def handle_call({:register, session_id, pid, client_addr}, _from, state) do
+  def handle_call({:register, session_id, pid, client_addr, replace_addr?}, _from, state) do
     case :ets.lookup(@table, session_id) do
       [{^session_id, _existing}] ->
         {:reply, {:error, :already_registered}, state}
 
       [] ->
+        # [SEC-159 fix] When replace_addr is true, remove any stale addr index
+        # entry so the new session claims the address without destroying the old
+        # session (which will be retired only after this replacement authenticates).
+        if replace_addr? and client_addr do
+          case :ets.lookup(@addr_table, client_addr) do
+            [{^client_addr, _old_sid, _old_pid}] -> :ets.delete(@addr_table, client_addr)
+            [] -> :ok
+          end
+        end
+
         :ets.insert(@table, {session_id, pid})
         if client_addr do
           :ets.insert(@addr_table, {client_addr, session_id, pid})

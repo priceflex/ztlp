@@ -26,13 +26,55 @@ class Machine < ApplicationRecord
 
   # Marker for machines auto-seeded by Ztlp::EnsureSharedMachines (the
   # shared production NS + Relay every tenant Network gets on first boot).
-  # Match against the literal `ssh_user` value rather than a column flag
-  # to avoid a schema migration. Operators never manually set ssh_user
-  # to "unmanaged" — the new-machine form defaults to "root".
+  #
+  # SEC-133: shared status is stored in the server-controlled
+  # `shared_infrastructure` column (migration 20261225000000) so an
+  # ordinary machine update can no longer strip protection by
+  # overwriting the editable `ssh_user` marker. The literal
+  # `ssh_user == "unmanaged"` marker is retained ONLY as a creation-time
+  # default for legacy callers that predate the column.
   SHARED_SSH_USER = "unmanaged"
 
+  before_validation :default_shared_infrastructure_from_marker, on: :create
+
   def shared?
-    ssh_user == SHARED_SSH_USER
+    shared_infrastructure?
+  end
+
+  # SEC-133: once a row is shared, its shared/infrastructure identity
+  # fields are immutable through ordinary updates. Called from
+  # MachinesController#update; raises so the attempt is loud rather
+  # than silently dropped.
+  SHARED_IMMUTABLE_FIELDS = %i[ssh_user ssh_port ssh_auth_method roles
+                               ssh_private_key_ciphertext ssh_password_ciphertext
+                               gateway_backends gateway_policies].freeze
+
+  def enforce_shared_immutability!(attrs)
+    return unless shared? && attrs.present?
+
+    # Greptile #8: compare submitted values with stored values, only
+    # reject fields that are actually CHANGED. The edit form always
+    # submits ssh_user, ssh_port, ssh_auth_method, and roles even when
+    # unchanged — rejecting submitted KEYS would block legitimate edits
+    # (e.g. changing only the hostname).
+    attempted = attrs.keys.map(&:to_sym) & SHARED_IMMUTABLE_FIELDS
+    # A blank credential field means "keep the stored value" (see SEC-43)
+    # and is not an attempted change.
+    attempted -= SHARED_IMMUTABLE_FIELDS.select do |f|
+      f.to_s.end_with?("_ciphertext") && attrs[f].blank?
+    end
+
+    # Filter to only fields whose values actually differ from stored.
+    changed = attempted.select do |field|
+      submitted = attrs[field]
+      stored = public_send(field)
+      # Normalize for comparison: nil and "" are equivalent for string fields.
+      submitted.to_s != stored.to_s
+    end
+
+    return if changed.empty?
+
+    raise ArgumentError, "shared infrastructure machine fields are immutable: #{changed.join(', ')}"
   end
 
   def role_list
@@ -82,6 +124,19 @@ class Machine < ApplicationRecord
   end
 
   private
+
+  # SEC-133: derive the shared_infrastructure flag from the legacy
+  # `ssh_user == "unmanaged"` marker for creation-time defaults. Only
+  # derive the flag when the caller did not set it explicitly (the
+  # attribute is unchanged from the DB default). This keeps the
+  # EnsureSharedMachines seeder, fixtures, and API clients — which
+  # all predate the column and rely on the marker — working without
+  # change, while letting an explicit `shared_infrastructure:
+  # true/false` assignment win.
+  def default_shared_infrastructure_from_marker
+    return if shared_infrastructure_changed?
+    self.shared_infrastructure = ssh_user == SHARED_SSH_USER
+  end
 
   def validate_roles
     invalid = role_list - VALID_ROLES

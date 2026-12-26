@@ -25,6 +25,10 @@ class Api::EnrollmentsController < ActionController::Base
   skip_forgery_protection
 
   class NameConflict < StandardError; end
+  # SEC-121: the enrollment owner's account is disabled or revoked — completion
+  # refuses instead of re-activating the owner (the token stays redeemable for
+  # an operator decision, nothing is published).
+  class OwnerNotActive < StandardError; end
   # Timestamp tolerance (spec §7.4): ±300 s.
   MAX_TIMESTAMP_DRIFT = 300
   # Fields the canonical-JSON signature covers (spec §7.4 body).
@@ -72,6 +76,19 @@ class Api::EnrollmentsController < ActionController::Base
       token.lock!
       raise NameConflict, "token is no longer redeemable" unless token.pending? && token.uses < token.max_uses.to_i
 
+      # SEC-121: the owner's lifecycle is re-read under a row lock INSIDE the
+      # transaction. A suspension that commits after the token was loaded must
+      # not be flipped back to active by a stale redemption; an owner that is
+      # already disabled/revoked must never be activated by enrollment
+      # completion. Only an invited owner is activated (upsert_device).
+      owner = owner.class.lock.find_by(id: owner.id) if owner
+      if owner && %w[disabled revoked].include?(owner.status)
+        AuditLog.record!("enrollment.redeem", ip: request.remote_ip, status: "denied",
+                         details: { code: token.code, device: token.device_name, user: owner.username,
+                                    reason: "owner_not_enrollable" })
+        raise OwnerNotActive
+      end
+
       device = upsert_device(token, label, body, owner)
       token.update_columns(uses: token.uses + 1, status: "redeemed",
                            redeemed_at: Time.current, redeemed_device_id: device.id)
@@ -89,6 +106,13 @@ class Api::EnrollmentsController < ActionController::Base
     AuditLog.record!("enrollment.redeem", ip: request.remote_ip, status: "denied",
                      details: { code: token&.code, device: body && body["name"].to_s, reason: e.message })
     render json: { "status" => "error", "error" => e.message }, status: :conflict
+  rescue OwnerNotActive
+    AuditLog.record!("enrollment.redeem", ip: request.remote_ip, status: "denied",
+                     details: { code: token&.code, device: token&.device_name, user: token&.user&.username,
+                                reason: "owner_not_enrollable" })
+    render json: { "status" => "error",
+                   "error" => "The enrollment owner's account is not active; it cannot complete an enrollment." },
+           status: :unprocessable_entity
   rescue ActiveRecord::RecordNotSaved, ActiveRecord::RecordInvalid
     render json: { "status" => "error", "error" => "device could not be saved" },
            status: :unprocessable_entity
@@ -158,9 +182,11 @@ class Api::EnrollmentsController < ActionController::Base
       enrolled_at: Time.current,
       last_seen_at: Time.current
     )
-    # user invited → active; set the user's signing pubkey if null.
+    # user invited → active (only an invited owner: SEC-121, the redeem path
+    # re-read the owner under a row lock and refuses disabled/revoked owners);
+    # set the user's signing pubkey if null.
     if owner
-      owner.update!(status: "active") unless owner.active?
+      owner.update!(status: "active") if owner.status == "invited"
       owner.update_columns(signing_pubkey_hex: body["signing_pubkey_hex"].to_s.strip) if owner.signing_pubkey_hex.blank?
     end
     device

@@ -932,8 +932,12 @@ pub fn execute(action: &MachineAction) -> Result<String, String> {
             // resolver file (umbrella, no per-zone files). Reuse the existing
             // resolver writer; the umbrella zone set is `.ztlp` -> the DNS
             // stub on 127.0.0.55.
+            // SEC-190 review #2 fix: machine-setup --boot runs BEFORE the
+            // per-user resolver starts, so use setup_dns_prepare (trusted
+            // installation path) instead of setup_dns (which probes and
+            // would fail when nothing is listening yet).
             let listen = format!("{NRPT_DNS_SERVER}:15353");
-            crate::agent::dns_setup::setup_dns(&listen, &["ztlp".to_string()])
+            crate::agent::dns_setup::setup_dns_prepare(&listen, &["ztlp".to_string()])
                 .map_err(|e| format!("resolver setup failed: {e}"))?;
             Ok(format!("DNS resolver .ztlp -> {NRPT_DNS_SERVER} added"))
         }

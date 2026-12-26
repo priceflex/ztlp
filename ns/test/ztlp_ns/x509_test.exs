@@ -264,7 +264,7 @@ defmodule ZtlpNs.X509Test do
       assert info.assurance.attestation_verified == true
     end
 
-    test "software assurance level", ctx do
+    test "software assurance level", _ctx do
       {pub, _priv} = X509.generate_rsa_keypair(2048)
       cert_der = X509.create_client_cert(
         elem(X509.generate_rsa_keypair(2048), 1),

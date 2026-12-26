@@ -141,6 +141,47 @@ class ApiEnrollmentsRedeemTest < ActionDispatch::IntegrationTest
     assert_includes response.parsed_body["error"].to_s, "exhausted"
   end
 
+  # ------------------------------------------------------- SEC-121 (owner lifecycle)
+  # The enrollment owner's account is re-read under a row lock inside the
+  # redeem transaction: a disabled/revoked owner must never be re-activated
+  # by an enrollment completing, and the token stays redeemable (the
+  # operator decides), nothing is published.
+
+  test "SEC-121: a redeem for a DISABLED owner is refused and the owner stays disabled" do
+    stub_publishers!
+    @alice.update!(status: "disabled")
+    Ztlp::Publisher.expects(:publish_device!).never
+    post_redeem(@token, @body, @device_seed)
+    assert_response :unprocessable_entity
+    assert_includes response.parsed_body["error"].to_s, "not active"
+    assert_equal "disabled", @alice.reload.status, "the owner must NOT be re-activated"
+    assert_nil @zone.devices.find_by(name: "alice-mbp"), "no device may be created"
+    assert_equal "pending", @token.reload.status, "the token stays pending for an operator decision"
+    row = AuditLog.where(action: "enrollment.redeem", status: "denied").last
+    assert row, "the refusal is audited"
+    assert_equal "owner_not_enrollable", row.details["reason"]
+  end
+
+  test "SEC-121: a redeem for a REVOKED owner is refused and nothing is published" do
+    stub_publishers!
+    @alice.update!(status: "revoked")
+    Ztlp::Publisher.expects(:publish_device!).never
+    post_redeem(@token, @body, @device_seed)
+    assert_response :unprocessable_entity
+    assert_equal "revoked", @alice.reload.status
+    assert_nil @zone.devices.find_by(name: "alice-mbp")
+    assert_equal "pending", @token.reload.status
+  end
+
+  test "SEC-121: an ACTIVE owner's redeem still enrolls (the refusal is only for suspended owners)" do
+    stub_publishers!
+    @alice.update!(status: "active")
+    post_redeem(@token, @body, @device_seed)
+    assert_response :success, response.body
+    assert_equal "active", @alice.reload.status
+    assert @zone.devices.exists?(name: "alice-mbp")
+  end
+
   # ---------------------------------------------------------- refusals
   test "an EXPIRED token is refused even with a valid signature" do
     @token.update!(expires_at: 1.hour.ago)

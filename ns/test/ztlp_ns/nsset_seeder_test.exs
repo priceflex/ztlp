@@ -6,7 +6,7 @@ defmodule ZtlpNs.NssetSeederTest do
 
   @peer_key String.duplicate("ab", 32)
 
-  defp env(extra \\ %{}) do
+  defp env(extra) do
     Map.merge(
       %{
         "ZTLP_NS_NSSET_ZONES" => "trs.ztlp, ChooseForce.ztlp.",

@@ -44,7 +44,8 @@ defmodule ZtlpRelay.UdpListenerV1ZeroHmacTest do
   # maps "t10zero.ztlp" -> "T10ZERO_ZTLP", so the per-zone secret env
   # var is ZTLP_HMAC_SECRET_T10ZERO_ZTLP.
   @zone "t10zero.ztlp"
-  @zone_secret_env "ZTLP_HMAC_SECRET_T10ZERO_ZTLP"
+  # SEC-203: slugify_zone("t10zero.ztlp") now produces "T10ZERO_DOT_ZTLP"
+  @zone_secret_env "ZTLP_HMAC_SECRET_T10ZERO_DOT_ZTLP"
 
   setup do
     # Fail-closed default: these tests are about the prod-mode reject

@@ -44,19 +44,61 @@ class GatewayInstallTest < ActiveSupport::TestCase
     assert_includes env_block, "#{Ztlp::ServiceRegistrar.relay_env_var(@zone)}=#{RELAY}"
     assert_includes env_block, "GATEWAY_HEADER_SECRET=#{HEADER}"
     assert_equal 1, script.scan(RELAY).size
+    # SEC-122: the header secret appears exactly ONCE in the script — in the .env
+    # block. At runtime it is extracted into a protected secret file via grep,
+    # so the secret value itself does not appear a second time in the script text.
+    # (The gateway command line carries only the file path, never the value.)
     assert_equal 1, script.scan(HEADER).size
     assert_includes script, "chmod 600 .env"
   end
 
-  test "the compose file carries every parameter, production shape" do
+  # SEC-122: the header-signing secret must never become a process argument
+  # (ps//proc/<pid>/cmdline are world-readable on hosts permitting
+  # cross-user inspection). The compose passes --header-hmac-secret-file with
+  # the secret-file path DIRECTLY (not a Compose-interpolated env var, which
+  # the generated .env never defines); the secret lives in a mode-600 file
+  # mounted read-only at /run/secrets.
+  test "SEC-122: the header secret rides a secret file, never the command line" do
     c = Ztlp::GatewayInstall.compose(@gw)
-    [ "image: ztlp-gateway-rust:v0.36.0", "network_mode: host", 'user: "1000:1000"', "ZTLP_QUIC_CERT_DIR: /data/quic-cert",
+    assert_includes c, "- --header-hmac-secret-file"
+    assert_includes c, "- #{Ztlp::GatewayInstall::HEADER_SECRET_FILE}"
+    assert_not_includes c, "--header-hmac-secret\n", "the inline secret flag must be gone"
+    assert_not_includes c, HEADER, "the secret value must never appear in the compose file"
+    assert_includes c, "ZTLP_HEADER_SECRET_FILE: #{Ztlp::GatewayInstall::HEADER_SECRET_FILE}"
+    assert_includes c, "- ./secrets:/run/secrets:ro"
+
+    s = script
+    assert_includes s, 'mkdir -p "$DIR/secrets"'
+    assert_includes s, "grep -m1 '^GATEWAY_HEADER_SECRET=' .env | cut -d= -f2-"
+    assert_includes s, '> "$DIR/secrets/ztlp_header_hmac_secret"'
+    assert_includes s, 'chmod 600 "$DIR/secrets/ztlp_header_hmac_secret"'
+    assert_includes s, 'chown -R 1000:1000 "$DIR/secrets"'
+    # CodeRabbit #11: the gateway reads the secret file only at startup, so the
+    # install script must force-recreate the container at the final up step —
+    # `docker compose up -d` alone does not recreate an unchanged container.
+    assert_includes s, "docker compose up -d --force-recreate"
+    # Greptile P1: no `docker compose restart` before docker-compose.yml is
+    # written — a fresh host would abort the script before keygen/enrollment.
+    refute_includes s, "docker compose restart"
+    # The command line carries only the file path.
+    args = compose_args
+    assert_includes args, "--header-hmac-secret-file"
+    i = args.index("--header-hmac-secret-file")
+    assert_equal Ztlp::GatewayInstall::HEADER_SECRET_FILE, args[i + 1]
+    refute_includes args, HEADER
+  end
+
+  test "the compose file carries every parameter, production shape" do
+    @gw.update!(image_tag: "ztlp-gateway-rust:v#{Ztlp::GatewayInstall::HEADER_SECRET_FILE_MIN_VERSION}")
+    c = Ztlp::GatewayInstall.compose(@gw)
+    [ "image: ztlp-gateway-rust:v#{Ztlp::GatewayInstall::HEADER_SECRET_FILE_MIN_VERSION}", "network_mode: host", 'user: "1000:1000"', "ZTLP_QUIC_CERT_DIR: /data/quic-cert",
       "#{Ztlp::ServiceRegistrar.relay_env_var(@zone)}: \"${#{Ztlp::ServiceRegistrar.relay_env_var(@zone)}}\"",
       "- ./data:/data", 'entrypoint: ["ztlp"]', "- listen", "- --gateway", "- 0.0.0.0:23098", "- /data/identity.json",
       "- www:172.20.0.2:80", "- 203.0.113.10:23096", "- 203.0.113.10:23095", "- --service-name", "- --zone",
       "- #{@zone.name}", "- --ns-register-name", "- www.#{@zone.name}", "- --max-sessions", "- \"50\"",
-      "- --policy", "- /data/policy.toml", "- --no-punch", "- --http-inject-headers", "- --header-hmac-secret",
-      '- "${GATEWAY_HEADER_SECRET}"', "- --admin-pubkey-email", "- \"#{'cd' * 32}=steve\"" ].each do |line|
+      "- --policy", "- /data/policy.toml", "- --no-punch", "- --http-inject-headers",
+      "- --header-hmac-secret-file", "- #{Ztlp::GatewayInstall::HEADER_SECRET_FILE}",
+      "- --admin-pubkey-email", "- \"#{'cd' * 32}=steve\"" ].each do |line|
       assert_includes c, line, "compose is missing #{line}"
     end
   end
@@ -65,7 +107,7 @@ class GatewayInstallTest < ActiveSupport::TestCase
     @gw.update!(punch: true, inject_headers: false, header_secret_ct: nil, subject_map: nil, relay_addr: nil, policy_file: true)
     @zone.update!(relay_addrs: nil)
     c = Ztlp::GatewayInstall.compose(@gw)
-    %w[--no-punch --http-inject-headers --header-hmac-secret --admin-pubkey-email --relay].each do |flag|
+    %w[--no-punch --http-inject-headers --header-hmac-secret-file --admin-pubkey-email --relay].each do |flag|
       assert_not_includes c, "- #{flag}\n", "#{flag} must be absent"
     end
     assert_not_includes Ztlp::GatewayInstall.script(@gw, relay_secret: RELAY, header_secret: nil), "GATEWAY_HEADER_SECRET"
@@ -84,7 +126,9 @@ class GatewayInstallTest < ActiveSupport::TestCase
   end
 
   test "a missing image is explained instead of a docker error" do
-    @gw.update!(image_tag: "registry.example.com/ztlp-gateway:1.2")
+    # Use inject_headers: false so the header-secret-file gate does not fire;
+    # this test is specifically about the docker pull/build fallback, not the secret-file gate.
+    @gw.update!(image_tag: "registry.example.com/ztlp-gateway:1.2", inject_headers: false)
     assert_match(/docker image inspect "\$IMAGE" .*\|\| docker pull "\$IMAGE" \|\| \{/, script)
     assert_includes script, "load it on this box first"
   end
@@ -114,7 +158,9 @@ class GatewayInstallTest < ActiveSupport::TestCase
   end
 
   test "a custom image is still pulled, never built from GitHub" do
-    @gw.update!(image_tag: "registry.example.com/ztlp-gateway:1.2")
+    # Use inject_headers: false so the header-secret-file gate does not fire;
+    # this test is specifically about the docker pull vs GitHub build, not the secret-file gate.
+    @gw.update!(image_tag: "registry.example.com/ztlp-gateway:1.2", inject_headers: false)
     s = script
     assert_match(/docker pull "\$IMAGE"/, s)
     refute_includes s, "github.com/priceflex/ztlp/releases"
@@ -162,7 +208,9 @@ class GatewayInstallTest < ActiveSupport::TestCase
 
   test "pins the zone's NS key on a gateway release that supports --ns-key" do
     @zone.update!(ns_pubkey_hex: NS_KEY)
-    @gw.update!(image_tag: "ztlp-gateway-rust:v#{Ztlp::GatewayInstall::NS_KEY_MIN_VERSION}")
+    # Use an image at/above HEADER_SECRET_FILE_MIN_VERSION so the secret-file gate
+    # does not fire; this test is specifically about the --ns-key gate.
+    @gw.update!(image_tag: "ztlp-gateway-rust:v#{Ztlp::GatewayInstall::HEADER_SECRET_FILE_MIN_VERSION}")
     args = compose_args
     i = args.index("--ns-key")
     assert i, "expected --ns-key in #{args.inspect}"
@@ -171,12 +219,17 @@ class GatewayInstallTest < ActiveSupport::TestCase
 
   test "never passes --ns-key to an older release: it would refuse to start" do
     @zone.update!(ns_pubkey_hex: NS_KEY)
-    @gw.update!(image_tag: "ztlp-gateway-rust:v0.36.0")
+    # Use inject_headers: false so the header-secret-file gate does not fire;
+    # this test is specifically about the --ns-key gate, not the secret-file gate.
+    @gw.update!(image_tag: "ztlp-gateway-rust:v0.36.0", inject_headers: false)
     refute_includes compose_args, "--ns-key"
   end
 
   test "no --ns-key for v0.37.x: those releases were tagged before the flag existed" do
     @zone.update!(ns_pubkey_hex: NS_KEY)
+    # Use inject_headers: false so the header-secret-file gate does not fire;
+    # this test is specifically about the --ns-key gate, not the secret-file gate.
+    @gw.update!(inject_headers: false)
     %w[v0.37.0 v0.37.1 v0.37.2].each do |v|
       @gw.update!(image_tag: "ztlp-gateway-rust:#{v}")
       refute_includes compose_args, "--ns-key", "#{v} rejects --ns-key and would not start"
@@ -187,7 +240,9 @@ class GatewayInstallTest < ActiveSupport::TestCase
   # (custom) image without an explicit capability statement stops generation.
   test "SEC-25: a custom image with an unknown version and a configured NS key stops generation" do
     @zone.update!(ns_pubkey_hex: NS_KEY)
-    @gw.update!(image_tag: "registry.example/gw:latest")
+    # Use inject_headers: false so the header-secret-file gate does not fire;
+    # this test is specifically about the --ns-key gate, not the secret-file gate.
+    @gw.update!(image_tag: "registry.example/gw:latest", inject_headers: false)
     # SEC-25/SEC-29: establish the no-opt-in condition explicitly. If the test
     # process inherits ZTLP_GATEWAY_CUSTOM_NS_KEY=1, compose_args emits
     # --ns-key instead of raising, and this assertion fails. Save, remove,
@@ -203,7 +258,9 @@ class GatewayInstallTest < ActiveSupport::TestCase
 
   test "SEC-25: an explicitly confirmed custom build gets --ns-key" do
     @zone.update!(ns_pubkey_hex: NS_KEY)
-    @gw.update!(image_tag: "registry.example/gw:latest")
+    # Use inject_headers: false so the header-secret-file gate does not fire;
+    # this test is specifically about the --ns-key gate, not the secret-file gate.
+    @gw.update!(image_tag: "registry.example/gw:latest", inject_headers: false)
     old = ENV["ZTLP_GATEWAY_CUSTOM_NS_KEY"]
     ENV["ZTLP_GATEWAY_CUSTOM_NS_KEY"] = "1"
     args = compose_args
@@ -216,25 +273,81 @@ class GatewayInstallTest < ActiveSupport::TestCase
 
   test "SEC-25: the same custom image still installs when the zone has no NS key" do
     @zone.update!(ns_pubkey_hex: nil)
-    @gw.update!(image_tag: "registry.example/gw:latest")
+    # Use inject_headers: false so the header-secret-file gate does not fire;
+    # this test is specifically about the --ns-key gate, not the secret-file gate.
+    @gw.update!(image_tag: "registry.example/gw:latest", inject_headers: false)
     refute_includes compose_args, "--ns-key"
   end
 
   test "no --ns-key for a custom image whose version is unknown" do
     @zone.update!(ns_pubkey_hex: nil)
-    @gw.update!(image_tag: "registry.example/gw:latest")
+    # Use inject_headers: false so the header-secret-file gate does not fire;
+    # this test is specifically about the --ns-key gate, not the secret-file gate.
+    @gw.update!(image_tag: "registry.example/gw:latest", inject_headers: false)
     refute_includes compose_args, "--ns-key"
   end
 
   test "no --ns-key when the zone has no NS key yet" do
     @zone.update!(ns_pubkey_hex: nil)
-    @gw.update!(image_tag: "ztlp-gateway-rust:v#{Ztlp::GatewayInstall::NS_KEY_MIN_VERSION}")
+    # Use inject_headers: false so the header-secret-file gate does not fire;
+    # this test is specifically about the --ns-key gate, not the secret-file gate.
+    @gw.update!(image_tag: "ztlp-gateway-rust:v#{Ztlp::GatewayInstall::NS_KEY_MIN_VERSION}", inject_headers: false)
     refute_includes compose_args, "--ns-key"
   end
 
   test "a malformed zone NS key is refused, not written into the compose file" do
     @zone.update_columns(ns_pubkey_hex: "zz; rm -rf /")
-    @gw.update!(image_tag: "ztlp-gateway-rust:v#{Ztlp::GatewayInstall::NS_KEY_MIN_VERSION}")
+    # Use inject_headers: false so the header-secret-file gate does not fire;
+    # this test is specifically about the NS-key validation, not the secret-file gate.
+    @gw.update!(image_tag: "ztlp-gateway-rust:v#{Ztlp::GatewayInstall::NS_KEY_MIN_VERSION}", inject_headers: false)
     refute_includes compose_args, "--ns-key"
+  end
+
+  # CodeRabbit #2/#12a: the --header-hmac-secret-file flag only exists in
+  # releases at/above HEADER_SECRET_FILE_MIN_VERSION. An older release (or an
+  # unconfirmed custom image) rejects the unknown flag and would not start, so
+  # generation stops with a clear error instead of emitting a broken command.
+  #
+  # NOTE: the version gate only applies when the gateway injects headers.
+  # Most of these tests use inject_headers: true fixtures, so the gate fires.
+  test "CodeRabbit #2: a header-injecting install on an older release stops generation" do
+    @gw.update!(image_tag: "ztlp-gateway-rust:v0.40.1")
+    err = assert_raises(Ztlp::GatewayInstall::Unsafe) { compose_args }
+    assert_match(/header-hmac-secret-file/, err.message)
+    assert_match(/v#{Regexp.escape(Ztlp::GatewayInstall::HEADER_SECRET_FILE_MIN_VERSION)}/, err.message)
+  end
+
+  test "CodeRabbit #2: the flag IS emitted on a release at or above the minimum" do
+    @gw.update!(image_tag: "ztlp-gateway-rust:v#{Ztlp::GatewayInstall::HEADER_SECRET_FILE_MIN_VERSION}")
+    args = compose_args
+    assert_includes args, "--header-hmac-secret-file"
+    i = args.index("--header-hmac-secret-file")
+    assert_equal Ztlp::GatewayInstall::HEADER_SECRET_FILE, args[i + 1]
+  end
+
+  test "CodeRabbit #2: a non-header gateway on an old image is unaffected" do
+    @gw.update!(image_tag: "ztlp-gateway-rust:v0.36.0", inject_headers: false)
+    c = Ztlp::GatewayInstall.compose(@gw)
+    refute_includes c, "--header-hmac-secret-file"
+  end
+
+  test "CodeRabbit #2: a custom image needs an explicit opt-in for the secret-file flag" do
+    @gw.update!(image_tag: "registry.example/gw:latest", inject_headers: true)
+    old = ENV["ZTLP_GATEWAY_CUSTOM_HEADER_SECRET_FILE"]
+    ENV.delete("ZTLP_GATEWAY_CUSTOM_HEADER_SECRET_FILE")
+    err = assert_raises(Ztlp::GatewayInstall::Unsafe) { compose_args }
+    assert_match(/ZTLP_GATEWAY_CUSTOM_HEADER_SECRET_FILE/, err.message)
+
+    ENV["ZTLP_GATEWAY_CUSTOM_HEADER_SECRET_FILE"] = "1"
+    args = compose_args
+    assert_includes args, "--header-hmac-secret-file"
+  ensure
+    old.nil? ? ENV.delete("ZTLP_GATEWAY_CUSTOM_HEADER_SECRET_FILE") : ENV["ZTLP_GATEWAY_CUSTOM_HEADER_SECRET_FILE"] = old
+  end
+
+  test "the default image supports the secret-file flag" do
+    assert Gem::Version.new(Gateway.default_image[/:(v[\d.]+)\z/, 1].delete_prefix("v")) >=
+           Gem::Version.new(Ztlp::GatewayInstall::HEADER_SECRET_FILE_MIN_VERSION),
+           "Gateway.default_image must be a release that accepts --header-hmac-secret-file"
   end
 end

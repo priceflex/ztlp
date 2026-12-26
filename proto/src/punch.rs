@@ -152,7 +152,7 @@ pub struct PeerEndpoint {
 /// [requester_node_id: 16B]   our NodeID
 /// [target_node_id: 16B]      peer's NodeID
 /// [timestamp: 8B]            unix seconds (big-endian), replay bound
-/// [sig: 64B]                 Ed25519 sig over requester_node_id||timestamp
+/// [sig: 64B]                 Ed25519 sig over operation||node_id||timestamp||len(reported)||reported
 /// [pubkey: 32B]              Ed25519 verifying key for requester_node_id
 /// [reported_count: 1B]       number of our own reported endpoints
 /// [reported_addrs...]        our endpoints (for NS to track)
@@ -164,23 +164,34 @@ pub fn encode_peer_endpoints_request(
 ) -> Vec<u8> {
     let our_node_id = identity.node_id;
     let count = our_endpoints.len().min(255) as u8;
-    let mut pkt = Vec::with_capacity(1 + 16 + 16 + 8 + 64 + 32 + 1 + count as usize * 7);
+    let mut reported_wire = Vec::with_capacity(1 + count as usize * 7);
+    reported_wire.push(count);
+
+    for addr in our_endpoints.iter().take(count as usize) {
+        encode_addr(&mut reported_wire, *addr);
+    }
 
     let timestamp = current_unix_timestamp();
-    let sig = sign_endpoint_claim(identity, &our_node_id, timestamp);
+    // [SEC-165] The signature binds the operation byte, node_id, timestamp,
+    // and the exact reported-address wire payload — matching the NS-side
+    // verifier in ns/lib/ztlp_ns/endpoint_auth.ex.
+    let sig = sign_endpoint_claim(
+        NS_PEER_ENDPOINTS,
+        identity,
+        &our_node_id,
+        timestamp,
+        &reported_wire,
+    );
     let pubkey = identity.signing_key().verifying_key().to_bytes();
 
+    let mut pkt = Vec::with_capacity(1 + 16 + 16 + 8 + 64 + 32 + reported_wire.len());
     pkt.push(NS_PEER_ENDPOINTS);
     pkt.extend_from_slice(our_node_id.as_bytes());
     pkt.extend_from_slice(peer_node_id.as_bytes());
     pkt.extend_from_slice(&timestamp.to_be_bytes());
     pkt.extend_from_slice(&sig);
     pkt.extend_from_slice(&pubkey);
-    pkt.push(count);
-
-    for addr in our_endpoints.iter().take(count as usize) {
-        encode_addr(&mut pkt, *addr);
-    }
+    pkt.extend_from_slice(&reported_wire);
 
     pkt
 }
@@ -193,7 +204,7 @@ pub fn encode_peer_endpoints_request(
 /// [0x0C]                     query type
 /// [node_id: 16B]             our NodeID
 /// [timestamp: 8B]            unix seconds (big-endian), replay bound
-/// [sig: 64B]                 Ed25519 sig over node_id||timestamp
+/// [sig: 64B]                 Ed25519 sig over operation||node_id||timestamp||len(reported)||reported
 /// [pubkey: 32B]              Ed25519 verifying key for node_id
 /// [reported_count: 1B]       number of reported endpoints
 /// [reported_addrs...]        our endpoints
@@ -201,22 +212,31 @@ pub fn encode_peer_endpoints_request(
 pub fn encode_punch_report(identity: &NodeIdentity, our_endpoints: &[SocketAddr]) -> Vec<u8> {
     let our_node_id = identity.node_id;
     let count = our_endpoints.len().min(255) as u8;
-    let mut pkt = Vec::with_capacity(1 + 16 + 8 + 64 + 32 + 1 + count as usize * 7);
+    let mut reported_wire = Vec::with_capacity(1 + count as usize * 7);
+    reported_wire.push(count);
+
+    for addr in our_endpoints.iter().take(count as usize) {
+        encode_addr(&mut reported_wire, *addr);
+    }
 
     let timestamp = current_unix_timestamp();
-    let sig = sign_endpoint_claim(identity, &our_node_id, timestamp);
+    // [SEC-165] Same action-bound signature as encode_peer_endpoints_request.
+    let sig = sign_endpoint_claim(
+        NS_PUNCH_REPORT,
+        identity,
+        &our_node_id,
+        timestamp,
+        &reported_wire,
+    );
     let pubkey = identity.signing_key().verifying_key().to_bytes();
 
+    let mut pkt = Vec::with_capacity(1 + 16 + 8 + 64 + 32 + reported_wire.len());
     pkt.push(NS_PUNCH_REPORT);
     pkt.extend_from_slice(our_node_id.as_bytes());
     pkt.extend_from_slice(&timestamp.to_be_bytes());
     pkt.extend_from_slice(&sig);
     pkt.extend_from_slice(&pubkey);
-    pkt.push(count);
-
-    for addr in our_endpoints.iter().take(count as usize) {
-        encode_addr(&mut pkt, *addr);
-    }
+    pkt.extend_from_slice(&reported_wire);
 
     pkt
 }
@@ -230,19 +250,46 @@ fn current_unix_timestamp() -> u64 {
         .unwrap_or(0)
 }
 
-/// Build the canonical message signed for an endpoint claim: the raw
-/// node_id bytes followed by the big-endian timestamp. Shared between
-/// the Rust signer here and (conceptually) the Elixir verifier in
-/// `ztlp_ns/server.ex`, which must reconstruct the identical bytes.
-fn endpoint_claim_message(node_id: &NodeId, timestamp: u64) -> [u8; 24] {
-    let mut msg = [0u8; 24];
-    msg[..16].copy_from_slice(node_id.as_bytes());
-    msg[16..].copy_from_slice(&timestamp.to_be_bytes());
+/// Build the canonical message signed for an endpoint claim.
+///
+/// [SEC-165][CR-156] Binds the operation byte, node_id, timestamp, and the
+/// complete reported-address wire payload to the signed authorization,
+/// matching the Elixir verifier in ns/lib/ztlp_ns/endpoint_auth.ex:
+///
+/// ```text
+/// [operation: 1B]
+/// [node_id: 16B]
+/// [timestamp: 8B big-endian]
+/// [len(reported_wire): 2B big-endian]
+/// [reported_wire: len bytes]
+/// ```
+///
+/// The wire payload is signed verbatim so an observed authorization cannot
+/// be reused to store different addresses.
+fn endpoint_claim_message(
+    operation: u8,
+    node_id: &NodeId,
+    timestamp: u64,
+    reported_wire: &[u8],
+) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(1 + 16 + 8 + 2 + reported_wire.len());
+    msg.push(operation);
+    msg.extend_from_slice(node_id.as_bytes());
+    msg.extend_from_slice(&timestamp.to_be_bytes());
+    msg.extend_from_slice(&(reported_wire.len() as u16).to_be_bytes());
+    msg.extend_from_slice(reported_wire);
     msg
 }
 
-fn sign_endpoint_claim(identity: &NodeIdentity, node_id: &NodeId, timestamp: u64) -> [u8; 64] {
-    identity.sign(&endpoint_claim_message(node_id, timestamp))
+fn sign_endpoint_claim(
+    operation: u8,
+    identity: &NodeIdentity,
+    node_id: &NodeId,
+    timestamp: u64,
+    reported_wire: &[u8],
+) -> [u8; 64] {
+    let msg = endpoint_claim_message(operation, node_id, timestamp, reported_wire);
+    identity.sign(&msg)
 }
 
 /// Decode a PEER_ENDPOINTS response from NS.
@@ -956,9 +1003,16 @@ pub async fn query_ns_for_relays(
 
     let mut buf = vec![0u8; 4096];
 
+    // SEC-198: only accept the relay listing from the SELECTED name server.
+    // Any reachable sender could otherwise supply the first well-formed
+    // packet and have its relay addresses/region labels returned as that
+    // server's discovery result (attacker-chosen relay destinations).
     let recv_loop = async {
         loop {
-            let (n, _from) = sock.recv_from(&mut buf).await?;
+            let (n, from) = sock.recv_from(&mut buf).await?;
+            if from != ns_addr {
+                continue; // unrelated sender — not our answer
+            }
             if n >= 1 && buf[0] == NS_LIST_RELAYS {
                 return Ok::<&[u8], std::io::Error>(&buf[..n]);
             }
@@ -1145,6 +1199,140 @@ mod tests {
         assert_eq!(pkt[137], 2); // 2 reported endpoints (see offset note above)
                                  // Each IPv4 addr = 7 bytes (1 family + 4 addr + 2 port)
         assert_eq!(pkt.len(), 138 + 14);
+    }
+
+    // ── Cross-language interop: action-bound signature verification ──
+    //
+    // [SEC-165][CR-156] These tests pin that the Rust encoders produce
+    // packets whose signatures the NS-side Elixir verifier
+    // (ns/lib/ztlp_ns/endpoint_auth.ex `endpoint_action_message/4`) can
+    // reconstruct and verify. The message format is:
+    //   [operation: 1B][node_id: 16B][timestamp: 8B BE]
+    //   [len(reported_wire): 2B BE][reported_wire: len bytes]
+
+    /// Reconstruct the signed message from a PEER_ENDPOINTS packet and
+    /// verify the signature under the packet's embedded pubkey — the same
+    /// reconstruction the Elixir verifier performs.
+    fn verify_peer_endpoints_sig(pkt: &[u8]) -> bool {
+        // [type(1)][our_id(16)][peer_id(16)][ts(8)][sig(64)][pubkey(32)][reported...]
+        if pkt.len() < 1 + 16 + 16 + 8 + 64 + 32 + 1 {
+            return false;
+        }
+        let node_id = &pkt[1..17];
+        let ts = u64::from_be_bytes(pkt[33..41].try_into().unwrap());
+        let sig = &pkt[41..105];
+        let pubkey = &pkt[105..137];
+        // The signed reported_wire INCLUDES the count byte at offset 137.
+        let reported_wire = &pkt[137..];
+
+        let mut msg = Vec::with_capacity(1 + 16 + 8 + 2 + reported_wire.len());
+        msg.push(NS_PEER_ENDPOINTS);
+        msg.extend_from_slice(node_id);
+        msg.extend_from_slice(&ts.to_be_bytes());
+        msg.extend_from_slice(&(reported_wire.len() as u16).to_be_bytes());
+        msg.extend_from_slice(reported_wire);
+
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        let vk = match VerifyingKey::from_bytes(pubkey.try_into().unwrap()) {
+            Ok(vk) => vk,
+            Err(_) => return false,
+        };
+        let signature = Signature::from_slice(sig).expect("valid 64-byte signature");
+        vk.verify(&msg, &signature).is_ok()
+    }
+
+    /// Same reconstruction for a PUNCH_REPORT packet.
+    fn verify_punch_report_sig(pkt: &[u8]) -> bool {
+        // [type(1)][node_id(16)][ts(8)][sig(64)][pubkey(32)][reported...]
+        if pkt.len() < 1 + 16 + 8 + 64 + 32 + 1 {
+            return false;
+        }
+        let node_id = &pkt[1..17];
+        let ts = u64::from_be_bytes(pkt[17..25].try_into().unwrap());
+        let sig = &pkt[25..89];
+        let pubkey = &pkt[89..121];
+        // The signed reported_wire INCLUDES the count byte at offset 121.
+        let reported_wire = &pkt[121..];
+
+        let mut msg = Vec::with_capacity(1 + 16 + 8 + 2 + reported_wire.len());
+        msg.push(NS_PUNCH_REPORT);
+        msg.extend_from_slice(node_id);
+        msg.extend_from_slice(&ts.to_be_bytes());
+        msg.extend_from_slice(&(reported_wire.len() as u16).to_be_bytes());
+        msg.extend_from_slice(reported_wire);
+
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        let vk = match VerifyingKey::from_bytes(pubkey.try_into().unwrap()) {
+            Ok(vk) => vk,
+            Err(_) => return false,
+        };
+        let signature = Signature::from_slice(sig).expect("valid 64-byte signature");
+        vk.verify(&msg, &signature).is_ok()
+    }
+
+    #[test]
+    fn test_encode_peer_endpoints_request_sig_verifies_action_bound() {
+        let our_id = NodeId::from_bytes([0xAA; 16]);
+        let peer_id = NodeId::from_bytes([0xBB; 16]);
+        let identity = NodeIdentity {
+            node_id: our_id,
+            ..NodeIdentity::generate().expect("generate identity")
+        };
+        let endpoints = vec![
+            "1.2.3.4:5000".parse::<SocketAddr>().unwrap(),
+            "10.0.0.1:6000".parse::<SocketAddr>().unwrap(),
+        ];
+
+        let pkt = encode_peer_endpoints_request(&identity, &peer_id, &endpoints);
+        assert!(
+            verify_peer_endpoints_sig(&pkt),
+            "PEER_ENDPOINTS signature must verify under the action-bound message"
+        );
+    }
+
+    #[test]
+    fn test_encode_punch_report_sig_verifies_action_bound() {
+        let our_id = NodeId::from_bytes([0xCC; 16]);
+        let identity = NodeIdentity {
+            node_id: our_id,
+            ..NodeIdentity::generate().expect("generate identity")
+        };
+        let endpoints = vec!["192.168.1.5:9000".parse::<SocketAddr>().unwrap()];
+
+        let pkt = encode_punch_report(&identity, &endpoints);
+        assert!(
+            verify_punch_report_sig(&pkt),
+            "PUNCH_REPORT signature must verify under the action-bound message"
+        );
+    }
+
+    #[test]
+    fn test_legacy_node_id_timestamp_only_sig_is_rejected() {
+        // [SEC-165] The OLD signer covered only node_id||timestamp. A packet
+        // signed that way must NOT verify under the new action-bound message.
+        // We simulate by re-signing the legacy message and checking that the
+        // action-bound reconstruction rejects it.
+        let our_id = NodeId::from_bytes([0xDD; 16]);
+        let peer_id = NodeId::from_bytes([0xEE; 16]);
+        let identity = NodeIdentity {
+            node_id: our_id,
+            ..NodeIdentity::generate().expect("generate identity")
+        };
+
+        let mut pkt = encode_peer_endpoints_request(&identity, &peer_id, &[]);
+
+        // Overwrite the signature with one over the legacy 24-byte message.
+        let ts = u64::from_be_bytes(pkt[33..41].try_into().unwrap());
+        let mut legacy_msg = [0u8; 24];
+        legacy_msg[..16].copy_from_slice(our_id.as_bytes());
+        legacy_msg[16..].copy_from_slice(&ts.to_be_bytes());
+        let legacy_sig = identity.sign(&legacy_msg);
+        pkt[41..105].copy_from_slice(&legacy_sig);
+
+        assert!(
+            !verify_peer_endpoints_sig(&pkt),
+            "legacy node_id||timestamp-only signature must be REJECTED by the action-bound verifier"
+        );
     }
 
     // ── PEER_ENDPOINTS Response Decoding ────────────────────────────

@@ -161,12 +161,14 @@ pub fn cbor_read_text(data: &[u8], pos: usize) -> Option<(String, usize)> {
         return None;
     }
     let (len, new_pos) = cbor_read_uint(additional, data, pos + 1)?;
-    if new_pos + len > data.len() {
+    // SEC-195: Use checked arithmetic to prevent 32-bit overflow
+    let end_pos = new_pos.checked_add(len)?;
+    if end_pos > data.len() {
         eprintln!("DEBUG: parse_ns_record RET None at line {}", line!());
         return None;
     }
-    let s = std::str::from_utf8(&data[new_pos..new_pos + len]).ok()?;
-    Some((s.to_string(), new_pos + len))
+    let s = std::str::from_utf8(&data[new_pos..end_pos]).ok()?;
+    Some((s.to_string(), end_pos))
 }
 
 /// Try to read a CBOR text string at the given position.

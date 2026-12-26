@@ -246,4 +246,34 @@ class RepublisherTest < ActiveSupport::TestCase
 
     refute_includes publisher.calls, [ "edge.test.ztlp", "gateway_key" ]
   end
+
+  # SEC-125: a DISABLED device is included in the 6-hourly repair set until
+  # its restrictive (owner-less) payload is acknowledged — disabling commits
+  # the local status before the NS write, so a failed removal must not drop
+  # the row from every retry path while its old access-bearing record is
+  # still live on the NS. A revoked device is excluded: its removal is a
+  # permanent REVOKE record, never a republish.
+  def test_republishes_disabled_devices_but_never_revoked_ones
+    suspended = @zone.devices.create!(name: "alice-off", ns_name: "alice-off.test.ztlp",
+                                      node_id_hex: "dd" * 16, noise_pubkey_hex: "ee" * 32,
+                                      assurance: 2, key_source: "file", status: "disabled",
+                                      user: @active)
+    revoked = @zone.devices.create!(name: "alice-gone", ns_name: "alice-gone.test.ztlp",
+                                    node_id_hex: "ff" * 16, noise_pubkey_hex: "00" * 32,
+                                    assurance: 2, key_source: "file", status: "revoked",
+                                    user: @active)
+    publisher = FakePublisher.new
+    Ztlp::Republisher.run(@zone, admin: @admin, publisher: publisher, sleep: ->(_s) { nil })
+
+    device_calls = publisher.calls.select { |(_n, t)| t == "device" }.map(&:first)
+    assert_includes device_calls, suspended.ns_name,
+                    "a disabled device must stay in the repair set until its removal is acknowledged"
+    refute_includes device_calls, revoked.ns_name,
+                    "a revoked device is never republished (its removal is a permanent REVOKE)"
+    # The republishable set and the write count agree.
+    assert_equal [ suspended, @device ].map(&:ns_name).sort,
+                 Ztlp::Republisher.republishable_devices(@zone).map(&:ns_name).sort
+    # 5 writes: authority + alice + staff + alice-mbp + alice-off.
+    assert_equal 5, Ztlp::Republisher.count_writes(@zone)
+  end
 end

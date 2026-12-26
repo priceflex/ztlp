@@ -1594,7 +1594,15 @@ pub async fn run_unenrolled_standby(
         }
         // Boot autostart precedes logon: keep re-applying until a console
         // user exists (and follow user switches).
-        crate::agent::windows_daemon::spawn_token_acl_refresher(token_path.to_path_buf());
+        // SEC-PR216-CR3: Use the hook version to update live_token on rotation.
+        let live = live_token.clone();
+        crate::agent::windows_daemon::spawn_token_acl_refresher_with_hook(
+            token_path.to_path_buf(),
+            move |new_token: String| {
+                let mut g = live.blocking_lock();
+                *g = Some(Arc::new(new_token));
+            },
+        );
     }
     let listener = TcpListener::bind(ipc_addr).await.map_err(|e| {
         format!(
@@ -1653,6 +1661,16 @@ pub async fn run_unenrolled_standby(
             }
         }
     }
+}
+
+/// SEC-173 (CR-165): pure decision for the local-TLS resolver — should the
+/// daemon attach a minting CA? Minting requires BOTH `[tls] auto_issue =
+/// true` AND the intermediate CA files to exist on disk. When either is
+/// false the resolver is disk-only: a new client-selected SNI hostname can
+/// never trigger signing + persistence. Pure so it is unit-testable without
+/// a filesystem.
+pub(crate) fn tls_resolver_should_mint(auto_issue: bool, ca_files_present: bool) -> bool {
+    auto_issue && ca_files_present
 }
 
 /// Run the agent daemon.
@@ -2017,11 +2035,14 @@ pub async fn run_daemon_with_hooks(
     // otherwise. Windows (NRPT block below) and Linux are untouched.
     #[cfg(unix)]
     let macos_inputs = if cfg!(target_os = "macos") {
-        let i = crate::agent::macos_daemon::MacosStartupInputs::from_config(
+        let mut i = crate::agent::macos_daemon::MacosStartupInputs::from_config(
             config,
             crate::agent::macos_daemon::is_root(),
             &cfg.dns.listen,
         );
+        // SEC-190 review #1 fix: only mark DNS socket as bound if DNS is enabled
+        // and the bind succeeds. When dns.enabled = false, skip resolver writes.
+        i.dns_socket_bound = cfg.dns.enabled;
         crate::agent::macos_daemon::run_startup_pre_bind(&i);
         Some(i)
     } else {
@@ -2191,6 +2212,18 @@ pub async fn run_daemon_with_hooks(
             for action in crate::agent::windows_daemon::windows_startup_plan(&inputs) {
                 action.execute();
             }
+            // SEC-PR216-CR1: Spawn token ACL refresher with hook to update
+            // live_token_expected when the token rotates. Without this, a token
+            // rotation after handover would update only the retired standby mutex,
+            // and the control gate would reject the newly issued token.
+            let live = live_token_expected.clone();
+            crate::agent::windows_daemon::spawn_token_acl_refresher_with_hook(
+                config::default_token_path(),
+                move |new_token: String| {
+                    let mut g = live.blocking_lock();
+                    *g = Some(Arc::new(new_token));
+                },
+            );
         }
     }
 
@@ -2298,7 +2331,25 @@ pub async fn run_daemon_with_hooks(
             );
             let intermediate_pem = ca_dir.join("intermediate.pem");
             let intermediate_key = ca_dir.join("intermediate.key");
-            let resolver = if intermediate_pem.exists() && intermediate_key.exists() {
+            // SEC-173 (CR-165): the `[tls] auto_issue` flag must be
+            // honoured. When it is false the daemon must NEVER attach a
+            // minting CA — a new client-selected SNI hostname can no longer
+            // trigger signing + persistence. The resolver is built
+            // disk-only in that case, BEFORE the acceptor is constructed
+            // (so both the proxy and health listeners share the same
+            // disk-only resolver).
+            let auto_issue = cfg.tls.auto_issue;
+            let ca_files_present = intermediate_pem.exists() && intermediate_key.exists();
+            let resolver = if !tls_resolver_should_mint(auto_issue, ca_files_present) {
+                if ca_files_present {
+                    info!(
+                        "local TLS: [tls] auto_issue = false — on-demand cert \
+                         minting disabled despite CA files at {}",
+                        intermediate_pem.display()
+                    );
+                }
+                Arc::new(SniCertResolver::new(cert_dir.clone()))
+            } else {
                 match crate::agent::cert_mint::IntermediateCa::load_from_dir(&ca_dir) {
                     Ok(ca) => {
                         info!(
@@ -2359,13 +2410,6 @@ pub async fn run_daemon_with_hooks(
                         }
                     }
                 }
-            } else {
-                info!(
-                    "local TLS: no intermediate CA found at {} — \
-                 on-demand minting disabled (run `ztlp admin ca-init` first)",
-                    intermediate_pem.display()
-                );
-                Arc::new(SniCertResolver::new(cert_dir.clone()))
             };
 
             let loaded = resolver.preload_all();
@@ -4781,6 +4825,21 @@ pub fn get_agent_pid() -> Option<u32> {
 mod tests {
 
     // ── NS-anchored trust: cache + retry helpers ───────────────────────
+
+    /// SEC-173 (CR-165): the `[tls] auto_issue` flag decides whether the
+    /// daemon attaches a minting CA. Pure planner so it is testable
+    /// without a filesystem: disk-only when auto_issue is false, mint CA
+    /// when the CA files exist, disk-only otherwise.
+    #[test]
+    fn sec173_auto_issue_false_never_mints_even_with_ca_files() {
+        // auto_issue=false -> disk-only resolver regardless of CA files.
+        assert!(!super::tls_resolver_should_mint(false, true));
+        assert!(!super::tls_resolver_should_mint(false, false));
+        // auto_issue=true + CA files present -> mint.
+        assert!(super::tls_resolver_should_mint(true, true));
+        // auto_issue=true but no CA files -> disk-only.
+        assert!(!super::tls_resolver_should_mint(true, false));
+    }
 
     #[test]
     fn cache_hit_is_used_freely_on_legacy_devices() {

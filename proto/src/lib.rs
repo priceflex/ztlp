@@ -229,3 +229,6 @@ pub use punch::{
     encode_list_relays_response, query_ns_for_relays, RelayListing, MAX_LIST_RELAYS_COUNT,
     NS_LIST_RELAYS,
 };
+
+// Security utilities for LOW severity fixes (SEC-182 to SEC-199)
+pub mod security_utils;

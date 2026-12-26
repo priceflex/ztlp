@@ -369,13 +369,38 @@ defmodule ZtlpGateway.ServiceRegistrar do
       {:ok, ip} ->
         :gen_udp.send(socket, ip, ns_port, reg)
 
+        # [SEC-161 fix] Validate that the registration acknowledgement comes
+        # from the configured NS server, not from any sender on the unconnected
+        # UDP socket. Without this check, an attacker who can deliver datagrams
+        # to the registrar's ephemeral socket during an outstanding receive can
+        # forge a success marker (0x06) and falsify registration status.
         case :gen_udp.recv(socket, 0, 5_000) do
-          {:ok, {_, _, <<0x06, _::binary>>}} -> :ok
-          {:ok, {_, _, <<0xFF>>}} -> {:error, :rejected}
-          {:ok, {_, _, <<0x04, _::binary>>}} -> {:error, :policy_denied}
-          {:ok, {_, _, resp}} -> {:error, {:unexpected_response, byte_size(resp)}}
-          {:error, :timeout} -> {:error, :timeout}
-          {:error, reason} -> {:error, reason}
+          {:ok, {reply_ip, reply_port, <<0x06, _::binary>>}} when {reply_ip, reply_port} == {ip, ns_port} ->
+            :ok
+
+          {:ok, {reply_ip, reply_port, <<0xFF>>}} when {reply_ip, reply_port} == {ip, ns_port} ->
+            {:error, :rejected}
+
+          {:ok, {reply_ip, reply_port, <<0x04, _::binary>>}} when {reply_ip, reply_port} == {ip, ns_port} ->
+            {:error, :policy_denied}
+
+          {:ok, {reply_ip, reply_port, resp}} when {reply_ip, reply_port} == {ip, ns_port} ->
+            {:error, {:unexpected_response, byte_size(resp)}}
+
+          {:ok, {reply_ip, reply_port, _}} ->
+            # Reply from unexpected source — reject (SEC-161)
+            Logger.warning(
+              "[ServiceRegistrar] Ignoring registration reply from unexpected source " <>
+                "#{:inet.ntoa(reply_ip)}:#{reply_port} (expected #{:inet.ntoa(ip)}:#{ns_port})"
+            )
+
+            {:error, {:untrusted_source, {reply_ip, reply_port}}}
+
+          {:error, :timeout} ->
+            {:error, :timeout}
+
+          {:error, reason} ->
+            {:error, reason}
         end
 
       {:error, reason} ->
@@ -401,11 +426,29 @@ defmodule ZtlpGateway.ServiceRegistrar do
       {:ok, ip} ->
         :gen_udp.send(socket, ip, ns_port, lookup_packet)
 
+        # [SEC-161 fix] Validate the zone-found marker comes from the configured
+        # NS server. Previously any sender on the unconnected socket could forge
+        # a 0x02 "found" marker and falsify trusted operational status.
         case :gen_udp.recv(socket, 0, 5_000) do
-          {:ok, {_, _, <<0x02, _::binary>>}} -> :found
-          {:ok, {_, _, <<0xFF>>}} -> :not_found
-          {:ok, {_, _, _other}} -> :not_found
-          {:error, reason} -> {:error, reason}
+          {:ok, {reply_ip, reply_port, <<0x02, _::binary>>}} when {reply_ip, reply_port} == {ip, ns_port} ->
+            :found
+
+          {:ok, {reply_ip, reply_port, <<0xFF>>}} when {reply_ip, reply_port} == {ip, ns_port} ->
+            :not_found
+
+          {:ok, {reply_ip, reply_port, _other}} when {reply_ip, reply_port} == {ip, ns_port} ->
+            :not_found
+
+          {:ok, {reply_ip, reply_port, _}} ->
+            Logger.warning(
+              "[ServiceRegistrar] Ignoring zone KEY reply from unexpected source " <>
+                "#{:inet.ntoa(reply_ip)}:#{reply_port} (expected #{:inet.ntoa(ip)}:#{ns_port})"
+            )
+
+            {:error, {:untrusted_source, {reply_ip, reply_port}}}
+
+          {:error, reason} ->
+            {:error, reason}
         end
 
       {:error, reason} ->
@@ -449,11 +492,28 @@ defmodule ZtlpGateway.ServiceRegistrar do
       {:ok, ip} ->
         :gen_udp.send(socket, ip, ns_port, packet)
 
+        # [SEC-161 fix] Validate the delegation acknowledgement comes from the
+        # configured NS server, not from any sender on the unconnected socket.
         case :gen_udp.recv(socket, 0, 5_000) do
-          {:ok, {_, _, <<0x06, _::binary>>}} -> :ok
-          {:ok, {_, _, <<0xFF>>}} -> {:error, :rejected}
-          {:ok, {_, _, resp}} -> {:error, {:unexpected, byte_size(resp)}}
-          {:error, reason} -> {:error, reason}
+          {:ok, {reply_ip, reply_port, <<0x06, _::binary>>}} when {reply_ip, reply_port} == {ip, ns_port} ->
+            :ok
+
+          {:ok, {reply_ip, reply_port, <<0xFF>>}} when {reply_ip, reply_port} == {ip, ns_port} ->
+            {:error, :rejected}
+
+          {:ok, {reply_ip, reply_port, resp}} when {reply_ip, reply_port} == {ip, ns_port} ->
+            {:error, {:unexpected, byte_size(resp)}}
+
+          {:ok, {reply_ip, reply_port, _}} ->
+            Logger.warning(
+              "[ServiceRegistrar] Ignoring delegation reply from unexpected source " <>
+                "#{:inet.ntoa(reply_ip)}:#{reply_port} (expected #{:inet.ntoa(ip)}:#{ns_port})"
+            )
+
+            {:error, {:untrusted_source, {reply_ip, reply_port}}}
+
+          {:error, reason} ->
+            {:error, reason}
         end
 
       {:error, reason} ->

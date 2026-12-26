@@ -52,8 +52,29 @@ if [[ "$MODE" == "prod" ]]; then
     NS_USER="${NS_USER:-ubuntu}"
     RELAY_USER="${RELAY_USER:-ubuntu}"
     SSH_KEY="${SSH_KEY:-}"
-    SSH_OPTS="-o StrictHostKeyChecking=no -o ConnectTimeout=10"
-    [[ -n "$SSH_KEY" ]] && SSH_OPTS="$SSH_OPTS -i $SSH_KEY"
+
+    # SEC-112: Production deployment must verify server identities before
+    # any reusable credential is transmitted. Unknown host keys are refused
+    # (StrictHostKeyChecking=yes) against a controlled known_hosts file;
+    # deployment fails when the expected identity cannot be verified.
+    # Provision the file once per target, e.g.:
+    #   ssh-keyscan -H "$NS_HOST" >> "$ZTLP_DEPLOY_KNOWN_HOSTS"
+    #   ssh-keyscan -H "$RELAY_HOST" >> "$ZTLP_DEPLOY_KNOWN_HOSTS"
+    KNOWN_HOSTS="${ZTLP_DEPLOY_KNOWN_HOSTS:-$HOME/.ztlp/deploy-known_hosts}"
+    if [[ ! -s "$KNOWN_HOSTS" ]]; then
+        echo "ERROR: verified host keys not found at $KNOWN_HOSTS"
+        echo "Populate it first (out-of-band verification required):"
+        echo "  ssh-keyscan -H <ns-host> >> $KNOWN_HOSTS"
+        echo "  ssh-keyscan -H <relay-host> >> $KNOWN_HOSTS"
+        echo "Then re-run. Refusing to deploy over unverified SSH identities."
+        exit 1
+    fi
+    chmod 600 "$KNOWN_HOSTS" 2>/dev/null || true
+
+    SSH_OPTS=(-o StrictHostKeyChecking=yes
+              -o UserKnownHostsFile="$KNOWN_HOSTS"
+              -o ConnectTimeout=10)
+    [[ -n "$SSH_KEY" ]] && SSH_OPTS+=(-i "$SSH_KEY")
 
     if [[ -z "$NS_HOST" ]]; then
         echo "ERROR: NS_HOST not set for production deploy"
@@ -78,7 +99,7 @@ if [[ "$MODE" == "prod" ]]; then
     # 1. Deploy NS with RELAY records
     echo ""
     echo "--- Deploying NS on $NS_HOST ---"
-    ssh $SSH_OPTS "${NS_USER}@${NS_HOST}" "
+    ssh "${SSH_OPTS[@]}" "${NS_USER}@${NS_HOST}" "
         cd ~/ztlp && git pull 2>/dev/null || true
         # Seed relay records via env var
         export ZTLP_NS_RELAY_RECORDS=\"name=relay1,address=${RELAY_HOST}:23095,region=us-west-2,latency_ms=12,load_pct=0,active_connections=0,health=healthy\"
@@ -88,7 +109,7 @@ if [[ "$MODE" == "prod" ]]; then
     # 2. Deploy Relay with VIP config
     echo ""
     echo "--- Deploying Relay on $RELAY_HOST ---"
-    ssh $SSH_OPTS "${RELAY_USER}@${RELAY_HOST}" "
+    ssh "${SSH_OPTS[@]}" "${RELAY_USER}@${RELAY_HOST}" "
         cd ~/ztlp && git pull 2>/dev/null || true
         cd relay && ECTO_TLS_ENABLED=falselix TLS_ENABLED=false mix deps.get 2>/dev/null && mix release 2>/dev/null && _build/prod/rel/ztlp_relay/bin/ztlp_relay restart
     " || echo "WARNING: Relay deploy failed, manual intervention needed"

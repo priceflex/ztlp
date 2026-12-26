@@ -166,9 +166,6 @@ module Ztlp
       result
     end
 
-    # ── internals ──────────────────────────────────────────────────
-
-    # Shared happy/failure path for the three publish_*! methods.
     def self.publish!(entity, type, data, ns_client:, admin: nil, **kw)
       zone = entity.zone
       raise NsClient::NsError.new(0x00, "no_authority") unless zone.authority_configured?
@@ -180,17 +177,30 @@ module Ztlp
       generation = entity.has_attribute?(:enrolled_at) ? { enrolled_at: entity.enrolled_at } : {}
 
       result = begin
-        serialized(entity, generation) do
-          call_register(ns_client, zone.ns_publish_addr, name: name, type: type, data: data,
-                        seed: seed, **kw)
+        serialized(entity, generation) do |current|
+          # SEC-124: for devices the payload is rebuilt from the freshly reloaded
+          # row (`current`), so a stale caller instance can never push its cached
+          # status/owner over a newer committed disable or reassignment.
+          payload = type == "device" ? Records.device_data(current) : data
+          call_register(ns_client, zone.ns_publish_addr, name: name, type: type,
+                        data: payload, seed: seed, **kw)
           now = Time.current
-          if entity.class.where(id: entity.id, **generation).update_all(ns_published_at: now) == 1
+          # SEC-124: the ACK marks the CURRENT (reloaded) row published, not the
+          # stale caller's cached generation. The row was reloaded inside the lock,
+          # so its enrolled_at is authoritative for the generation check.
+          ack_generation = current.has_attribute?(:enrolled_at) ? { enrolled_at: current.enrolled_at } : {}
+          if entity.class.where(id: entity.id, **ack_generation).update_all(ns_published_at: now) == 1
             entity.ns_published_at = now
             entity.clear_attribute_changes([ :ns_published_at ])
+          elsif ack_generation.any? && ack_generation != generation
+            # Stale write: the entity was re-enrolled while it was in flight. The reloaded
+            # row carries the NEW generation, so the ACK above already marked it. Nothing
+            # to clear — the marker is valid for the current enrollment.
+            nil
           elsif generation.any?
-            # Stale write: the entity was re-enrolled while it was in flight, and the newer record may
-            # already be published and marked. This older write may have overwritten it on the NS, so
-            # clear the marker: the minute retry (DevicePickup.publish_pending!) republishes the current one.
+            # Older-style write without reload: the entity was re-enrolled while it was in
+            # flight, and the newer record may already be published and marked. Clear the
+            # marker: the minute retry (DevicePickup.publish_pending!) republishes.
             entity.class.where(id: entity.id).update_all(ns_published_at: nil)
             entity.ns_published_at = nil
             entity.clear_attribute_changes([ :ns_published_at ])
@@ -224,18 +234,39 @@ module Ztlp
     # UPDATE) held across the NS write and the marker update, so the NS commit order and the ACK
     # order are the same. Otherwise an older write could land on the NS after a newer one while its
     # ACK (which clears the marker) arrived first, and the newer ACK would then mark a device
-    # published although the NS holds the older record. The payload is still built by the caller
-    # from the in-memory entity (assign_owner publishes an unsaved owner); the generation check
-    # under the lock decides whether that ACK may mark it. The NS write is a UDP exchange bounded by
-    # NS_TIMEOUT with one retry (~2 x NS_TIMEOUT worst case), well below the database lock wait
-    # timeout, and only publications of the same row wait on it. Inside an outer transaction
-    # (API redeem) the lock lasts until that transaction commits.
+    # published although the NS holds the older record.
+    #
+    # SEC-124: inside the lock the device row is RELOADED, so a stale caller instance (a snapshot
+    # taken before a disable, reassignment or re-enrollment committed) can never push its cached
+    # status/owner to the NS. The caller's own pending in-memory changes are merged back on top of
+    # the reloaded row, which preserves the intentional unsaved-owner workflow (assign_owner
+    # publishes an in-memory owner before saving). The block receives the reloaded instance.
     def self.serialized(entity, generation)
-      return yield if generation.empty? || entity.id.nil?
+      return yield(entity) if generation.empty? || entity.id.nil?
 
       entity.class.transaction do
         entity.class.lock.where(id: entity.id).pick(:id)
-        yield
+        # Plain read (NOT .lock): the row lock is already held by THIS transaction.
+        # InnoDB's REPEATABLE READ snapshot was taken before the lock acquisition,
+        # so this reads the newest committed row (a concurrent disable/reassignment
+        # that committed before we took the lock is visible; one that commits after
+        # us cannot, we hold the write lock). A .lock here would self-deadlock when
+        # two publications of the same row serialize (publisher_serialization_test).
+        fresh = entity.class.unscoped.where(id: entity.id).take
+        fresh ||= entity.class.find(entity.id)
+        # The caller's pending in-memory changes (assign_owner publishes an
+        # unsaved owner on purpose) win over the reloaded row. Only the columns
+        # the caller actually changed are merged, so a stale cached value on the
+        # caller instance can never clobber the fresh row (SEC-124).
+        # changes_to_save holds [old, new] PAIRS, not values: assign_attributes
+        # needs the NEW value of each dirty field (CodeRabbit #5).
+        changed = entity.changes_to_save.transform_values(&:last)
+        fresh.assign_attributes(changed) unless changed.empty?
+        # Preserve the intentional unsaved-owner workflow: if the caller set user
+        # but did not save yet, that association must survive the reload-merge.
+        # (assign_owner publishes an in-memory owner before saving it.)
+        fresh.user = entity.user if entity.user_id_changed?
+        yield(fresh)
       end
     end
 

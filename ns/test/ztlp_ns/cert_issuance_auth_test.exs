@@ -22,7 +22,7 @@ defmodule ZtlpNs.CertIssuanceAuthTest do
   """
   use ExUnit.Case, async: false
 
-  alias ZtlpNs.Server
+  alias ZtlpNs.Server, warn: false
 
   # The NS app (Server + CertAuthority) is auto-started by the supervisor.
   # Use the same clean stop/restart-via-Application pattern as admin_test.exs

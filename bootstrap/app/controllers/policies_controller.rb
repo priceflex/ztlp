@@ -1,6 +1,11 @@
 # frozen_string_literal: true
 
 class PoliciesController < ApplicationController
+  # SEC-135: policies per page for the index view. Bounds the rendered
+  # (and conflict-checked) population so list work cannot grow
+  # quadratically with the stored policy count.
+  POLICIES_PER_PAGE = 100
+
   before_action :set_network
   before_action :set_policy, only: [:show, :edit, :update, :destroy, :toggle, :duplicate]
   before_action :require_write_access, only: [:new, :create, :edit, :update, :destroy, :toggle, :duplicate, :apply_template]
@@ -14,6 +19,30 @@ class PoliciesController < ApplicationController
     @policies = @policies.where(action: params[:action_filter]) if params[:action_filter].present?
     @policies = @policies.search(params[:search]) if params[:search].present?
 
+    # SEC-135: paginate BEFORE materializing the full collection so a
+    # network with thousands of policies cannot force a quadratic
+    # render. The conflict flags for the displayed page are computed
+    # with one bounded bulk query (Policy.conflict_flags_for) instead
+    # of one existence query per policy.
+    #
+    # Greptile #6: stable ordering (policy_type, name, id) so pages do
+    # not shift when rows are created/destroyed between requests.
+    page = (params[:page].presence || 1).to_i.clamp(1, 100_000)
+    total_count = @policies.count
+    @total_pages = [((total_count + POLICIES_PER_PAGE - 1) / POLICIES_PER_PAGE), 1].max
+
+    # CodeRabbit #215: clamp the requested page to @total_pages after
+    # counting filtered results. If a concurrent session removes matches
+    # and leaves fewer pages than the requested page, clamp to the last
+    # available page so the user sees data instead of an empty list with
+    # no pagination controls.
+    page = [page, @total_pages].min
+
+    @current_page = page
+    @policies = @policies.order(:policy_type, :name, :id)
+    @policies = @policies.offset((page - 1) * POLICIES_PER_PAGE).limit(POLICIES_PER_PAGE)
+
+    @conflict_flags = Policy.conflict_flags_for(@policies)
     @grouped_policies = @policies.group_by(&:policy_type)
   end
 

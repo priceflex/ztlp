@@ -667,11 +667,24 @@ class SshProvisioner
   def log(message)
     # SEC-40: redact secrets before anything is persisted to the
     # deployment log or the Rails logger.
-    safe_msg = redact_secrets_in_text(message.to_s.encode("UTF-8", invalid: :replace, undef: :replace, replace: "?"))
+    #
+    # SEC-140: machine hostnames (and other admin-controlled fields)
+    # can contain CR/LF. Interpolating them into a single-line log
+    # record lets an attacker forge additional log lines (log
+    # injection). Escape line breaks in every message BEFORE it is
+    # persisted or emitted so each log event stays one record.
+    safe_msg = escape_log_newlines(redact_secrets_in_text(message.to_s.encode("UTF-8", invalid: :replace, undef: :replace, replace: "?")))
     @log_lines << "[#{Time.current.strftime('%H:%M:%S')}] #{safe_msg}"
     deployment&.append_log(safe_msg)
     deployment&.save
     Rails.logger.info("[SshProvisioner] #{safe_msg}")
+  end
+
+  # SEC-140: replace CR and LF with a visible escape sequence so a
+  # multi-line value can never break the one-record-per-line boundary
+  # of the text log or the deployment log.
+  def escape_log_newlines(text)
+    text.to_s.gsub("\r", "\\r").gsub("\n", "\\n")
   end
 
   # SEC-40: enrollment secrets must never appear in deployment history

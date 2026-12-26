@@ -707,8 +707,10 @@ class Handler(BaseHTTPRequestHandler):
                                    # need to force "Connection: close".
 
     def log_message(self, fmt, *args):
-        # Compact stderr log (one line per request) — useful for the PoC.
-        print(f"[ztlp-poc] {self.client_address[0]} {fmt % args}", flush=True)
+        # SEC-151: Compact stderr log (one line per request) — useful for the PoC.
+        # Escape control characters in the request target to prevent terminal injection.
+        safe_msg = repr(fmt % args)
+        print(f"[ztlp-poc] {self.client_address[0]} {safe_msg}", flush=True)
 
     def _respond(self, status, body, content_type="text/html; charset=utf-8",
                  extra_headers=None):

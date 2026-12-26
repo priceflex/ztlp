@@ -133,7 +133,17 @@ defmodule ZtlpRelay.Transit do
         secret_key = Keyword.get(opts, :secret_key, Config.rat_secret())
         secret_previous = Keyword.get(opts, :secret_key_previous, Config.rat_secret_previous())
 
-        case AdmissionToken.verify_with_rotation(rat_binary, secret_key, secret_previous) do
+        # SECURITY (SEC-209): Pass the packet's SessionID through verification
+        # options so the verifier enforces session scope when the RAT is
+        # session-scoped. Without this, a token scoped to session A would be
+        # accepted for session B during its validity period.
+        verification_opts = if packet.session_id do
+          [session_scope: packet.session_id]
+        else
+          []
+        end
+
+        case AdmissionToken.verify_with_rotation(rat_binary, secret_key, secret_previous, verification_opts) do
           {:ok, _fields} ->
             {:ok, rat_binary}
 

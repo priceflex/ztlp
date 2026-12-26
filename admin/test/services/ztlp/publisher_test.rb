@@ -120,6 +120,62 @@ class PublisherTest < ActiveSupport::TestCase
     assert_equal "alice.users.test.ztlp", call[:data]["owner"]
   end
 
+  # SEC-124: inside the lock the device row is RELOADED, so a stale caller
+  # instance (a snapshot taken before a disable, reassignment or re-enrollment
+  # committed) can never push its cached status/owner to the NS. The payload
+  # is rebuilt from the reloaded row.
+  test "SEC-124: a stale caller instance cannot publish a cached status/owner over a committed change" do
+    stale = Device.find(@device.id) # snapshot BEFORE the disable commits
+    @device.update!(status: "disabled")
+
+    publish_device(stale) # the stale instance still says "enrolled" with an owner
+
+    call = @fake.calls.pop
+    assert_equal "device", call[:type]
+    assert_equal "", call[:data]["owner"],
+                 "the payload is rebuilt from the reloaded (disabled) row: no owner"
+  end
+
+  test "SEC-124: the caller's own pending in-memory changes still win (assign_owner workflow)" do
+    # assign_owner publishes an in-memory owner BEFORE saving it: the pending
+    # change must survive the reload-merge, or the record would go out owner-less.
+    new_owner = @zone.users.create!(username: "carol", ns_name: "carol.users.test.ztlp",
+                                    role: "user", status: "active", signing_pubkey_hex: "11" * 32)
+    device = @zone.devices.create!(name: "carol-pc", user: @user, status: "enrolled",
+                                   node_id_hex: "ef" * 16, noise_pubkey_hex: "cd" * 32)
+    device.user = new_owner # pending, unsaved change
+
+    publish_device(device)
+
+    call = @fake.calls.pop
+    assert_equal new_owner.ns_name, call[:data]["owner"],
+                 "the pending unsaved owner is merged over the reloaded row"
+    assert_equal @user.ns_name, device.reload.user.ns_name, "the row itself is untouched"
+  end
+
+  # CodeRabbit #5: changes_to_save holds [old, new] PAIRS. The reload-merge in
+  # Publisher.serialized must extract each pair's NEW value, or a dirty SCALAR
+  # field would be assigned an array instead of its value.
+  test "CodeRabbit #5: a dirty scalar field publishes its NEW value, not the [old, new] pair" do
+    device = @zone.devices.create!(name: "dirty-pc", ns_name: "dirty-pc.test.ztlp",
+                                   node_id_hex: "a1" * 16, noise_pubkey_hex: "b2" * 32,
+                                   assurance: 1, key_source: "file", status: "enrolled",
+                                   user: @user, platform: "macos")
+    # Change a field that IS published: key_source is in the device_data hash.
+    device.key_source = "usb" # pending, unsaved scalar change
+    device.enrolled_at = 2.minutes.ago
+
+    publish_device(device)
+
+    call = @fake.calls.pop
+    # The merge must have applied the scalar's new value to the published record.
+    # An [old, new] pair would have assigned an Array to key_source and failed
+    # type coercion or published garbage. Check the published payload.
+    assert_equal "usb", call[:data]["key_source"],
+                 "the dirty scalar's NEW value is published, not its [old, new] pair"
+    assert_not_nil call, "the publication happened"
+  end
+
   test "publish_* never puts record data into the audit details" do
     publish_user(@user)
     publish_group(@group)

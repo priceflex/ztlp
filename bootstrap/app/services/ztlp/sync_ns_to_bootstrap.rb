@@ -109,7 +109,12 @@ module Ztlp
             next
           end
 
-          new_status = (device.status == "orphaned") ? "enrolled" : device.status
+          # SEC-144: preserve administrative revocation. A device the
+          # operator revoked stays revoked across namespace presence
+          # changes — only an explicit authorized action can restore
+          # it. Namespace presence is tracked separately (the sync
+          # touches last_synced_at / pubkey) but never flips status.
+          new_status = preserved_status(device)
           device.update!(
             pubkey:         rec["pubkey_hex"],
             status:         new_status,
@@ -125,7 +130,14 @@ module Ztlp
       # touched, and only if they're not already orphaned (idempotent
       # across runs). origin="bootstrap" rows are excluded by the
       # `where(origin: "ns_sync")` scope on the very first line.
-      ZtlpDevice.where(origin: "ns_sync").where.not(status: "orphaned").find_each do |d|
+      #
+      # SEC-144: the sweep must NOT downgrade a device the operator
+      # revoked. Previously every non-orphaned ns_sync row was
+      # flattened to "orphaned", erasing administrative revocation
+      # status; the next sync then re-enrolled the device. Revoked
+      # devices are skipped here so their status survives both the
+      # disappearance and the return of the namespace record.
+      ZtlpDevice.where(origin: "ns_sync").where.not(status: %w[orphaned revoked]).find_each do |d|
         next if seen.include?([d.name, d.network_id])
         d.update!(status: "orphaned")
         counts[:orphaned] += 1
@@ -145,6 +157,16 @@ module Ztlp
     end
 
     private
+
+    # SEC-144: the status a returning device keeps. Administrative
+    # revocation is sticky: a device whose status is "revoked" stays
+    # revoked regardless of namespace presence. Everything else
+    # (orphaned, enrolled) follows the historical rule — an
+    # orphaned device returning to the namespace re-enrolls.
+    def preserved_status(device)
+      return "revoked" if device.status == "revoked"
+      (device.status == "orphaned") ? "enrolled" : device.status
+    end
 
     # Longest-suffix-wins zone match. Case-insensitive on both sides
     # (NS may return capitalized device names, networks store zones

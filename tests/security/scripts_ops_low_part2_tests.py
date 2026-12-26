@@ -181,11 +181,18 @@ class TestLowOpsPart2Security(unittest.TestCase):
         self.assertTrue(path.exists(), f"File not found: {path}")
         
         content = path.read_text()
-        # Should use HTTPS (curl -fsS or --proto) for discovery
-        self.assertIn('curl', content, "SEC-148: Should have curl for discovery")
-        # Verify the script does NOT fall back to plaintext HTTP
-        self.assertNotIn('curl -s http://', content,
-                         "SEC-148: Should not fall back to plaintext HTTP")
+        # Every curl discovery command must use an https:// URL regardless of flags,
+        # and no curl invocation may target a plaintext http:// URL.
+        self.assertRegex(
+            content,
+            r'curl\b[^\n]*\bhttps://',
+            "SEC-148: Discovery curl command must use an https:// URL",
+        )
+        self.assertNotRegex(
+            content,
+            r'curl\b[^\n]*\bhttp://',
+            "SEC-148: Must not invoke curl against a plaintext http:// URL",
+        )
         # Should validate the IP format with a regex
         self.assertIn('=~ ^[0-9]+', content,
                      "SEC-148: Should validate IP address format")

@@ -15,6 +15,12 @@ module Ztlp
     class Unsafe < StandardError; end
 
     QUIC_CERT_DIR = "/data/quic-cert"
+    # SEC-122: the header-signing secret lives in this file inside the install
+    # directory (mode 600, owned by the gateway uid) and is mounted read-only
+    # into the container. The gateway reads it at startup; it is NEVER passed as
+    # a process argument (readable by any local account via ps//proc on hosts
+    # permitting cross-user command-line inspection).
+    HEADER_SECRET_FILE = "/run/secrets/ztlp_header_hmac_secret"
     SECRET = /\A[!-~]{8,512}\z/ # printable ASCII, no spaces, no newlines
 
     def self.slug(gateway) = "#{gateway.name}-#{gateway.zone.name.tr('.', '-')}"
@@ -44,7 +50,13 @@ module Ztlp
       # SEC-25: refuse to generate when a configured NS trust key would be
       # silently dropped by an unrecognised (custom) image.
       verify_ns_key_support!(gateway)
+      # SEC-122: refuse to generate a header-injecting install for an image
+      # that cannot read --header-hmac-secret-file (it would exit at startup).
+      verify_header_secret_file_support!(gateway)
       env = [ "#{relay_env(gateway)}=#{relay_secret}" ]
+      # SEC-122: the header secret is written to a protected secret FILE (mode
+      # 600) mounted read-only into the container — never interpolated into the
+      # gateway command, so it can never become a process argument.
       env << "GATEWAY_HEADER_SECRET=#{header_secret}" if gateway.inject_headers
       image = safe!(gateway.effective_image)
       fqdn = gateway.ns_name
@@ -71,6 +83,7 @@ module Ztlp
         #{env.join("\n")}
         ZTLP_ENV
         chmod 600 .env
+        #{gateway.inject_headers ? header_secret_step.chomp : ""}
 
         cat > docker-compose.yml <<'ZTLP_COMPOSE'
         #{compose(gateway).chomp}
@@ -83,7 +96,7 @@ module Ztlp
         [ -s data/identity.json ] || docker run --rm --user 0:0 -v "$DIR/data:/data" --entrypoint ztlp "$IMAGE" keygen --output /data/identity.json
         #{(gateway_token ? enroll_step(gateway, gateway_token) : "#{key_step(gateway)}chown -R 1000:1000 data\n").chomp}
 
-        docker compose up -d
+        docker compose up -d --force-recreate
         sleep 8
         docker compose logs --tail 40 | grep -E "QUIC cert|registered|listening|rror" || true
         echo
@@ -146,10 +159,51 @@ module Ztlp
                     "ZTLP_GATEWAY_CUSTOM_NS_KEY=1 to confirm this custom build supports --ns-key."
     end
 
+    # Does the image accept `--header-hmac-secret-file`? A release at/above
+    # HEADER_SECRET_FILE_MIN_VERSION does; an older release rejects the unknown
+    # flag and would not start. A custom (unknown-version) image gets it only
+    # when the operator explicitly confirmed the build supports the flag
+    # (ZTLP_GATEWAY_CUSTOM_HEADER_SECRET_FILE=1), mirroring the --ns-key gate.
+    def self.header_secret_file_opted_in?
+      ENV["ZTLP_GATEWAY_CUSTOM_HEADER_SECRET_FILE"].to_s == "1"
+    end
+
+    def self.header_secret_file_supported?(gateway)
+      version = release_version(gateway)
+      return true if version && version >= Gem::Version.new(HEADER_SECRET_FILE_MIN_VERSION)
+      return true if version.nil? && header_secret_file_opted_in? # operator-confirmed custom build
+
+      false
+    end
+
+    # Raises Unsafe when the gateway injects headers but its image cannot be
+    # proven to accept --header-hmac-secret-file: the generated command would
+    # exit with an unknown-argument error before the gateway starts.
+    def self.verify_header_secret_file_support!(gateway)
+      return unless gateway.inject_headers
+      return if header_secret_file_supported?(gateway)
+
+      version = gateway.effective_image[RELEASE_IMAGE, 1]
+      raise Unsafe, "the gateway injects headers but its image #{gateway.effective_image} is not a release at " \
+                    "or above v#{HEADER_SECRET_FILE_MIN_VERSION}, so it cannot read --header-hmac-secret-file. " \
+                    "Use a release image at or above v#{HEADER_SECRET_FILE_MIN_VERSION}, or set " \
+                    "ZTLP_GATEWAY_CUSTOM_HEADER_SECRET_FILE=1 to confirm this custom build supports the flag." unless version
+
+      raise Unsafe, "the gateway injects headers but its image #{gateway.effective_image} is a release below " \
+                    "v#{HEADER_SECRET_FILE_MIN_VERSION}, which rejects --header-hmac-secret-file and would not " \
+                    "start. Use a release image at or above v#{HEADER_SECRET_FILE_MIN_VERSION}."
+    end
+
     # First ZTLP release that ships `ztlp gateway enroll` (docs/PLAN-gateway-tokens.md section 3). Older
     # images do not know the subcommand, so their scripts keep the backup path. v0.38.0 was tagged before
     # the gateway-token work merged to main, so it does NOT have the subcommand: the first release is v0.39.0.
     GATEWAY_ENROLL_MIN_VERSION = "0.39.0"
+    # First release whose `ztlp listen` accepts `--header-hmac-secret-file` (SEC-122). Older releases
+    # reject the unknown flag and would not start, so the flag is only written for a release image at
+    # or above this version. v0.40.2 is the current release (proto/Cargo.toml); the flag landed with
+    # the SEC-122 secret-file work after v0.40.1 was tagged, so the first release carrying it is
+    # v0.40.2. A release BELOW the minimum never gets it: those builds reject the unknown flag.
+    HEADER_SECRET_FILE_MIN_VERSION = "0.40.2"
     # First release whose `ztlp listen` signs with the key `ztlp keygen` writes (ed25519_seed is read as the
     # signing seed since v0.37.1). Older releases create a new signing key on first start, so the key in
     # identity.json right after keygen is NOT the one the name server must reserve.
@@ -189,6 +243,30 @@ module Ztlp
       ZTLP_PREV_EXIT=${3:-}
       trap '[ -n "$ZTLP_TOKEN_DONE" ] || ztlp_drop_token; eval "$ZTLP_PREV_EXIT"' EXIT
     SH
+
+    # SEC-122: write the header-signing secret to a protected secret file
+    # (mode 600, owned by the gateway uid) mounted read-only into the container.
+    # The gateway reads it at startup from the file; it is NEVER passed as a
+    # process argument, so it cannot be read via `ps` or /proc/<pid>/cmdline by
+    # another local account on hosts permitting cross-user inspection. The
+    # secret value comes from the already-rendered .env (GATEWAY_HEADER_SECRET),
+    # so it is extracted there — never interpolated into this heredoc.
+    #
+    # SEC-122 (CodeRabbit #11): the gateway reads the secret file only at startup.
+    # The final `docker compose up -d --force-recreate` in script() forces the
+    # gateway to re-read the secret file and pick up a rotated key.
+    def self.header_secret_step
+      <<~SH
+        mkdir -p "$DIR/secrets"
+        # Extract the header secret from .env into the protected secret file.
+        # The value never appears in the command line or the compose file.
+        grep -m1 '^GATEWAY_HEADER_SECRET=' .env | cut -d= -f2- \\
+          > "$DIR/secrets/ztlp_header_hmac_secret"
+        chmod 600 "$DIR/secrets/ztlp_header_hmac_secret"
+        chown -R 1000:1000 "$DIR/secrets"
+      SH
+    end
+    private_class_method :header_secret_step
 
     def self.enroll_step(gateway, token)
       # Every argument shell-quoted: zone.ns_addr is only checked for presence. Bracketed IPv6 stays one word.
@@ -289,6 +367,9 @@ module Ztlp
       relay = gateway.effective_relay
       # SEC-25: never render a command that silently drops a configured NS key.
       verify_ns_key_support!(gateway)
+      # SEC-122: never render --header-hmac-secret-file for an image that
+      # rejects the flag (it would exit at startup with an unknown argument).
+      verify_header_secret_file_support!(gateway)
       cmd = [ "listen", "--gateway", "--bind", "0.0.0.0:#{gateway.bind_port}", "--key", "/data/identity.json" ]
       gateway.services.where(enabled: true).order(:name).each do |s|
         cmd += [ "--forward", "#{s.name}:#{s.backend.to_s.sub(%r{\Ahttps?://}, '')}" ]
@@ -299,7 +380,16 @@ module Ztlp
       cmd += [ "--service-name", gateway.name, "--zone", gateway.zone.name, "--ns-register-name", gateway.ns_name,
                "--max-sessions", gateway.max_sessions.to_s, "--policy", "/data/policy.toml" ]
       cmd << "--no-punch" unless gateway.punch
-      cmd += [ "--http-inject-headers", "--header-hmac-secret", "${GATEWAY_HEADER_SECRET}" ] if gateway.inject_headers
+      # SEC-122: the header-signing secret must never become a process argument
+      # (readable by any local account via `ps`/`/proc/<pid>/cmdline` on hosts
+      # permitting cross-user inspection). It is delivered as a protected secret
+      # FILE (mode 600, owned by the gateway uid) mounted read-only into the
+      # container. Pass the path directly (not a Compose-interpolated env var,
+      # which the generated .env never defines), so the CLI reads it at startup
+      # and the secret never appears in the command, the compose file, or any
+      # environment the process can read.
+      cmd += [ "--http-inject-headers" ] if gateway.inject_headers
+      cmd += [ "--header-hmac-secret-file", HEADER_SECRET_FILE ] if gateway.inject_headers
       Array(gateway.subject_map).each { |line| cmd += [ "--admin-pubkey-email", line ] }
 
       lines = cmd.map { |arg| "      - #{yaml_scalar(safe!(arg))}" }
@@ -315,9 +405,11 @@ module Ztlp
             environment:
               ZTLP_QUIC_CERT_DIR: #{QUIC_CERT_DIR}
               #{relay_env(gateway)}: "${#{relay_env(gateway)}}"
+              ZTLP_HEADER_SECRET_FILE: #{HEADER_SECRET_FILE}
               RUST_LOG: info
             volumes:
               - ./data:/data
+              - ./secrets:/run/secrets:ro
             entrypoint: ["ztlp"]
             command:
         #{lines.join("\n")}

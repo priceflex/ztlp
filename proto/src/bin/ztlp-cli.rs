@@ -673,8 +673,18 @@ enum Commands {
 
         /// Shared HMAC-SHA256 secret used to sign injected `X-ZTLP-*` headers.
         /// Must match the secret configured in the upstream HeaderVerifier.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "header_hmac_secret_file")]
         header_hmac_secret: Option<String>,
+
+        /// File containing the header-signing secret (SEC-122; contents
+        /// trimmed). Preferred over `--header-hmac-secret`: argv is readable
+        /// by any local account via `ps`/`/proc/<pid>/cmdline` on hosts
+        /// permitting cross-user inspection, so the secret must never ride on
+        /// the command line. The admin panel's generated compose passes
+        /// `--header-hmac-secret-file ${ZTLP_HEADER_SECRET_FILE}` pointing at
+        /// a mode-600 file mounted read-only into the container.
+        #[arg(long, value_name = "PATH")]
+        header_hmac_secret_file: Option<PathBuf>,
 
         /// Map a peer Noise static-public-key hex to an admin email.
         /// Repeatable. Format: `HEX=email@example.com`.
@@ -16378,6 +16388,7 @@ format. Use only while upgrading peers."
             ns_register_name,
             http_inject_headers,
             header_hmac_secret,
+            header_hmac_secret_file,
             admin_pubkey_email,
             ns_key,
             quic,
@@ -16408,6 +16419,52 @@ format. Use only while upgrading peers."
                 eprintln!("{} {}", c_red("error:"), e);
                 std::process::exit(2);
             }
+            // SEC-122: the header-signing secret may arrive as a FILE instead
+            // of a command-line argument. argv is world-readable via
+            // ps//proc/<pid>/cmdline on hosts permitting cross-user
+            // inspection, so the file form is the only one production should
+            // use (the admin panel's generated compose passes
+            // --header-hmac-secret-file ${ZTLP_HEADER_SECRET_FILE}). Read it
+            // here, once, at startup — fail closed on an unreadable or empty
+            // file, never silently fall back to the empty-string secret.
+            let header_hmac_secret: Option<String> = match (
+                header_hmac_secret,
+                header_hmac_secret_file,
+            ) {
+                (Some(_), Some(_)) => {
+                    eprintln!(
+                        "{} --header-hmac-secret and --header-hmac-secret-file are mutually exclusive",
+                        c_red("error:")
+                    );
+                    std::process::exit(2);
+                }
+                (None, Some(path)) => {
+                    let contents = match std::fs::read_to_string(path) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            eprintln!(
+                                "{} cannot read --header-hmac-secret-file {}: {}",
+                                c_red("error:"),
+                                path.display(),
+                                e
+                            );
+                            std::process::exit(2);
+                        }
+                    };
+                    let secret = contents.trim().to_string();
+                    if secret.is_empty() {
+                        eprintln!(
+                            "{} --header-hmac-secret-file {} is empty",
+                            c_red("error:"),
+                            path.display()
+                        );
+                        std::process::exit(2);
+                    }
+                    Some(secret)
+                }
+                (Some(s), None) => Some(s.clone()),
+                (None, None) => None,
+            };
             // H10 (v0.30.12): when --ns-server is set, --punch auto-flips
             // to ON unless --no-punch is passed. Gateways don't fail over
             // (they ARE the destination), so we only resolve the punch
@@ -17527,6 +17584,61 @@ mod tests {
                 }
                 _ => panic!("wrong subcommand"),
             }
+        }
+
+        // ── SEC-122: `ztlp listen --header-hmac-secret-file` clap wiring ──
+        //
+        // The file form keeps the header-signing secret off the command line
+        // (argv is world-readable via ps//proc on hosts permitting
+        // cross-user inspection). Mirrors `relay_secret_file`: read the file,
+        // trim it, refuse an empty file.
+
+        #[test]
+        fn listen_header_hmac_secret_file_parses() {
+            let dir = std::env::temp_dir().join("ztlp-cli-sec122-test");
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            let secret_file = dir.join("header_secret");
+            std::fs::write(&secret_file, "  s3cr3t-not-a-process-arg  \n")
+                .expect("write secret file");
+
+            let cli = Cli::try_parse_from([
+                "ztlp",
+                "listen",
+                "--header-hmac-secret-file",
+                secret_file.to_str().unwrap(),
+            ])
+            .expect("parses");
+            match cli.command {
+                Commands::Listen {
+                    header_hmac_secret,
+                    header_hmac_secret_file,
+                    ..
+                } => {
+                    assert!(
+                        header_hmac_secret.is_none(),
+                        "the inline flag must stay unset"
+                    );
+                    assert_eq!(
+                        header_hmac_secret_file.as_deref(),
+                        Some(secret_file.as_path())
+                    );
+                }
+                _ => panic!("wrong subcommand"),
+            }
+
+            // The two forms are mutually exclusive: clap rejects the pair.
+            assert!(Cli::try_parse_from([
+                "ztlp",
+                "listen",
+                "--header-hmac-secret",
+                "inline",
+                "--header-hmac-secret-file",
+                secret_file.to_str().unwrap(),
+            ])
+            .is_err());
+
+            std::fs::remove_file(&secret_file).ok();
+            std::fs::remove_dir(&dir).ok();
         }
 
         // ── wire exchange against a fake NS ──

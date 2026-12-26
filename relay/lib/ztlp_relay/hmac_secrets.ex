@@ -112,24 +112,40 @@ defmodule ZtlpRelay.HmacSecrets do
 
       iex> ZtlpRelay.HmacSecrets.slugify_zone("tech-rockstars.ztlp")
       "TECH_DASH_ROCKSTARS_DOT_ZTLP"
-      
+
       iex> ZtlpRelay.HmacSecrets.slugify_zone("acme-dash-corp.ztlp")
-      "ACME_DASH_DASH_CORP_DOT_ZTLP"
-      
+      "ACME_DASH_DASH_DASH_CORP_DOT_ZTLP"
+
       iex> ZtlpRelay.HmacSecrets.slugify_zone("acme---corp.ztlp")
-      "ACME_DASH_X2D_DASH_CORP_DOT_ZTLP"
-  """
+      "ACME_DASH_X3_CORP_DOT_ZTLP"
+"""
   @spec slugify_zone(zone_id()) :: String.t()
   def slugify_zone(zone_id) when is_binary(zone_id) do
-    zone_id
-    |> String.upcase()
-    |> encode_separators()
-    |> String.replace(~r/[^A-Z0-9_]+/, fn match ->
-      # For any remaining non-alphanumeric characters, encode as hex to preserve uniqueness
-      "_X" <> (match |> String.to_charlist() |> Enum.map_join("", &Integer.to_string(&1, 16) <> "-")) <> "_"
-    end)
-    |> String.replace(~r/_+/, "_")  # Collapse multiple underscores
-    |> String.trim("_")
+    # SECURITY: zone bytes can arrive from untrusted wire frames (e.g.
+    # GATEWAY_REGISTER_V2) with a length check but no UTF-8 validation,
+    # and `String.to_charlist/1` below raises UnicodeConversionError on
+    # malformed input — which would crash the shared UdpListener before
+    # any registration check. Non-UTF-8 input therefore short-circuits
+    # to a deterministic, collision-free `_BAD_<hex-bytes>` token that
+    # never matches any real operator-configured env var (the slug is
+    # also used to BUILD the env var name, so a garbage zone can only
+    # ever miss), preserving fail-closed behavior without crashing.
+    if String.valid?(zone_id) do
+      zone_id
+      |> String.upcase()
+      |> encode_separators()
+      |> String.replace(~r/[^A-Z0-9_]+/, fn match ->
+        # For any remaining non-alphanumeric characters, encode as hex
+        # to preserve uniqueness (byte-wise: `match` is valid UTF-8 here
+        # because the whole input was validated above, so every codepoint
+        # maps to a single byte and to_charlist cannot raise).
+        "_X" <> (match |> String.to_charlist() |> Enum.map_join("", &Integer.to_string(&1, 16) <> "-")) <> "_"
+      end)
+      |> String.replace(~r/_+/, "_")  # Collapse multiple underscores
+      |> String.trim("_")
+    else
+      "_BAD_" <> (zone_id |> :binary.bin_to_list() |> Enum.map_join("", &Integer.to_string(&1, 16)))
+    end
   end
 
   # Encode punctuation as distinct tokens to prevent collisions

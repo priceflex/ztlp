@@ -103,6 +103,41 @@ defmodule ZtlpRelay.HmacSecretsTest do
     test "is deterministic" do
       assert HmacSecrets.slugify_zone("Acme.Ztlp") == HmacSecrets.slugify_zone("ACME.ZTLP")
     end
+
+    test "documents the dash-run encoding examples used by operators" do
+      # CodeRabbit PR #210: the @doc examples must match the implementation.
+      # A single dash adds _DASH_; a run of N dashes adds _DASH_X<hex N>_.
+      assert HmacSecrets.slugify_zone("acme-dash-corp.ztlp") ==
+               "ACME_DASH_DASH_DASH_CORP_DOT_ZTLP"
+
+      assert HmacSecrets.slugify_zone("acme---corp.ztlp") ==
+               "ACME_DASH_X3_CORP_DOT_ZTLP"
+    end
+
+    test "does not crash on invalid UTF-8 zone bytes (Greptile P1)" do
+      # GATEWAY_REGISTER_V2 passes raw wire bytes through with only a
+      # length check. String.to_charlist/1 would raise UnicodeConversionError
+      # and crash the shared UdpListener. slugify_zone must instead return
+      # a deterministic, collision-free token so the lookup simply misses
+      # (fail-closed) without taking down the listener.
+      invalid = <<255, 254, 65, 0xBF, 0xBF>>
+      slug = HmacSecrets.slugify_zone(invalid)
+      assert is_binary(slug)
+      # Deterministic across calls
+      assert slug == HmacSecrets.slugify_zone(invalid)
+      # Never collides with a slug built from valid zone bytes
+      refute slug == HmacSecrets.slugify_zone("acme.ztlp")
+      refute slug == HmacSecrets.slugify_zone("A")
+    end
+
+    test "invalid UTF-8 zone never resolves a configured secret (fail-closed)" do
+      # End-to-end: even with a secret configured for a real zone, a
+      # garbage zone must not resolve it.
+      with_env([{"ZTLP_HMAC_SECRET_ACME_DOT_ZTLP", Base.encode16(:crypto.strong_rand_bytes(32))}], fn ->
+        assert {:error, :not_configured} = HmacSecrets.primary_secret(<<255, 254, 253>>)
+        assert [] == HmacSecrets.verifying_secrets(<<255, 254, 253>>)
+      end)
+    end
   end
 
   # ── primary_secret/1 and verifying_secrets/1 ─────────────────

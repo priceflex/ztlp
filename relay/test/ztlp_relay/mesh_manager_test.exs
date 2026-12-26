@@ -218,4 +218,95 @@ defmodule ZtlpRelay.MeshManagerTest do
       assert Map.has_key?(status.scores, other_node_id)
     end
   end
+
+  describe "MeshManager restart with retained registry peers" do
+    # CodeRabbit PR #210 (Major): the supervisor is :one_for_one, so
+    # RelayRegistry survives an independent MeshManager restart. The
+    # fresh process must re-initiate HELLO exchanges with retained peers
+    # so their admission records (authenticated_peers / control_senders)
+    # are re-established through the normal handshake — trust is never
+    # restored from registry membership alone.
+    test "re-sends HELLO to retained peers on restart so LEAVE works again" do
+      # Fake peer UDP socket (loopback-bound so its source tuple is the
+      # address the MeshManager will observe and record).
+      {:ok, peer_sock} = :gen_udp.open(0, [:binary, {:active, true}, {:ip, {127, 0, 0, 1}}])
+      {:ok, peer_port} = :inet.port(peer_sock)
+      peer_node_id = :crypto.strong_rand_bytes(16)
+      peer_address = {{127, 0, 0, 1}, peer_port}
+
+      # Admit the peer through the normal HELLO path (populates
+      # authenticated_peers + control_senders + the registry).
+      hello =
+        InterRelay.encode_hello(%{
+          node_id: peer_node_id,
+          address: peer_address,
+          role: :all,
+          capabilities: 0
+        })
+
+      MeshManager.handle_inter_relay(hello, peer_address)
+      Process.sleep(100)
+
+      # Drain the HELLO_ACK the first MeshManager sent back to the peer.
+      assert_receive {:udp, ^peer_sock, _ip, _port, _ack}, 1_000
+
+      # Sanity: peer is registered and admitted pre-restart.
+      assert {:ok, _} = RelayRegistry.lookup(peer_node_id)
+
+      # Simulate an independent MeshManager crash/restart. The
+      # :one_for_one supervisor keeps RelayRegistry + its ETS table alive,
+      # so the peer stays registered while the new process starts with
+      # empty admission records.
+      old_pid = Process.whereis(ZtlpRelay.MeshManager)
+      GenServer.stop(old_pid, :normal, 5_000)
+
+      # Restart MeshManager (fresh node_id, ephemeral mesh port). The
+      # init/0 retained-peer sweep must send a HELLO to the peer's
+      # registered address.
+      {:ok, _mm_pid} =
+        MeshManager.start_link(
+          node_id: :crypto.strong_rand_bytes(16),
+          relay_role: :all,
+          mesh_listen_port: 0,
+          ping_interval_ms: 60_000_000,
+          bootstrap_relays: []
+        )
+
+      # The re-admission HELLO must arrive at the peer socket. Its source
+      # port IS the new MeshManager's mesh port — capture it.
+      assert_receive {:udp, ^peer_sock, _ip, mesh_port, hello_data}, 2_000
+
+      assert {:ok, {:relay_hello, _sender, _ts, _payload}} = InterRelay.decode(hello_data)
+
+      # Complete the exchange: answer with a HELLO_ACK from the same peer
+      # socket, so the MeshManager records the control-plane sender.
+      ack =
+        InterRelay.encode_hello_ack(%{
+          node_id: peer_node_id,
+          address: peer_address,
+          role: :all,
+          capabilities: 0
+        })
+
+      :gen_udp.send(peer_sock, {127, 0, 0, 1}, mesh_port, ack)
+      Process.sleep(150)
+
+      # Drain any further traffic (e.g. HELLO_ACK echo) from the peer.
+      receive do
+        {:udp, ^peer_sock, _ip, _port, _data} -> :ok
+      after
+        200 -> :ok
+      end
+
+      # Now the peer's LEAVE from its recorded control-plane sender must
+      # be accepted — pre-restart behavior is restored.
+      leave = InterRelay.encode_leave(peer_node_id)
+      :gen_udp.send(peer_sock, {127, 0, 0, 1}, mesh_port, leave)
+      Process.sleep(150)
+
+      assert :error = RelayRegistry.lookup(peer_node_id)
+
+      :gen_udp.close(peer_sock)
+    end
+  end
 end

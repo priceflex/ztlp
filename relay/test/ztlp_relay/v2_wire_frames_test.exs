@@ -281,6 +281,55 @@ defmodule ZtlpRelay.V2WireFramesTest do
       # Listener must still be alive and accepting packets afterwards.
       assert is_pid(GenServer.whereis(ZtlpRelay.UdpListener))
     end
+
+    test "invalid UTF-8 zone bytes in V2 frame do not crash the listener (Greptile P1)" do
+      System.put_env("ZTLP_RELAY_HMAC_MODE", "dev")
+      port = UdpListener.get_port()
+
+      # The V2 parser only length-checks the zone field — raw invalid
+      # UTF-8 bytes reach HmacSecrets.slugify_zone/1 (via secret lookup).
+      # String.to_charlist/1 inside slugify_zone would raise
+      # UnicodeConversionError and take down the shared UdpListener.
+      original_pid = Process.whereis(UdpListener)
+      invalid_zone = <<255, 254, 253, 65, 0xC0, 0x80>>
+      zone_len = byte_size(invalid_zone)
+
+      node_id = :crypto.strong_rand_bytes(16)
+      service_raw = pad16("gw-acme")
+      ttl = 60
+      timestamp = System.system_time(:second)
+      hmac = :crypto.mac(:hmac, :sha256, :crypto.strong_rand_bytes(32), <<>>)
+
+      frame =
+        <<0x5A, 0x37, 0x0E, zone_len::8, invalid_zone::binary-size(zone_len),
+          node_id::binary-size(16), service_raw::binary-size(16), ttl::32, timestamp::64,
+          hmac::binary-size(32)>>
+
+      {:ok, sock} = :gen_udp.open(0, [:binary])
+      :gen_udp.send(sock, {127, 0, 0, 1}, port, frame)
+      :gen_udp.close(sock)
+      Process.sleep(100)
+
+      # Listener PID must survive (not merely be alive — a supervised
+      # restart would produce a new PID).
+      assert Process.whereis(UdpListener) == original_pid,
+             "Listener PID should survive invalid UTF-8 zone bytes"
+      assert Process.alive?(Process.whereis(UdpListener))
+
+      # Secret lookup for the garbage zone must MISS (fail-closed): the
+      # _BAD_ slug can never match an operator-configured env var, so no
+      # per-zone secret is ever resolved for invalid UTF-8 zones. (In dev
+      # mode the frame may still register as unverified — that is the
+      # documented dev-mode behavior, not a security hole.)
+      assert [] == HmacSecrets.verifying_secrets(invalid_zone)
+      assert {:error, :not_configured} = HmacSecrets.primary_secret(invalid_zone)
+
+      # And a follow-up valid frame still processes normally.
+      node_id2 = send_gateway_register_v2("acme.ztlp", "gw-acme", :crypto.strong_rand_bytes(32))
+      assert is_pid(GenServer.whereis(ZtlpRelay.UdpListener))
+      assert Process.alive?(Process.whereis(ZtlpRelay.UdpListener))
+      _ = node_id2
+    end
   end
 
   describe "CLIENT_ROUTE_V2 over the wire" do

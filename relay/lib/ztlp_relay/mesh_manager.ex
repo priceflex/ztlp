@@ -107,6 +107,24 @@ defmodule ZtlpRelay.MeshManager do
 
     ring = HashRing.new([our_info])
 
+    # SECURITY (CodeRabbit, PR #210): the supervisor uses :one_for_one, so
+    # RelayRegistry (and its ETS table) survives an independent MeshManager
+    # restart. Without action, the fresh process-local admission records
+    # (authenticated_peers/control_senders) start empty while retained peers
+    # stay registered: periodic PING sweeps never restore either record, so
+    # a retained peer's LEAVE hits the missing-record branch and its
+    # otherwise-valid SESSION_SYNC is rejected in unkeyed mode. Re-initiate
+    # a HELLO exchange with every retained peer so each one re-establishes
+    # verifiable admission provenance through the normal handshake — trust
+    # is NEVER restored from registry membership alone.
+    if socket do
+      Enum.each(RelayRegistry.get_all(), fn relay ->
+        if relay.node_id != node_id do
+          send_hello(socket, node_id, our_info, relay)
+        end
+      end)
+    end
+
     state = %{
       node_id: node_id,
       role: role,
@@ -703,13 +721,7 @@ defmodule ZtlpRelay.MeshManager do
   end
 
   defp bootstrap(socket, node_id, our_info, bootstrap_relays) do
-    hello =
-      InterRelay.encode_hello(%{
-        node_id: node_id,
-        address: our_info.address,
-        role: our_info[:role] || :all,
-        capabilities: 0
-      })
+    hello = encode_self_hello(node_id, our_info)
 
     Enum.each(bootstrap_relays, fn relay_str ->
       case parse_relay_address(relay_str) do
@@ -727,6 +739,29 @@ defmodule ZtlpRelay.MeshManager do
           Logger.warning("Invalid bootstrap relay address #{relay_str}")
       end
     end)
+  end
+
+  # Encode our own HELLO from the node_id/our_info pair. Shared by the
+  # bootstrap path and the post-restart re-admission sweep.
+  defp encode_self_hello(node_id, our_info) do
+    InterRelay.encode_hello(%{
+      node_id: node_id,
+      address: our_info.address,
+      role: our_info[:role] || :all,
+      capabilities: 0
+    })
+  end
+
+  # Re-initiate the HELLO exchange with one retained peer (see init/0 for
+  # why this is needed after a MeshManager-only restart). Uses the address
+  # recorded in the surviving registry entry; a peer that is actually gone
+  # simply never answers, and the entry ages out of the registry on its
+  # own sweep schedule.
+  defp send_hello(socket, node_id, our_info, relay) do
+    hello = encode_self_hello(node_id, our_info)
+    {ip, port} = relay.address
+    :gen_udp.send(socket, ip, port, hello)
+    Logger.debug("[mesh] Re-sent RELAY_HELLO to retained peer \#{inspect(relay.node_id)} after restart")
   end
 
   defp do_ping_sweep(state) do

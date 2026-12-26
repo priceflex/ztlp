@@ -1842,9 +1842,17 @@ enum TokenCommands {
         /// Hex-encoded RAT (93 bytes = 186 hex chars)
         hex: String,
 
-        /// Hex-encoded 32-byte secret key
-        #[arg(short, long)]
-        secret: String,
+        /// Hex-encoded 32-byte secret key (INSECURE: visible in process list)
+        #[arg(short, long, conflicts_with_all = &["secret_file", "secret_stdin"])]
+        secret: Option<String>,
+
+        /// Read secret from file (SECURE: avoids process argument exposure)
+        #[arg(long, conflicts_with_all = &["secret", "secret_stdin"])]
+        secret_file: Option<PathBuf>,
+
+        /// Read secret from stdin (SECURE: avoids process argument exposure)
+        #[arg(long, conflicts_with_all = &["secret", "secret_file"])]
+        secret_stdin: bool,
     },
 
     /// Issue a new RAT for testing
@@ -16389,14 +16397,65 @@ format. Use only while upgrading peers."
 
         Commands::Token(subcmd) => match subcmd {
             TokenCommands::Inspect { hex } => cmd_token_inspect(hex),
-            TokenCommands::Verify { hex, secret } => cmd_token_verify(hex, secret),
+            TokenCommands::Verify {
+                hex,
+                secret,
+                secret_file,
+                secret_stdin,
+            } => {
+                // SEC-182: Use secure secret input
+                let secret_value = if let Some(s) = secret {
+                    s
+                } else if let Some(path) = secret_file {
+                    std::fs::read_to_string(&path)
+                        .map_err(|e| format!("failed to read secret file: {}", e))?
+                        .trim()
+                        .to_string()
+                } else if secret_stdin {
+                    use std::io::Read;
+                    let mut buffer = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut buffer)
+                        .map_err(|e| format!("failed to read from stdin: {}", e))?;
+                    buffer.trim().to_string()
+                } else {
+                    return Err(
+                        "No secret provided. Use --secret, --secret-file, or --secret-stdin".into(),
+                    );
+                };
+                cmd_token_verify(hex, &secret_value)
+            }
             TokenCommands::Issue {
                 node_id,
                 secret,
+                secret_file,
+                secret_stdin,
                 ttl,
                 issuer_id,
                 session_scope,
-            } => cmd_token_issue(node_id, secret, *ttl, issuer_id, session_scope),
+            } => {
+                // SEC-182: Use secure secret input
+                let secret_value = if let Some(s) = secret {
+                    s
+                } else if let Some(path) = secret_file {
+                    std::fs::read_to_string(&path)
+                        .map_err(|e| format!("failed to read secret file: {}", e))?
+                        .trim()
+                        .to_string()
+                } else if secret_stdin {
+                    use std::io::Read;
+                    let mut buffer = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut buffer)
+                        .map_err(|e| format!("failed to read from stdin: {}", e))?;
+                    buffer.trim().to_string()
+                } else {
+                    return Err(
+                        "No secret provided. Use --secret, --secret-file, or --secret-stdin".into(),
+                    );
+                };
+                cmd_token_issue(node_id, secret_value, ttl, issuer_id, session_scope)
+            }
         },
 
         Commands::Setup {

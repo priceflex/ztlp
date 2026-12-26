@@ -63,6 +63,15 @@ class DevicePickupFlowTest < ActionDispatch::IntegrationTest
     assert_match(/did not verify/i, response.body)
   end
 
+  # CodeRabbit #9: a disabled owner's check result names the disabled owner
+  # instead of the generic "Unexpected result." fallback.
+  test "Check now names the disabled owner (CodeRabbit #9)" do
+    stub_check(:suspended_user) { post "/enrollments/#{@enr.id}/check" }
+    follow_redirect!
+    assert_match(/disabled/i, response.body)
+    refute_match(/Unexpected result/, response.body)
+  end
+
   test "the user page offers Add an existing device to a write-capable admin" do
     get "/users/#{@heidy.id}"
     assert_select "form[action=?]", "/users/#{@heidy.id}/adopt_device"

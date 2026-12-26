@@ -40,4 +40,29 @@ class ServiceTest < ActiveSupport::TestCase
     gw = Zone.primary.gateways.create!(name: "gwx", kind: "elixir")
     refute gw.services.new(name: "default", backend: "10.0.0.5:8080").valid?
   end
+
+  # CodeRabbit #4/#8: a service row ALREADY named "default" (created before
+  # the reservation existed) must stay manageable — the panel cannot rename it
+  # and disabling it runs update!(enabled: false). Only the rename INTO
+  # "default" is refused; the legacy row keeps its name and stays editable.
+  test "SEC-123: a legacy 'default' row stays editable and disablable (CodeRabbit #4/#8)" do
+    gw = Zone.primary.gateways.create!(name: "gwleg", kind: "rust_listen")
+    legacy = gw.services.create!(name: "legacy-web", backend: "10.0.0.5:8080")
+    # Simulate a pre-reservation row: rename it to "default" behind the
+    # validation (update_columns skips validations, like the migration does).
+    legacy.update_columns(name: "default")
+
+    # Editing the legacy row (any attribute except the name) must succeed.
+    assert legacy.update(backend: "10.0.0.6:9090"), legacy.errors.full_messages.inspect
+    # Disabling it (set_enabled runs update!(enabled: false)) must succeed.
+    assert legacy.update(enabled: false), legacy.errors.full_messages.inspect
+    refute legacy.reload.enabled
+
+    # A NEW service named "default" is still refused.
+    refute gw.services.new(name: "default", backend: "10.0.0.7:80").valid?
+    # Renaming ANOTHER service into "default" is still refused.
+    other = gw.services.create!(name: "other-web", backend: "10.0.0.8:80")
+    other.name = "default"
+    refute other.valid?, "renaming into 'default' must stay refused"
+  end
 end

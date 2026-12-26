@@ -134,8 +134,19 @@ module Ztlp
           raise StaleRedemption, "the enrollment changed while the name server was being queried"
         end
 
+        # SEC-121: lock and re-check the owner INSIDE the transaction, as the
+        # API redeem path does. An unlocked read of fresh.user can see "invited"
+        # while an administrator's disable commits right after it; the activation
+        # write below would then overwrite the suspension. Under the row lock the
+        # suspension serializes against this redemption instead.
+        owner = fresh.user
+        owner = User.lock.find_by(id: owner.id) if owner
+        if owner && %w[disabled revoked].include?(owner.status)
+          raise StaleRedemption, "the enrollment owner was suspended while the name server was being queried"
+        end
+
         d = begin
-          upsert_device!(zone, fresh.user, name, rec, enrollment: fresh)
+          upsert_device!(zone, owner, name, rec, enrollment: fresh)
         rescue DeviceNameConflict
           # SEC-24: an established device owns this name. Leave the token
           # pending and surface the collision; the device keeps its keys.
@@ -219,7 +230,18 @@ module Ztlp
       raise NotFound, "no KEY record for #{name}.#{zone.name} on the name server" unless rec
 
       Device.transaction do
-        device = upsert_device!(zone, user, name, rec)
+        # CodeRabbit #7: acquire the OWNER lock before the device write, matching
+        # redemption's owner-to-device order. Without this, pickup/adoption hold
+        # the device lock while waiting for the owner lock held by a concurrent
+        # redemption, which holds the owner lock while waiting for the device
+        # lock — a deadlock MySQL must abort. Both paths now serialize on the
+        # same owner-first order.
+        locked_owner = user ? User.lock.find_by(id: user.id) : nil
+        if locked_owner && %w[disabled revoked].include?(locked_owner.status)
+          raise NotFound, "#{locked_owner.display_name} is #{locked_owner.status}; a suspended user cannot get devices"
+        end
+
+        device = upsert_device!(zone, locked_owner || user, name, rec)
         AuditLog.record!("device.adopt", admin: admin, target: device, status: "ok",
                                          details: { device: device.ns_name, user: user&.username,
                                                     node_id: device.node_id_hex })
@@ -266,6 +288,14 @@ module Ztlp
       result = :published
       # Reload inside the lock to get current owner (assign_owner may have committed while we waited).
       Publisher.serialized_device!(device) do |locked_device|
+        # SEC-125/CodeRabbit #10: a revocation can commit after the repair set
+        # was selected but before this retry takes the row lock. The selected
+        # instance still says "disabled"; the freshly locked row may now be
+        # "revoked". Check the locked row's current status before publishing:
+        # a revoked device's removal is a permanent REVOKE record, never a
+        # republish, so return :revoked instead of attempting publication.
+        next result = :revoked if locked_device.revoked?
+
         # Only republish if the marker is still stale/nil; a newer ACK may have marked it published.
         next result = :already_published unless locked_device.ns_published_at.nil? ||
                                                  locked_device.ns_published_at < locked_device.enrolled_at

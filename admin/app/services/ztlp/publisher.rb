@@ -258,7 +258,9 @@ module Ztlp
         # unsaved owner on purpose) win over the reloaded row. Only the columns
         # the caller actually changed are merged, so a stale cached value on the
         # caller instance can never clobber the fresh row (SEC-124).
-        changed = entity.changes_to_save
+        # changes_to_save holds [old, new] PAIRS, not values: assign_attributes
+        # needs the NEW value of each dirty field (CodeRabbit #5).
+        changed = entity.changes_to_save.transform_values(&:last)
         fresh.assign_attributes(changed) unless changed.empty?
         # Preserve the intentional unsaved-owner workflow: if the caller set user
         # but did not save yet, that association must survive the reload-merge.

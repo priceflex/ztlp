@@ -1,0 +1,32 @@
+# frozen_string_literal: true
+
+# SEC-123 (CodeRabbit #4/#8): the panel reserves the service name "default"
+# as the gateway's FALLBACK authorization name (PolicyEngine.authorize?
+# consults it when no per-service entry matches). A regular service row named
+# "default" would silently widen that fallback: its rules would apply to every
+# backend whose policy entry was omitted.
+#
+# Rows created BEFORE the reservation existed are legacy: the panel cannot
+# rename them (ServicesController#update strips :name) and disabling them runs
+# update!(enabled: false), which the new model validation would reject —
+# leaving the operator stuck. This migration safely retires those rows:
+# disable them and rename them to "retired-default-<id>" (a name no policy
+# rule can match, since the gateway's fallback is exactly "default"). The
+# rules they carried stop applying once disabled, so the fallback narrowing
+# happens in the same migration.
+#
+# The model validation (Service#name_is_not_reserved) keeps rejecting NEW
+# services and renames to "default"; only these legacy rows are retired here.
+class RetireLegacyDefaultServices < ActiveRecord::Migration[7.1]
+  def up
+    Service.where(name: "default").find_each do |svc|
+      svc.update_columns(name: "retired-default-#{svc.id}", enabled: false)
+    end
+  end
+
+  def down
+    # Irreversible by design: the reservation is the point of the change.
+    # Restoring the legacy name would reintroduce the fallback-widening bug.
+    raise ActiveRecord::IrreversibleMigration, "legacy 'default' services are retired permanently (SEC-123)"
+  end
+end

@@ -31,9 +31,17 @@ class Service < ApplicationRecord
   # SEC-123: the gateway reserves the policy name "default" for its FALLBACK
   # authorization. An ordinary service with that name would silently widen the
   # fallback for every backend whose policy entry was omitted, so the name is
-  # rejected on create/update for every gateway kind.
+  # rejected on create and on rename for every gateway kind.
+  #
+  # SEC-123 (legacy rows): a service row ALREADY named "default" (created
+  # before this reservation existed) must stay manageable — the panel cannot
+  # rename it (ServicesController#update strips :name) and disabling it runs
+  # update!(enabled: false). Only the rename INTO "default" is refused; the
+  # legacy row itself keeps its name and stays editable/disablable so an
+  # operator can retire it through the panel.
   def name_is_not_reserved
     return if name.blank? || name != "default"
+    return if persisted? && name_was == "default" # legacy row: keep it manageable
 
     errors.add(:name, "is reserved by the gateway as the fallback policy name and cannot be used for a service")
   end

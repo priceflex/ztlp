@@ -44,6 +44,13 @@ module Ztlp
       end
       zone.groups.order(:name).each { |g| writes << [ g.ns_name, -> { publisher.publish_group!(g, admin: admin) } ] }
       republishable_devices(zone).each do |d|
+        # SEC-125/CodeRabbit #10: a device queued for repair may be revoked
+        # between selection and this write (the 6-hourly cycle selects the
+        # whole set up front). Re-check the current status before publishing:
+        # a revoked device's removal is a permanent REVOKE record, never a
+        # republish, so skip it here too (mirrors publish_owner_stale_retry).
+        next if d.reload.revoked?
+
         writes << [ d.ns_name, -> { publisher.publish_device!(d, admin: admin) } ]
       end
       # GW-KEY-1 fix: renew every reserved gateway KEY so a name reservation (TTL 24 h on the

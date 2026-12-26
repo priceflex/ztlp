@@ -1027,6 +1027,20 @@ enum Commands {
     /// Manage the ZTLP agent daemon
     #[command(subcommand)]
     Agent(AgentCommands),
+
+    /// Inspect identity file sealing status and metadata
+    ///
+    /// Shows the sealing tier (windows-tpm-cng, windows-dpapi, macos-keychain,
+    /// linux-tpm2, linux-machine-hkdf, or legacy-plaintext) and hardware-key
+    /// status for an identity file.
+    #[command(after_help = "EXAMPLES:\n  \
+            ztlp identity status\n  \
+            ztlp identity status --path ~/.ztlp/identity.json\n  \
+            ztlp identity status --json")]
+    Identity {
+        #[command(subcommand)]
+        command: IdentityCommands,
+    },
 }
 
 /// Agent daemon management subcommands.
@@ -1193,6 +1207,29 @@ enum AgentCommands {
         /// Path to the root CA cert (default: ~/.ztlp/ca/root.pem).
         #[arg(long)]
         cert: Option<PathBuf>,
+    },
+}
+
+/// Identity inspection subcommands.
+#[derive(Subcommand)]
+enum IdentityCommands {
+    /// Show identity file sealing status and metadata
+    ///
+    /// Displays the sealing tier (windows-tpm-cng, windows-dpapi, macos-keychain,
+    /// linux-tpm2, linux-machine-hkdf, or legacy-plaintext) and hardware-key
+    /// status for an identity file.
+    #[command(after_help = "EXAMPLES:\n  \
+            ztlp identity status\n  \
+            ztlp identity status --path ~/.ztlp/identity.json\n  \
+            ztlp identity status --json")]
+    Status {
+        /// Path to identity file (default: ~/.ztlp/identity.json)
+        #[arg(long)]
+        path: Option<PathBuf>,
+
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -2802,6 +2839,92 @@ fn cmd_keygen(
         c_cyan("Ed25519 Public:"),
         hex::encode(&ed25519_public[..])
     );
+
+    Ok(())
+}
+
+/// `ztlp identity status` — Show identity file sealing status and metadata
+fn cmd_identity_status(
+    path: Option<&PathBuf>,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use ztlp_proto::identity_store::inspect_identity_file;
+
+    // Default to ~/.ztlp/identity.json if no path specified
+    let identity_path = match path {
+        Some(p) => p.clone(),
+        None => {
+            let ztlp_dir = get_ztlp_dir()?;
+            ztlp_dir.join("identity.json")
+        }
+    };
+
+    let inspection = match inspect_identity_file(&identity_path)? {
+        Some(insp) => insp,
+        None => {
+            if json {
+                let output = serde_json::json!({
+                    "error": "identity file not found",
+                    "path": identity_path.display().to_string(),
+                });
+                println!("{}", serde_json::to_string_pretty(&output)?);
+            } else {
+                eprintln!(
+                    "{} Identity file not found: {}",
+                    c_yellow("warning:"),
+                    identity_path.display()
+                );
+            }
+            return Ok(());
+        }
+    };
+
+    if json {
+        let output = serde_json::json!({
+            "path": identity_path.display().to_string(),
+            "envelope_version": inspection.envelope_version,
+            "sealer": inspection.sealer_name,
+            "is_encrypted": inspection.is_encrypted,
+            "is_hardware_sealed": inspection.is_hardware_sealed,
+        });
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        eprintln!("{}", c_bold("Identity File Status"));
+        eprintln!("  {}: {}", c_cyan("Path"), identity_path.display());
+        eprintln!(
+            "  {}: {}",
+            c_cyan("Sealing Tier"),
+            if inspection.is_encrypted {
+                inspection.sealer_name.clone()
+            } else {
+                "legacy-plaintext".to_string()
+            }
+        );
+        eprintln!(
+            "  {}: {}",
+            c_cyan("Encrypted"),
+            if inspection.is_encrypted { "yes" } else { "no" }
+        );
+        eprintln!(
+            "  {}: {}",
+            c_cyan("Hardware-Sealed"),
+            if inspection.is_hardware_sealed {
+                "yes"
+            } else {
+                "no"
+            }
+        );
+
+        if !inspection.is_encrypted {
+            eprintln!(
+                "\n{}",
+                c_yellow(
+                    "Warning: This identity file is stored as plaintext JSON. \
+                     Run any ztlp command that loads it to migrate to encrypted storage."
+                )
+            );
+        }
+    }
 
     Ok(())
 }
@@ -16685,6 +16808,10 @@ format. Use only while upgrading peers."
             #[cfg(not(unix))]
             AgentCommands::Install { binary } => cmd_agent_install_windows(binary).await,
             AgentCommands::Uninstall => cmd_agent_uninstall().await,
+        },
+
+        Commands::Identity { command } => match command {
+            IdentityCommands::Status { path, json } => cmd_identity_status(path.as_ref(), *json),
         },
     };
 

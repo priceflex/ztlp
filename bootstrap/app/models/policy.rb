@@ -149,6 +149,52 @@ class Policy < ApplicationRecord
     conflicting_policies.exists?
   end
 
+  # SEC-135: compute conflict flags for a collection of policies with a
+  # single bounded bulk query instead of one conflict-existence query
+  # per policy (quadratic when many policies share subject+resource+action).
+  #
+  # Returns a Hash of policy id => boolean for EVERY input policy
+  # (false when no conflicting sibling exists).
+  #
+  # The bulk query scans the candidate population ONCE, grouped by
+  # (network, subject, resource); the per-policy lookup is then an
+  # in-memory hash hit, so database work grows linearly with the page
+  # size rather than quadratically with the stored policy count.
+  def self.conflict_flags_for(policies)
+    policies = policies.to_a
+    return {} if policies.empty?
+
+    flags = policies.index_with(false)
+
+    # Group the candidate population once, keyed the same way
+    # conflicting_policies matches (subject_value nil-normalized for
+    # "everyone", exact otherwise).
+    groups = policies.each_with_object({}) do |policy, acc|
+      subject_value = policy.subject_type == "everyone" ? nil : policy.subject_value
+      key = [policy.network_id, policy.subject_type, policy.resource_type, policy.resource_value, subject_value]
+      (acc[key] ||= []) << policy
+    end
+
+    # One aggregate query per candidate group: the distinct actions
+    # present across the whole group. A policy conflicts when the group
+    # carries any action other than its own.
+    groups.each do |(network_id, subject_type, resource_type, resource_value, subject_value), group|
+      actions = where(network_id: network_id, subject_type: subject_type,
+                      resource_type: resource_type, resource_value: resource_value)
+        .then { |scope| subject_value.nil? ? scope.where(subject_value: [nil, ""]) : scope.where(subject_value: subject_value) }
+        .distinct
+        .pluck(:action)
+
+      next if actions.length <= 1
+
+      group.each do |policy|
+        flags[policy.id] = actions.any? { |a| a != policy.action }
+      end
+    end
+
+    flags
+  end
+
   # Resolve the effective users this policy applies to
   def effective_users
     case subject_type

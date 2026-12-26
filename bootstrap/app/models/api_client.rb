@@ -30,6 +30,14 @@ class ApiClient < ApplicationRecord
 
   scope :active, -> { where(active: true) }
 
+  # SEC-141: independently revocable per-client credential. Each client
+  # gets its own secret (hex, 64 chars) so deactivating one row cannot
+  # be bypassed by another client in the same zone still holding the
+  # shared per-zone secret. `secret_hex` is nil for legacy rows that
+  # have not been rotated yet — those fall back to the shared zone
+  # secret in the authenticator until an operator rotates them.
+  before_validation :ensure_secret_hex, on: :create
+
   # Lookup helper for the authenticator. Returns nil on miss; lets the
   # caller render a single "unauthorized" response without leaking
   # whether the (zone, name) was unknown vs. inactive.
@@ -39,9 +47,43 @@ class ApiClient < ApplicationRecord
     where(zone: zone, name: name, active: true).first
   end
 
+  # SEC-141: the credential this client signs with. Nil means "not yet
+  # provisioned" — the caller falls back to the legacy shared zone
+  # secret. Never nil for rows created after the secret_hex column.
+  def signing_secret
+    secret_hex
+  end
+
+  # SEC-141: rotate this client's credential. Returns the new hex
+  # secret. The old secret stops verifying immediately.
+  def rotate_secret!
+    update!(secret_hex: self.class.generate_secret_hex)
+    secret_hex
+  end
+
+  # SEC-141: hex secret generator (64 hex chars = 32 bytes).
+  def self.generate_secret_hex
+    SecureRandom.hex(32)
+  end
+
   # Bump `last_used_at` to mark a successful auth. Wrapped so the
   # authenticator doesn't have to know about the column.
   def touch_last_used!
     update_column(:last_used_at, Time.current)
+  end
+
+  # SEC-142: keep the authenticator's zone-slug collision cache fresh
+  # when zone-bearing rows change.
+  after_commit :reset_zone_slug_cache, on: %i[create update destroy]
+
+  private
+
+  def ensure_secret_hex
+    return if secret_hex.present?
+    self.secret_hex = self.class.generate_secret_hex
+  end
+
+  def reset_zone_slug_cache
+    Ztlp::ApiAuthenticator.reset_configured_zone_names!
   end
 end

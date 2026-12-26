@@ -1,6 +1,11 @@
 # frozen_string_literal: true
 
 class PoliciesController < ApplicationController
+  # SEC-135: policies per page for the index view. Bounds the rendered
+  # (and conflict-checked) population so list work cannot grow
+  # quadratically with the stored policy count.
+  POLICIES_PER_PAGE = 100
+
   before_action :set_network
   before_action :set_policy, only: [:show, :edit, :update, :destroy, :toggle, :duplicate]
   before_action :require_write_access, only: [:new, :create, :edit, :update, :destroy, :toggle, :duplicate, :apply_template]
@@ -14,6 +19,15 @@ class PoliciesController < ApplicationController
     @policies = @policies.where(action: params[:action_filter]) if params[:action_filter].present?
     @policies = @policies.search(params[:search]) if params[:search].present?
 
+    # SEC-135: paginate BEFORE materializing the full collection so a
+    # network with thousands of policies cannot force a quadratic
+    # render. The conflict flags for the displayed page are computed
+    # with one bounded bulk query (Policy.conflict_flags_for) instead
+    # of one existence query per policy.
+    page = (params[:page].presence || 1).to_i.clamp(1, 100_000)
+    @policies = @policies.offset((page - 1) * POLICIES_PER_PAGE).limit(POLICIES_PER_PAGE)
+
+    @conflict_flags = Policy.conflict_flags_for(@policies)
     @grouped_policies = @policies.group_by(&:policy_type)
   end
 

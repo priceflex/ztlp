@@ -126,7 +126,7 @@
                 <% if policy.expired? %>
                   <span class="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium bg-yellow-100 text-yellow-800">Expired</span>
                 <% end %>
-                <% if policy.has_conflicts? %>
+                <% if @conflict_flags[policy.id] %>
                   <span class="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium bg-yellow-100 text-yellow-800" title="Conflicting policies exist">⚠️ Conflict</span>
                 <% end %>
               </div>

@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[7.1].define(version: 2026_06_07_040000) do
+ActiveRecord::Schema[7.1].define(version: 2026_12_25_010000) do
   create_table "admin_users", force: :cascade do |t|
     t.string "email", null: false
     t.string "name", null: false
@@ -56,7 +56,9 @@ ActiveRecord::Schema[7.1].define(version: 2026_06_07_040000) do
     t.datetime "last_used_at"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.string "secret_hex"
     t.index ["active"], name: "index_api_clients_on_active"
+    t.index ["secret_hex"], name: "index_api_clients_on_secret_hex", unique: true
     t.index ["zone", "name"], name: "index_api_clients_on_zone_and_name", unique: true
   end
 
@@ -285,9 +287,11 @@ ActiveRecord::Schema[7.1].define(version: 2026_06_07_040000) do
     t.datetime "ztlp_tunnel_checked_at"
     t.text "gateway_backends"
     t.text "gateway_policies"
+    t.boolean "shared_infrastructure", default: false, null: false
     t.index ["network_id", "hostname"], name: "index_machines_on_network_id_and_hostname", unique: true
     t.index ["network_id", "ip_address"], name: "index_machines_on_network_id_and_ip_address", unique: true
     t.index ["network_id"], name: "index_machines_on_network_id"
+    t.index ["shared_infrastructure"], name: "index_machines_on_shared_infrastructure"
   end
 
   create_table "networks", force: :cascade do |t|

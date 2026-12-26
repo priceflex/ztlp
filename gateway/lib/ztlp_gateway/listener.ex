@@ -164,8 +164,12 @@ defmodule ZtlpGateway.Listener do
   defp maybe_start_new_session(data, {ip, port} = client_addr, state) do
     case Config.get(:legacy_udp_handshakes) do
       :allow ->
+        # [CodeRabbit #2 fix] Propagate the updated Listener state through the
+        # :allow branch. start_new_session may add pending entries (for new
+        # sessions) or leave state unchanged (for retransmissions/rejections).
+        # Returning the original state would discard the pending entry, allowing
+        # unbounded unauthenticated sessions from a single source (CWE-770).
         start_new_session(data, client_addr, state)
-        state
 
       :refuse ->
         refused = Map.get(state, :legacy_refused, 0) + 1
@@ -188,39 +192,36 @@ defmodule ZtlpGateway.Listener do
     current = SessionRegistry.count()
     max = Config.get(:max_sessions)
 
-    if current < max do
-      # [SEC-159 fix] Do NOT terminate an existing session solely because a
-      # HELLO prefix arrived from a matching source tuple. UDP source addresses
-      # are not authenticated, so an off-path attacker who spoofs a client's
-      # {ip, port} could destroy that client's active session (routing entry +
-      # process) before any authentication happens.
-      #
-      # [review #4/#12/#12b fix] The replacement lifecycle:
-      #   1. Retransmitted HELLO with a SessionID that is ALREADY registered is
-      #      recognized as a retry: resend the pending session's HELLO_ACK and
-      #      do NOT start a replacement child.
-      #   2. A fresh HELLO (new/zero SessionID) from the same source is treated
-      #      as a pending replacement: the old session stays intact, but pending
-      #      replacements are bounded per UDP source (CWE-770).
-      #   3. The old session is retired only after the replacement authenticates
-      #      (see Session.handle_handshake_msg3 — notify_listener_replacement).
-      case Packet.extract_session_id(packet_data) do
-        {:ok, sid} ->
-          case SessionRegistry.lookup(sid) do
-            {:ok, old_pid} ->
-              resend_hello_ack(old_pid, packet_data, client_addr)
-              state
+    # [CodeRabbit #1 fix] Check for retransmitted HELLO BEFORE capacity check.
+    # A retransmitted HELLO for an already-registered SessionID does not need
+    # capacity (resend_hello_ack just casts to the existing session), so the
+    # lookup must happen before the max_sessions check.
+    case Packet.extract_session_id(packet_data) do
+      {:ok, sid} ->
+        case SessionRegistry.lookup(sid) do
+          {:ok, old_pid} ->
+            # Retransmitted HELLO for existing session: resend HELLO_ACK
+            resend_hello_ack(old_pid, packet_data, client_addr)
+            state
 
-            :error ->
+          :error ->
+            # New session: enforce capacity limit
+            if current < max do
               start_replacement(packet_data, client_addr, state)
-          end
+            else
+              Logger.warning("[Listener] Max sessions (#{max}) reached, rejecting HELLO")
+              state
+            end
+        end
 
-        _ ->
+      _ ->
+        # New session (no SessionID or invalid): enforce capacity limit
+        if current < max do
           start_replacement(packet_data, client_addr, state)
-      end
-    else
-      Logger.warning("[Listener] Max sessions (#{max}) reached, rejecting HELLO")
-      state
+        else
+          Logger.warning("[Listener] Max sessions (#{max}) reached, rejecting HELLO")
+          state
+        end
     end
   end
 

@@ -817,7 +817,12 @@ defmodule ZtlpGateway.Session do
         peer_rwnd_bytes: @default_peer_rwnd * @max_payload_bytes,
         # Sticky flag: set true on the first FRAME_ACK_V2 received. Once
         # true, a session never downgrades back to V1.
-        peer_uses_v2: false
+        peer_uses_v2: false,
+        # [CodeRabbit #3 fix] Cache the serialized HELLO_ACK for retransmission.
+        # On first send, we store the exact bytes so retries resend the same
+        # response instead of generating a fresh msg2 (which would advance the
+        # handshake transcript and produce an incompatible response).
+        hello_ack_cache: nil
       }
       |> Map.merge(rekey_state)
 
@@ -880,14 +885,25 @@ defmodule ZtlpGateway.Session do
         "[Session] Resending HELLO_ACK for retransmitted HELLO from #{inspect(client_addr)} (Greptile P1 fix)"
       )
 
-      # Rebuild the HELLO_ACK from the current handshake state and resend
-      {_hs, msg2_bytes} = Handshake.create_msg2(state.handshake)
-      response = Packet.build_hello_ack(state.session_id, msg2_bytes)
-      result = send_udp(state, response)
+      # [CodeRabbit #3 fix] Resend the cached HELLO_ACK instead of calling
+      # Handshake.create_msg2/2 again. Calling create_msg2 generates a fresh
+      # ephemeral keypair and advances the handshake transcript, producing an
+      # incompatible response that the client cannot use. The cached bytes are
+      # the exact response sent initially, so the client's retry will succeed.
+      case state.hello_ack_cache do
+        nil ->
+          # Fallback: cache not populated (should not happen after fix)
+          Logger.warning(
+            "[Session] HELLO_ACK cache missing for session #{Base.encode16(state.session_id)}, cannot resend"
+          )
 
-      Logger.info(
-        "[Session] Resent msg2 (#{byte_size(response)} bytes) to #{inspect(state.client_addr)}, result=#{inspect(result)}"
-      )
+        response ->
+          result = send_udp(state, response)
+
+          Logger.info(
+            "[Session] Resent msg2 (#{byte_size(response)} bytes) to #{inspect(state.client_addr)}, result=#{inspect(result)}"
+          )
+      end
     end
 
     {:noreply, state}
@@ -1616,7 +1632,9 @@ defmodule ZtlpGateway.Session do
               "[Session] Sent msg2 (#{byte_size(response)} bytes) to #{inspect(state.client_addr)}, result=#{inspect(result)}"
             )
 
-            {:noreply, %{state | handshake: hs, phase: :awaiting_msg3}}
+            # [CodeRabbit #3 fix] Cache the serialized HELLO_ACK so retries
+            # resend the exact same bytes instead of regenerating msg2.
+            {:noreply, %{state | handshake: hs, phase: :awaiting_msg3, hello_ack_cache: response}}
         end
 
       _ ->

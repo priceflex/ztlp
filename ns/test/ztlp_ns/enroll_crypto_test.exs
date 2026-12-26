@@ -19,7 +19,14 @@ defmodule ZtlpNs.EnrollCryptoTest do
     RESP_KEY        = BLAKE2s("ztlp-enroll-0x27-resp" || SHARED || EPHEMERAL_PUB || NS_ED25519_PUB)
   """
 
-  use ExUnit.Case, async: true
+  # CodeRabbit #6: This test mutates the application-wide enrollment secret
+  # and resets shared enrollment tables in setup. Running it async can overlap
+  # YamlConfigComponentAuthTest, whose cleanup restores the entire application
+  # environment. That cleanup can replace the secret after this test signs its
+  # token but before the server validates it, causing an intermittent
+  # enrollment failure. Set async: false to serialize this module with the
+  # rest of the suite.
+  use ExUnit.Case, async: false
 
   alias ZtlpNs.EnrollCrypto
 
@@ -296,13 +303,13 @@ defmodule ZtlpNs.EnrollCryptoTest do
       {:ok, sock} = :gen_udp.open(0, [:binary, {:active, false}])
       :ok = :gen_udp.send(sock, {127, 0, 0, 1}, ZtlpNs.Server.port(), tampered)
 
-      # Wait a short time; if no reply arrives, the test passes.
-      receive do
-        {:udp, _, _, _, _} ->
-          flunk("tampered packet should be silently dropped, but a reply arrived")
-      after
-        500 -> :ok
-      end
+      # CodeRabbit #3/#7: a passive socket ({:active, false}) does NOT deliver
+      # {:udp, ...} mailbox messages — packets arrive only through
+      # :gen_udp.recv. The old `receive do {:udp, ...}` check therefore passed
+      # even when the server replied. Read from the socket with a 500ms timeout
+      # and assert a timeout instead. This also detects the empty datagram the
+      # server's failure path used to send before the silent-drop fix.
+      assert {:error, :timeout} = :gen_udp.recv(sock, 0, 500)
 
       :gen_udp.close(sock)
     end

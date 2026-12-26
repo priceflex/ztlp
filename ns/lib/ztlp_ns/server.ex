@@ -137,12 +137,19 @@ defmodule ZtlpNs.Server do
               # the rate-limit / oversized-packet silent-drop policy).
               try do
                 reply = process_query(data, {ip, port, socket})
-                # Amplification prevention: for unauthenticated name queries
-                # (0x01), cap response size to request size. Pubkey queries
-                # (0x05) are exempt — they require knowledge of a valid
-                # 32-byte key and are not viable amplification vectors.
-                reply = maybe_truncate_reply(data, reply, request_size)
-                :gen_udp.send(socket, ip, port, reply)
+                
+                # SEC-226 silent-drop contract: an empty reply (<<>> from rejected
+                # encrypted enroll packets) means DO NOT SEND a datagram. An empty
+                # UDP packet is still a reply and would defeat the silent-drop
+                # policy. Skip the send when the handler explicitly drops.
+                if byte_size(reply) > 0 do
+                  # Amplification prevention: for unauthenticated name queries
+                  # (0x01), cap response size to request size. Pubkey queries
+                  # (0x05) are exempt — they require knowledge of a valid
+                  # 32-byte key and are not viable amplification vectors.
+                  reply = maybe_truncate_reply(data, reply, request_size)
+                  :gen_udp.send(socket, ip, port, reply)
+                end
               rescue
                 e ->
                   StructuredLog.debug(
@@ -523,7 +530,7 @@ defmodule ZtlpNs.Server do
     <<0x14, 0x03, 0x03>>
   end
 
-  # SEC-226 (SEC-73 + SEC-89): Encrypted enrollment (0x26) — the authenticated
+  #  SEC-226 (SEC-73 + SEC-89): Encrypted enrollment (0x26) — the authenticated
   # encrypted twin of 0x07. The client wraps the EXACT 0x07 body in a
   # ChaCha20-Poly1305 envelope negotiated against this NS's Ed25519
   # registration key (ephemeral X25519 ECDH via the Ed25519->Montgomery
@@ -535,7 +542,10 @@ defmodule ZtlpNs.Server do
   # above; 0x24/0x25 are the gateway federation wire protocol. 0x26/0x27 are
   # unused on this UDP wire protocol (see ZtlpNs.EnrollCrypto).
   defp process_query(<<0x26, _rest::binary>> = packet, _source) do
-    handle_encrypted_enroll(packet)
+    case handle_encrypted_enroll(packet) do
+      {:ok, response} -> response
+      :drop -> <<>>  # Silent drop for rejected packets
+    end
   end
 
   # Malformed query → invalid response
@@ -544,8 +554,10 @@ defmodule ZtlpNs.Server do
   # ── Encrypted Enrollment Helpers (SEC-226) ─────────────────────────
 
   # Decrypt a 0x26 ENCRYPTED_ENROLL packet, run the legacy 0x07 enrollment on
-  # the recovered body, and seal the 0x08 reply back as 0x27. Returns the full
-  # 0x27 wire packet, or an empty binary (silent drop) on any failure.
+  # the recovered body, and seal the 0x08 reply back as 0x27. Returns
+  # {:ok, packet} with the full 0x27 wire packet, or :drop for a silent drop
+  # (auth failure, missing key material, or unexpected enrollment shape). A
+  # dropped request MUST produce no datagram — never an empty one.
   defp handle_encrypted_enroll(packet) do
     ns_seed = registration_seed()
 
@@ -553,48 +565,43 @@ defmodule ZtlpNs.Server do
       ns_pub = EnrollCrypto.ed25519_public_from_seed(ns_seed)
 
       with {:ok, body} <- EnrollCrypto.open_encrypted_enroll_request(packet, ns_seed),
-           {:ok, eph_pub} <- eph_pub_of(packet) do
-        # Run the UNCHANGED 0x07 enrollment logic on the recovered body.
-        case Enrollment.process_enroll(body) do
-          <<0x08, _::binary>> = resp_body ->
-            # Reuse the request's nonce for the reply (the client needs it to
-            # open the 0x27; reusing it is safe because the response key and
-            # AAD differ from the request's).
-            case nonce_of(packet) do
-              {:ok, nonce} ->
-                case EnrollCrypto.seal_encrypted_enroll_response(eph_pub, ns_pub, ns_seed, resp_body, nonce) do
-                  {:ok, pkt} ->
-                    pkt
+           {:ok, eph_pub} <- eph_pub_of(packet),
+           {:ok, resp_body} <- enrollment_reply(body) do
+        # CodeRabbit #4 (fresh response nonce): generate a NEW random nonce
+        # per sealed response instead of reusing the request nonce. Enrollment
+        # state can change the response body, and ChaCha20-Poly1305 requires
+        # nonce uniqueness under one key even across distinct seal operations.
+        # The response packet carries its nonce (the Rust reader reads it from
+        # the packet), so a fresh nonce is fully compatible with clients.
+        nonce = :crypto.strong_rand_bytes(12)
 
-                  {:error, _} ->
-                    <<>>
-                end
-
-              :error ->
-                <<>>
-            end
-
-          _other ->
-            # Enrollment returned a non-0x08 shape (shouldn't happen); drop.
-            <<>>
+        case EnrollCrypto.seal_encrypted_enroll_response(eph_pub, ns_pub, ns_seed, resp_body, nonce) do
+          {:ok, pkt} -> {:ok, pkt}
+          {:error, _} -> :drop
         end
       else
-        _ -> <<>>
+        _ -> :drop
       end
     else
-      <<>>
+      :drop
     end
+  end
+
+  # Run the unchanged 0x07 enrollment logic on the recovered body. Only the
+  # 0x08 success shape is re-sealed and returned; every other shape (or a
+  # crash inside enrollment) is a silent drop.
+  defp enrollment_reply(body) do
+    case Enrollment.process_enroll(body) do
+      <<0x08, _::binary>> = resp -> {:ok, resp}
+      _ -> :drop
+    end
+  rescue
+    _ -> :drop
   end
 
   # Extract the client's ephemeral public key (bytes 1..33) from a 0x26 packet.
   defp eph_pub_of(<<0x26, eph_pub::binary-size(32), _::binary>>), do: {:ok, eph_pub}
   defp eph_pub_of(_), do: :error
-
-  # Extract the 12-byte nonce from a 0x26 packet (bytes 33..45).
-  defp nonce_of(<<0x26, _eph::binary-size(32), nonce::binary-size(12), _::binary>>),
-    do: {:ok, nonce}
-
-  defp nonce_of(_), do: :error
 
   # The NS's Ed25519 registration seed (32 bytes). The registration private key
   # in Application.env is OTP's 64-byte Ed25519 private key; its first 32 bytes

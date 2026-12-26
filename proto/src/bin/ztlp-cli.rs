@@ -11562,9 +11562,15 @@ async fn gateway_enroll_exchange(
         _ => 0,
     };
     // Decrypt the 0x27 reply back into the plaintext 0x08 body that
-    // gateway_enroll_outcome/0x07 mapping already understands. On any decrypt
-    // failure fall back to the raw bytes (the outcome mapper will report an
-    // unexpected reply rather than crash).
+    // gateway_enroll_outcome/0x07 mapping already understands.
+    //
+    // CodeRabbit #1/#8: when `token.ns_key` is present (the pinned-key path),
+    // a failed `open_encrypted_enroll_response` is an authentication failure
+    // and MUST NOT fall back to parsing the raw bytes. A plaintext `0x08 0x00`
+    // reply would otherwise map to `Reserved` and exit successfully, making
+    // enrollment appear successful even when no reservation was saved. Return
+    // an error instead. Keep raw-response handling only for the unpinned legacy
+    // path (no `ns_key`).
     let decrypted: Vec<u8> = match (received, eph_pub, eph_scalar, token.ns_key) {
         (n, Some(pub_), Some(scalar), Some(ns_key)) if n > 0 => {
             ztlp_proto::enroll_crypto::open_encrypted_enroll_response(
@@ -11573,7 +11579,7 @@ async fn gateway_enroll_exchange(
                 &scalar,
                 &ns_key,
             )
-            .unwrap_or_else(|_| buf[..n].to_vec())
+            .map_err(|e| format!("encrypted enrollment response verification failed: {e}"))?
         }
         (n, _, _, _) if n > 0 => buf[..n].to_vec(),
         _ => vec![],

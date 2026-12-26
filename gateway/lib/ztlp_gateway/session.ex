@@ -662,6 +662,25 @@ defmodule ZtlpGateway.Session do
   end
 
   @doc """
+  Child specification for Session processes.
+
+  Uses `restart: :temporary` to ensure that when a Session exits normally
+  (e.g., empty-payload HELLO rejection), it does not restart. This prevents
+  the per-source pending limit bypass where a restarted session would skip
+  Listener's pending insertion logic, allowing fresh SessionIDs to exhaust
+  the restart budget and terminate other sessions.
+  """
+  @spec child_spec(map()) :: Supervisor.child_spec()
+  def child_spec(opts) do
+    %{
+      id: __MODULE__,
+      start: {__MODULE__, :start_link, [opts]},
+      restart: :temporary,
+      type: :worker
+    }
+  end
+
+  @doc """
   Deliver a packet to this session for processing.
 
   Called by the Listener after Layer 1+2 admission passes.

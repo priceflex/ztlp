@@ -279,20 +279,6 @@ defmodule ZtlpRelay.MeshManagerTest do
       catch
         :exit, _ -> :ok
       end
-    after
-      # Restore the registry for subsequent tests (the outer setup/0 only
-      # runs once for the module).
-      case Process.whereis(ZtlpRelay.RelayRegistry) do
-        nil ->
-          try do
-            {:ok, _reg_pid} = RelayRegistry.start_link(sweep_interval_ms: 60_000_000)
-          catch
-            _, _ -> :ok
-          end
-
-        _pid ->
-          :ok
-      end
     end
   end
 

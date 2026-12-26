@@ -136,8 +136,12 @@ echo -e "${CYAN}3.${NC} Committing version bump..."
 if [[ "$DRY_RUN" == "false" ]]; then
     git add proto/Cargo.toml
     git add proto/Cargo.lock 2>/dev/null || true  # may be .gitignored
-    git -c user.name="Steven Price" -c user.email="steve@techrockstars.com" commit -m "Release ${TAG}" --quiet
-    echo -e "  ${GREEN}✓${NC} Committed"
+    if git diff --cached --quiet; then
+        echo -e "  ${GREEN}✓${NC} Manifest and lockfile already at ${VERSION} — nothing to commit"
+    else
+        git -c user.name="Steven Price" -c user.email="steve@techrockstars.com" commit -m "Release ${TAG}" --quiet
+        echo -e "  ${GREEN}✓${NC} Committed"
+    fi
 else
     echo "  (dry run — skipping)"
 fi

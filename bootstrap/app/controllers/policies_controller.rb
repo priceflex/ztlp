@@ -30,6 +30,14 @@ class PoliciesController < ApplicationController
     page = (params[:page].presence || 1).to_i.clamp(1, 100_000)
     total_count = @policies.count
     @total_pages = [((total_count + POLICIES_PER_PAGE - 1) / POLICIES_PER_PAGE), 1].max
+
+    # CodeRabbit #215: clamp the requested page to @total_pages after
+    # counting filtered results. If a concurrent session removes matches
+    # and leaves fewer pages than the requested page, clamp to the last
+    # available page so the user sees data instead of an empty list with
+    # no pagination controls.
+    page = [page, @total_pages].min
+
     @current_page = page
     @policies = @policies.order(:policy_type, :name, :id)
     @policies = @policies.offset((page - 1) * POLICIES_PER_PAGE).limit(POLICIES_PER_PAGE)

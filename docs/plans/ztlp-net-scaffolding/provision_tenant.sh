@@ -114,16 +114,17 @@ echo "[*] Stack definition saved."
 # The `expires` field is hardcoded to 1 hour from now.
 TOKEN_ID=$(openssl rand -hex 4)
 EXPIRES=$(date -d "+1 hour" +%s)
-# SEC-148: Use HTTPS and validate discovery responses. The curl commands fetch
-# the public IP of the provisioning host, but an on-path attacker could
-# substitute a different address. We validate the response is a single valid IP
-# before embedding it in the enrollment URI. In production, use certificate-
-# verified HTTPS and namespace key pinning.
-NS_IP=$(curl -s https://ifconfig.me 2>/dev/null || curl -s http://ifconfig.me 2>/dev/null || echo "")
+# SEC-148: HTTPS only — no plaintext fallback. An on-path attacker could
+# substitute a malicious IP via unauthenticated HTTP. Fail closed if HTTPS
+# discovery fails. Operators can set ZTLP_NS_IP to bypass discovery.
+NS_IP="${ZTLP_NS_IP:-}"
+if [[ -z "$NS_IP" ]]; then
+    NS_IP=$(curl -fsS https://ifconfig.me 2>/dev/null) || NS_IP=""
+fi
 if [[ ! "$NS_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "[!] WARNING: Could not determine valid public IP for NS discovery" >&2
-    echo "    Falling back to localhost. Set ZTLP_NS_IP environment variable to override." >&2
-    NS_IP="127.0.0.1"
+    echo "[!] ERROR: Could not determine valid public IP for NS discovery." >&2
+    echo "    Provisioning stopped. Set ZTLP_NS_IP environment variable to override." >&2
+    exit 1
 fi
 RELAY_IP="$NS_IP"  # Same host for this scaffold
 URI="ztlp://enroll/?zone=$TENANT_DOMAIN&ns=$NS_IP:$NS_PORT&relay=$RELAY_IP:$RELAY_PORT&token=$TOKEN_ID&expires=$EXPIRES"

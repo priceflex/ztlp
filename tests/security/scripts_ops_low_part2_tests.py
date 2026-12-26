@@ -28,7 +28,7 @@ class TestLowOpsPart2Security(unittest.TestCase):
     """Test all 13 LOW security fixes."""
 
     def setUp(self):
-        self.wt = Path('/home/trs/ztlp-wt-low-ops2')
+        self.wt = Path(__file__).resolve().parents[2]
 
     def test_sec129_predictable_benchmark_dir_fixed(self):
         """SEC-129: bench/debug_fullstack_single_stream.sh uses mktemp -d."""
@@ -92,14 +92,17 @@ class TestLowOpsPart2Security(unittest.TestCase):
         content = path.read_text()
         # Find the log_message method
         self.assertIn('def log_message', content, "SEC-151: log_message should exist")
-        # Verify it uses some form of escaping (repr, json.dumps, or manual escape)
-        log_section = content[content.find('def log_message'):content.find('def log_message')+500]
-        has_escaping = ('repr(' in log_section or 
-                       'json.dumps' in log_section or
-                       'escape' in log_section or
-                       'sanitize' in log_section)
-        self.assertTrue(has_escaping, 
-                       "SEC-151: Should escape control characters in log output")
+        # Verify it actually escapes/sanitizes — look for safe_msg = repr(...)
+        method_start = content.find('def log_message')
+        rest = content[method_start:]
+        next_def = re.search(r'\n    def |\nclass ', rest[20:])
+        method_body = rest[:next_def.start() + 20] if next_def else rest[:800]
+        self.assertTrue(
+            re.search(r'safe_msg\s*=\s*repr\(fmt\s*%\s*args\)', method_body),
+            "SEC-151: log_message should call repr() on fmt % args")
+        self.assertTrue(
+            'print(' in method_body and 'safe_msg' in method_body,
+            "SEC-151: log_message should use safe_msg in print output")
 
     def test_sec152_unescaped_paths_fixed(self):
         """SEC-152: examples/whoami/app.py escapes control chars in path logs."""
@@ -109,14 +112,15 @@ class TestLowOpsPart2Security(unittest.TestCase):
         content = path.read_text()
         # Find the stderr.write that logs the path
         self.assertIn('sys.stderr.write', content, "SEC-152: Should have stderr logging")
-        # Verify path is escaped (using repr or similar)
-        path_log_section = content[content.find('path = self.path'):content.find('sys.stderr.write', content.find('path = self.path'))+300]
-        # Should have repr(path) or similar escaping
-        has_escaping = ('repr(' in path_log_section or 
-                       'html.escape' in path_log_section or
-                       'escape' in path_log_section)
-        self.assertTrue(has_escaping, 
-                       "SEC-152: Should escape control characters in path")
+        # Verify path is escaped — the write call must use a safe variable that was escaped with repr()
+        path_log_section = content[content.find('sys.stderr.write'):content.find('sys.stderr.write')+400]
+        # Check for the pattern: safe_path = repr(path) followed by stderr.write using safe_path
+        self.assertTrue(
+            re.search(r'safe_path\s*=\s*repr\(path\)', content),
+            "SEC-152: Should call repr(path) to create safe_path")
+        self.assertTrue(
+            re.search(r'sys\.stderr\.write\([^)]*safe_path', path_log_section),
+            "SEC-152: sys.stderr.write should use safe_path (escaped with repr)")
 
     def test_sec145_writable_storage_fixed(self):
         """SEC-145: demo/ship-cloud-demo.sh restricts credential directory permissions."""
@@ -159,14 +163,17 @@ class TestLowOpsPart2Security(unittest.TestCase):
         content = path.read_text()
         # Find log_message method
         self.assertIn('def log_message', content, "SEC-147: log_message should exist")
-        # Verify escaping is applied (repr, json.dumps, or manual)
-        log_section = content[content.find('def log_message'):content.find('def log_message')+500]
-        has_escaping = ('repr(' in log_section or 
-                       'json.dumps' in log_section or
-                       'escape' in log_section or
-                       'sanitize' in log_section)
-        self.assertTrue(has_escaping,
-                       "SEC-147: Should escape control characters in request logs")
+        # Verify escaping is actually called in the method body — look for safe_msg = repr(...)
+        method_start = content.find('def log_message')
+        rest = content[method_start:]
+        next_def = re.search(r'\n    def |\nclass ', rest[20:])
+        method_body = rest[:next_def.start() + 20] if next_def else rest[:800]
+        self.assertTrue(
+            re.search(r'safe_msg\s*=\s*repr\(format\s*%\s*args\)', method_body),
+            "SEC-147: log_message should call repr() on format % args")
+        self.assertTrue(
+            'sys.stdout.write' in method_body and 'safe_msg' in method_body,
+            "SEC-147: log_message should use safe_msg in stdout.write")
 
     def test_sec148_http_discovery_validated(self):
         """SEC-148: provision_tenant.sh validates discovery responses."""
@@ -174,17 +181,14 @@ class TestLowOpsPart2Security(unittest.TestCase):
         self.assertTrue(path.exists(), f"File not found: {path}")
         
         content = path.read_text()
-        # Should use HTTPS or at least validate the curl response
-        # Check if there's validation after curl
+        # Should use HTTPS (curl -fsS or --proto) for discovery
         self.assertIn('curl', content, "SEC-148: Should have curl for discovery")
-        # Look for validation pattern (grep, test, etc.) after curl
-        # The fix should validate that curl returns a valid IP
-        has_validation = ('grep' in content or 
-                         'test' in content or
-                         '[[ ' in content or
-                         'if [' in content)
-        self.assertTrue(has_validation,
-                       "SEC-148: Should validate discovery response")
+        # Verify the script does NOT fall back to plaintext HTTP
+        self.assertNotIn('curl -s http://', content,
+                         "SEC-148: Should not fall back to plaintext HTTP")
+        # Should validate the IP format with a regex
+        self.assertIn('=~ ^[0-9]+', content,
+                     "SEC-148: Should validate IP address format")
 
     def test_sec149_hello_buckets_map_full_fixed(self):
         """SEC-149: ebpf/ztlp_xdp.c handles full map gracefully."""

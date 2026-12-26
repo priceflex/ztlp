@@ -96,5 +96,10 @@ for n in 1 2 4 8 16 32; do
     run_n_parallel "$n"
 done
 
-echo
-echo "Per-stream logs preserved in $LOG_DIR/"
+if [[ "${ZTL_PRESERVE_LOGS:-0}" == "1" ]]; then
+    echo
+    echo "Per-stream logs preserved in $LOG_DIR/"
+else
+    echo
+    echo "Per-stream logs removed (set ZTL_PRESERVE_LOGS=1 to keep)."
+fi

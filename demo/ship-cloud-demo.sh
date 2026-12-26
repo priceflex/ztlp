@@ -162,7 +162,7 @@ chmod 644 ${SHIP_FILES[*]}
 sudo mkdir -p /var/lib/ztlp/ca /var/lib/ztlp/gateway && sudo chmod 750 /var/lib/ztlp/ca /var/lib/ztlp/gateway && sudo chown 999:999 /var/lib/ztlp/ca /var/lib/ztlp/gateway
 sudo docker load -i /tmp/ztlp-demo-images.tar >/dev/null && rm -f /tmp/ztlp-demo-images.tar
 sudo docker compose -f defcon-cloud-compose.yml down -v --remove-orphans >/dev/null 2>&1 || true
-if [ $WIPE = 1 ]; then sudo rm -rf /var/lib/ztlp/ca/* /var/lib/ztlp/gateway/*; fi
+if [ $WIPE = 1 ]; then sudo bash -c 'rm -rf /var/lib/ztlp/ca/* /var/lib/ztlp/gateway/*'; fi
 sudo docker compose -f defcon-cloud-compose.yml up -d
 "
 ok "stack started"

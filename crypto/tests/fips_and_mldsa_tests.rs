@@ -292,18 +292,9 @@ fn test_sigalg_ml_dsa_variants_exist() {
     let _key_mldsa87 = KeyType::MlDsa87;
 }
 
-#[test]
-fn test_mldsa_signature_sizes() {
-    // ML-DSA-65 signature is 3,309 bytes (FIPS 204 Table 2)
-    // ML-DSA-65 public key is 1,952 bytes
-    // ML-DSA-87 signature is 4,627 bytes
-    // ML-DSA-87 public key is 2,592 bytes
-    // Verified against aws-lc-rs constants in pq4_fips_mldsa_tests.rs.
-    assert_eq!(3309, 3309);
-    assert_eq!(1952, 1952);
-    assert_eq!(4627, 4627);
-    assert_eq!(2592, 2592);
-}
+// NOTE: The former test_mldsa_signature_sizes() was removed. It compared
+// each FIPS 204 literal against itself and could never fail. The real check
+// against aws-lc-rs constants lives in test_mldsa_key_sizes_from_aws_lc_rs.
 
 #[test]
 fn test_mldsa_key_sizes_from_aws_lc_rs() {

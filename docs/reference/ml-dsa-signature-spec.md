@@ -115,7 +115,7 @@ impl HybridSigAlg {
 
 ## 4. KEY Record Extensions
 
-ML-DSA requires new fields in KEY records (NS record type `0x10`).
+ML-DSA requires new fields in KEY records (NS record type `0x01`).
 
 ### 4.1 Current KEY Record (Suite 0x0001)
 
@@ -149,7 +149,30 @@ ML-DSA requires new fields in KEY records (NS record type `0x10`).
 - `signing_public_key_pq` — ML-DSA-65 or ML-DSA-87 verify key
 - `sig_suite` — suite ID that this record was signed with
 
-**Backward compatibility:** Old readers ignore unknown fields. The `algorithm` field is kept for one release (deprecated), then removed.
+**Backward compatibility:** During the migration period, KEY records MUST retain legacy fields alongside the new extended fields:
+
+- `algorithm` — deprecated, retained for one release cycle
+- `public_key` — retained as alias for `tunnel_public_key` until all readers upgrade
+- `node_id` — REQUIRED by current readers (`enrolled_refresh_match?/3` checks all three: `public_key`, `signing_public_key`, `node_id`)
+- `signing_public_key` — REQUIRED by current readers; maps to `signing_public_key_classical` in the new schema
+
+**Reader upgrade requirement:** Old NS/agent readers cannot parse extended 0x0003 KEY records without these legacy fields. The NS MUST NOT serve 0x0003 KEY records to readers that have not been upgraded to understand the extended schema. Upgrade order: (1) NS store schema, (2) agent/proto readers, (3) gateway verifiers, (4) admin panel display.
+
+**Example extended record with compatibility fields:**
+```cbor
+{
+  "algorithm": "Ed25519+ML-DSA-65",
+  "public_key": <<32 bytes>>,              ; legacy alias for tunnel_public_key
+  "tunnel_key_type": "X25519",
+  "tunnel_public_key": <<32 bytes>>,
+  "signing_key_type": "Ed25519+ML-DSA-65",
+  "signing_public_key": <<32 bytes>>,      ; legacy alias for signing_public_key_classical
+  "signing_public_key_classical": <<32 bytes>>,
+  "signing_public_key_pq": <<1952 bytes>>,
+  "node_id": <<16 bytes>>,                 ; REQUIRED by current readers
+  "sig_suite": 0x0003
+}
+```
 
 ### 4.3 Record Signing
 

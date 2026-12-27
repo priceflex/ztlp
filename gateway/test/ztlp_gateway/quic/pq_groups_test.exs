@@ -3,19 +3,51 @@ defmodule ZtlpGateway.Quic.PqGroupsTest do
 
   alias ZtlpGateway.Quic.PqGroups
 
+  describe "classify/1" do
+    # Independent capability fixtures: expected outcomes are specified here,
+    # NOT derived from the production probe (which reads the live environment).
+    test "classifies known version strings into the documented capability atoms" do
+      fixtures = [
+        # OpenSSL 3.5+ -> hybrid capable
+        {"OpenSSL 3.5.0 1 Jul 2025", :hybrid_available},
+        {"OpenSSL 3.6.1", :hybrid_available},
+        {"OpenSSL 4.0.0", :hybrid_available},
+        # OpenSSL 3.0-3.4 -> classical only
+        {"OpenSSL 3.0.0 7 sep 2021", :classical_only},
+        {"OpenSSL 3.4.1", :classical_only},
+        # OpenSSL 1.x -> unknown (pre-OpenSSL 2.0, too old to parse reliably)
+        {"OpenSSL 1.1.1w", :unknown},
+        # OpenSSL 2.x -> classical only
+        {"OpenSSL 2.0.0", :classical_only},
+        # Unparseable / missing -> unknown
+        {nil, :unknown},
+        {"", :unknown},
+        {"not-a-version", :unknown}
+      ]
+
+      for {version, expected} <- fixtures do
+        parsed = parse_version_fixture(version)
+        assert PqGroups.classify(parsed) == expected,
+               "version fixture #{inspect(version)} should classify as #{inspect(expected)}"
+      end
+    end
+
+    test "classifies nil as :unknown" do
+      assert PqGroups.classify(nil) == :unknown
+    end
+  end
+
   describe "probe/0" do
     test "returns an atom capability" do
       # The probe reads the linked libcrypto version via :crypto.info/0.
-      # In the test container this is OpenSSL 3.x (classical-only) or
-      # indeterminate (:unknown). Both are valid; the key assertion is
-      # that the probe returns one of the documented atoms.
+      # In the test container this may be any version or indeterminate.
+      # The key assertion is that the probe returns one of the documented atoms.
       assert PqGroups.probe() in [:hybrid_available, :classical_only, :unknown]
     end
   end
 
   describe "strict_mode?/0" do
     test "defaults to false when env var is unset" do
-      # Ensure env var is not set for this test
       System.delete_env("ZTLP_GATEWAY_QUIC_REQUIRE_HYBRID_PQ")
       refute PqGroups.strict_mode?()
     end
@@ -41,16 +73,14 @@ defmodule ZtlpGateway.Quic.PqGroupsTest do
     end
 
     @tag :capture_log
-    test "raises in strict mode when backend is classical-only" do
-      # This test documents the behavior: when strict mode is on and the
-      # backend cannot provide X25519MLKEM768, listener_options/0 raises.
-      # In CI the backend is typically classical-only (OpenSSL < 3.5 or
-      # quicer's bundled quictls), so this should raise.
+    test "raises in strict mode when backend cannot provide hybrid PQ" do
       System.put_env("ZTLP_GATEWAY_QUIC_REQUIRE_HYBRID_PQ", "1")
 
+      # The strict-mode gate is driven by the probe, which reads the live
+      # environment. We verify the gate fires when the probe reports
+      # classical-only or unknown (the common case in CI).
       case PqGroups.probe() do
         :hybrid_available ->
-          # If the test environment somehow has OpenSSL 3.5+, no raise
           assert PqGroups.listener_options() == %{}
 
         _ ->
@@ -60,6 +90,13 @@ defmodule ZtlpGateway.Quic.PqGroupsTest do
       end
 
       System.delete_env("ZTLP_GATEWAY_QUIC_REQUIRE_HYBRID_PQ")
+    end
+  end
+
+  describe "openssl_version_string/0" do
+    test "returns a string or 'unknown'" do
+      result = PqGroups.openssl_version_string()
+      assert is_binary(result)
     end
   end
 
@@ -82,6 +119,18 @@ defmodule ZtlpGateway.Quic.PqGroupsTest do
       assert PqGroups.log_negotiated_group(:x25519) == :ok
       assert PqGroups.log_negotiated_group(:secp256r1) == :ok
       assert PqGroups.log_negotiated_group(nil) == :ok
+    end
+  end
+
+  # Helper: parse a version string into {major, minor} or nil, mirroring the
+  # production parser but used here only to feed classify/1 fixtures.
+  defp parse_version_fixture(nil), do: nil
+  defp parse_version_fixture(""), do: nil
+
+  defp parse_version_fixture(version) do
+    case Regex.run(~r/(\d+)\.(\d+)/, version) do
+      [_, major, minor] -> {String.to_integer(major), String.to_integer(minor)}
+      _ -> nil
     end
   end
 end

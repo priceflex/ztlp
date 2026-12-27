@@ -26,26 +26,42 @@ defmodule ZtlpGateway.Quic.PqGroups do
   @type pq_capability :: :hybrid_available | :classical_only | :unknown
 
   @doc """
-  Probe the linked TLS backend for hybrid PQ (X25519MLKEM768) support.
+  Probe the linked libcrypto for hybrid PQ (X25519MLKEM768) capability.
 
-  Reads the libcrypto version reported by `:crypto.info/0`. OpenSSL 3.5+ is the
-  minimum for the X25519MLKEM768 group; anything older (or a version that
-  cannot be determined) is treated as classical-only or unknown.
+  Reads the libcrypto version reported by `:crypto.info/0` (OTP 26+ map with
+  `:cryptolib_version_linked`, older OTPs keyword list with
+  `:ssl_keylib_version`). OpenSSL 3.5+ is the minimum for the X25519MLKEM768
+  group.
+
+  NOTE: This metadata describes the OTP-linked crypto library, which is not
+  necessarily the TLS backend quicer/msquic actually uses (quicer may bundle
+  its own quictls). Treat the result as diagnostic only; it is not used alone
+  to decide strict-mode startup.
   """
   @spec probe() :: pq_capability()
   def probe do
-    case openssl_major_minor() do
-      {major, _minor} when major > 3 -> :hybrid_available
-      {3, minor} when minor >= 5 -> :hybrid_available
-      {3, _minor} -> :classical_only
-      {2, _minor} -> :classical_only
-      _ -> :unknown
-    end
+    classify(openssl_major_minor())
   end
 
   @doc """
-  Whether the deployment requires hybrid PQ groups and refuses to start when
-  the linked TLS backend cannot provide them.
+  Classify a parsed {major, minor} version into a capability atom.
+
+  Exposed for tests so expected outcomes come from independently specified
+  fixtures rather than from the runtime probe.
+  """
+  @spec classify({integer(), integer()} | nil) :: pq_capability()
+  def classify(nil), do: :unknown
+  def classify({major, _minor}) when major > 3, do: :hybrid_available
+  def classify({3, minor}) when minor >= 5, do: :hybrid_available
+  def classify({3, _minor}), do: :classical_only
+  def classify({major, _minor}) when major >= 2, do: :classical_only
+  def classify(_), do: :unknown
+
+  @doc """
+  Whether the deployment requires hybrid PQ groups.
+
+  Strict mode is driven exclusively by the explicit operator opt-in env var
+  (`ZTLP_GATEWAY_QUIC_REQUIRE_HYBRID_PQ`), not by the diagnostic probe.
   """
   @spec strict_mode?() :: boolean()
   def strict_mode? do
@@ -63,29 +79,51 @@ defmodule ZtlpGateway.Quic.PqGroups do
   """
   @spec listener_options() :: map()
   def listener_options do
-    case {probe(), strict_mode?()} do
-      {:classical_only, true} ->
-        raise "PQ-7: ZTLP_GATEWAY_QUIC_REQUIRE_HYBRID_PQ is set but the linked TLS backend " <>
-                "is classical-only (OpenSSL #{openssl_version_string()}); " <>
-                "X25519MLKEM768 requires OpenSSL 3.5+"
-
-      {:unknown, true} ->
-        raise "PQ-7: ZTLP_GATEWAY_QUIC_REQUIRE_HYBRID_PQ is set but the TLS backend version " <>
-                "could not be determined (OpenSSL #{openssl_version_string()})"
-
-      {:classical_only, false} ->
-        Logger.warning(
-          "[Quic.PqGroups] running with classical key exchange only (OpenSSL " <>
-            "#{openssl_version_string()}). X25519MLKEM768 hybrid PQ requires OpenSSL 3.5+ " <>
-            "and a quicer/msquic build that exposes group configuration."
-        )
-
-        %{}
-
-      _ ->
-        %{}
+    if strict_mode?() do
+      require_hybrid_pq_or_raise()
+    else
+      warn_if_classical_only()
+      %{}
     end
   end
+
+  defp require_hybrid_pq_or_raise do
+    case probe() do
+      :hybrid_available ->
+        %{}
+
+      :classical_only ->
+        raise "PQ-7: ZTLP_GATEWAY_QUIC_REQUIRE_HYBRID_PQ is set but the OTP-linked crypto library " <>
+                "is classical-only (#{openssl_version_string()}); " <>
+                "X25519MLKEM768 requires OpenSSL 3.5+ in the TLS backend quicer/msquic actually uses. " <>
+                "Note: this probe reports the OTP-linked libcrypto, which may differ from quicer's bundled TLS."
+
+      :unknown ->
+        raise "PQ-7: ZTLP_GATEWAY_QUIC_REQUIRE_HYBRID_PQ is set but the crypto library version " <>
+                "could not be determined (#{openssl_version_string()}). " <>
+                "Cannot verify X25519MLKEM768 support in the TLS backend."
+    end
+  end
+
+  defp warn_if_classical_only do
+    if probe() == :classical_only do
+      Logger.warning(
+        "[Quic.PqGroups] OTP-linked crypto library is classical-only (#{openssl_version_string()}). " <>
+          "X25519MLKEM768 hybrid PQ requires OpenSSL 3.5+ and a quicer/msquic build that exposes " <>
+          "group configuration. This is diagnostic only; quicer may use a different TLS backend."
+      )
+    end
+
+    %{}
+  end
+
+  @doc """
+  Diagnostic: the libcrypto version string reported by `:crypto.info/0`, or
+  `"unknown"` when it cannot be determined. Does not reflect quicer's TLS
+  backend when quicer bundles its own library.
+  """
+  @spec openssl_version_string() :: String.t()
+  def openssl_version_string, do: ssl_keylib_version() || "unknown"
 
   @doc """
   Log the negotiated TLS group for a QUIC connection, if quicer exposes it.
@@ -133,7 +171,7 @@ defmodule ZtlpGateway.Quic.PqGroups do
         nil
 
       version ->
-        case Regex.run(~r/^(\d+)\.(\d+)/, version) do
+        case Regex.run(~r/(\d+)\.(\d+)/, version) do
           [_, major, minor] -> {String.to_integer(major), String.to_integer(minor)}
           _ -> nil
         end
@@ -143,17 +181,24 @@ defmodule ZtlpGateway.Quic.PqGroups do
   defp ssl_keylib_version do
     info = :crypto.info()
 
-    if is_list(info) do
-      case List.keyfind(info, :ssl_keylib_version, 0) do
-        {_key, value} when is_binary(value) -> value
-        _ -> nil
-      end
-    else
-      nil
-    end
-  end
+    # OTP 26+ returns a map with cryptolib_version_linked (charlist like 'OpenSSL 3.0.0 ...')
+    # Older OTP returned a keyword list with ssl_keylib_version
+    cond do
+      is_map(info) ->
+        case Map.fetch(info, :cryptolib_version_linked) do
+          {:ok, version} when is_list(version) -> List.to_string(version)
+          {:ok, version} when is_binary(version) -> version
+          _ -> nil
+        end
 
-  defp openssl_version_string do
-    ssl_keylib_version() || "unknown"
+      is_list(info) ->
+        case List.keyfind(info, :ssl_keylib_version, 0) do
+          {_key, value} when is_binary(value) -> value
+          _ -> nil
+        end
+
+      true ->
+        nil
+    end
   end
 end

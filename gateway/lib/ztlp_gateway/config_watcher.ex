@@ -221,6 +221,9 @@ defmodule ZtlpGateway.ConfigWatcher do
                     ZtlpGateway.YamlConfig.apply_to_app_env(validated_config)
                     Logger.info("[ConfigWatcher] Config reloaded, #{length(changes)} change(s)")
                     log_audit_event(changes)
+
+                    # Apply policy hot-reload if policies changed (use validated config with atom keys)
+                    apply_policy_hot_reload(validated_config)
                   end
 
                   new_state = %{state |
@@ -297,6 +300,28 @@ defmodule ZtlpGateway.ConfigWatcher do
     case File.stat(path) do
       {:ok, %File.Stat{mtime: mtime}} -> mtime
       _ -> nil
+    end
+  end
+
+  # Hook for PolicyHotReload integration.
+  # Takes the VALIDATED config (atom keys, e.g. %{policies: [%{zone: ..., action: :allow, backends: [...]}]})
+  # so policies are already in the shape PolicyHotReload expects.
+  defp apply_policy_hot_reload(validated_config) do
+    policies = Map.get(validated_config, :policies, [])
+
+    # Only apply when the config actually carries a policies list
+    if is_list(policies) do
+      case ZtlpGateway.PolicyHotReload.apply_policies(policies) do
+        {:ok, policy_changes} ->
+          if policy_changes != [] do
+            Logger.info(
+              "[ConfigWatcher] Policy hot-reload applied #{length(policy_changes)} change(s)"
+            )
+          end
+
+        {:error, reason} ->
+          Logger.error("[ConfigWatcher] Policy hot-reload failed: #{reason}")
+      end
     end
   end
 end

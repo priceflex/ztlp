@@ -3382,14 +3382,21 @@ mod macos_hk {
         blob.truncate(blob_len as usize);
 
         // Compute SHA-256 digest of the X9.63 public key for key_id.
-        let digest = if pub_len > 0 {
+        let digest: [u8; 32] = if pub_len > 0 && (pub_len as usize) <= X963_PUBKEY_MAX {
             use sha2::{Digest, Sha256};
             Sha256::digest(&pub_key[..pub_len as usize]).into()
         } else {
             return Err(HardwareKeyError::Operation(
-                "ztlp_se_create returned no public key".to_string(),
+                "ztlp_se_create returned invalid public key length".to_string(),
             ));
         };
+
+        // Ensure parent directory (~/.ztlp) exists before writing temp blob.
+        if let Some(parent) = blob_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                HardwareKeyError::Operation(format!("cannot create blob directory: {e}"))
+            })?;
+        }
 
         // Persist the blob atomically: write to a temp file with mode 0600
         // from the start, then rename. Fail closed if permission/open fails.

@@ -15,7 +15,7 @@
 //! - Circuit breaker stops restart storms after repeated failures
 //! - Healthy sessions continue uninterrupted
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -24,7 +24,10 @@ use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 
 /// Unique identifier for a session (zone + identity combination).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// Ordered by (identity, zone) so failure-history pruning can evict
+/// the oldest keys deterministically.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub struct SessionKey {
     zone: String,
     identity: String,
@@ -145,7 +148,8 @@ pub struct SessionSupervisor {
     total_restarts: AtomicUsize,
     /// Recent failure details for sessions that have left the registry (Greptile #1).
     /// Keyed by SessionKey, stores restart times and circuit breaker state.
-    recent_failures: RwLock<HashMap<SessionKey, RecentFailureInfo>>,
+    /// Backed by a BTreeMap so expiry/pruning walks keys in deterministic order.
+    recent_failures: RwLock<BTreeMap<SessionKey, RecentFailureInfo>>,
     /// Shutdown signal: workers check this flag and exit.
     shutdown_flag: AtomicBool,
 }
@@ -155,6 +159,8 @@ pub struct SessionSupervisor {
 struct RecentFailureInfo {
     restart_times: Vec<Instant>,
     circuit_breaker_open: bool,
+    /// When this record was last written; pruned once older than `restart_window`.
+    recorded_at: Instant,
 }
 
 impl SessionSupervisor {
@@ -164,7 +170,7 @@ impl SessionSupervisor {
             config,
             sessions: RwLock::new(HashMap::new()),
             total_restarts: AtomicUsize::new(0),
-            recent_failures: RwLock::new(HashMap::new()),
+            recent_failures: RwLock::new(BTreeMap::new()),
             shutdown_flag: AtomicBool::new(false),
         })
     }
@@ -331,8 +337,10 @@ impl SessionSupervisor {
                 }
             }
 
-            // Clean up from registry
-            supervisor_arc.remove_session(&key_clone).await;
+            // Clean up from registry (only if we still own the key)
+            supervisor_arc
+                .cleanup_session(key_clone, session_handle)
+                .await;
         })
     }
 
@@ -372,6 +380,13 @@ impl SessionSupervisor {
     }
 
     /// Remove a session from the registry, preserving recent failure details (Greptile #1).
+    ///
+    /// The session's worker is cancelled BEFORE the registry entry is removed,
+    /// so a caller that immediately spawns a replacement for the same key
+    /// cannot be clobbered by the exiting worker's cleanup (Greptile R13 #1:
+    /// worker cleanup is ownership-checked via `cleanup_session`).
+    ///
+    /// Callers must not hold supervisor locks across this await.
     pub async fn remove_session(&self, key: &SessionKey) {
         // Move session data out to preserve recent failures before removing from registry
         let session_data = {
@@ -380,20 +395,91 @@ impl SessionSupervisor {
         };
 
         if let Some(handle) = session_data {
+            // Stop the old worker BEFORE dropping the registry entry so a
+            // caller that spawns a replacement for the same key cannot be
+            // clobbered by the exiting worker's cleanup path (Greptile R13 #1).
+            handle.cancel().await;
+
             // Read restart times and circuit breaker state before storing
             let times = handle.handle.restart_times.read().await;
             let circuit_open = handle.handle.circuit_breaker_open.load(Ordering::SeqCst);
 
-            // Store in recent failures for stats reporting
+            // Store in recent failures for stats reporting (skip empty records)
+            if !times.is_empty() || circuit_open {
+                let mut recent = self.recent_failures.write().await;
+                recent.insert(
+                    key.clone(),
+                    RecentFailureInfo {
+                        restart_times: times.clone(),
+                        circuit_breaker_open: circuit_open,
+                        recorded_at: Instant::now(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Internal cleanup called by workers when they exit.
+    ///
+    /// Unlike `remove_session`, this checks which worker owns the entry: it only
+    /// removes the session if the handle in the registry still matches the one
+    /// passed in. This prevents an old worker from removing a replacement that
+    /// was started after it exited.
+    async fn cleanup_session(&self, key: SessionKey, old_handle: SessionHandle) {
+        let mut sessions = self.sessions.write().await;
+
+        // Only remove if the registry still points to *this* worker's handle.
+        // If a caller replaced it with a new session, we leave that alone.
+        if let Some(current_handle) = sessions.get(&key) {
+            // Use Arc::ptr_eq to compare the inner Arc pointer. If they differ,
+            // someone else owns the key now, so do nothing.
+            if !Arc::ptr_eq(&current_handle.handle, &old_handle.handle) {
+                return;
+            }
+        }
+
+        sessions.remove(&key);
+        drop(sessions);
+
+        // Preserve stats for completed session (same logic as remove_session)
+        let times = old_handle.handle.restart_times.read().await;
+        let circuit_open = old_handle
+            .handle
+            .circuit_breaker_open
+            .load(Ordering::SeqCst);
+
+        if !times.is_empty() || circuit_open {
             let mut recent = self.recent_failures.write().await;
             recent.insert(
-                key.clone(),
+                key,
                 RecentFailureInfo {
                     restart_times: times.clone(),
                     circuit_breaker_open: circuit_open,
+                    recorded_at: Instant::now(),
                 },
             );
         }
+    }
+
+    /// Prune expired records from `recent_failures` in place.
+    ///
+    /// A record is expired when all of its restart timestamps fall outside the
+    /// `restart_window` AND its `recorded_at` is older than the window. This
+    /// keeps `get_stats` work and memory bounded as distinct keys accumulate.
+    /// Caller must hold the write lock.
+    fn prune_expired_failures(&self, recent: &mut BTreeMap<SessionKey, RecentFailureInfo>) {
+        let cutoff = Instant::now()
+            .checked_sub(self.config.restart_window)
+            .unwrap_or_else(Instant::now);
+
+        recent.retain(|_, info| {
+            // Keep if recorded recently enough that the window may still matter.
+            if info.recorded_at >= cutoff {
+                return true;
+            }
+            // Keep if any restart timestamp is still inside the window.
+            info.restart_times.iter().any(|&t| t >= cutoff)
+        });
     }
 
     /// Get current supervisor statistics.
@@ -401,7 +487,6 @@ impl SessionSupervisor {
     /// Includes recent failure details for sessions that have left the registry (Greptile #1).
     pub async fn get_stats(&self) -> SupervisorStats {
         let sessions = self.sessions.read().await;
-        let recent = self.recent_failures.read().await;
 
         // Aggregate circuit breaker state: open if ANY session has it open
         let mut any_circuit_open = false;
@@ -420,13 +505,18 @@ impl SessionSupervisor {
             restarts_in_window += times.iter().filter(|&&t| t >= cutoff).count();
         }
 
-        // Count recent failures (sessions that left registry but within window)
-        for info in recent.values() {
-            if info.circuit_breaker_open {
-                any_circuit_open = true;
-            }
+        // Prune expired failure records under write lock, then read them.
+        {
+            let mut recent = self.recent_failures.write().await;
+            self.prune_expired_failures(&mut recent);
 
-            restarts_in_window += info.restart_times.iter().filter(|&&t| t >= cutoff).count();
+            for info in recent.values() {
+                if info.circuit_breaker_open {
+                    any_circuit_open = true;
+                }
+
+                restarts_in_window += info.restart_times.iter().filter(|&&t| t >= cutoff).count();
+            }
         }
 
         SupervisorStats {

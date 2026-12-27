@@ -534,7 +534,7 @@ relay_stack_secret() { # relay_stack_secret <slug>
   # table survives routine admin commands, Greptile #1).
   # Greptile #2: compare the full variable VALUE, not just presence.
   local running_env
-  running_env="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' ztlp-relay 2>/dev/null)"
+  running_env="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' ztlp-relay 2>/dev/null || true)"
   if [[ "$(docker inspect --format '{{.State.Running}}' ztlp-relay 2>/dev/null)" == "true" ]] \
      && grep -q "^ZTLP_HMAC_SECRET_${slug}=${secret}$" <<< "$running_env"; then
     log "relay: running container already carries ZTLP_HMAC_SECRET_${slug}; leaving it alone"

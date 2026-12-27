@@ -505,17 +505,21 @@ impl SessionSupervisor {
         generation: u64,
         times: &[Instant],
         circuit_open: bool,
-        old: Option<&RecentFailureInfo>,
+        _old: Option<&RecentFailureInfo>,
     ) {
-        if times.is_empty() && !circuit_open && old.is_none() {
+        if times.is_empty() && !circuit_open && _old.is_none() {
             return;
         }
 
         let mut recent = self.recent_failures.write().await;
 
-        let merged = match old {
-            Some(old_info) => {
-                let mut merged_times = old_info.restart_times.clone();
+        // Greptile R18: Merge with the CURRENT map entry, not the stale caller-saved
+        // snapshot, to prevent a replacement crash's history from being overwritten.
+        let current = recent.get(&key);
+
+        let merged = match current {
+            Some(current_info) => {
+                let mut merged_times = current_info.restart_times.clone();
                 for t in times {
                     if !merged_times.contains(t) {
                         merged_times.push(*t);
@@ -524,9 +528,9 @@ impl SessionSupervisor {
                 RecentFailureInfo {
                     restart_times: merged_times,
                     // Preserve prior breaker state; never let a merge erase it.
-                    circuit_breaker_open: circuit_open || old_info.circuit_breaker_open,
+                    circuit_breaker_open: circuit_open || current_info.circuit_breaker_open,
                     recorded_at: Instant::now(),
-                    generation: generation.max(old_info.generation),
+                    generation: generation.max(current_info.generation),
                 }
             }
             None => RecentFailureInfo {

@@ -6885,7 +6885,7 @@ async fn connect_one(
     // Hostname binds are resolved first and the operator's chosen address/port
     // survives whenever its family already matches the destination (PR #229 review fix).
     let std_socket =
-        std::net::UdpSocket::bind(super::proxy::resolve_bind_for(attempt.addr, bind_addr))?;
+        std::net::UdpSocket::bind(super::proxy::resolve_bind_for(attempt.addr, bind_addr).await)?;
 
     if attempt.via == DialVia::Relay {
         let ts = std::time::SystemTime::now()

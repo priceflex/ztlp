@@ -729,7 +729,13 @@ pub(crate) fn wildcard_bind_for(dest: SocketAddr) -> &'static str {
 ///   Regression: PR #229 review — a hostname bind previously failed
 ///   `parse::<SocketAddr>()` and was thrown away for `0.0.0.0:0`, losing
 ///   the operator's chosen local address and port.
-pub(crate) fn resolve_bind_for(send_addr: SocketAddr, bind: &str) -> String {
+///
+/// Async because the hostname fallback uses `tokio::net::lookup_host`: a
+/// slow or unavailable DNS server must not block the Tokio worker thread
+/// (the timeout around `connect_one` cannot interrupt a synchronous
+/// `to_socket_addrs()` call, so the lookup would exceed its deadline and
+/// stall other agent work — PR #229 Greptile review).
+pub(crate) async fn resolve_bind_for(send_addr: SocketAddr, bind: &str) -> String {
     // Literal bind: keep it when the family matches, else wildcard.
     if let Ok(bound) = bind.parse::<SocketAddr>() {
         if bound.is_ipv4() == send_addr.is_ipv4() {
@@ -739,18 +745,24 @@ pub(crate) fn resolve_bind_for(send_addr: SocketAddr, bind: &str) -> String {
     }
 
     // Hostname bind: resolve before comparing families (PR #229 fix).
-    if let Ok(mut host) = bind.to_socket_addrs() {
-        if let Some(resolved) = host.find(|a| a.is_ipv4() == send_addr.is_ipv4()) {
-            return resolved.to_string();
+    // `lookup_host` is awaitable — the resolver yields to the runtime
+    // instead of parking the worker thread.
+    match tokio::net::lookup_host(bind).await {
+        Ok(mut host) => {
+            if let Some(resolved) = host.find(|a| a.is_ipv4() == send_addr.is_ipv4()) {
+                return resolved.to_string();
+            }
+            // No resolved address in the destination's family.
+            wildcard_bind_for(send_addr).to_string()
         }
-        // No resolved address in the destination's family.
-        return wildcard_bind_for(send_addr).to_string();
+        Err(_) => {
+            // Unparseable and unresolvable bind: nothing usable — the
+            // family-matched wildcard is the only dialable choice;
+            // TransportNode::bind will surface the config error if the
+            // fallback also fails.
+            wildcard_bind_for(send_addr).to_string()
+        }
     }
-
-    // Unparseable and unresolvable bind: nothing usable — the
-    // family-matched wildcard is the only dialable choice; TransportNode::bind
-    // will surface the config error if the fallback also fails.
-    wildcard_bind_for(send_addr).to_string()
 }
 
 fn decode_reject_payload(plaintext: &[u8]) -> Option<String> {
@@ -920,7 +932,7 @@ pub async fn run_proxy(
     // EAFNOSUPPORT on Linux. Hostname binds are resolved first and the
     // operator's chosen address/port survives whenever its family already
     // matches the destination (PR #229 review fix).
-    let bind_addr = resolve_bind_for(send_addr, &config.tunnel.bind);
+    let bind_addr = resolve_bind_for(send_addr, &config.tunnel.bind).await;
     let node = TransportNode::bind(&bind_addr).await?;
 
     let session_id = SessionId::generate();

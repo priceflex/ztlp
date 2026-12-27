@@ -6,6 +6,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "tokio-runtime")]
 use crate::agent::hardware_key::{verify_presence_attestation, AssuranceAttestation};
 
 // Create alias for HMAC-SHA256
@@ -249,6 +250,17 @@ pub struct IdentityBundle {
     /// Example values: `"hybrid-pq"`, `"classic"`. Must be sanitized to
     /// reject CR/LF/NUL before injection.
     pub crypto_suite: Option<String>,
+    /// The raw 32-byte Noise_XX authenticated peer public key, when
+    /// available. Used for device-binding the presence attestation
+    /// (Greptile PR #237 fix: the injector must require that the
+    /// presence key belongs to the authenticated device, not just any
+    /// device with a valid same-service proof).
+    ///
+    /// `None` when the caller cannot provide the raw pubkey (e.g. tests
+    /// or legacy code paths). When `None`, the presence upgrade is
+    /// SKIPPED (fail-closed) — an attacker cannot replay another device's
+    /// presence attestation on a different tunnel.
+    pub peer_pubkey: Option<[u8; 32]>,
 }
 
 /// HW-6: Map any assurance spelling a device record may carry onto the
@@ -439,8 +451,12 @@ fn inject_headers_internal(
     // - bundle.assurance is already hardware-backed (Level 2+)
     // - incoming X-ZTLP-Presence-Attestation header exists and is valid
     // - attestation is fresh, hardware-backed, and matches the audience service
+    #[cfg(feature = "tokio-runtime")]
     let mut effective_assurance = bundle.assurance.clone();
+    #[cfg(not(feature = "tokio-runtime"))]
+    let effective_assurance = bundle.assurance.clone();
 
+    #[cfg(feature = "tokio-runtime")]
     if let Some(att_wire) = incoming_presence_attestation {
         // Only allow upgrade if bundle is already hardware-backed
         let bundle_is_hardware = matches!(
@@ -456,28 +472,39 @@ fn inject_headers_internal(
         );
 
         if bundle_is_hardware {
-            // Parse and verify the attestation
-            if let Ok(attestation) = AssuranceAttestation::from_wire(&att_wire) {
-                let now_unix = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
+            // Device binding: require the bundle's authenticated peer pubkey
+            // so an attacker cannot replay another device's presence
+            // attestation on a different tunnel (Greptile PR #237 fix).
+            if let Some(expected_pubkey) = bundle.peer_pubkey {
+                // Parse and verify the attestation
+                if let Ok(attestation) = AssuranceAttestation::from_wire(&att_wire) {
+                    let now_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
 
-                // Verify signature, freshness, hardware backing, and service match.
-                // Pass None for expected_pubkey: the Noise_XX tunnel + Level-2
-                // bundle.assurance already authenticated the enrolled hardware device,
-                // while the presence key may be a separate P-256 Secure Enclave
-                // .userPresence key.
-                match verify_presence_attestation(&attestation, None, audience, now_unix, 300) {
-                    Ok(()) => {
-                        // Valid hardware-presence attestation: upgrade to Level 3
-                        effective_assurance = "hardware-presence".to_string();
-                    }
-                    Err(_) => {
-                        // Invalid attestation: keep bundle.assurance unchanged
+                    // Verify signature, freshness, hardware backing, service
+                    // match, AND device binding (expected_pubkey).
+                    match verify_presence_attestation(
+                        &attestation,
+                        Some(&expected_pubkey),
+                        audience,
+                        now_unix,
+                        300,
+                    ) {
+                        Ok(()) => {
+                            // Valid hardware-presence attestation: upgrade to Level 3
+                            effective_assurance = "hardware-presence".to_string();
+                        }
+                        Err(_) => {
+                            // Invalid attestation: keep bundle.assurance unchanged
+                        }
                     }
                 }
             }
+            // When peer_pubkey is None, SKIP the upgrade (fail-closed) —
+            // an attacker cannot replay another device's presence attestation
+            // on a different tunnel.
         }
         // If bundle is software or unknown, NEVER upgrade to hardware-presence
     }
@@ -1601,6 +1628,7 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// `header_value` is the value for the `X-ZTLP-Presence-Required` header.
 ///
 /// Returns the complete HTTP response (status line + headers + body).
+#[cfg(feature = "tokio-runtime")]
 pub fn presence_required_response(challenge_json: &str, header_value: &str) -> Vec<u8> {
     let body = format!(
         "{{\"error\":\"presence_required\",\"challenge\":{}}}",
@@ -1628,6 +1656,7 @@ pub fn presence_required_response(challenge_json: &str, header_value: &str) -> V
 /// Returns the parsed [`crate::agent::hardware_key::AssuranceAttestation`]
 /// when the header is present and well-formed, or `None` when absent or
 /// malformed (the gateway then re-issues the challenge).
+#[cfg(feature = "tokio-runtime")]
 pub fn parse_presence_attestation_header(
     value: &str,
 ) -> Option<crate::agent::hardware_key::AssuranceAttestation> {
@@ -1649,6 +1678,7 @@ mod tests {
             assurance: "hardware".to_string(),
             pubkey_fingerprint: "deadbeef01".to_string(),
             crypto_suite: None,
+            peer_pubkey: None,
         }
     }
 
@@ -2875,6 +2905,7 @@ mod tests {
             assurance: "tpm".to_string(), // from KeyAssurance::Tpm.as_wire_str()
             pubkey_fingerprint: "abcdef01".to_string(),
             crypto_suite: None,
+            peer_pubkey: None,
         };
         let raw_req = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
         let audience = "svc.test.ztlp";
@@ -2901,6 +2932,7 @@ mod tests {
             assurance: "software".to_string(),
             pubkey_fingerprint: "12345678".to_string(),
             crypto_suite: None,
+            peer_pubkey: None,
         };
         let raw_req = b"POST /api HTTP/1.1\r\nHost: api.home.ztlp\r\nContent-Length: 0\r\n\r\n";
         let out = inject_headers(
@@ -2927,6 +2959,7 @@ mod tests {
             assurance: "secure_enclave".to_string(),
             pubkey_fingerprint: "deadbeef".to_string(),
             crypto_suite: None,
+            peer_pubkey: None,
         };
         // Client forges X-ZTLP-Assurance: tpm (or any value).
         let raw_req = b"GET /admin HTTP/1.1\r\n\
@@ -2964,6 +2997,7 @@ mod tests {
             assurance: "yubikey".to_string(),
             pubkey_fingerprint: "cafe".to_string(),
             crypto_suite: None,
+            peer_pubkey: None,
         };
         let raw_req = b"GET / HTTP/1.1\r\n\
                         Host: svc.corp.ztlp\r\n\
@@ -2997,6 +3031,7 @@ mod tests {
             assurance: "".to_string(),
             pubkey_fingerprint: "00".to_string(),
             crypto_suite: None,
+            peer_pubkey: None,
         };
         let raw_req = b"GET / HTTP/1.1\r\nHost: legacy.ztlp\r\n\r\n";
         let out = inject_headers(
@@ -3073,6 +3108,7 @@ mod tests {
             assurance: "2".to_string(),
             pubkey_fingerprint: "ab".to_string(),
             crypto_suite: None,
+            peer_pubkey: None,
         };
         normalize_bundle_assurance(&mut bundle);
         assert_eq!(bundle.assurance, "tpm");
@@ -3094,6 +3130,7 @@ mod tests {
             assurance: "secure-enclave".to_string(), // legacy alias
             pubkey_fingerprint: "cd".to_string(),
             crypto_suite: None,
+            peer_pubkey: None,
         };
         normalize_bundle_assurance(&mut bundle);
         assert_eq!(bundle.assurance, "secure_enclave");
@@ -3152,6 +3189,7 @@ mod tests {
             assurance: "fido2".to_string(),
             pubkey_fingerprint: "ff".to_string(),
             crypto_suite: None,
+            peer_pubkey: None,
         };
         let raw_req = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
         let audience = "h";
@@ -3359,6 +3397,9 @@ mod tests {
         // Bundle has Level 2 (secure_enclave), audience is "whoami"
         let mut bundle = test_bundle("admin@example.com");
         bundle.assurance = "secure_enclave".to_string();
+        // Device binding: set peer_pubkey to the handle's public key so the
+        // presence attestation's device_pubkey matches (Greptile PR #237 fix).
+        bundle.peer_pubkey = Some(handle.public_key());
 
         let audience = "whoami";
         let timestamp = "2026-05-20T12:00:00Z";

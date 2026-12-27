@@ -31,16 +31,16 @@ private let kZtlpSeCryptoKitFailed: Int32 = -3
 public func ztlp_se_create(
     _ require_presence: Bool,
     _ blob_out: UnsafeMutablePointer<UInt8>,
-    _ blob_cap: Int,
-    _ blob_len_out: UnsafeMutablePointer<Int>,
+    _ blob_cap: Int32,
+    _ blob_len_out: UnsafeMutablePointer<Int32>,
     _ pub_out: UnsafeMutablePointer<UInt8>,
-    _ pub_cap: Int,
-    _ pub_len_out: UnsafeMutablePointer<Int>
+    _ pub_cap: Int32,
+    _ pub_len_out: UnsafeMutablePointer<Int32>
 ) -> Int32 {
     guard blob_cap > 0, pub_cap > 0 else { return kZtlpSeBadArgs }
 
     do {
-        var sacErr: OSStatus = noErr
+        var sacErr: Unmanaged<CFError>?
         var flags = SecAccessControlCreateFlags.privateKeyUsage
         if require_presence {
             flags.insert(.userPresence)
@@ -51,20 +51,20 @@ public func ztlp_se_create(
             flags,
             &sacErr
         ) else {
-            return sacErr
+            return kZtlpSeCryptoKitFailed
         }
 
-        let key = SecureEnclave.P256.Signing.PrivateKey(accessControl: access)
+        let key = try SecureEnclave.P256.Signing.PrivateKey(accessControl: access)
 
         let blob = key.dataRepresentation
-        guard blob.count <= blob_cap else { return kZtlpSeBufferTooSmall }
+        guard blob.count <= Int(blob_cap) else { return kZtlpSeBufferTooSmall }
         blob.copyBytes(to: blob_out, count: blob.count)
-        blob_len_out.pointee = blob.count
+        blob_len_out.pointee = Int32(blob.count)
 
         let pub = key.publicKey.x963Representation
-        guard pub.count <= pub_cap else { return kZtlpSeBufferTooSmall }
+        guard pub.count <= Int(pub_cap) else { return kZtlpSeBufferTooSmall }
         pub.copyBytes(to: pub_out, count: pub.count)
-        pub_len_out.pointee = pub.count
+        pub_len_out.pointee = Int32(pub.count)
 
         return 0
     } catch {
@@ -77,21 +77,21 @@ public func ztlp_se_create(
 @_cdecl("ztlp_se_load_pubkey")
 public func ztlp_se_load_pubkey(
     _ blob_ptr: UnsafePointer<UInt8>,
-    _ blob_len: Int,
+    _ blob_len: Int32,
     _ pub_out: UnsafeMutablePointer<UInt8>,
-    _ pub_cap: Int,
-    _ pub_len_out: UnsafeMutablePointer<Int>
+    _ pub_cap: Int32,
+    _ pub_len_out: UnsafeMutablePointer<Int32>
 ) -> Int32 {
     guard blob_len > 0, pub_cap > 0 else { return kZtlpSeBadArgs }
 
     do {
-        let data = Data(bytes: blob_ptr, count: blob_len)
+        let data = Data(bytes: blob_ptr, count: Int(blob_len))
         let key = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: data)
 
         let pub = key.publicKey.x963Representation
-        guard pub.count <= pub_cap else { return kZtlpSeBufferTooSmall }
+        guard pub.count <= Int(pub_cap) else { return kZtlpSeBufferTooSmall }
         pub.copyBytes(to: pub_out, count: pub.count)
-        pub_len_out.pointee = pub.count
+        pub_len_out.pointee = Int32(pub.count)
 
         return 0
     } catch {
@@ -106,24 +106,24 @@ public func ztlp_se_load_pubkey(
 @_cdecl("ztlp_se_sign")
 public func ztlp_se_sign(
     _ blob_ptr: UnsafePointer<UInt8>,
-    _ blob_len: Int,
+    _ blob_len: Int32,
     _ msg_ptr: UnsafePointer<UInt8>,
-    _ msg_len: Int,
+    _ msg_len: Int32,
     _ sig_out: UnsafeMutablePointer<UInt8>,
-    _ sig_cap: Int,
-    _ sig_len_out: UnsafeMutablePointer<Int>
+    _ sig_cap: Int32,
+    _ sig_len_out: UnsafeMutablePointer<Int32>
 ) -> Int32 {
     guard blob_len > 0, sig_cap > 0 else { return kZtlpSeBadArgs }
 
     do {
-        let data = Data(bytes: blob_ptr, count: blob_len)
+        let data = Data(bytes: blob_ptr, count: Int(blob_len))
         let key = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: data)
-        let msg = Data(bytes: msg_ptr, count: msg_len)
-        let sig = key.signature(for: msg).derRepresentation
+        let msg = Data(bytes: msg_ptr, count: Int(msg_len))
+        let sig = try key.signature(for: msg).derRepresentation
 
-        guard sig.count <= sig_cap else { return kZtlpSeBufferTooSmall }
+        guard sig.count <= Int(sig_cap) else { return kZtlpSeBufferTooSmall }
         sig.copyBytes(to: sig_out, count: sig.count)
-        sig_len_out.pointee = sig.count
+        sig_len_out.pointee = Int32(sig.count)
 
         return 0
     } catch {

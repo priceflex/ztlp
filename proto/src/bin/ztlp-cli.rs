@@ -6391,6 +6391,7 @@ async fn resolve_identity_bundle(
             assurance,
             pubkey_fingerprint: fingerprint,
             crypto_suite: Some(crypto_suite_wire_name(crypto_suite).to_string()),
+            peer_pubkey: None,
         };
     }
     let (owner, zone, assurance) = match ns_query_raw(&device_name, &ns, 0x10).await {
@@ -6429,6 +6430,7 @@ async fn resolve_identity_bundle(
         assurance,
         pubkey_fingerprint: fingerprint,
         crypto_suite: Some(crypto_suite_wire_name(crypto_suite).to_string()),
+        peer_pubkey: None,
     }
 }
 

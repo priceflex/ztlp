@@ -23,6 +23,22 @@ pub enum ForwardResult {
     Error(String),
 }
 
+/// Streams returned by [`forward_http_with_presence_retry`] so the caller
+/// can continue bidirectional forwarding (Greptile PR #237 P2 fix).
+pub struct ForwardedStreams<R, W> {
+    /// Client read half (for streaming request body to the backend).
+    pub client_read: R,
+    /// Client write half (for streaming response body from the backend).
+    pub client_write: W,
+    /// QUIC send stream to the tunnel.
+    pub q_send: quinn::SendStream,
+    /// QUIC recv stream from the tunnel.
+    pub q_recv: quinn::RecvStream,
+    /// The first response frame already read (may be the final response
+    /// after a 428 retry, or the original response if no retry was needed).
+    pub first_response: Vec<u8>,
+}
+
 /// Forward an HTTP request over a tunnel with automatic 428 presence retry.
 ///
 /// This helper:
@@ -31,7 +47,8 @@ pub enum ForwardResult {
 /// 3. If the response is a 428 with an answerable challenge:
 ///    - Mints a fresh hardware-backed attestation (via `PresenceRetryHandler`)
 ///    - Retries the request with the attestation attached
-/// 4. Forwards the final response to the client
+/// 4. Returns the streams + first response frame so the caller can continue
+///    bidirectional forwarding (Greptile PR #237 P2 fix).
 ///
 /// # Arguments
 /// * `client_read` - Client's read half (for streaming request body)
@@ -43,7 +60,8 @@ pub enum ForwardResult {
 /// * `target_service` - The service FQDN (e.g., "whoami.example.ztlp")
 ///
 /// # Returns
-/// `ForwardResult::Success` on success, or an error variant describing what happened.
+/// `Ok(ForwardedStreams)` with the streams and first response frame, or
+/// `Err(ForwardResult)` describing what went wrong.
 pub async fn forward_http_with_presence_retry<R, W>(
     mut client_read: R,
     mut client_write: W,
@@ -52,7 +70,7 @@ pub async fn forward_http_with_presence_retry<R, W>(
     initial_request: &[u8],
     handler: Arc<PresenceRetryHandler>,
     target_service: String,
-) -> ForwardResult
+) -> Result<ForwardedStreams<R, W>, ForwardResult>
 where
     R: AsyncReadExt + Unpin + Send + 'static,
     W: AsyncWriteExt + Unpin + Send + 'static,
@@ -88,7 +106,10 @@ where
     if let Err(e) =
         crate::quic_transport::noise_stream::write_ztlp_frame(&mut q_send, &request_to_send).await
     {
-        return ForwardResult::Error(format!("failed to send request: {}", e));
+        return Err(ForwardResult::Error(format!(
+            "failed to send request: {}",
+            e
+        )));
     }
 
     // Step 3: Read the first response frame from the tunnel.
@@ -96,7 +117,10 @@ where
         match crate::quic_transport::noise_stream::read_ztlp_frame(&mut q_recv).await {
             Ok(payload) => payload,
             Err(e) => {
-                return ForwardResult::Error(format!("failed to read first response frame: {}", e));
+                return Err(ForwardResult::Error(format!(
+                    "failed to read first response frame: {}",
+                    e
+                )));
             }
         };
 
@@ -104,19 +128,26 @@ where
     let inspection = handler.inspect_response(&first_response);
     match inspection {
         PresenceInspect::Passthrough => {
-            // Not a 428: forward the response and continue normal bridging.
-            if let Err(e) = client_write.write_all(&first_response).await {
-                return ForwardResult::Error(format!("failed to write response to client: {}", e));
-            }
-            ForwardResult::Success
+            // Not a 428: return streams for the caller to continue bridging.
+            Ok(ForwardedStreams {
+                client_read,
+                client_write,
+                q_send,
+                q_recv,
+                first_response,
+            })
         }
         PresenceInspect::Unanswerable(reason) => {
-            // 428 but unanswerable (malformed, unavailable): forward the 428 untouched.
+            // 428 but unanswerable (malformed, unavailable): forward the 428
+            // untouched and return streams.
             debug!("428 challenge unanswerable: {}", reason);
-            if let Err(e) = client_write.write_all(&first_response).await {
-                return ForwardResult::Error(format!("failed to write 428 to client: {}", e));
-            }
-            ForwardResult::Forwarded428
+            Ok(ForwardedStreams {
+                client_read,
+                client_write,
+                q_send,
+                q_recv,
+                first_response,
+            })
         }
         PresenceInspect::Challenge(challenge) => {
             // 428 with answerable challenge: mint attestation and retry.
@@ -126,8 +157,6 @@ where
             );
 
             // Check if the request had a large body that we can't retry.
-            // For simplicity, we only retry if the request was a complete head (no body yet).
-            // In a real implementation, we'd buffer the body or check Content-Length.
             let has_body = request_to_send.windows(4).any(|w| w == b"\r\n\r\n")
                 && request_to_send.len()
                     > request_to_send
@@ -138,10 +167,21 @@ where
 
             if has_body {
                 debug!("Cannot retry request with body (not implemented in this helper)");
-                if let Err(e) = client_write.write_all(&first_response).await {
-                    return ForwardResult::Error(format!("failed to write 428 to client: {}", e));
-                }
-                return ForwardResult::Forwarded428;
+                return Err(ForwardResult::Forwarded428);
+            }
+
+            // Verify the challenge names the service we're actually talking to
+            // (Greptile PR #237 P2 fix: a response naming another service must
+            // not make us mint and cache a proof for that service).
+            if !challenge.service.eq_ignore_ascii_case(&target_service)
+                && !challenge.service.is_empty()
+                && !target_service.is_empty()
+            {
+                debug!(
+                    "428 challenge service '{}' does not match target '{}'; not retrying",
+                    challenge.service, target_service
+                );
+                return Err(ForwardResult::Forwarded428);
             }
 
             // Mint the attestation (this may prompt the user).
@@ -149,23 +189,11 @@ where
                 Ok(wire) => wire,
                 Err(PresenceRetryError::Expired(ts)) => {
                     warn!("Presence challenge expired at {}", ts);
-                    if let Err(e) = client_write.write_all(&first_response).await {
-                        return ForwardResult::Error(format!(
-                            "failed to write 428 to client: {}",
-                            e
-                        ));
-                    }
-                    return ForwardResult::Forwarded428;
+                    return Err(ForwardResult::Forwarded428);
                 }
                 Err(e) => {
                     warn!("Failed to mint presence attestation: {}", e);
-                    if let Err(e) = client_write.write_all(&first_response).await {
-                        return ForwardResult::Error(format!(
-                            "failed to write 428 to client: {}",
-                            e
-                        ));
-                    }
-                    return ForwardResult::Forwarded428;
+                    return Err(ForwardResult::Forwarded428);
                 }
             };
 
@@ -175,13 +203,7 @@ where
                     Ok(rewritten) => rewritten,
                     Err(e) => {
                         warn!("Failed to attach attestation to retry request: {}", e);
-                        if let Err(e) = client_write.write_all(&first_response).await {
-                            return ForwardResult::Error(format!(
-                                "failed to write 428 to client: {}",
-                                e
-                            ));
-                        }
-                        return ForwardResult::Forwarded428;
+                        return Err(ForwardResult::Forwarded428);
                     }
                 };
 
@@ -190,7 +212,10 @@ where
                 crate::quic_transport::noise_stream::write_ztlp_frame(&mut q_send, &retried_request)
                     .await
             {
-                return ForwardResult::Error(format!("failed to send retried request: {}", e));
+                return Err(ForwardResult::Error(format!(
+                    "failed to send retried request: {}",
+                    e
+                )));
             }
 
             // Read the retried response.
@@ -198,23 +223,21 @@ where
                 match crate::quic_transport::noise_stream::read_ztlp_frame(&mut q_recv).await {
                     Ok(payload) => payload,
                     Err(e) => {
-                        return ForwardResult::Error(format!(
+                        return Err(ForwardResult::Error(format!(
                             "failed to read retried response: {}",
                             e
-                        ));
+                        )));
                     }
                 };
 
-            // Forward the retried response to the client.
-            if let Err(e) = client_write.write_all(&retried_response).await {
-                return ForwardResult::Error(format!(
-                    "failed to write retried response to client: {}",
-                    e
-                ));
-            }
-
-            debug!("Successfully answered 428 challenge and forwarded retried response");
-            ForwardResult::Success
+            debug!("Successfully answered 428 challenge, returning retried response");
+            Ok(ForwardedStreams {
+                client_read,
+                client_write,
+                q_send,
+                q_recv,
+                first_response: retried_response,
+            })
         }
     }
 }

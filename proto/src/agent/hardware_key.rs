@@ -405,16 +405,46 @@ pub fn verify_attestation_signature(
             }
         }
         KeyAlgorithm::P256 => {
-            // Binding-digest contract: the 32 bytes ARE the honest binding
-            // (SHA-256 of the DER SPKI of the signing key). Reject the
-            // all-zero stub (a handle that never opened a real key) rather
-            // than accepting an unverifiable attestation.
+            // P-256 attestations carry only a 32-byte binding digest in
+            // `device_pubkey` (the ZtlpKeyHandle trait's fixed [u8; 32] shape
+            // cannot carry a full 65-byte SEC1 point). Cryptographic P-256
+            // ECDSA verification requires the full public key, which is NOT
+            // available here. Reject P-256 attestations at the signature
+            // verification layer: callers that need P-256 hardware-presence
+            // must use `verify_presence_attestation_with_full_key` which
+            // accepts the full public key separately (Greptile PR #237 fix).
             if pubkey.iter().all(|b| *b == 0) {
                 return Err(HardwareKeyError::SignatureInvalid);
             }
-            Ok(())
+            Err(HardwareKeyError::SignatureInvalid)
         }
     }
+}
+
+/// Verify a P-256 ECDSA signature over `msg` given the full 65-byte
+/// uncompressed SEC1 public key and the raw 64-byte r‖s signature.
+///
+/// Used by [`verify_presence_attestation_with_full_key`] when the caller
+/// has the device's full P-256 public key (e.g. from the Noise handshake
+/// or NS KEY record).
+pub fn verify_p256_signature(
+    public_key_sec1: &[u8],
+    msg: &[u8],
+    sig_raw: &[u8; 64],
+) -> Result<(), HardwareKeyError> {
+    use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
+
+    let pk = VerifyingKey::from_sec1_bytes(public_key_sec1)
+        .map_err(|_| HardwareKeyError::SignatureInvalid)?;
+
+    // Convert raw r||s to the p256 Signature type using from_scalars
+    let (r_bytes, s_bytes) = sig_raw.split_at(32);
+    let r = p256::FieldBytes::try_from(r_bytes).map_err(|_| HardwareKeyError::SignatureInvalid)?;
+    let s = p256::FieldBytes::try_from(s_bytes).map_err(|_| HardwareKeyError::SignatureInvalid)?;
+    let sig = Signature::from_scalars(r, s).map_err(|_| HardwareKeyError::SignatureInvalid)?;
+
+    pk.verify(msg, &sig)
+        .map_err(|_| HardwareKeyError::SignatureInvalid)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1068,10 +1098,20 @@ impl AssuranceAttestation {
             return true;
         }
         // Prefix match at a dot boundary, in either direction.
+        // Use strip_prefix to avoid byte-index panics on multibyte UTF-8
+        // (Greptile PR #237 P2 fix).
         let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-        long.len() > short.len()
-            && long[short.len()..].starts_with('.')
-            && long[..short.len()].eq_ignore_ascii_case(short)
+        if long.len() <= short.len() {
+            return false;
+        }
+        if let Some(rest) = long.strip_prefix(short) {
+            // Check that the boundary is a dot
+            if rest.starts_with('.') {
+                // Verify the prefix matches case-insensitively
+                return long[..short.len()].eq_ignore_ascii_case(short);
+            }
+        }
+        false
     }
 
     /// Verify signature validity, pubkey binding, and freshness.
@@ -2554,6 +2594,8 @@ mod macos_hk {
             the_type: i32,
             value: *const c_void,
         ) -> *const c_void;
+        fn CFErrorGetCode(the_error: *const c_void) -> i64;
+        fn CFErrorCopyDescription(the_error: *const c_void) -> *const c_void;
     }
 
     // ── Security.framework ─────────────────────────────────────────────
@@ -2801,15 +2843,35 @@ mod macos_hk {
         }
     }
 
-    /// Read a CFError's embedded CFString description, or a generic message.
+    /// Read a CFError's embedded description and error code, formatting
+    /// both into a message so callers can match on the OSStatus code
+    /// (e.g. -34018 = errSecMissingEntitlement).
     fn cf_error_message(err: *mut c_void) -> String {
         if err.is_null() {
             return "unknown CoreFoundation error".to_string();
         }
-        // CFErrorCopyDescription + CFStringGetCString would need two more
-        // FFI decls; the fallback keeps this binding small and safe. The
-        // error pointer itself is released by the caller's guard.
-        "Security framework operation failed (see Console for the CFError)".to_string()
+        let code = unsafe { CFErrorGetCode(err) };
+        let desc_ptr = unsafe { CFErrorCopyDescription(err) };
+        if desc_ptr.is_null() {
+            return format!("CFError code {code}");
+        }
+        let mut buf = [0u8; 256];
+        let ok = unsafe {
+            CFStringGetCString(
+                desc_ptr,
+                buf.as_mut_ptr(),
+                buf.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if ok {
+            let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+            let desc = String::from_utf8_lossy(&buf[..end]);
+            format!("CFError code {code}: {desc}")
+        } else {
+            unsafe { CFRelease(desc_ptr) };
+            format!("CFError code {code}")
+        }
     }
 
     /// Build the SecAccessControl for the key:
@@ -3274,23 +3336,35 @@ mod macos_hk {
             ));
         };
 
-        // Persist the blob atomically: write to a temp file, then rename.
-        // Mode 0600 on Unix (owner read/write only).
+        // Persist the blob atomically: write to a temp file with mode 0600
+        // from the start, then rename. Fail closed if permission/open fails.
         let tmp_path = blob_path.with_extension("key.tmp");
         {
             use std::io::Write;
-            let mut f = std::fs::File::create(&tmp_path).map_err(|e| {
+            #[cfg(unix)]
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = {
+                #[cfg(unix)]
+                {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(&tmp_path)
+                }
+                #[cfg(not(unix))]
+                {
+                    std::fs::File::create(&tmp_path)
+                }
+            }
+            .map_err(|e| {
                 HardwareKeyError::Operation(format!("cannot create temp blob file: {e}"))
             })?;
             f.write_all(&blob).map_err(|e| {
                 HardwareKeyError::Operation(format!("cannot write blob temp file: {e}"))
             })?;
             f.sync_all().ok();
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)).ok();
         }
         std::fs::rename(&tmp_path, blob_path).map_err(|e| {
             HardwareKeyError::Operation(format!("cannot rename blob temp file: {e}"))
@@ -4440,8 +4514,7 @@ fn parse_presence_required_header(
     // the highest hardware level (Secure Enclave prompts everywhere; any
     // hardware handle satisfies it). Canonical form still requires an
     // explicit min_assurance=.
-    let min_assurance =
-        min_assurance.or_else(|| has_level_token.then_some(KeyAssurance::SecureEnclave));
+    let min_assurance = min_assurance.or_else(|| has_level_token.then_some(KeyAssurance::Tpm));
     let min_assurance = min_assurance.ok_or_else(|| {
         PresenceRetryError::Malformed(
             "presence header carries no min_assurance= parameter".to_string(),

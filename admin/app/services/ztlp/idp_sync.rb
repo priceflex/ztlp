@@ -532,7 +532,7 @@ module Ztlp
 
     # Greptile #8: Google user rows do not carry group memberships, so fetch
     # each group's members and attach the matching group IDs to the user.
-    def google_user(user, token)
+    def google_user(user)
       name = user["name"].is_a?(Hash) ? user["name"] : {}
       {
         external_id: user["id"],

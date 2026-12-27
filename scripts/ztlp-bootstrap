@@ -123,7 +123,7 @@ zone_slug() {
     c="${s:$i:1}"
     if [[ "$c" == "-" ]]; then (( dash_run++ )); continue; fi
     if (( dash_run > 0 )); then
-      if (( dash_run == 1 )); then out+="_DASH_"; else out+="_DASH_X$(printf '%x' "$dash_run")_"; fi
+      if (( dash_run == 1 )); then out+="_DASH_"; else out+="_DASH_X$(printf '%X' "$dash_run")_"; fi
       dash_run=0
     fi
     case "$c" in
@@ -133,7 +133,7 @@ zone_slug() {
     esac
   done
   if (( dash_run > 0 )); then
-    if (( dash_run == 1 )); then out+="_DASH_"; else out+="_DASH_X$(printf '%x' "$dash_run")_"; fi
+    if (( dash_run == 1 )); then out+="_DASH_"; else out+="_DASH_X$(printf '%X' "$dash_run")_"; fi
   fi
   out="${out//__US___/_UNDER_}"
   out="$(printf '%s' "$out" | sed -E 's/_+/_/g; s/^_//; s/_$//')"
@@ -149,7 +149,14 @@ migrate_hmac_secret() { # migrate_hmac_secret <env-file> <new-slug> <old-slug...
   local f="$1" new="$2" old v
   shift 2
   [[ -f "$f" ]] || return 0
-  [[ -n "$(envget "$f" "ZTLP_HMAC_SECRET_${new}")" ]] && return 0
+  # B-6 comment #4: an existing canonical entry decides the outcome.
+  # Nonempty canonical value wins (never overwrite); an EMPTY canonical
+  # entry would shadow later entries for envget (first match), so the
+  # migrated value must REPLACE it rather than append behind it.
+  if grep -qE "^ZTLP_HMAC_SECRET_${new}=" "$f"; then
+    [[ -n "$(envget "$f" "ZTLP_HMAC_SECRET_${new}")" ]] && return 0
+    sed -i "/^ZTLP_HMAC_SECRET_${new}=/d" "$f"
+  fi
   for old in "$@"; do
     [[ -n "$old" && "$old" != "$new" ]] || continue
     v="$(envget "$f" "ZTLP_HMAC_SECRET_${old}")"
@@ -450,39 +457,58 @@ migrate_zone_secret() {
 # running relay container still has the old compose environment, so the
 # gateway (now exporting the canonical var) gets rejected as ambiguous.
 # Ensure the relay compose carries the canonical var, then recreate the
-# NS/relay stack so the relay accepts the gateway before we restart it.
+# RELAY service so the relay accepts the gateway before we restart it.
 relay_stack_secret() { # relay_stack_secret <slug>
-  local slug="$1" secret
+  local slug="$1" secret compose="$DIR/docker-compose.yml"
   secret="$(envget "$ENVF" "ZTLP_HMAC_SECRET_${slug}")"
   [[ -n "$secret" ]] || return 0
   envset "$ENVF" "ZTLP_HMAC_SECRET_${slug}" "$secret"
-  # Ensure the relay compose still points at the canonical var (idempotent).
-  # If an old install left the legacy var, replace it; otherwise add the canonical one.
-  local compose="$DIR/docker-compose.yml"
   [[ -f "$compose" ]] || return 0
   if grep -q "ZTLP_HMAC_SECRET_${slug}:" "$compose"; then
-    # Already present; nothing to do.
-    return 0
-  fi
-  # Replace the legacy var line with the canonical one (if present).
-  local legacy
-  legacy="$(zone_slug_legacy "$ZONE")"
-  if grep -q "ZTLP_HMAC_SECRET_${legacy}:" "$compose"; then
-    sed -i "s/ZTLP_HMAC_SECRET_${legacy}:/ZTLP_HMAC_SECRET_${slug}:/" "$compose"
-    sed -i "s/\\\${ZTLP_HMAC_SECRET_${legacy}}/\\\${ZTLP_HMAC_SECRET_${slug}}/g" "$compose"
-    log "relay compose: migrated ZTLP_HMAC_SECRET_${legacy} -> ZTLP_HMAC_SECRET_${slug}"
+    # B-6 comment #5: the compose entry alone does not prove the RUNNING
+    # relay carries it — an earlier recreation can have failed and left the
+    # compose entry behind. Never treat the entry as proof: fall through and
+    # re-apply the running configuration on every follow-up run.
+    log "relay compose: ZTLP_HMAC_SECRET_${slug} already present; re-applying running relay env"
   else
-    # Append the var to the relay environment block. (Simple; assumes one relay service.)
-    # Find the relay service's environment: line and insert after it.
-    awk -v slug="$slug" '
-      /^[[:space:]]+relay:/ { in_relay=1 }
-      in_relay && /^[[:space:]]+environment:/ { print; print "      ZTLP_HMAC_SECRET_" slug ": \"${ZTLP_HMAC_SECRET_" slug "}\""; in_relay=0; next }
-      { print }
-    ' "$compose" > "$compose.tmp" && mv "$compose.tmp" "$compose"
-    log "relay compose: added ZTLP_HMAC_SECRET_${slug}"
+    # B-6 comment #6: build the candidate compose first; only replace the
+    # working file when the edit is well-formed and the canonical var really
+    # landed in the relay's environment (an unsupported layout must fail
+    # clearly instead of silently corrupting or no-op'ing the file).
+    local tmp="$compose.migrating.$$"
+    cp "$compose" "$tmp"
+    local legacy
+    legacy="$(zone_slug_legacy "$ZONE")"
+    if grep -q "ZTLP_HMAC_SECRET_${legacy}:" "$tmp"; then
+      sed -i "s/ZTLP_HMAC_SECRET_${legacy}:/ZTLP_HMAC_SECRET_${slug}:/g" "$tmp"
+      sed -i "s/\\\${ZTLP_HMAC_SECRET_${legacy}}/\\\${ZTLP_HMAC_SECRET_${slug}}/g" "$tmp"
+      log "relay compose: migrated ZTLP_HMAC_SECRET_${legacy} -> ZTLP_HMAC_SECRET_${slug}"
+    else
+      # No legacy var present: insert the canonical var into the relay
+      # service's environment block (mapping style).
+      awk -v slug="$slug" '
+        /^[[:space:]]+relay:/ { in_relay=1 }
+        in_relay && /^[[:space:]]+environment:/ { print; print "      ZTLP_HMAC_SECRET_" slug ": \"${ZTLP_HMAC_SECRET_" slug "}\""; in_relay=0; next }
+        { print }
+      ' "$tmp" > "$tmp.new" && mv "$tmp.new" "$tmp"
+      log "relay compose: added ZTLP_HMAC_SECRET_${slug}"
+    fi
+    # Validate the candidate before replacing the working file: the relay's
+    # environment must now carry the canonical var. (Unsupported layouts —
+    # list-style environment, no environment block — fail here; the working
+    # compose file is left untouched.)
+    if ! grep -A40 -E '^[[:space:]]+relay:' "$tmp" | grep -q "ZTLP_HMAC_SECRET_${slug}:"; then
+      rm -f "$tmp"
+      die "cannot add ZTLP_HMAC_SECRET_${slug} to the relay environment in $compose: unsupported layout (relay service needs a mapping-style environment: block); fix the file by hand and re-run"
+    fi
+    mv "$tmp" "$compose"
   fi
-  # Recreate the NS/relay stack so the running relay picks up the new env.
-  ( cd "$DIR" && docker compose up -d --force-recreate ) >/dev/null 2>&1 || true
+  # Recreate ONLY the relay: the NS needs no configuration change, and
+  # recreating it clears enrollment_log, which would make --link-admin demand
+  # manual key confirmation (Greptile B-6 comment #1). Propagate failures
+  # (B-6 comment #5) instead of suppressing them.
+  ( cd "$DIR" && docker compose up -d --force-recreate relay ) >/dev/null \
+    || die "failed to recreate the relay with ZTLP_HMAC_SECRET_${slug}: see docker compose logs above"
 }
 
 case "$MODE" in

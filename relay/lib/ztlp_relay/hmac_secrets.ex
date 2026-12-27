@@ -399,7 +399,12 @@ defmodule ZtlpRelay.HmacSecrets do
           # Legacy var exists and canonical is absent. Decide whether the
           # fallback is safe (Greptile B-6 review #1): punctuated legacy
           # names are many-to-one and therefore refused.
-          if legacy_slug_ambiguous?(legacy_slug) do
+          #
+          # B-6 comment #2: also refuse when trimming changed the zone name
+          # (e.g. "acme-" canonical=ACME_DASH, legacy=ACME after trim). The
+          # legacy fallback must not apply when the canonical slug differs
+          # from the trimmed legacy slug, as that zone has its own slot.
+          if legacy_slug_ambiguous?(legacy_slug) or String.upcase(zone_id) != legacy_slug do
             warn_once!(legacy_env, fn ->
               Logger.warning(
                 "[HmacSecrets] REFUSED: zone #{inspect(zone_id)} asked for legacy env var " <>

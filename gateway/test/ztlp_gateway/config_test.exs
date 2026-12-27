@@ -3,6 +3,26 @@ defmodule ZtlpGateway.ConfigTest do
 
   alias ZtlpGateway.{Config, PolicyEngine}
 
+  # [PR #223 review #16b] ConfigWatcher tests persist runtime_policies under
+  # app env; without cleanup those leak into later tests (Config.get(:policies)
+  # prefers :runtime_policies over both the env var and :policies). Clear it
+  # at setup so these env-var tests see a clean slate, and restore the
+  # pre-existing value on exit.
+  setup do
+    original_runtime_policies = Application.get_env(:ztlp_gateway, :runtime_policies)
+    Application.delete_env(:ztlp_gateway, :runtime_policies)
+
+    on_exit(fn ->
+      if is_nil(original_runtime_policies) do
+        Application.delete_env(:ztlp_gateway, :runtime_policies)
+      else
+        Application.put_env(:ztlp_gateway, :runtime_policies, original_runtime_policies)
+      end
+    end)
+
+    :ok
+  end
+
   # Capture the compiled-in default policies at compile time, before any
   # test can mutate Application env. This is immune to seed-order issues
   # where other tests leave :policies in a mutated state.

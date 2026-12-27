@@ -99,6 +99,7 @@ pub mod admission;
 pub mod agent;
 pub mod android;
 pub mod anti_replay;
+pub mod audit_log;
 pub mod candidate_priority;
 pub mod client_profile;
 #[cfg(feature = "tokio-runtime")]
@@ -158,6 +159,8 @@ pub mod pqkem;
 pub mod r3_pool_consult;
 pub mod reject;
 pub mod rekey;
+/// Relay Authorization V3: identity-signed CLIENT_ROUTE and GATEWAY_REGISTER frames.
+pub mod relay_auth_v3;
 pub mod relay_pool;
 pub mod roaming;
 // Nebula-pivot R1: real module deleted; `session_health.rs` is a tiny stub shim for ffi.rs.
@@ -199,6 +202,8 @@ pub mod nat;
 pub mod pacing;
 #[cfg(feature = "tokio-runtime")]
 pub mod policy;
+#[cfg(feature = "tokio-runtime")]
+pub mod policy_hot_reload;
 #[cfg(feature = "tokio-runtime")]
 pub mod punch;
 #[cfg(feature = "tokio-runtime")]

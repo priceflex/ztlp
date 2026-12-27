@@ -95,6 +95,9 @@ defmodule ZtlpRelay.Application do
           end
         end
 
+        # Initialize V3 auth nonce/replay cache
+        ZtlpRelay.AuthV3.ensure_tables()
+
         Supervisor.start_link(children, opts)
     end
   end

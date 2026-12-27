@@ -1,0 +1,28 @@
+<%# ADM-2B: enrollment invitation email (HTML part). %>
+<div class="header">
+  <h1>You're invited to join <%= @zone.name %>!</h1>
+</div>
+
+<div class="content">
+  <p>Hi <%= @user.display_name %>,</p>
+
+  <p>You've been invited to join the ZTLP zone "<strong><%= @zone.name %></strong>".</p>
+
+  <% if @enrollment.device_name.present? %>
+    <p><strong>Your device:</strong> <%= @enrollment.device_name %></p>
+  <% end %>
+
+  <p><strong>Your enrollment code:</strong> <span class="token-box"><%= @enrollment.code %></span></p>
+
+  <% if @include_token && @token_uri.present? %>
+    <p><strong>Your enrollment token</strong> (one-time use):</p>
+    <div class="token-box"><%= @token_uri %></div>
+
+    <p>Use this token with the ZTLP CLI to enroll your device:</p>
+    <pre style="background: #f8f9fa; padding: 12px; border-radius: 4px; overflow-x: auto;">ztlp setup --token "<%= @token_uri %>" --name your-device-name --yes</pre>
+  <% else %>
+    <p>To enroll your device, contact your administrator for the enrollment token.</p>
+  <% end %>
+
+  <p>This invitation expires in <%= time_until_expiration %>.</p>
+</div>

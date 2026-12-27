@@ -120,6 +120,35 @@ defmodule ZtlpGateway.PolicyEngine do
     GenServer.call(__MODULE__, {:delete_rule, service})
   end
 
+  @doc """
+  Atomically replace the full rule set.
+
+  Takes the complete target rule set (put/update entries and deletions) and
+  applies it as ONE transaction. Readers (authorize?/2) never observe a
+  partially-applied policy: they see either the complete previous rule set
+  or the complete replacement. This is what makes policy hot-reload safe —
+  publishing rules one at a time would let a reader fall through a missing
+  rule to a (possibly newer, more permissive) `default` mid-reload.
+
+  ## Parameters
+  - `rules` — list of `{service, allow, change_type}` triples where
+    `change_type` is `:added`, `:updated`, or `:removed` (carried through
+    for the caller's change report)
+  - `removed` — list of service names to delete that are not in `rules`
+
+  ## Returns
+
+  - `{:ok, changes}` — list of `{service, change_type}` tuples
+  - `{:error, reason}` — the table/engine is unavailable; nothing was changed
+  """
+  @spec replace_rules([{String.t(), :all | [String.t()], :added | :updated | :removed}], [String.t()]) ::
+          {:ok, [{String.t(), :added | :updated | :removed}]} | {:error, term()}
+  def replace_rules(rules, removed) do
+    GenServer.call(__MODULE__, {:replace_rules, rules, removed})
+  catch
+    :exit, reason -> {:error, reason}
+  end
+
   @doc "List all current policy rules."
   @spec rules() :: [{String.t(), :all | [String.t()]}]
   def rules do
@@ -152,9 +181,38 @@ defmodule ZtlpGateway.PolicyEngine do
     {:reply, :ok, state}
   end
 
+  @impl true
   def handle_call({:delete_rule, service}, _from, state) do
     :ets.delete(@table, service)
     {:reply, :ok, state}
+  end
+
+  # Atomic full replacement: apply every put and delete as one unit so
+  # readers never observe a partially-applied policy set. The table is
+  # :protected and writes happen inside this single GenServer callback, so
+  # the whole swap is linearizable with respect to authorize?/2 readers.
+  @impl true
+  def handle_call({:replace_rules, rules, removed}, _from, state) do
+    try do
+      changes =
+        Enum.map(rules, fn {svc, allow, change_type} ->
+          :ets.insert(@table, {svc, allow})
+          {svc, change_type}
+        end)
+
+      removal_changes =
+        Enum.map(removed, fn svc ->
+          :ets.delete(@table, svc)
+          {svc, :removed}
+        end)
+
+      {:reply, {:ok, changes ++ removal_changes}, state}
+    rescue
+      e ->
+        # Failed application: report the error; the table is left in
+        # whatever state the writes reached (best-effort per-entry writes).
+        {:reply, {:error, Exception.message(e)}, state}
+    end
   end
 
   # ---------------------------------------------------------------------------

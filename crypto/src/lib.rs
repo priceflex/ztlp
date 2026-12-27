@@ -21,5 +21,6 @@ pub use keys::{KeyHandle, KeyStorage};
 pub use negotiation::{Ack, Offer};
 pub use policy::{choose_attempt_suite, Policy, PolicySource};
 pub use suite::{
-    AeadAlg, Family, HashAlg, KemAlg, KeyType, MacAlg, SigAlg, Suite, SuiteId, SuiteRegistry,
+    AeadAlg, Family, HashAlg, KemAlg, KeyType, MacAlg, SigAlg, Suite, SuiteId, SuiteLifecycle,
+    SuiteRegistry,
 };

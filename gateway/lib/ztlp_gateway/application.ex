@@ -55,7 +55,7 @@ defmodule ZtlpGateway.Application do
             ZtlpGateway.NsClient,
             ZtlpGateway.BackendPool,
             {DynamicSupervisor, strategy: :one_for_one, name: ZtlpGateway.SessionSupervisor},
-          ] ++ udp_listener_children() ++ quic_children() ++ [
+          ] ++ config_watcher_children() ++ udp_listener_children() ++ quic_children() ++ [
             ZtlpGateway.RelayRegistrar,
             ZtlpGateway.ServiceRegistrar,
             ZtlpGateway.CertProvisioner,
@@ -92,6 +92,52 @@ defmodule ZtlpGateway.Application do
     case System.get_env("ZTLP_GATEWAY_UDP_ENABLED") do
       v when v in ["0", "false", "FALSE", "no"] -> []
       _ -> [ZtlpGateway.Listener]
+    end
+  end
+
+  # Config hot-reload watcher (YAML config + policy rules).
+  #
+  # Started ONLY when a YAML config file is actually configured — either
+  # ZTLP_GATEWAY_CONFIG points at one, or the default /etc/ztlp/gateway.yaml
+  # exists. Env-only deploys (no YAML file at all) skip the watcher entirely
+  # so a missing config file never crashes or spams the supervision tree.
+  #
+  # The watcher itself is crash-safe: a missing/unreadable/invalid file keeps
+  # the last-known-good config and policy rules in effect (fail-safe), it
+  # never opens access.
+  defp config_watcher_children do
+    config_path =
+      System.get_env("ZTLP_GATEWAY_CONFIG") || "/etc/ztlp/gateway.yaml"
+
+    if File.exists?(config_path) do
+      [
+        {ZtlpGateway.ConfigWatcher,
+         [
+           config_path: config_path,
+           poll_interval_ms: config_watcher_poll_interval_ms()
+         ]}
+      ]
+    else
+      []
+    end
+  end
+
+  # Poll interval for the config watcher; overridable via env for tests.
+  # [PR #223 review #15] Validate the env value: String.to_integer/1 raises on
+  # non-integer text (crashing start/2 before the supervision tree starts),
+  # 0 spins the watcher, and a negative value fails watcher init/1. Accept
+  # only values that parse completely as a positive integer; fall back to
+  # 30_000 otherwise.
+  defp config_watcher_poll_interval_ms do
+    case System.get_env("ZTLP_GATEWAY_CONFIG_POLL_MS") do
+      nil ->
+        30_000
+
+      v ->
+        case Integer.parse(v) do
+          {n, ""} when n > 0 -> n
+          _ -> 30_000
+        end
     end
   end
 

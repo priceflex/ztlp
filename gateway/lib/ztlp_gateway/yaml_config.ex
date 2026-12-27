@@ -119,17 +119,34 @@ defmodule ZtlpGateway.YamlConfig do
     # Policies section (list of maps)
     {config, errors} = case Map.get(raw, "policies", []) do
       policies when is_list(policies) ->
-        validated_policies = Enum.map(policies, fn p ->
-          case p do
-            p when is_map(p) ->
-              %{
-                zone: Map.get(p, "zone", "*"),
-                action: String.to_atom(Map.get(p, "action", "allow")),
-                backends: Map.get(p, "backends", [])
-              }
-            _ -> p
-          end
-        end)
+        validated_policies = 
+          policies
+          |> Enum.with_index()
+          |> Enum.map(fn {p, idx} ->
+            case p do
+              p when is_map(p) ->
+                action_val = Map.get(p, "action", "allow")
+                
+                # [PR #223 review #3] Validate action is a string before converting to atom
+                case action_val do
+                  action when is_binary(action) ->
+                    %{
+                      zone: Map.get(p, "zone", "*"),
+                      action: String.to_atom(action),
+                      backends: Map.get(p, "backends", [])
+                    }
+                  other ->
+                    # Return validation error for non-string action values
+                    %{
+                      zone: Map.get(p, "zone", "*"),
+                      action: action_val,
+                      backends: Map.get(p, "backends", []),
+                      validation_error: "policies[#{idx}]: action must be a string, got: #{inspect(other)}"
+                    }
+                end
+              _ -> p
+            end
+          end)
         {Map.put(config, :policies, validated_policies), errors}
       other -> {config, ["policies: expected a list, got: #{inspect(other)}" | errors]}
     end

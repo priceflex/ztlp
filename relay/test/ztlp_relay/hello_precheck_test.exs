@@ -35,8 +35,8 @@ defmodule ZtlpRelay.HelloPrecheckTest do
     UdpListener
   }
 
-  @zone_a "zone-a.example.ztlp"
-  @zone_b "zone-b.example.ztlp"
+  @zone_a "a.ex.ztlp"
+  @zone_b "b.ex.ztlp"
 
   # Env vars touched by the ADM-143 pre-check config.
   @adm143_env_keys [
@@ -109,6 +109,12 @@ defmodule ZtlpRelay.HelloPrecheckTest do
     for tab <- [:ztlp_forwarded_quic_tuples] do
       if :ets.info(tab, :name) != :undefined, do: :ets.delete_all_objects(tab)
     end
+
+    # Expose the setup secrets to the r34 describe blocks below, whose
+    # tests are defined after the helper functions and cannot take the
+    # %{secret_a: ...} context argument inline.
+    Process.put(:adm143_secret_a, secret_a)
+    Process.put(:adm143_secret_b, secret_b)
 
     %{secret_a: secret_a, secret_b: secret_b}
   end
@@ -1862,6 +1868,660 @@ defmodule ZtlpRelay.HelloPrecheckTest do
       true ->
         Process.sleep(20)
         do_wait_for_table_empty(key, deadline)
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # ADM-143 CodeRabbit r34 fixes.
+  #
+  # #1 (gateway_forwarder.ex lookup_by_sender): do not choose a sender's
+  #    admission zone by registration refresh order — an endpoint holding
+  #    authenticated gw:zoneA and gw:zoneB registrations must resolve
+  #    BOTH zones; the second-peer gate admits when ANY is allowed.
+  #
+  # #2 (udp_listener.ex GATEWAY_REGISTER_ADDR): preserve the verification
+  #    class — :unverified_dev/:unverified_staging must NOT be marked
+  #    authenticated, so an unsigned gw: registration can never supply a
+  #    zone to the second-peer fallback / require_known_zone.
+  #
+  # #3 (udp_listener.ex GATEWAY_REGISTER V1/V2): require sender-bound,
+  #    replay-resistant admission before a registration can be used as
+  #    second-peer identity — a captured valid registration replayed
+  #    from another endpoint must not store the replay sender as an
+  #    authenticated gateway.
+  # ─────────────────────────────────────────────────────────────────────
+
+  describe "lookup_by_sender: authenticated zone set, not refresh order (CodeRabbit r34 #1)" do
+    test "endpoint with gw:zoneA + gw:zoneB authenticated registrations resolves both zones regardless of refresh order" do
+      # The reviewer's scenario: registrations with different service
+      # names coexist at one endpoint and each refreshed entry is
+      # PREPENDED, so a first-match lookup returns whichever was
+      # refreshed last. With an allowlist containing only zoneA, the old
+      # behavior alternated between admission and rejection as the
+      # entries refreshed; the fixed lookup must resolve BOTH zones so
+      # the gate can admit when ANY is allowed.
+      #
+      # NOTE: both registrations must be AUTHENTICATED for the any-allowed
+      # rule to admit; the unauthenticated case is covered separately
+      # below (fail closed).
+      addr = {{127, 0, 0, 1}, 47_111}
+      node_a = :crypto.strong_rand_bytes(16)
+      node_b = :crypto.strong_rand_bytes(16)
+
+      GatewayForwarder.register_dynamic_gateway(addr, node_a, "gw:#{@zone_a}", 60, true)
+      GatewayForwarder.register_dynamic_gateway(addr, node_b, "gw:#{@zone_b}", 60, true)
+      Process.sleep(30)
+
+      assert {:ok, %{zones: zones}} = GatewayForwarder.lookup_by_sender(addr)
+      assert Enum.sort(zones) == Enum.sort([@zone_a, @zone_b]),
+             "both authenticated zones must resolve, got: #{inspect(zones)}"
+
+      # Re-refresh zoneB (prepends it) — the resolved zone set must be
+      # UNCHANGED (both zones), not flip to whichever was refreshed last.
+      GatewayForwarder.register_dynamic_gateway(addr, node_b, "gw:#{@zone_b}", 60, true)
+      Process.sleep(30)
+
+      assert {:ok, %{zones: zones2}} = GatewayForwarder.lookup_by_sender(addr)
+      assert Enum.sort(zones2) == Enum.sort([@zone_a, @zone_b])
+    end
+
+    test "unauthenticated shadowing an authenticated entry still yields the authenticated zone" do
+      # An unverified entry can hide an authenticated entry: the old
+      # first-match lookup returned the (unauthenticated, newest) entry
+      # and yielded no zone, wrongly denying the join under
+      # require_known_zone. The fixed lookup collects zones from EVERY
+      # authenticated registration.
+      addr = {{127, 0, 0, 1}, 47_112}
+      node_auth = :crypto.strong_rand_bytes(16)
+      node_unauth = :crypto.strong_rand_bytes(16)
+
+      GatewayForwarder.register_dynamic_gateway(addr, node_auth, "gw:#{@zone_a}", 60, true)
+      # Unauthenticated entry registered LAST (prepended) — shadows the
+      # authenticated one for a first-match lookup.
+      GatewayForwarder.register_dynamic_gateway(addr, node_unauth, "gw-shadow", 60, false)
+      Process.sleep(30)
+
+      assert {:ok, %{zones: zones}} = GatewayForwarder.lookup_by_sender(addr)
+      assert zones == [@zone_a],
+             "unauthenticated shadow must not hide the authenticated zone, got: #{inspect(zones)}"
+    end
+
+    test "all-unauthenticated registrations at an address yield no zone (fail closed)" do
+      addr = {{127, 0, 0, 1}, 47_113}
+      node1 = :crypto.strong_rand_bytes(16)
+      node2 = :crypto.strong_rand_bytes(16)
+
+      GatewayForwarder.register_dynamic_gateway(addr, node1, "gw:#{@zone_a}", 60, false)
+      GatewayForwarder.register_dynamic_gateway(addr, node2, "gw-shadow", 60, false)
+      Process.sleep(30)
+
+      assert {:ok, %{zones: []}} = GatewayForwarder.lookup_by_sender(addr)
+    end
+  end
+
+  describe "second-peer join with multi-zone gateway registrations (CodeRabbit r34 #1)" do
+    test "allowlist containing only zoneA admits a gateway holding authenticated zoneA + zoneB, in BOTH refresh orders" do
+      # End-to-end over the wire: the gateway registers gw:zoneA and
+      # gw:zoneB from ONE socket (both authenticated via real HMAC), then
+      # joins a half-open session as peer_b. With ZTLP_RELAY_ALLOWED_ZONES
+      # = zoneA only, the join must be ADMITTED (any authenticated zone
+      # allowed) — in both refresh orders, because the zone set no longer
+      # depends on which registration was refreshed last.
+      for order <- [:a_then_b, :b_then_a] do
+        GatewayForwarder.clear_all()
+        clear_gateway_replay_cache()
+
+        System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+        trunc_a = zone_from_service(v1_service(@zone_a))
+        trunc_b = zone_from_service(v1_service(@zone_b))
+        System.put_env("ZTLP_RELAY_ALLOWED_ZONES", trunc_a)
+        System.put_env("ZTLP_RELAY_REQUIRE_KNOWN_ZONE", "true")
+
+        {:ok, sock} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+        {:ok, port} = :inet.port(sock)
+        addr = {127, 0, 0, 1}
+
+        zones =
+          case order do
+            :a_then_b -> [@zone_a, @zone_b]
+            :b_then_a -> [@zone_b, @zone_a]
+          end
+
+        node_ids =
+          for zone <- zones do
+            # V1 GATEWAY_REGISTER (0x0A) signed with each zone's secret so
+            # both registrations are AUTHENTICATED (:primary class).
+            node_id = :crypto.strong_rand_bytes(16)
+            service_raw = v1_service(zone)
+            ttl = 60
+            ts = System.system_time(:second)
+
+            signed = <<0x0A, node_id::binary, service_raw::binary, ttl::32, ts::64>>
+            secret = if zone == @zone_a, do: secret_a_for(order), else: secret_b_for(order)
+            hmac = :crypto.mac(:hmac, :sha256, secret, signed)
+
+            packet =
+              <<0x5A, 0x37, 0x0A, node_id::binary, service_raw::binary, ttl::32, ts::64,
+                hmac::binary>>
+
+            :gen_udp.send(sock, {127, 0, 0, 1}, UdpListener.get_port(), packet)
+            node_id
+          end
+
+        # Wait for both authenticated registrations.
+        deadline = System.monotonic_time(:millisecond) + 2_000
+        do_wait_until_authenticated(node_ids, {addr, port}, deadline)
+
+        # Sanity: both zones resolve from the lookup. V1 frames carry the
+        # "gw:" + 13-char truncated zone id in the 16-byte service field,
+        # so the resolved zones are the truncated ids.
+        assert {:ok, %{zones: resolved}} = GatewayForwarder.lookup_by_sender({addr, port})
+        assert Enum.sort(resolved) == Enum.sort([trunc_a, trunc_b])
+
+        # Half-open session; the gateway socket sends HELLO_ACK as peer_b.
+        session_id = :crypto.strong_rand_bytes(12)
+        peer_a = {{127, 0, 0, 1}, 41_020 + order_hash(order)}
+
+        {:ok, pid} =
+          Session.start_link(
+            session_id: session_id,
+            peer_a: peer_a,
+            peer_b: nil,
+            timeout_ms: 30_000,
+            half_open_timeout_ms: 30_000
+          )
+
+        SessionRegistry.register_session(session_id, peer_a, nil, pid)
+
+        hello_ack =
+          Packet.build_handshake(:hello_ack, session_id)
+          |> Packet.serialize()
+
+        :gen_udp.send(sock, {127, 0, 0, 1}, UdpListener.get_port(), hello_ack)
+
+        assert wait_for_established(session_id, {addr, port}, 2_000) == :ok,
+               "multi-zone gateway join must be admitted when ANY authenticated zone is allowed (order=#{order})"
+
+        assert Stats.get_stats().hello_precheck_rejected_total == 0
+
+        Session.close(pid)
+        SessionRegistry.unregister_session(session_id)
+        :gen_udp.close(sock)
+      end
+    end
+
+    test "gateway whose only authenticated zone is NOT in the allowlist is still denied" do
+      # The any-allowed rule must not become allow-everything: a gateway
+      # holding only zoneB (not in the allowlist) is denied.
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+      System.put_env("ZTLP_RELAY_ALLOWED_ZONES", zone_from_service(v1_service(@zone_a)))
+      System.put_env("ZTLP_RELAY_REQUIRE_KNOWN_ZONE", "true")
+
+      {:ok, sock} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(sock)
+      addr = {127, 0, 0, 1}
+
+      node_id = :crypto.strong_rand_bytes(16)
+      service_raw = v1_service(@zone_b)
+      ttl = 60
+      ts = System.system_time(:second)
+      signed = <<0x0A, node_id::binary, service_raw::binary, ttl::32, ts::64>>
+      hmac = :crypto.mac(:hmac, :sha256, secret_b_for(:deny), signed)
+      packet = <<0x5A, 0x37, 0x0A, node_id::binary, service_raw::binary, ttl::32, ts::64, hmac::binary>>
+      :gen_udp.send(sock, {127, 0, 0, 1}, UdpListener.get_port(), packet)
+
+      assert wait_for_registration({addr, port}, node_id, 2_000) == :ok
+
+      session_id = :crypto.strong_rand_bytes(12)
+      peer_a = {{127, 0, 0, 1}, 41_030}
+
+      {:ok, pid} =
+        Session.start_link(
+          session_id: session_id,
+          peer_a: peer_a,
+          peer_b: nil,
+          timeout_ms: 30_000,
+          half_open_timeout_ms: 30_000
+        )
+
+      SessionRegistry.register_session(session_id, peer_a, nil, pid)
+
+      hello_ack =
+        Packet.build_handshake(:hello_ack, session_id)
+        |> Packet.serialize()
+
+      :gen_udp.send(sock, {127, 0, 0, 1}, UdpListener.get_port(), hello_ack)
+      Process.sleep(150)
+
+      assert {:ok, {^peer_a, nil, ^pid}} = SessionRegistry.lookup_session(session_id)
+      assert Session.get_state(pid).status == :half_open
+      assert Stats.get_stats().hello_precheck_rejected_total >= 1
+
+      Session.close(pid)
+      SessionRegistry.unregister_session(session_id)
+      :gen_udp.close(sock)
+    end
+  end
+
+  describe "GATEWAY_REGISTER_ADDR preserves the verification class (CodeRabbit r34 #2)" do
+    test "dev mode: unsigned ADDR registration is registered but NOT authenticated — second-peer join denied" do
+      # The reviewer's scenario: verify_with_policy/3 can return
+      # {:ok, :unverified_dev}; marking it authenticated let an unsigned
+      # gw: registration supply a zone to the second-peer fallback and
+      # pass require_known_zone. The class must be preserved.
+      # The dev-mode test denies via :no_zone_claim (no allowlist needed);
+      # the allowlist matters only for the truncated-zone join tests.
+      System.put_env("ZTLP_RELAY_HMAC_MODE", "dev")
+      System.delete_env("ZTLP_HMAC_SECRET_#{HmacSecrets.slugify_zone(@zone_a)}")
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+      System.put_env("ZTLP_RELAY_REQUIRE_KNOWN_ZONE", "true")
+
+      {:ok, sock} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(sock)
+      addr = {127, 0, 0, 1}
+
+      node_id = :crypto.strong_rand_bytes(16)
+      # V1/ADDR frames derive the zone from the service field; the
+      # "gw:<zone>" form carries the FULL zone id.
+      service_raw = v1_service(@zone_a)
+      # ":port" = "the source IP you observed me from, but this port"
+      # (the relay's own documented NAT-friendly form; the declared
+      # address must parse as "ip:port" or ":port").
+      addr_str = ":#{port}"
+      ttl = 60
+      ts = System.system_time(:second)
+
+      # Unsigned (garbage HMAC) — dev mode admits it as :unverified_dev.
+      hmac = :crypto.strong_rand_bytes(32)
+      packet = <<0x5A, 0x37, 0x0D, byte_size(addr_str)::8, addr_str::binary, node_id::binary,
+                 service_raw::binary, ttl::32, ts::64, hmac::binary>>
+
+      :gen_udp.send(sock, {127, 0, 0, 1}, UdpListener.get_port(), packet)
+
+      assert wait_for_registration({addr, port}, node_id, 2_000) == :ok,
+             "dev mode must still accept the unverified ADDR registration for routing"
+
+      gw =
+        GatewayForwarder.dynamic_gateways()
+        |> Enum.find(&(&1.node_id == node_id))
+
+      refute gw.authenticated,
+             "unverified_dev ADDR registration must NOT be marked authenticated"
+
+      # Second-peer join with a half-open session: no authenticated zone
+      # claim → denied under require_known_zone (fail closed).
+      session_id = :crypto.strong_rand_bytes(12)
+      peer_a = {{127, 0, 0, 1}, 41_040}
+
+      {:ok, pid} =
+        Session.start_link(
+          session_id: session_id,
+          peer_a: peer_a,
+          peer_b: nil,
+          timeout_ms: 30_000,
+          half_open_timeout_ms: 30_000
+        )
+
+      SessionRegistry.register_session(session_id, peer_a, nil, pid)
+
+      hello_ack =
+        Packet.build_handshake(:hello_ack, session_id)
+        |> Packet.serialize()
+
+      :gen_udp.send(sock, {127, 0, 0, 1}, UdpListener.get_port(), hello_ack)
+      Process.sleep(150)
+
+      assert {:ok, {^peer_a, nil, ^pid}} = SessionRegistry.lookup_session(session_id)
+      assert Session.get_state(pid).status == :half_open
+      assert Stats.get_stats().hello_precheck_rejected_total >= 1
+
+      Session.close(pid)
+      SessionRegistry.unregister_session(session_id)
+      :gen_udp.close(sock)
+    end
+
+    test "staging mode: unsigned ADDR registration is registered but NOT authenticated" do
+      System.put_env("ZTLP_RELAY_HMAC_MODE", "staging")
+      System.delete_env("ZTLP_HMAC_SECRET_#{HmacSecrets.slugify_zone(@zone_a)}")
+
+      {:ok, sock} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(sock)
+      addr = {127, 0, 0, 1}
+
+      node_id = :crypto.strong_rand_bytes(16)
+      service_raw = v1_service(@zone_a)
+      # ":port" = "the source IP you observed me from, but this port"
+      # (the relay's own documented NAT-friendly form; the declared
+      # address must parse as "ip:port" or ":port").
+      addr_str = ":#{port}"
+      ttl = 60
+      ts = System.system_time(:second)
+
+      hmac = :crypto.strong_rand_bytes(32)
+      packet = <<0x5A, 0x37, 0x0D, byte_size(addr_str)::8, addr_str::binary, node_id::binary,
+                 service_raw::binary, ttl::32, ts::64, hmac::binary>>
+
+      :gen_udp.send(sock, {127, 0, 0, 1}, UdpListener.get_port(), packet)
+
+      assert wait_for_registration({addr, port}, node_id, 2_000) == :ok
+
+      gw =
+        GatewayForwarder.dynamic_gateways()
+        |> Enum.find(&(&1.node_id == node_id))
+
+      refute gw.authenticated,
+             "unverified_staging ADDR registration must NOT be marked authenticated"
+
+      # And the lookup must not yield a zone from it.
+      assert {:ok, %{zones: []}} = GatewayForwarder.lookup_by_sender({addr, port})
+
+      :gen_udp.close(sock)
+    end
+
+    test "prod mode: signed ADDR registration IS authenticated and admits the second-peer join (control)" do
+      # Control case: with a real per-zone secret the ADDR registration is
+      # :primary → authenticated → its (truncated) zone satisfies
+      # require_known_zone when the allowlist contains it.
+      {:ok, sock} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(sock)
+      addr = {127, 0, 0, 1}
+
+      node_id = :crypto.strong_rand_bytes(16)
+      service_raw = v1_service(@zone_a)
+
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+      # The allowlist matters only for the truncated-zone join tests.
+      System.put_env("ZTLP_RELAY_HMAC_MODE", "prod")
+      secret_a = :crypto.strong_rand_bytes(32)
+      secret_b = :crypto.strong_rand_bytes(32)
+      System.put_env("ZTLP_HMAC_SECRET_#{HmacSecrets.slugify_zone(@zone_a)}", Base.encode16(secret_a))
+      System.put_env("ZTLP_HMAC_SECRET_#{HmacSecrets.slugify_zone(@zone_b)}", Base.encode16(secret_b))
+      System.put_env("ZTLP_RELAY_ALLOWED_ZONES", zone_from_service(v1_service(@zone_a)))
+      System.put_env("ZTLP_RELAY_REQUIRE_KNOWN_ZONE", "true")
+
+      addr_str = ":#{port}"
+      ttl = 60
+      ts = System.system_time(:second)
+
+      signed =
+        <<0x0D, byte_size(addr_str)::8, addr_str::binary, node_id::binary, service_raw::binary,
+          ttl::32, ts::64>>
+
+      hmac = :crypto.mac(:hmac, :sha256, secret_a, signed)
+      packet = <<0x5A, 0x37, 0x0D, byte_size(addr_str)::8, addr_str::binary, node_id::binary,
+                 service_raw::binary, ttl::32, ts::64, hmac::binary>>
+
+      :gen_udp.send(sock, {127, 0, 0, 1}, UdpListener.get_port(), packet)
+
+      assert wait_for_registration({addr, port}, node_id, 2_000) == :ok
+
+      gw =
+        GatewayForwarder.dynamic_gateways()
+        |> Enum.find(&(&1.node_id == node_id))
+
+      assert gw.authenticated, "prod-signed ADDR registration must be authenticated"
+
+      session_id = :crypto.strong_rand_bytes(12)
+      peer_a = {{127, 0, 0, 1}, 41_041}
+
+      {:ok, pid} =
+        Session.start_link(
+          session_id: session_id,
+          peer_a: peer_a,
+          peer_b: nil,
+          timeout_ms: 30_000,
+          half_open_timeout_ms: 30_000
+        )
+
+      SessionRegistry.register_session(session_id, peer_a, nil, pid)
+
+      hello_ack =
+        Packet.build_handshake(:hello_ack, session_id)
+        |> Packet.serialize()
+
+      :gen_udp.send(sock, {127, 0, 0, 1}, UdpListener.get_port(), hello_ack)
+
+      assert wait_for_established(session_id, {addr, port}, 2_000) == :ok,
+             "prod-signed ADDR gateway must still be admitted (control)"
+
+      assert Stats.get_stats().hello_precheck_rejected_total == 0
+
+      Session.close(pid)
+      SessionRegistry.unregister_session(session_id)
+      :gen_udp.close(sock)
+    end
+  end
+
+  describe "GATEWAY_REGISTER replay resistance (CodeRabbit r34 #3)" do
+    test "captured V2 registration replayed from a second socket does NOT authenticate the replay sender" do
+      # The reviewer's attack: V1/V2 registration signatures do not bind
+      # the UDP sender. Replaying a captured valid registration from
+      # another endpoint used to store the replay sender as an
+      # authenticated gateway, and the second-peer fallback then supplied
+      # its zone to strict admission. The replay cache must reject the
+      # identical frame from the second endpoint.
+      clear_gateway_replay_cache()
+
+      {:ok, sock1} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port1} = :inet.port(sock1)
+      {:ok, sock2} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port2} = :inet.port(sock2)
+
+      node_id = :crypto.strong_rand_bytes(16)
+      # V2 registration frames carry the zone id explicitly; the service
+      # field is a routing label only.
+      service_raw = pad16("gw-#{@zone_a}")
+      ttl = 60
+      ts = System.system_time(:second)
+
+      signed = <<0x0E, byte_size(@zone_a)::8, @zone_a::binary, node_id::binary, service_raw::binary, ttl::32, ts::64>>
+      hmac = :crypto.mac(:hmac, :sha256, secret_a_for(:replay_v2), signed)
+
+      zone_len = byte_size(@zone_a)
+
+      frame =
+        <<0x5A, 0x37, 0x0E, zone_len::8, @zone_a::binary, node_id::binary, service_raw::binary,
+          ttl::32, ts::64, hmac::binary>>
+
+      # First delivery: admitted, registers the gateway as authenticated.
+      :gen_udp.send(sock1, {127, 0, 0, 1}, UdpListener.get_port(), frame)
+      assert wait_for_registration({127, 0, 0, 1, port1}, node_id, 2_000) == :ok
+
+      gw =
+        GatewayForwarder.dynamic_gateways()
+        |> Enum.find(&(&1.node_id == node_id))
+
+      assert gw.authenticated
+
+      # Second delivery: the IDENTICAL frame from a FRESH socket
+      # (attacker replay). Must be rejected as a replay — no second
+      # registration for the replay sender's address.
+      :gen_udp.send(sock2, {127, 0, 0, 1}, UdpListener.get_port(), frame)
+      Process.sleep(150)
+
+      replay_gw =
+        GatewayForwarder.dynamic_gateways()
+        |> Enum.filter(&(&1.address == {127, 0, 0, 1} and &1.node_id == node_id))
+
+      assert length(replay_gw) == 1,
+             "replayed registration must NOT create a second authenticated entry for the replay sender"
+
+      assert Enum.all?(replay_gw, fn gw -> gw.address == {127, 0, 0, 1} and gw.port == port1 end)
+
+      # And the replay sender has no authenticated zone: its second-peer
+      # join must fail closed under require_known_zone.
+      assert {:ok, %{zones: []}} =
+               GatewayForwarder.lookup_by_sender({127, 0, 0, 1, port2})
+
+      # V2 frames carry the FULL zone id explicitly (no 16-byte service
+      # truncation), so the allowlist uses the full @zone_a here.
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+      System.put_env("ZTLP_RELAY_ALLOWED_ZONES", @zone_a)
+      System.put_env("ZTLP_RELAY_REQUIRE_KNOWN_ZONE", "true")
+
+      session_id = :crypto.strong_rand_bytes(12)
+      peer_a = {{127, 0, 0, 1}, 41_042}
+
+      {:ok, pid} =
+        Session.start_link(
+          session_id: session_id,
+          peer_a: peer_a,
+          peer_b: nil,
+          timeout_ms: 30_000,
+          half_open_timeout_ms: 30_000
+        )
+
+      SessionRegistry.register_session(session_id, peer_a, nil, pid)
+
+      hello_ack =
+        Packet.build_handshake(:hello_ack, session_id)
+        |> Packet.serialize()
+
+      :gen_udp.send(sock2, {127, 0, 0, 1}, UdpListener.get_port(), hello_ack)
+      Process.sleep(150)
+
+      assert {:ok, {^peer_a, nil, ^pid}} = SessionRegistry.lookup_session(session_id)
+      assert Session.get_state(pid).status == :half_open
+      assert Stats.get_stats().hello_precheck_rejected_total >= 1
+
+      Session.close(pid)
+      SessionRegistry.unregister_session(session_id)
+      :gen_udp.close(sock1)
+      :gen_udp.close(sock2)
+    end
+
+    test "captured V1 registration replayed from a second socket does NOT authenticate the replay sender" do
+      clear_gateway_replay_cache()
+
+      {:ok, sock1} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port1} = :inet.port(sock1)
+      {:ok, sock2} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port2} = :inet.port(sock2)
+
+      node_id = :crypto.strong_rand_bytes(16)
+      service_raw = v1_service(@zone_a)
+      ttl = 60
+      ts = System.system_time(:second)
+
+      signed = <<0x0A, node_id::binary, service_raw::binary, ttl::32, ts::64>>
+      hmac = :crypto.mac(:hmac, :sha256, secret_a_for(:replay_v1), signed)
+
+      frame = <<0x5A, 0x37, 0x0A, node_id::binary, service_raw::binary, ttl::32, ts::64, hmac::binary>>
+
+      :gen_udp.send(sock1, {127, 0, 0, 1}, UdpListener.get_port(), frame)
+      assert wait_for_registration({127, 0, 0, 1, port1}, node_id, 2_000) == :ok
+
+      :gen_udp.send(sock2, {127, 0, 0, 1}, UdpListener.get_port(), frame)
+      Process.sleep(150)
+
+      entries =
+        GatewayForwarder.dynamic_gateways()
+        |> Enum.filter(&(&1.node_id == node_id))
+
+      assert length(entries) == 1,
+             "replayed V1 registration must NOT create a second entry for the replay sender"
+
+      assert hd(entries).address == {127, 0, 0, 1} and elem(hd(entries).address, 1) == port1
+
+      assert {:ok, %{zones: []}} =
+               GatewayForwarder.lookup_by_sender({127, 0, 0, 1, port2})
+
+      :gen_udp.close(sock1)
+      :gen_udp.close(sock2)
+    end
+
+    test "legitimate registration heartbeats (fresh timestamps) keep working" do
+      # The replay cache must not break the 10 s registration heartbeat:
+      # each heartbeat carries a fresh timestamp → a new cache key.
+      clear_gateway_replay_cache()
+
+      {:ok, sock} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(sock)
+      node_id = :crypto.strong_rand_bytes(16)
+      service_raw = pad16("gw-#{@zone_a}")
+
+      for _ <- 1..5 do
+        ttl = 60
+        ts = System.system_time(:second)
+        signed = <<0x0E, byte_size(@zone_a)::8, @zone_a::binary, node_id::binary, service_raw::binary, ttl::32, ts::64>>
+        hmac = :crypto.mac(:hmac, :sha256, secret_a_for(:heartbeat), signed)
+        zone_len = byte_size(@zone_a)
+
+        frame =
+          <<0x5A, 0x37, 0x0E, zone_len::8, @zone_a::binary, node_id::binary, service_raw::binary,
+            ttl::32, ts::64, hmac::binary>>
+
+        :gen_udp.send(sock, {127, 0, 0, 1}, UdpListener.get_port(), frame)
+        Process.sleep(30)
+      end
+
+      # Same node_id re-registered 5 times with distinct timestamps: the
+      # store keeps ONE entry per (node_id, service_name) — the latest.
+      entries =
+        GatewayForwarder.dynamic_gateways()
+        |> Enum.filter(&(&1.node_id == node_id))
+
+      assert length(entries) == 1
+      assert hd(entries).authenticated
+
+      # The last heartbeat's timestamp is what the entry carries. V2 frames
+      # carry the zone id explicitly (the service field is a routing label
+      # only), so the resolved zone is the full zone id.
+      assert {:ok, %{zones: [@zone_a]}} = GatewayForwarder.lookup_by_sender({127, 0, 0, 1, port})
+
+      :gen_udp.close(sock)
+    end
+  end
+
+  # Helpers for the r34 tests. Each returns the per-zone secret configured
+  # in setup (prod mode + distinct per-zone secrets). The argument only
+  # disambiguates call sites; the secret itself comes from the test context
+  # captured at setup time via the process dictionary below.
+  defp secret_a_for(_tag), do: Process.get(:adm143_secret_a) || raise("secret_a not set")
+  defp secret_b_for(_tag), do: Process.get(:adm143_secret_b) || raise("secret_b not set")
+
+  # The wire service field is exactly 16 bytes (pad16). V1 frames derive
+  # the zone from the "gw:<zone>" service name: the relay strips the
+  # "gw:" prefix and uses the remainder verbatim. Zone ids here are short
+  # enough that "gw:" + zone fits in 16 bytes without truncation.
+  defp v1_service(zone) do
+    pad16("gw:" <> zone)
+  end
+
+  # Extract the zone name from a v1_service frame for use in allowlists
+  defp zone_from_service(service) do
+    service
+    |> String.replace_prefix("gw:", "")
+    |> String.split(<<0>>, parts: 2)
+    |> hd()
+  end
+
+  defp order_hash(:a_then_b), do: 1
+  defp order_hash(:b_then_a), do: 2
+  defp order_hash(_), do: 0
+
+  defp do_wait_until_authenticated(node_ids, addr, deadline) do
+    cond do
+      System.monotonic_time(:millisecond) > deadline ->
+        flunk("registrations never became authenticated")
+
+      Enum.all?(node_ids, fn nid ->
+        GatewayForwarder.dynamic_gateways()
+        |> Enum.any?(fn gw ->
+          gw.address == addr and gw.node_id == nid and gw.authenticated
+        end)
+      end) ->
+        :ok
+
+      true ->
+        Process.sleep(10)
+        do_wait_until_authenticated(node_ids, addr, deadline)
+    end
+  end
+
+  defp clear_gateway_replay_cache do
+    if :ets.info(:ztlp_relay_gateway_replays, :name) != :undefined do
+      :ets.delete_all_objects(:ztlp_relay_gateway_replays)
     end
   end
 end

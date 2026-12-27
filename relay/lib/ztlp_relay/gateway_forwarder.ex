@@ -254,16 +254,32 @@ defmodule ZtlpRelay.GatewayForwarder do
 
   @doc """
   Look up a dynamic gateway registration by its source address ({ip, port}
-  as seen by the relay). Returns `{:ok, %{zone: zone | nil, service_name: name}}`
-  when the address has a live (non-expired) registration, `:error` otherwise.
+  as seen by the relay). Returns `{:ok, %{zone: zone | nil, zones: zones,
+  service_name: name}}` when the address has a live (non-expired)
+  registration, `:error` otherwise.
 
   ADM-143 CodeRabbit r30: the second-peer admission gate uses this to
   resolve a registered gateway's zone when it joins a half-open session —
   gateways install no client-zone claim, so the HELLO pre-check would
   otherwise deny them under `require_known_zone`.
+
+  ADM-143 CodeRabbit r34: `:zones` lists the zones of EVERY live
+  AUTHENTICATED registration at the address (deduped, sorted) — an
+  endpoint holding authenticated `gw:zoneA` and `gw:zoneB`
+  registrations resolves both. Zone admission for a second-peer join
+  must come from this list (admit when ANY authenticated zone is
+  allowed), never from the first address match: registrations refresh
+  out of order, so a first-match lookup alternates between admission
+  and rejection as entries are refreshed, and an unverified entry
+  shadowing an authenticated one would wrongly deny the join under
+  `require_known_zone`. `:zone` is kept for the single-registration
+  common case: `List.first(zones)`. Unauthenticated (dev/staging
+  unverified) registrations are excluded from BOTH fields — they stay
+  usable for routing but can never supply a zone claim.
   """
   @spec lookup_by_sender({:inet.ip_address(), :inet.port_number()}) ::
-          {:ok, %{zone: String.t() | nil, service_name: String.t()}} | :error
+          {:ok, %{zone: String.t() | nil, zones: [String.t()], service_name: String.t()}}
+          | :error
   def lookup_by_sender(address) do
     GenServer.call(__MODULE__, {:lookup_by_sender, address})
   end
@@ -877,33 +893,54 @@ defmodule ZtlpRelay.GatewayForwarder do
   def handle_call({:lookup_by_sender, address}, _from, state) do
     now = System.monotonic_time(:second)
 
-    hit =
-      Enum.find(state.dynamic_gateways, fn gw ->
+    live =
+      Enum.filter(state.dynamic_gateways, fn gw ->
         gw.address == address and gw.expires_at > now
       end)
 
-    case hit do
-      nil ->
+    case live do
+      [] ->
         {:reply, :error, state}
 
-      gw ->
-        zone =
-          if gw.authenticated do
-            cond do
-              String.starts_with?(gw.service_name, "gw:") ->
-                String.replace_prefix(gw.service_name, "gw:", "")
-
-              String.starts_with?(gw.service_name, "gw-") ->
-                String.replace_prefix(gw.service_name, "gw-", "")
-
-              true ->
-                nil
+      _ ->
+        # ADM-143 CodeRabbit r34: resolve the admission zone(s) from the
+        # LIVE AUTHENTICATED registrations at this address — never from
+        # the first address match. Registrations with different service
+        # names coexist at one endpoint and each refreshed entry is
+        # prepended, so a first-match lookup returns whichever live
+        # registration was refreshed LAST: an allowlist containing only
+        # zoneA would alternate between admit/reject as zoneA/zoneB
+        # entries refresh, and an unauthenticated entry can shadow an
+        # authenticated one (returning no zone and denying the join
+        # under require_known_zone). Collect EVERY authenticated zone;
+        # the caller admits when any is allowed. Unverified
+        # (dev/staging) registrations stay usable for routing but are
+        # excluded from the zone claim entirely.
+        zones =
+          live
+          |> Enum.filter(& &1.authenticated)
+          |> Enum.flat_map(fn gw ->
+            case gw.service_name do
+              "gw:" <> zone when zone != "" -> [zone]
+              "gw-" <> zone when zone != "" -> [zone]
+              _ -> []
             end
-          else
-            nil
-          end
+          end)
+          |> Enum.uniq()
+          |> Enum.sort()
 
-        {:reply, {:ok, %{zone: zone, service_name: gw.service_name}}, state}
+        first =
+          Enum.find(live, fn gw ->
+            gw.authenticated and String.starts_with?(gw.service_name, "gw:")
+          end) || hd(live)
+
+        {:reply,
+         {:ok,
+          %{
+            zone: List.first(zones),
+            zones: zones,
+            service_name: first.service_name
+          }}, state}
     end
   end
 

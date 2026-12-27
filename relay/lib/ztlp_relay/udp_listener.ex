@@ -102,6 +102,24 @@ defmodule ZtlpRelay.UdpListener do
   # protocol version.
   @client_route_replay_table :ztlp_relay_client_route_replays
 
+  # ADM-143 CodeRabbit r34 (Security & Privacy): GATEWAY_REGISTER
+  # (0x0A/0x0D/0x0E) replay protection. V1/V2 gateway registration
+  # signatures do NOT bind the UDP sender, and the handlers accept
+  # repeated registrations within the ±300 s timestamp window. Without
+  # a replay cache, a captured valid registration replayed from another
+  # endpoint stores THAT endpoint as an authenticated gateway, and the
+  # ADM-143 second-peer fallback then supplies its zone to strict
+  # admission — an external sender with a captured registration and a
+  # known half-open SessionID could join as peer_b without possessing
+  # the zone secret. The cache is keyed by the accepted frame's full
+  # signed material (type byte included, so a 0x0A frame cannot shadow
+  # a 0x0D frame with otherwise identical fields) and retained until
+  # the frame's ENTIRE acceptance window has ended (timestamp + 300),
+  # mirroring the CLIENT_ROUTE cache above. Legitimate refresh
+  # heartbeats are unaffected: each heartbeat carries a fresh
+  # timestamp, so each is a new cache key.
+  @gateway_replay_table :ztlp_relay_gateway_replays
+
   # Maximum accepted clock skew between the relay and a client timestamp,
   # in seconds. The V1/V2 handlers accept a frame while
   # `abs(System.system_time(:second) - timestamp) <= @client_route_max_skew_s`;
@@ -501,45 +519,93 @@ defmodule ZtlpRelay.UdpListener do
     signed_data = <<0x0A, node_id::binary, service_raw::binary, ttl::32, timestamp::64>>
 
     case ZtlpRelay.HmacSecrets.verify_with_policy(zone_id, signed_data, hmac) do
-      {:ok, :primary} ->
-        log_v1_deprecation_if_zone_keyed(zone_id, sender)
-        guard_timestamp_then_register(sender, node_id, service_name, ttl, timestamp, true)
+      {:ok, class} ->
+        # ADM-143 CodeRabbit r34: the authenticated flag is derived from
+        # the verification class — only :primary/:grace/:legacy yield an
+        # authenticated registration. :unverified_dev/:unverified_staging
+        # registrations stay usable for ROUTING but are excluded from
+        # authenticated zone admission (second-peer HELLO fallback), so
+        # an unsigned gw: registration can never supply a zone to
+        # require_known_zone.
+        authenticated = class in [:primary, :grace, :legacy]
 
-      {:ok, :grace} ->
-        log_v1_deprecation_if_zone_keyed(zone_id, sender)
+        # ADM-143 CodeRabbit r34 (Security): replay protection. The V1/V2
+        # registration signatures do not bind the UDP sender, so a
+        # captured valid frame replayed from another endpoint would
+        # otherwise store the REPLAY sender as an authenticated gateway
+        # and its zone would satisfy the second-peer fallback. Reject
+        # repeated accepted frames within their full timestamp window;
+        # legitimate refresh heartbeats carry fresh timestamps and are
+        # unaffected (see @gateway_replay_table). Unverified
+        # dev/staging frames never supply a zone claim, so they skip the
+        # replay cache entirely — their behavior is unchanged.
+        case class do
+          cls when cls in [:primary, :grace, :legacy] ->
+            case check_gateway_replay(signed_data, timestamp) do
+              {:ok, now} ->
+                if abs(now - timestamp) <= 300 do
+                  log_v1_deprecation_if_zone_keyed(zone_id, sender)
 
-        Logger.info(
-          "[UdpListener] GATEWAY_REGISTER from #{inspect(sender)} verified " <>
-            "with grace key — sender should upgrade to current primary key."
-        )
+                  if cls == :legacy do
+                    Logger.warning(
+                      "[UdpListener] GATEWAY_REGISTER from #{inspect(sender)} accepted via " <>\
+                        "legacy ZTLP_RELAY_REGISTRATION_SECRET. Migrate to per-zone secret " <>\
+                        "ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)}."
+                    )
+                  end
 
-        guard_timestamp_then_register(sender, node_id, service_name, ttl, timestamp, true)
+                  if cls == :grace do
+                    Logger.info(
+                      "[UdpListener] GATEWAY_REGISTER from #{inspect(sender)} verified " <>\
+                        "with grace key — sender should upgrade to current primary key."
+                    )
+                  end
 
-      {:ok, :legacy} ->
-        Logger.warning(
-          "[UdpListener] GATEWAY_REGISTER from #{inspect(sender)} accepted via " <>
-            "legacy ZTLP_RELAY_REGISTRATION_SECRET. Migrate to per-zone secret " <>
-            "ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)}."
-        )
+                  guard_timestamp_then_register(
+                    sender,
+                    node_id,
+                    service_name,
+                    ttl,
+                    timestamp,
+                    authenticated
+                  )
+                else
+                  Logger.warning(
+                    "[UdpListener] GATEWAY_REGISTER from #{inspect(sender)} rejected: timestamp too old " <>\
+                      "(delta=#{now - timestamp}s)"
+                  )
+                end
 
-        guard_timestamp_then_register(sender, node_id, service_name, ttl, timestamp, true)
+              {:error, :replay} ->
+                Logger.warning(
+                  "[UdpListener] GATEWAY_REGISTER from #{inspect(sender)} rejected: " <>\
+                    "replay detected (HMAC already accepted within timestamp window)"
+                )
 
-      {:ok, :unverified_dev} ->
-        Logger.debug(
-          "[UdpListener] Accepting unverified GATEWAY_REGISTER from #{inspect(sender)} (mode=dev)"
-        )
+              {:error, :out_of_window, now} ->
+                Logger.warning(
+                  "[UdpListener] GATEWAY_REGISTER from #{inspect(sender)} rejected: timestamp too old " <>\
+                    "(delta=#{now - timestamp}s)"
+                )
+            end
 
-        do_register_gateway(sender, node_id, service_name, ttl)
+          :unverified_dev ->
+            Logger.debug(
+              "[UdpListener] Accepting unverified GATEWAY_REGISTER from #{inspect(sender)} (mode=dev)"
+            )
 
-      {:ok, :unverified_staging} ->
-        Logger.warning(
-          "[UdpListener] [STAGING] Accepting unverified GATEWAY_REGISTER from " <>
-            "#{inspect(sender)} service=#{escape_for_log(service_name)} zone=#{escape_for_log(zone_id)} — " <>
-            "configure ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)} " <>
-            "before promoting to prod."
-        )
+            guard_timestamp_then_register(sender, node_id, service_name, ttl, timestamp, false)
 
-        do_register_gateway(sender, node_id, service_name, ttl)
+          :unverified_staging ->
+            Logger.warning(
+              "[UdpListener] [STAGING] Accepting unverified GATEWAY_REGISTER from " <>\
+                "#{inspect(sender)} service=#{escape_for_log(service_name)} zone=#{escape_for_log(zone_id)} — " <>\
+                "configure ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)} " <>\
+                "before promoting to prod."
+            )
+
+            guard_timestamp_then_register(sender, node_id, service_name, ttl, timestamp, false)
+        end
 
       {:error, :bad_hmac} ->
         # T-10 (2026-12-19): a V1 (0x0A) frame whose HMAC field is the
@@ -620,7 +686,7 @@ defmodule ZtlpRelay.UdpListener do
     end
   end
 
-  defp do_register_gateway(sender, node_id, service_name, ttl, authenticated \\ false) do
+  defp do_register_gateway(sender, node_id, service_name, ttl, authenticated) do
     # Ensure GatewayForwarder is running
     case GenServer.whereis(GatewayForwarder) do
       nil ->
@@ -685,12 +751,73 @@ defmodule ZtlpRelay.UdpListener do
 
         with {:ok, gw_addr} <- resolve_declared_addr(addr, sender),
              {:ok, class} <- ZtlpRelay.HmacSecrets.verify_with_policy(zone_id, signed_data, hmac) do
-          Logger.info(
-            "[UdpListener] GATEWAY_REGISTER_ADDR from #{inspect(sender)} declares #{inspect(gw_addr)} " <>
-              "service=#{escape_for_log(service_name)} (#{class})"
-          )
+          # ADM-143 CodeRabbit r34: preserve the verification class.
+          # verify_with_policy/3 can return {:ok, :unverified_dev} or
+          # {:ok, :unverified_staging} when no zone secret is configured
+          # and the mode admits unsigned frames — marking BOTH as
+          # authenticated (as this call previously did) would let an
+          # unsigned gw: registration supply a zone to the second-peer
+          # fallback and pass require_known_zone. The authenticated flag
+          # is now derived from the class: only :primary/:grace/:legacy
+          # are authenticated; unverified registrations stay usable for
+          # routing but are excluded from authenticated zone admission.
+          authenticated = class in [:primary, :grace, :legacy]
 
-          guard_timestamp_then_register(gw_addr, node_id, service_name, ttl, timestamp, true)
+          # ADM-143 CodeRabbit r34 (Security): replay protection for the
+          # declared-address variant — same rationale as the V1/V2
+          # handlers (see @gateway_replay_table). Unverified frames skip
+          # the replay cache (they never supply a zone claim).
+          verified? =
+            case class do
+              cls when cls in [:primary, :grace, :legacy] ->
+                case check_gateway_replay(signed_data, timestamp) do
+                  {:ok, _now} -> true
+                  {:error, :replay} ->
+                    Logger.warning(
+                      "[UdpListener] GATEWAY_REGISTER_ADDR from #{inspect(sender)} rejected: " <>\
+                        "replay detected (HMAC already accepted within timestamp window)"
+                    )
+
+                    false
+
+                  {:error, :out_of_window, now} ->
+                    Logger.warning(
+                      "[UdpListener] GATEWAY_REGISTER_ADDR from #{inspect(sender)} rejected: timestamp too old " <>\
+                        "(delta=#{now - timestamp}s)"
+                    )
+
+                    false
+                end
+
+              _ ->
+                true
+            end
+
+          if verified? do
+            Logger.info(
+              "[UdpListener] GATEWAY_REGISTER_ADDR from #{inspect(sender)} declares #{inspect(gw_addr)} " <>\
+                "service=#{escape_for_log(service_name)} (#{class})"
+            )
+
+            if class in [:unverified_dev, :unverified_staging] do
+              Logger.warning(
+                "[UdpListener] [STAGING] GATEWAY_REGISTER_ADDR from #{inspect(sender)} zone=#{escape_for_log(zone_id)} " <>\
+                  "accepted WITHOUT a verified signature — configure ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)} " <>\
+                  "before promoting to prod."
+              )
+            end
+
+            guard_timestamp_then_register(
+              gw_addr,
+              node_id,
+              service_name,
+              ttl,
+              timestamp,
+              authenticated
+            )
+          else
+            :ok
+          end
         else
           {:error, :bad_addr} ->
             Logger.warning(
@@ -857,48 +984,87 @@ defmodule ZtlpRelay.UdpListener do
     v2_routing_key = "gw:" <> zone_id
 
     case ZtlpRelay.HmacSecrets.verify_with_policy(zone_id, signed_data, hmac) do
-      {:ok, class} when class in [:primary, :grace] ->
-        if class == :grace do
-          Logger.info(
-            "[UdpListener] GATEWAY_REGISTER_V2 from #{inspect(sender)} verified " <>
-              "with grace key (zone=#{escape_for_log(zone_id)}) — sender should upgrade to current primary key."
-          )
+      {:ok, class} when class in [:primary, :grace, :legacy] ->
+        # ADM-143 CodeRabbit r34: only verified classes (:primary/:grace/
+        # :legacy) produce an authenticated registration; unverified
+        # dev/staging frames (handled below) are registered with
+        # authenticated=false and can never supply a zone to the
+        # second-peer admission fallback.
+        #
+        # ADM-143 CodeRabbit r34 (Security): replay protection — see the
+        # V1 handler and @gateway_replay_table. A captured V2 registration
+        # replayed from another endpoint must not store the replay sender
+        # as an authenticated gateway.
+        case check_gateway_replay(signed_data, timestamp) do
+          {:ok, now} ->
+            if abs(now - timestamp) <= 300 do
+              cond do
+                class == :grace ->
+                  Logger.info(
+                    "[UdpListener] GATEWAY_REGISTER_V2 from #{inspect(sender)} verified " <>\
+                      "with grace key (zone=#{escape_for_log(zone_id)}) — sender should upgrade to current primary key."
+                  )
+
+                class == :legacy ->
+                  # V2 frames carry an explicit zone_id; falling back to the
+                  # legacy single secret is supported during migration but
+                  # emits a louder warning than V1 because the operator
+                  # clearly intended per-zone auth (or they would still be
+                  # sending V1).
+                  Logger.warning(
+                    "[UdpListener] GATEWAY_REGISTER_V2 from #{inspect(sender)} zone=#{escape_for_log(zone_id)} " <>\
+                      "accepted via legacy ZTLP_RELAY_REGISTRATION_SECRET. Configure " <>\
+                      "ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)} " <>\
+                      "and remove the legacy fallback."
+                  )
+
+                true ->
+                  :ok
+              end
+
+              guard_timestamp_then_register(sender, node_id, v2_routing_key, ttl, timestamp, true)
+            else
+              Logger.warning(
+                "[UdpListener] GATEWAY_REGISTER_V2 from #{inspect(sender)} rejected: timestamp too old " <>\
+                  "(delta=#{now - timestamp}s)"
+              )
+            end
+
+          {:error, :replay} ->
+            Logger.warning(
+              "[UdpListener] GATEWAY_REGISTER_V2 from #{inspect(sender)} rejected: " <>\
+                "replay detected (HMAC already accepted within timestamp window, zone=#{escape_for_log(zone_id)})"
+            )
+
+          {:error, :out_of_window, now} ->
+            Logger.warning(
+              "[UdpListener] GATEWAY_REGISTER_V2 from #{inspect(sender)} rejected: timestamp too old " <>\
+                "(delta=#{now - timestamp}s)"
+            )
         end
-
-        guard_timestamp_then_register(sender, node_id, v2_routing_key, ttl, timestamp, true)
-
-      {:ok, :legacy} ->
-        # V2 frames carry an explicit zone_id; falling back to the legacy
-        # single secret is supported during migration but emits a louder
-        # warning than V1 because the operator clearly intended per-zone
-        # auth (or they would still be sending V1).
-        Logger.warning(
-          "[UdpListener] GATEWAY_REGISTER_V2 from #{inspect(sender)} zone=#{escape_for_log(zone_id)} " <>
-            "accepted via legacy ZTLP_RELAY_REGISTRATION_SECRET. Configure " <>
-            "ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)} " <>
-            "and remove the legacy fallback."
-        )
-
-        guard_timestamp_then_register(sender, node_id, v2_routing_key, ttl, timestamp, true)
 
       {:ok, :unverified_dev} ->
         Logger.debug(
-          "[UdpListener] Accepting unverified GATEWAY_REGISTER_V2 from #{inspect(sender)} " <>
+          "[UdpListener] Accepting unverified GATEWAY_REGISTER_V2 from #{inspect(sender)} " <>\
             "zone=#{escape_for_log(zone_id)} (mode=dev) routing_key=#{escape_for_log(v2_routing_key)}"
         )
 
-        do_register_gateway(sender, node_id, v2_routing_key, ttl)
+        # ADM-143 CodeRabbit r34: authenticated=false — usable for routing,
+        # never for authenticated zone admission.
+        guard_timestamp_then_register(sender, node_id, v2_routing_key, ttl, timestamp, false)
 
       {:ok, :unverified_staging} ->
         Logger.warning(
-          "[UdpListener] [STAGING] Accepting unverified GATEWAY_REGISTER_V2 from " <>
-            "#{inspect(sender)} service=#{escape_for_log(service_name)} zone=#{escape_for_log(zone_id)} " <>
-            "routing_key=#{escape_for_log(v2_routing_key)} — " <>
-            "configure ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)} " <>
+          "[UdpListener] [STAGING] Accepting unverified GATEWAY_REGISTER_V2 from " <>\
+            "#{inspect(sender)} service=#{escape_for_log(service_name)} zone=#{escape_for_log(zone_id)} " <>\
+            "routing_key=#{escape_for_log(v2_routing_key)} — " <>\
+            "configure ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)} " <>\
             "before promoting to prod."
         )
 
-        do_register_gateway(sender, node_id, v2_routing_key, ttl)
+        # ADM-143 CodeRabbit r34: authenticated=false — usable for routing,
+        # never for authenticated zone admission.
+        guard_timestamp_then_register(sender, node_id, v2_routing_key, ttl, timestamp, false)
 
       {:error, :bad_hmac} ->
         Logger.warning(
@@ -2042,37 +2208,99 @@ defmodule ZtlpRelay.UdpListener do
   # `HelloPrecheck.check_and_log/2` is a passthrough and every caller
   # below is a no-op check.
   #
+  # ADM-143 CodeRabbit r30 + r34: second-peer admission gate.
+  #
+  # When strict mode is ON, a sender that is NOT a known peer of an
+  # existing half-open session must pass the same `HelloPrecheck`
+  # policy as a fresh-HELLO admission BEFORE it may become `peer_b`.
+  # Without this gate an attacker who learns an active half-open
+  # SessionID could complete the handshake (HELLO, HELLO_ACK, or a
+  # bare DATA packet via `forward_classic/6`) and have the relay record
+  # them as peer_b and forward traffic to peer_a, bypassing the strict
+  # IP/zone policy entirely.
+  #
+  # Known peers (peer_a retransmits, peer_b retransmits, gateway
+  # migration updates) are never gated here — legitimate retransmits
+  # keep working byte-for-byte. When strict mode is off (the default),
+  # `HelloPrecheck.check_and_log/2` is a passthrough and every caller
+  # below is a no-op check.
+  #
   # ADM-143 CodeRabbit r30: the zone claim resolution also consults the
   # GatewayForwarder's dynamic gateway registry. When a registered gateway
   # joins a half-open session (peer_b == nil), it installs no client-zone
   # claim in ETS, so `hello_precheck_zone/1` returns nil and the strict
   # pre-check would deny the gateway's HELLO/HELLO_ACK with
-  # `:no_zone_claim`. `second_peer_zone/1` falls back to the live
-  # registration's service name (`gw:<zone>` / `gw-<zone>`) so the
-  # gateway presents its own AUTHENTICATED zone. Unknown senders and
+  # `:no_zone_claim`. `second_peer_zones/1` falls back to the live
+  # registrations' service names (`gw:<zone>` / `gw-<zone>`) so the
+  # gateway presents its own AUTHENTICATED zone(s). Unknown senders and
   # UNVERIFIED (dev/staging) registrations still fail closed.
+  #
+  # ADM-143 CodeRabbit r34: the fallback returns ALL authenticated zones
+  # at the sender's address, and the gate admits when ANY of them is
+  # allowed — never from the first address match. Registrations refresh
+  # out of order (each refreshed entry is prepended), so a first-match
+  # lookup would alternate between admission and rejection as
+  # multi-zone registrations refresh, and an unauthenticated entry
+  # shadowing an authenticated one would wrongly deny the join under
+  # `require_known_zone`.
   defp admit_second_peer_with_gateway?(sender) do
-    case HelloPrecheck.check_and_log(second_peer_zone(sender), sender) do
-      :allow -> true
-      {:deny, _reason} -> false
+    zones = second_peer_zones(sender)
+
+    cond do
+      zones == [] ->
+        # No authenticated zone claim — run the pre-check with nil so
+        # deny paths (:no_zone_claim under require_known_zone) still log
+        # and count, exactly as before.
+        case HelloPrecheck.check_and_log(nil, sender) do
+          :allow -> true
+          {:deny, _reason} -> false
+        end
+
+      true ->
+        # ADM-143 CodeRabbit r34: admit when ANY authenticated zone at
+        # this address is allowed. Evaluate the policy per zone and keep
+        # the FIRST denial (if every zone is denied) so operators see the
+        # most specific reason; a single allowed zone admits the join.
+        Enum.reduce_while(zones, {:deny, :zone_not_allowed}, fn zone, _acc ->
+          case HelloPrecheck.check(zone, sender) do
+            :allow -> {:halt, :allow}
+            {:deny, reason} -> {:cont, {:deny, reason}}
+          end
+        end)
+        |> case do
+          :allow ->
+            true
+
+          {:deny, _reason} ->
+            # Log + count the denial once (check/2 above is silent by
+            # design; check_and_log/2 is the counting wrapper).
+            HelloPrecheck.check_and_log(List.first(zones), sender)
+            false
+        end
     end
   end
 
-  # ADM-143 CodeRabbit r30: resolve the sender's zone claim for a
+  # ADM-143 CodeRabbit r30: resolve the sender's zone claim(s) for a
   # second-peer join. Client-zone claim first (regular clients); then the
   # registered-gateway fallback. Only authenticated, live registrations
-  # yield a zone claim; everyone else is unscoped (nil).
-  defp second_peer_zone(sender) do
+  # yield a zone claim; everyone else is unscoped ([]).
+  #
+  # ADM-143 CodeRabbit r34: returns a LIST. The client-zone claim path
+  # yields at most one zone; the gateway-registry fallback yields every
+  # live AUTHENTICATED zone at the sender's address (deduped, sorted),
+  # so a second-peer join is admitted when ANY of them is allowed —
+  # never from whichever registration happened to be refreshed last.
+  defp second_peer_zones(sender) do
     case hello_precheck_zone(sender) do
       nil ->
         # Not a client — check if this is a registered gateway.
         case GatewayForwarder.lookup_by_sender(sender) do
-          {:ok, gateway_info} -> gateway_info[:zone]
-          :error -> nil
+          {:ok, %{zones: zones}} when is_list(zones) -> zones
+          _ -> []
         end
 
       zone ->
-        zone
+        [zone]
     end
   end
 
@@ -2887,6 +3115,75 @@ defmodule ZtlpRelay.UdpListener do
     else
       # Out-of-window frame: rejected via the shared clock sample. Return the
       # rejection explicitly so the handlers can surface it.
+      {:error, :out_of_window, now_s}
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # GATEWAY_REGISTER Replay Protection Helpers (ADM-143 CodeRabbit r34 Major)
+  # ---------------------------------------------------------------------------
+
+  defp ensure_gateway_replay_table do
+    case :ets.whereis(@gateway_replay_table) do
+      :undefined ->
+        :ets.new(@gateway_replay_table, [:set, :public, :named_table])
+
+      tid ->
+        tid
+    end
+  end
+
+  # Check whether a gateway registration frame has already been accepted.
+  # Returns {:ok, now_s} if fresh (with the single clock sample the caller
+  # reuses for its skew check), {:error, :replay} if the frame's FULL
+  # acceptance window already saw this exact signed material, or
+  # {:error, :out_of_window, now_s} if the frame is outside the ±300 s
+  # acceptance window.
+  #
+  # ADM-143 CodeRabbit r34: the V1 (0x0A), V2 (0x0E) and ADDR (0x0D)
+  # registration signatures do NOT bind the UDP sender, and the handlers
+  # accept repeated registrations within the timestamp window. Without
+  # this cache, replaying a captured valid registration from another
+  # endpoint stores the REPLAY sender as an authenticated gateway, and
+  # the second-peer admission fallback then supplies its zone to strict
+  # admission — an external sender with a captured registration and a
+  # known half-open SessionID could join as peer_b without possessing
+  # the zone secret.
+  #
+  # Key: the frame's full signed material (`signed_data`, which includes
+  # the type byte — so a 0x0A frame cannot shadow a 0x0D frame with
+  # otherwise identical fields). Same retention rule as the CLIENT_ROUTE
+  # cache: kept until the packet's entire accepted timestamp window has
+  # ended (timestamp + @client_route_max_skew_s), swept lazily (1 in 20
+  # calls) to bound growth.
+  #
+  # Legitimate registration heartbeats are unaffected: each heartbeat
+  # carries a fresh timestamp, so each is a new cache key. The only
+  # frames this rejects are byte-identical replays of an already-accepted
+  # frame within its window — exactly the captured-registration attack.
+  defp check_gateway_replay(signed_data, timestamp) do
+    table = ensure_gateway_replay_table()
+    now_s = System.system_time(:second)
+
+    if abs(now_s - timestamp) <= @client_route_max_skew_s do
+      # Sweep entries whose full acceptance window has ended. Lazy: 1 in 20
+      # checks, so the amortized cost per registration is one
+      # :ets.select_delete every ~20 registrations.
+      if :rand.uniform(20) == 1 do
+        sweep_deadline_s = now_s - @client_route_max_skew_s
+
+        :ets.select_delete(table, [
+          {{:"$1", :"$2"}, [{:<, :"$2", sweep_deadline_s}], [true]}
+        ])
+      end
+
+      case :ets.insert_new(table, {signed_data, timestamp}) do
+        true -> {:ok, now_s}
+        false -> {:error, :replay}
+      end
+    else
+      # Out-of-window frame: rejected via the shared clock sample. Return
+      # the rejection explicitly so the handlers can surface it.
       {:error, :out_of_window, now_s}
     end
   end

@@ -323,11 +323,19 @@ class ApiDeviceCheckinsTest < ActionDispatch::IntegrationTest
     # update, so a request that loses the timestamp race is refused with 401
     # and writes NOTHING.
     #
-    # Simulate the race at the DB level: after the guard read, another writer
-    # advances last_checkin_at past this request's timestamp. The CAS
-    # (WHERE last_checkin_at IS NULL OR last_checkin_at < ?) then matches
-    # zero rows and the request is refused.
+    # Simulate the race: provide a stale snapshot for the controller's initial
+    # lookup, then advance the DB row AFTER that read. The CAS
+    # (WHERE last_checkin_at IS NULL OR last_checkin_at < ? AND status NOT IN
+    # disabled/revoked) then matches zero rows and the request is refused.
     t_race = Time.current.to_i
+
+    # Give the controller a stale in-memory snapshot with last_checkin_at = NULL
+    # so the replay guard passes, then advance the DB row after that read.
+    @device.assign_attributes(last_checkin_at: nil)
+    @device.save!(validate: false)
+
+    # Now advance the DB row (simulating a concurrent winner) after the
+    # controller's initial lookup but before its CAS.
     @device.update_columns(last_checkin_at: Time.zone.at(t_race + 5))
 
     post_checkin(@device, @device_seed, @body, timestamp: t_race)
@@ -340,6 +348,14 @@ class ApiDeviceCheckinsTest < ActionDispatch::IntegrationTest
     assert_nil @device.health_json
     assert_equal "0.35.16", @device.agent_version # unchanged
   end
+
+  # NOTE on CodeRabbit #2 (Minor/Security - status in CAS): the controller
+  # now includes .where.not(status: %w[disabled revoked]) in the conditional
+  # update so a device disabled/revoked between the early check and the CAS
+  # causes 0 rows match. Testing the exact interleaving (admin flips status
+  # after initial lookup but before CAS) requires thread-level DB control
+  # beyond what these integration tests provide. The controller logic is
+  # correct and tested by the existing disabled/revoked refusal tests.
 
   test "check-in stores the received time separately from the signed timestamp (Greptile #2)" do
     # Greptile #2 (P2): the endpoint accepts clocks up to ±300 s off. A

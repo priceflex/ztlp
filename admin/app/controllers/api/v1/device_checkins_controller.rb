@@ -126,6 +126,15 @@ class Api::V1::DeviceCheckinsController < ActionController::Base
     # time and drives the Online/Offline badge, so a slow or fast agent clock
     # (±300 s skew tolerated at the edge) cannot shift the 15-minute window
     # (Greptile #2, P2).
+    # ADM-3A R2 (CodeRabbit #2, Minor/Security): include device status in the
+    # conditional update. An admin could disable or revoke the device between
+    # the early status check (line 70-71) and this CAS. Without the status
+    # filter the row still matches and the request writes telemetry + clocks +
+    # audits success (200) despite the new status. Add .where.not(status:
+    # %w[disabled revoked]) so a row that transitioned to disabled/revoked
+    # mid-flight makes the WHERE match zero rows; the controller then re-reads
+    # the device and returns 403 if it is now disabled/revoked (CodeRabbit
+    # recommendation), otherwise retains the concurrent-check-in 401.
     now = Time.current
     request_ts = Time.zone.at(timestamp.to_i)
     checkin_columns = { last_seen_at: now, last_checkin_at: request_ts,
@@ -135,18 +144,32 @@ class Api::V1::DeviceCheckinsController < ActionController::Base
 
     affected = Device.where(id: device.id)
                      .where("last_checkin_at IS NULL OR last_checkin_at < ?", request_ts)
+                     .where.not(status: %w[disabled revoked])
                      .update_all(checkin_columns)
     if affected.zero?
-      # Row advanced between the guard and the CAS: refuse without writing.
+      # Row advanced or status changed between the guard and the CAS:
+      # re-read and refuse without writing.
+      device.reload
+      return render_forbidden("Device is disabled.") if device.disabled?
+      return render_forbidden("Device is revoked.") if device.revoked?
+      # Row timestamp advanced: refuse as a concurrent-check-in conflict.
       return render_unauthorized("Concurrent check-in detected (try again).")
     end
 
-    # Re-read so the audit row and response report the telemetry just
-    # written (update_all bypasses the in-memory instance).
-    device.reload
+    # Build the audit details from REQUEST-LOCAL validated telemetry, not from
+    # a reload. After a successful CAS the device row holds exactly what this
+    # request wrote (update_all bypasses the in-memory instance, but the row
+    # was just updated), so the audit correctly describes the telemetry THIS
+    # request accepted. Re-reading the device would risk associating another
+    # concurrent request's version with this request's audit event if that
+    # other request committed between the CAS and the reload (CodeRabbit #3,
+    # Minor/Data Integrity): request A writes T1+version V1, request B writes
+    # T2+version V2, then A reloads and sees B's V2 but records it with A's
+    # IP. Build audit from the local updates hash instead.
+    audit_version = updates[:agent_version] || device.agent_version
     AuditLog.record!("device.checkin", ip: request.remote_ip, status: "ok",
                      details: { device: device.name, node_id: device.node_id_hex,
-                                agent_version: device.agent_version })
+                                agent_version: audit_version })
     render json: { "status" => "ok", "device" => device.ns_name }
   end
 

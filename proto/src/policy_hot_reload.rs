@@ -5,6 +5,8 @@
 //! immediately enforce the updated allow-list without dropping active sessions.
 //! On invalid/unparseable TOML, keeps the last-known-good policy (fail-safe).
 
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -12,6 +14,7 @@ use tokio::sync::RwLock;
 use tracing::{error, info};
 
 use crate::policy::PolicyEngine;
+use sha2::{Digest, Sha256};
 
 /// Thread-safe hot-reload wrapper for PolicyEngine.
 ///
@@ -26,8 +29,10 @@ pub struct PolicyHotReload {
     policy_path: PathBuf,
     /// Last known mtime of the policy file.
     last_mtime: Option<SystemTime>,
-    /// Last known content hash (to detect touch-without-change).
+    /// Last known content hash (SHA-256 of complete file content).
     last_content_hash: Option<Vec<u8>>,
+    /// Consecutive error count for log suppression (limits repeated messages).
+    error_count: u32,
 }
 
 impl PolicyHotReload {
@@ -42,30 +47,41 @@ impl PolicyHotReload {
     /// A new PolicyHotReload instance with the initial policy loaded.
     /// If the file cannot be loaded, falls back to deny-all (fail-closed).
     pub fn new(policy_path: PathBuf) -> Self {
-        let engine = PolicyEngine::load_or_deny(Some(policy_path.as_path()));
-        let last_mtime = get_mtime(&policy_path).ok();
-        let last_content_hash = read_content_hash(&policy_path).ok();
+        // Capture one snapshot: read file content once, then derive engine + metadata from it.
+        // This prevents the race where the file changes between separate reads.
+        let snapshot = read_policy_snapshot(&policy_path);
+
+        let engine = match &snapshot {
+            Ok((content, _mtime)) => PolicyEngine::from_toml(content)
+                .unwrap_or_else(|_| PolicyEngine::load_or_deny(Some(policy_path.as_path()))),
+            Err(_) => PolicyEngine::load_or_deny(Some(policy_path.as_path())),
+        };
+
+        let (last_mtime, last_content_hash) = match snapshot {
+            Ok((content, mtime)) => (Some(mtime), Some(hash_content(content.as_bytes()))),
+            Err(_) => (None, None),
+        };
 
         Self {
             engine: Arc::new(RwLock::new(engine)),
             policy_path,
             last_mtime,
             last_content_hash,
+            error_count: 0,
         }
     }
 
     /// Create a PolicyHotReload from an existing PolicyEngine.
     ///
     /// Useful for testing or when the policy is loaded externally.
+    /// Note: does not set baseline metadata — the first poll will load the file.
     pub fn from_engine(engine: PolicyEngine, policy_path: PathBuf) -> Self {
-        let last_mtime = get_mtime(&policy_path).ok();
-        let last_content_hash = read_content_hash(&policy_path).ok();
-
         Self {
             engine: Arc::new(RwLock::new(engine)),
             policy_path,
-            last_mtime,
-            last_content_hash,
+            last_mtime: None,
+            last_content_hash: None,
+            error_count: 0,
         }
     }
 
@@ -81,46 +97,59 @@ impl PolicyHotReload {
     /// Check if the policy file has changed and reload if necessary.
     ///
     /// Returns `true` if the policy was reloaded, `false` if unchanged.
-    /// On error (invalid TOML, read failure), keeps the last-known-good policy
-    /// and logs a warning — never panics, never falls open to allow-all.
+    /// mtime is only a change-detection hint: equal or decreasing timestamps
+    /// (timestamp-preserving restores, backups) still reload when the content
+    /// hash differs. On error (invalid TOML, read failure), keeps the
+    /// last-known-good policy and logs a warning — never panics, never falls
+    /// open to allow-all.
     pub async fn check_and_reload(&mut self) -> Result<bool, String> {
-        // Check mtime first (fast path)
-        let current_mtime = get_mtime(&self.policy_path)
-            .map_err(|e| format!("failed to stat policy file: {}", e))?;
-
-        if let Some(last) = self.last_mtime {
-            if current_mtime <= last {
-                // No change
-                return Ok(false);
+        // One snapshot: content + mtime read together so the engine, the
+        // recorded mtime and the recorded hash always describe the same file
+        // state (a concurrent replace can never pair an old engine with new
+        // metadata).
+        let (content, current_mtime) = match read_policy_snapshot(&self.policy_path) {
+            Ok(snap) => snap,
+            Err(e) => {
+                self.log_watcher_error(&format!("failed to read policy snapshot: {e}"));
+                return Err(format!("failed to read policy file: {e}"));
             }
-        }
+        };
 
-        // Mtime changed — check content hash to avoid spurious reloads
-        let current_hash = read_content_hash(&self.policy_path)?;
+        let current_hash = hash_content(content.as_bytes());
+
+        // Content fingerprint decides; mtime only suppresses the re-parse
+        // work when nothing changed. Equal/decreasing mtimes are NOT proof
+        // of unchanged content (restored backups, cp -p, atomic replaces).
+        if self.last_mtime == Some(current_mtime)
+            && self.last_content_hash.as_deref() == Some(current_hash.as_slice())
+        {
+            return Ok(false);
+        }
 
         if let Some(ref last_hash) = self.last_content_hash {
             if current_hash == *last_hash {
-                // Content unchanged (touch without edit) — update mtime only
+                // Content unchanged (touch without edit) — record mtime only.
                 self.last_mtime = Some(current_mtime);
                 return Ok(false);
             }
         }
 
-        // Content changed — attempt reload
+        // Content changed — parse the captured snapshot (not a second read).
         info!(
             "policy file '{}' changed, attempting hot-reload",
             self.policy_path.display()
         );
 
-        match PolicyEngine::from_file(&self.policy_path) {
+        match PolicyEngine::from_toml(&content) {
             Ok(new_engine) => {
                 // Atomic swap: replace the engine in the lock
                 let mut engine = self.engine.write().await;
                 *engine = new_engine;
 
-                // Update state
+                // Update state from the same snapshot the engine was parsed from
                 self.last_mtime = Some(current_mtime);
                 self.last_content_hash = Some(current_hash);
+                self.error_count = 0;
 
                 info!("policy hot-reload succeeded");
                 Ok(true)
@@ -133,7 +162,7 @@ impl PolicyHotReload {
                 );
                 // Update mtime anyway so we don't keep retrying the same bad file
                 self.last_mtime = Some(current_mtime);
-                Err(format!("policy reload failed: {}", e))
+                Err(format!("policy reload failed: {e}"))
             }
         }
     }
@@ -142,22 +171,31 @@ impl PolicyHotReload {
     ///
     /// Useful for SIGHUP handlers or manual triggers.
     pub async fn force_reload(&mut self) -> Result<(), String> {
-        let current_hash = read_content_hash(&self.policy_path)?;
+        // One snapshot: parse and record mtime/hash from the same read so an
+        // edit landing mid-reload can never be marked as already loaded.
+        let (content, mtime) = match read_policy_snapshot(&self.policy_path) {
+            Ok(snap) => snap,
+            Err(e) => {
+                self.log_watcher_error(&format!("failed to read policy snapshot: {e}"));
+                return Err(format!("failed to read policy file: {e}"));
+            }
+        };
 
-        match PolicyEngine::from_file(&self.policy_path) {
+        match PolicyEngine::from_toml(&content) {
             Ok(new_engine) => {
                 let mut engine = self.engine.write().await;
                 *engine = new_engine;
 
-                self.last_mtime = get_mtime(&self.policy_path).ok();
-                self.last_content_hash = Some(current_hash);
+                self.last_mtime = Some(mtime);
+                self.last_content_hash = Some(hash_content(content.as_bytes()));
+                self.error_count = 0;
 
                 info!("policy force-reload succeeded");
                 Ok(())
             }
             Err(e) => {
-                error!("policy force-reload FAILED: {}", e);
-                Err(format!("policy force-reload failed: {}", e))
+                error!("policy force-reload FAILED: {e}");
+                Err(format!("policy force-reload failed: {e}"))
             }
         }
     }
@@ -165,6 +203,19 @@ impl PolicyHotReload {
     /// Get the path to the policy file being watched.
     pub fn policy_path(&self) -> &Path {
         &self.policy_path
+    }
+
+    /// Log a watcher-loop error, suppressing repeats: the first occurrence
+    /// and then every 64th consecutive failure (keeps a persistently missing
+    /// or unreadable policy file visible without flooding the log).
+    fn log_watcher_error(&mut self, msg: &str) {
+        self.error_count = self.error_count.saturating_add(1);
+        if self.error_count == 1 || self.error_count % 64 == 0 {
+            error!(
+                "policy watcher error (consecutive count {}): {}",
+                self.error_count, msg
+            );
+        }
     }
 
     /// Run the hot-reload watcher loop.
@@ -177,8 +228,19 @@ impl PolicyHotReload {
         #[cfg(unix)]
         let mut sighup = {
             use tokio::signal::unix::{signal, SignalKind};
-            signal(SignalKind::hangup()).expect("failed to register SIGHUP handler")
+            match signal(SignalKind::hangup()) {
+                Ok(s) => s,
+                Err(e) => {
+                    // Cannot register the SIGHUP handler — degrade to polling
+                    // only instead of taking the gateway down.
+                    error!("failed to register SIGHUP handler ({e}); polling only");
+                    return self.run_poll_loop(poll_interval).await;
+                }
+            }
         };
+
+        #[cfg(not(unix))]
+        let mut sighup: Option<()> = None;
 
         let mut this = self;
 
@@ -187,58 +249,73 @@ impl PolicyHotReload {
             tokio::select! {
                 _ = tokio::time::sleep(poll_interval) => {
                     if let Err(e) = this.check_and_reload().await {
-                        // Error already logged in check_and_reload
-                        let _ = e;
+                        // Errors from stat/read/parse are logged at the
+                        // watcher boundary with repeat suppression.
+                        this.log_watcher_error(&e);
                     }
                 }
                 _ = sighup.recv() => {
                     info!("SIGHUP received, forcing policy reload");
                     if let Err(e) = this.force_reload().await {
-                        // Error already logged in force_reload
-                        let _ = e;
+                        this.log_watcher_error(&e);
                     }
                 }
             }
             #[cfg(not(unix))]
             {
                 // Fallback for non-Unix: just poll
+                let _ = &mut sighup;
                 tokio::time::sleep(poll_interval).await;
                 if let Err(e) = this.check_and_reload().await {
-                    let _ = e;
+                    this.log_watcher_error(&e);
                 }
+            }
+        }
+    }
+
+    /// Poll-only watcher loop (non-Unix, or SIGHUP registration failed).
+    #[allow(dead_code)]
+    async fn run_poll_loop(self, poll_interval: Duration) {
+        let mut this = self;
+        loop {
+            tokio::time::sleep(poll_interval).await;
+            if let Err(e) = this.check_and_reload().await {
+                this.log_watcher_error(&e);
             }
         }
     }
 }
 
-/// Get the mtime of a file.
-fn get_mtime(path: &Path) -> Result<SystemTime, String> {
+/// Compute a SHA-256 hash of the given content.
+fn hash_content(content: &[u8]) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(content);
+    hasher.finalize().to_vec()
+}
+
+/// Read a policy file and return its content plus mtime as one snapshot.
+///
+/// This ensures the engine and metadata come from the same file state,
+/// preventing the race where the file changes between separate reads (comment #10).
+fn read_policy_snapshot(path: &Path) -> Result<(String, SystemTime), String> {
     let metadata = std::fs::metadata(path)
         .map_err(|e| format!("failed to stat '{}': {}", path.display(), e))?;
 
-    metadata
+    let mtime = metadata
         .modified()
-        .map_err(|e| format!("failed to get mtime of '{}': {}", path.display(), e))
-}
+        .map_err(|e| format!("failed to get mtime of '{}': {}", path.display(), e))?;
 
-/// Read the content of a file and return a simple hash.
-///
-/// Uses a basic hash (length + first 64 bytes) to detect content changes.
-/// This is not cryptographic — just enough to distinguish different content.
-fn read_content_hash(path: &Path) -> Result<Vec<u8>, String> {
-    let content =
-        std::fs::read(path).map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
 
-    // Simple hash: length (8 bytes LE) + first 64 bytes of content
-    let mut hash = Vec::with_capacity(8 + 64);
-    hash.extend_from_slice(&(content.len() as u64).to_le_bytes());
-    hash.extend_from_slice(&content.iter().take(64).cloned().collect::<Vec<_>>());
-
-    Ok(hash)
+    Ok((content, mtime))
 }
 
 #[cfg(test)]
 mod tests {
+    // Test code may unwrap — the deny lint is for production code paths only.
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
     use tempfile::TempDir;
 

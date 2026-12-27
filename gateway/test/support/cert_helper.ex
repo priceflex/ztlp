@@ -94,12 +94,77 @@ defmodule ZtlpGateway.AttestationTest.CertHelper do
 
   @doc """
   Create an expired certificate chain.
+
+  OpenSSL's `x509 -req`/`req -x509` only accept forward-looking `-days`, so a
+  chain whose validity window lies entirely in the past cannot be produced with
+  the CLI. This generates a normally-valid chain with `generate_test_chain/1`,
+  decodes the leaf with `:public_key`, replaces its notBefore/notAfter with
+  dates in the past, and re-encodes it. The re-encoded leaf has a stale
+  signature (the TBS changed), but `verify/4` checks the leaf validity window
+  before chain verification, so it returns `{:error, {:leaf_certificate_expired, _}}`.
+  The returned map has the same shape as `generate_test_chain/1`.
   """
   def generate_expired_chain do
-    generate_test_chain(
-      valid_from: DateTime.add(DateTime.utc_now(), -86400 * 365 * 2, :second),
-      valid_to: DateTime.add(DateTime.utc_now(), -86400, :second)
-    )
+    chain = generate_test_chain()
+
+    now = DateTime.utc_now()
+    not_before = DateTime.add(now, -86_400 * 730, :second)
+    not_after = DateTime.add(now, -86_400 * 365, :second)
+
+    expired_leaf = rebuild_cert_with_past_validity(chain.leaf_der, not_before, not_after)
+
+    %{chain | leaf_der: expired_leaf}
+  end
+
+  # Decode a DER certificate, replace its validity window with the given
+  # datetimes, and re-encode. Returns the new DER. If decoding or re-encoding
+  # fails for any reason, returns the original DER unchanged.
+  defp rebuild_cert_with_past_validity(der, not_before, not_after) do
+    try do
+      cert = :public_key.pkix_decode_cert(der, :otp)
+
+      # OTP certificate: {:OTPCertificate, tbs, sig_alg, sig_value}
+      {:OTPCertificate, tbs, sig_alg, sig_value} = cert
+
+      # TBS: {:OTPTBSCertificate, version, serial, sig_alg, issuer, validity,
+      #       subject, spki, issuer_uid, subject_uid, extensions}
+      {version, serial, tbs_sig_alg, issuer, _validity, subject, spki, issuer_uid, subject_uid, extensions} =
+        case tbs do
+          {:OTPTBSCertificate, v, sn, sa, iss, _val, subj, spk, iuid, suid, ext} ->
+            {v, sn, sa, iss, nil, subj, spk, iuid, suid, ext}
+
+          _ ->
+            throw(:unexpected_tbs_shape)
+        end
+
+      nb = format_generalized_time(not_before)
+      na = format_generalized_time(not_after)
+      new_validity = {:Validity, {:generalTime, nb}, {:generalTime, na}}
+
+      new_tbs =
+        {:OTPTBSCertificate, version, serial, tbs_sig_alg, issuer, new_validity, subject, spki,
+         issuer_uid, subject_uid, extensions}
+
+      new_cert = {:OTPCertificate, new_tbs, sig_alg, sig_value}
+      :public_key.pkix_encode(:OTPCertificate, new_cert, :otp)
+    rescue
+      _ -> der
+    catch
+      _, _ -> der
+    end
+  end
+
+  # Format a DateTime as a GeneralizedTime string: YYYYMMDDHHMMSSZ
+  defp format_generalized_time(%DateTime{} = dt) do
+    :io_lib.format("~4..0B~2..0B~2..0B~2..0B~2..0B~2..0BZ", [
+      dt.year,
+      dt.month,
+      dt.day,
+      dt.hour,
+      dt.minute,
+      dt.second
+    ])
+    |> IO.iodata_to_binary()
   end
 
   @doc """
@@ -116,6 +181,286 @@ defmodule ZtlpGateway.AttestationTest.CertHelper do
     else
       leaf_der
     end
+  end
+
+  @doc """
+  Generate a chain where the leaf and intermediate share the same serial
+  number (but are different certificates from different issuers). Used to
+  verify that chain de-duplication is by DER fingerprint, not serial.
+  Returns %{root_der, intermediate_der, leaf_der, shared_serial}.
+  """
+  def generate_chain_with_repeated_serials do
+    tmp_dir = Path.join(System.tmp_dir!(), "cert_helper_#{:erlang.unique_integer([:positive])}")
+    File.mkdir_p!(tmp_dir)
+
+    try do
+      root_key = Path.join(tmp_dir, "root.key")
+      leaf_key = Path.join(tmp_dir, "leaf.key")
+      generate_ec_key(root_key)
+      generate_ec_key(leaf_key)
+
+      root_csr = Path.join(tmp_dir, "root.csr")
+      leaf_csr = Path.join(tmp_dir, "leaf.csr")
+      root_cert = Path.join(tmp_dir, "root.crt")
+      leaf_cert = Path.join(tmp_dir, "leaf.crt")
+
+      create_csr(root_key, root_csr, "Repeated Serial Root")
+      create_self_signed_cert(
+        root_key,
+        root_csr,
+        root_cert,
+        DateTime.add(DateTime.utc_now(), -86400, :second),
+        DateTime.add(DateTime.utc_now(), 86400 * 365, :second),
+        serial: "42"
+      )
+
+      create_csr(leaf_key, leaf_csr, "Repeated Serial Leaf")
+      # Sign the leaf with the SAME serial as the root (42), but it's a
+      # different certificate (different subject, different key).
+      create_leaf_cert_with_piv_extensions(
+        leaf_key,
+        leaf_csr,
+        root_cert,
+        root_key,
+        leaf_cert,
+        DateTime.add(DateTime.utc_now(), -86400, :second),
+        DateTime.add(DateTime.utc_now(), 86400 * 365, :second),
+        serial: "42"
+      )
+
+      %{
+        root_der: pem_to_der(File.read!(root_cert)),
+        intermediate_der: pem_to_der(File.read!(root_cert)),
+        leaf_der: pem_to_der(File.read!(leaf_cert)),
+        shared_serial: "42"
+      }
+    after
+      File.rm_rf!(tmp_dir)
+    end
+  end
+
+  @doc """
+  Generate a chain whose ROOT CA carries a pathLenConstraint of 0, so it may
+  not issue any further CA certificates. The chain places an intermediate CA
+  below it, which violates the constraint and must be rejected.
+  Returns %{root_der, intermediate_der, leaf_der}.
+  """
+  def generate_chain_with_path_len_violation do
+    tmp_dir = Path.join(System.tmp_dir!(), "cert_helper_#{:erlang.unique_integer([:positive])}")
+    File.mkdir_p!(tmp_dir)
+
+    try do
+      root_key = Path.join(tmp_dir, "root.key")
+      intermediate_key = Path.join(tmp_dir, "intermediate.key")
+      leaf_key = Path.join(tmp_dir, "leaf.key")
+      generate_ec_key(root_key)
+      generate_ec_key(intermediate_key)
+      generate_ec_key(leaf_key)
+
+      root_csr = Path.join(tmp_dir, "root.csr")
+      intermediate_csr = Path.join(tmp_dir, "intermediate.csr")
+      leaf_csr = Path.join(tmp_dir, "leaf.csr")
+      root_cert = Path.join(tmp_dir, "root.crt")
+      intermediate_cert = Path.join(tmp_dir, "intermediate.crt")
+      leaf_cert = Path.join(tmp_dir, "leaf.crt")
+
+      valid_from = DateTime.add(DateTime.utc_now(), -86400, :second)
+      valid_to = DateTime.add(DateTime.utc_now(), 86400 * 365, :second)
+
+      create_csr(root_key, root_csr, "PathLen Root CA")
+      # Root with pathLenConstraint=0: it may not issue any CA certificates.
+      # The intermediate below it is a CA, so this violates the constraint.
+      create_self_signed_cert_with_path_len(
+        root_key,
+        root_csr,
+        root_cert,
+        valid_from,
+        valid_to,
+        path_len: 0
+      )
+
+      create_csr(intermediate_key, intermediate_csr, "PathLen Intermediate CA")
+      create_ca_cert(
+        intermediate_key,
+        intermediate_csr,
+        root_cert,
+        root_key,
+        intermediate_cert,
+        valid_from,
+        valid_to
+      )
+
+      create_csr(leaf_key, leaf_csr, "PathLen Leaf")
+      create_leaf_cert_with_piv_extensions(
+        leaf_key,
+        leaf_csr,
+        intermediate_cert,
+        intermediate_key,
+        leaf_cert,
+        valid_from,
+        valid_to,
+        serial: "3"
+      )
+
+      %{
+        root_der: pem_to_der(File.read!(root_cert)),
+        intermediate_der: pem_to_der(File.read!(intermediate_cert)),
+        leaf_der: pem_to_der(File.read!(leaf_cert))
+      }
+    after
+      File.rm_rf!(tmp_dir)
+    end
+  end
+
+  @doc """
+  Generate a chain whose intermediate CA has a KeyUsage extension that does
+  NOT include keyCertSign, so it cannot legitimately issue certificates.
+  """
+  def generate_chain_with_key_usage_violation do
+    tmp_dir = Path.join(System.tmp_dir!(), "cert_helper_#{:erlang.unique_integer([:positive])}")
+    File.mkdir_p!(tmp_dir)
+
+    try do
+      root_key = Path.join(tmp_dir, "root.key")
+      intermediate_key = Path.join(tmp_dir, "intermediate.key")
+      leaf_key = Path.join(tmp_dir, "leaf.key")
+      generate_ec_key(root_key)
+      generate_ec_key(intermediate_key)
+      generate_ec_key(leaf_key)
+
+      root_csr = Path.join(tmp_dir, "root.csr")
+      intermediate_csr = Path.join(tmp_dir, "intermediate.csr")
+      leaf_csr = Path.join(tmp_dir, "leaf.csr")
+      root_cert = Path.join(tmp_dir, "root.crt")
+      intermediate_cert = Path.join(tmp_dir, "intermediate.crt")
+      leaf_cert = Path.join(tmp_dir, "leaf.crt")
+
+      valid_from = DateTime.add(DateTime.utc_now(), -86400, :second)
+      valid_to = DateTime.add(DateTime.utc_now(), 86400 * 365, :second)
+
+      create_csr(root_key, root_csr, "KeyUsage Root CA")
+      create_self_signed_cert(root_key, root_csr, root_cert, valid_from, valid_to, serial: "1")
+
+      create_csr(intermediate_key, intermediate_csr, "KeyUsage Intermediate CA")
+      # Intermediate marked CA:TRUE but KeyUsage = digitalSignature only
+      # (no keyCertSign). It must not be allowed to sign certificates.
+      create_ca_cert_with_key_usage(
+        intermediate_key,
+        intermediate_csr,
+        root_cert,
+        root_key,
+        intermediate_cert,
+        valid_from,
+        valid_to
+      )
+
+      create_csr(leaf_key, leaf_csr, "KeyUsage Leaf")
+      create_leaf_cert_with_piv_extensions(
+        leaf_key,
+        leaf_csr,
+        intermediate_cert,
+        intermediate_key,
+        leaf_cert,
+        valid_from,
+        valid_to,
+        serial: "3"
+      )
+
+      %{
+        root_der: pem_to_der(File.read!(root_cert)),
+        intermediate_der: pem_to_der(File.read!(intermediate_cert)),
+        leaf_der: pem_to_der(File.read!(leaf_cert))
+      }
+    after
+      File.rm_rf!(tmp_dir)
+    end
+  end
+
+  @doc """
+  Extract the raw EC public key point from a DER certificate, for use as a
+  claimed_public_key in binding tests.
+  """
+  def extract_raw_public_key(der) do
+    cert = :public_key.pkix_decode_cert(der, :otp)
+    {:OTPCertificate, tbs, _sig_alg, _sig} = cert
+
+    {:OTPTBSCertificate, _v, _sn, _sa, _iss, _val, _subj, spki, _iuid, _suid, _ext} = tbs
+    {:OTPSubjectPublicKeyInfo, _alg, {:ECPoint, point}} = spki
+    point
+  end
+
+  # Create a self-signed Root CA with an explicit pathLenConstraint.
+  defp create_self_signed_cert_with_path_len(key_path, _csr_path, cert_path, valid_from, valid_to, opts) do
+    days = abs(days_between(valid_from, valid_to))
+    path_len = Keyword.get(opts, :path_len)
+    serial = Keyword.get(opts, :serial, "1")
+    common_name = Keyword.get(opts, :common_name, "Test Root CA")
+
+    config_path = Path.join(Path.dirname(cert_path), "root.cnf")
+
+    config =
+      "[req]\ndistinguished_name=dn\n[dn]\n[ext]\nbasicConstraints=critical,CA:TRUE" <>
+        if(path_len, do: ",pathlen:#{path_len}", else: "") <> "\n"
+
+    File.write!(config_path, config)
+
+    {_output, 0} =
+      System.cmd("openssl", [
+        "req",
+        "-x509",
+        "-new",
+        "-key",
+        key_path,
+        "-out",
+        cert_path,
+        "-days",
+        "#{days}",
+        "-set_serial",
+        serial,
+        "-config",
+        config_path,
+        "-extensions",
+        "ext",
+        "-subj",
+        "/CN=#{common_name}",
+        "-batch"
+      ])
+
+    File.rm(config_path)
+    :ok
+  end
+
+  # Create a CA cert with a KeyUsage extension lacking keyCertSign.
+  defp create_ca_cert_with_key_usage(_key_path, csr_path, parent_cert_path, parent_key_path, cert_path, valid_from, valid_to) do
+    days = abs(days_between(valid_from, valid_to))
+
+    ext_path = Path.join(Path.dirname(csr_path), "intermediate.cnf")
+
+    File.write!(ext_path, "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature\n")
+
+    {_output, 0} =
+      System.cmd("openssl", [
+        "x509",
+        "-req",
+        "-in",
+        csr_path,
+        "-CA",
+        parent_cert_path,
+        "-CAkey",
+        parent_key_path,
+        "-CAcreateserial",
+        "-out",
+        cert_path,
+        "-days",
+        "#{days}",
+        "-set_serial",
+        "2",
+        "-extfile",
+        ext_path
+      ])
+
+    File.rm(ext_path)
+    :ok
   end
 
   @doc """
@@ -175,8 +520,10 @@ defmodule ZtlpGateway.AttestationTest.CertHelper do
   end
 
   # Create a self-signed Root CA certificate
-  defp create_self_signed_cert(key_path, _csr_path, cert_path, valid_from, valid_to) do
+  defp create_self_signed_cert(key_path, _csr_path, cert_path, valid_from, valid_to, opts \\ []) do
     days = abs(days_between(valid_from, valid_to))
+    serial = Keyword.get(opts, :serial, "1")
+    common_name = Keyword.get(opts, :common_name, "Test Root CA")
 
     # Write config file for extensions
     config_path = Path.join(Path.dirname(cert_path), "root.cnf")
@@ -201,13 +548,13 @@ defmodule ZtlpGateway.AttestationTest.CertHelper do
         "-days",
         "#{days}",
         "-set_serial",
-        "1",
+        serial,
         "-config",
         config_path,
         "-extensions",
         "ext",
         "-subj",
-        "/CN=Test Root CA",
+        "/CN=#{common_name}",
         "-batch"
       ])
 
@@ -259,9 +606,11 @@ defmodule ZtlpGateway.AttestationTest.CertHelper do
          parent_key_path,
          cert_path,
          valid_from,
-         valid_to
+         valid_to,
+         opts \\ []
        ) do
     days = abs(days_between(valid_from, valid_to))
+    serial = Keyword.get(opts, :serial, "3")
 
     # Write extensions file (plain format for -extfile)
     ext_path = Path.join(Path.dirname(csr_path), "leaf.cnf")
@@ -291,7 +640,7 @@ defmodule ZtlpGateway.AttestationTest.CertHelper do
         "-days",
         "#{days}",
         "-set_serial",
-        "3",
+        serial,
         "-extfile",
         ext_path
       ])

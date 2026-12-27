@@ -148,27 +148,18 @@ defmodule ZtlpGateway.AttestationTest do
     end
 
     test "rejects expired certificate" do
-      # Note: OpenSSL's req/x509 commands cannot create certificates with past validity dates
-      # using the -days parameter. We test the validity checking code path by creating
-      # a certificate with a very short validity window that expires immediately.
+      # generate_expired_chain/0 builds a self-signed certificate whose
+      # notBefore/notAfter lie entirely in the past, so the leaf is genuinely
+      # expired. verify/4 checks the leaf validity window before chain
+      # verification, so we assert the specific expiry error.
       expired_chain = CertHelper.generate_expired_chain()
       challenge = Attestation.generate_challenge()
       pem_bundle = CertHelper.generate_pem_bundle(expired_chain)
 
-      # The certificate may or may not be expired depending on timing,
-      # but the verification should complete without crashing
-      result = Attestation.verify(:yubikey, pem_bundle, challenge,
-        trusted_roots: [expired_chain.root_der]
-      )
-      
-      # Accept either: expired error, valid result, or other verification errors
-      # (the key is that the validity checking code path is exercised)
-      case result do
-        {:ok, _} -> :ok  # Certificate happened to still be valid
-        {:error, {:leaf_certificate_expired, _}} -> :ok  # Properly detected as expired
-        {:error, {:chain_verification_failed, _}} -> :ok  # Chain validation error
-        {:error, _} -> :ok  # Other verification error (still exercises the code)
-      end
+      assert {:error, {:leaf_certificate_expired, _}} =
+               Attestation.verify(:yubikey, pem_bundle, challenge,
+                 trusted_roots: [expired_chain.root_der]
+               )
     end
 
     test "rejects tampered signature" do
@@ -271,6 +262,97 @@ defmodule ZtlpGateway.AttestationTest do
       # Unknown type
       assert {:error, {:unknown_attestation_type, :wat}} =
                Attestation.verify(:wat, "data", challenge)
+    end
+  end
+
+  describe "chain verification hardening (Greptile R2)" do
+    test "rejects a CA certificate presented as the leaf" do
+      chain = CertHelper.generate_test_chain()
+      challenge = Attestation.generate_challenge()
+
+      # The intermediate is a CA; presenting it as the leaf must be rejected
+      # by the leaf-shape check (a YubiKey PIV leaf is never a CA).
+      pem = CertHelper.der_to_pem(chain.intermediate_der)
+
+      assert {:error, :leaf_is_ca_certificate} =
+               Attestation.verify(:yubikey, pem, challenge, trusted_roots: [chain.root_der])
+    end
+
+    test "rejects a chain that skips the intermediate" do
+      chain = CertHelper.generate_test_chain()
+      challenge = Attestation.generate_challenge()
+
+      # Leaf without its intermediate: cannot reach the trusted root.
+      pem = CertHelper.der_to_pem(chain.leaf_der)
+
+      assert {:error, {:chain_verification_failed, _}} =
+               Attestation.verify(:yubikey, pem, challenge, trusted_roots: [chain.root_der])
+    end
+
+    test "dedupes by DER fingerprint, not serial: distinct certs sharing a serial both verify" do
+      chain = CertHelper.generate_chain_with_repeated_serials()
+      challenge = Attestation.generate_challenge()
+
+      # Root and leaf share serial "42" but are different certificates.
+      # Fingerprint-based de-duplication must not collapse them.
+      pem_bundle = CertHelper.generate_pem_bundle(chain)
+
+      assert {:ok, _result} =
+               Attestation.verify(:yubikey, pem_bundle, challenge, trusted_roots: [chain.root_der])
+    end
+
+    test "rejects a chain violating the issuer pathLenConstraint" do
+      chain = CertHelper.generate_chain_with_path_len_violation()
+      challenge = Attestation.generate_challenge()
+
+      # Root has pathLen=0 but issued an intermediate CA below it.
+      pem_bundle = CertHelper.generate_pem_bundle(chain)
+
+      assert {:error, {:path_length_constraint_exceeded, 0, 2}} =
+               Attestation.verify(:yubikey, pem_bundle, challenge, trusted_roots: [chain.root_der])
+    end
+
+    test "rejects an issuer CA whose KeyUsage lacks keyCertSign" do
+      chain = CertHelper.generate_chain_with_key_usage_violation()
+      challenge = Attestation.generate_challenge()
+
+      # Intermediate is CA:TRUE but KeyUsage = digitalSignature only.
+      pem_bundle = CertHelper.generate_pem_bundle(chain)
+
+      assert {:error, :issuer_key_usage_denies_cert_sign} =
+               Attestation.verify(:yubikey, pem_bundle, challenge, trusted_roots: [chain.root_der])
+    end
+
+    test "verifies a challenge binding against the raw public key point" do
+      chain = CertHelper.generate_test_chain()
+      challenge = Attestation.generate_challenge()
+
+      # Extract the leaf's raw EC public key point and supply it as the
+      # claimed public key; the binding must verify.
+      raw_key = CertHelper.extract_raw_public_key(chain.leaf_der)
+      pem_bundle = CertHelper.generate_pem_bundle(chain)
+
+      assert {:ok, _result} =
+               Attestation.verify(:yubikey, pem_bundle, challenge,
+                 trusted_roots: [chain.root_der],
+                 claimed_public_key: raw_key
+               )
+    end
+
+    test "rejects a challenge binding with a mismatched public key" do
+      chain = CertHelper.generate_test_chain()
+      other_chain = CertHelper.generate_test_chain()
+      challenge = Attestation.generate_challenge()
+
+      # Claim the other chain's public key: binding must fail.
+      wrong_key = CertHelper.extract_raw_public_key(other_chain.leaf_der)
+      pem_bundle = CertHelper.generate_pem_bundle(chain)
+
+      assert {:error, :public_key_mismatch} =
+               Attestation.verify(:yubikey, pem_bundle, challenge,
+                 trusted_roots: [chain.root_der],
+                 claimed_public_key: wrong_key
+               )
     end
   end
 end

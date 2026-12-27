@@ -98,6 +98,7 @@ defmodule ZtlpGateway.Attestation do
   @oid_serial_number {1, 3, 6, 1, 4, 1, 41_482, 3, 7}
 
   @oid_basic_constraints {2, 5, 29, 19}
+  @oid_key_usage {2, 5, 29, 15}
 
   @doc """
   Verify an attestation statement.
@@ -647,33 +648,32 @@ defmodule ZtlpGateway.Attestation do
 
   defp parse_cert_time(other), do: {:error, {:unsupported_cert_time, other}}
 
-  # Parse YYMMDDHHMMSSZ (2-digit year) / YYYYMMDDHHMMSSZ (4-digit year) into a comparable datetime tuple.
-  defp parse_asn1_time(chars, _year_digits) when length(chars) >= 13 do
-    with [yy1, yy2, mm1, mm2, dd1, dd2, hh1, hh2, mi1, mi2, ss1, ss2, ?Z] <- chars do
-      year = to_int(yy1, yy2)
-      
-      # UTCTime: years 0-49 map to 2000-2049, 50-99 map to 1950-1999
-      year = if year < 50, do: 2000 + year, else: 1900 + year
-      
-      {:ok,
-       {
-         year,
-         to_int(mm1, mm2),
-         to_int(dd1, dd2),
-         to_int(hh1, hh2),
-         to_int(mi1, mi2),
-         to_int(ss1, ss2)
-       }}
-    else
-      _ -> :error
-    end
+  # Parse YYMMDDHHMMSSZ (UTCTime, 2-digit year) into a comparable datetime tuple.
+  defp parse_asn1_time([yy1, yy2, mm1, mm2, dd1, dd2, hh1, hh2, mi1, mi2, ss1, ss2, ?Z], 2) do
+    year = to_int(yy1, yy2)
+
+    # UTCTime: years 0-49 map to 2000-2049, 50-99 map to 1950-1999
+    year = if year < 50, do: 2000 + year, else: 1900 + year
+
+    {:ok,
+     {
+       year,
+       to_int(mm1, mm2),
+       to_int(dd1, dd2),
+       to_int(hh1, hh2),
+       to_int(mi1, mi2),
+       to_int(ss1, ss2)
+     }}
   end
 
-  # Handle 4-digit year format (GeneralizedTime): YYYYMMDDHHMMSSZ
+  # Parse YYYYMMDDHHMMSSZ (GeneralizedTime, 4-digit year) into a comparable
+  # datetime tuple. This clause must come AFTER the 2-digit clause and match
+  # exactly 15 characters, so certificates valid beyond 2049 (including the
+  # bundled Yubico root, which expires in 2052) parse correctly.
   defp parse_asn1_time([y1, y2, y3, y4, mm1, mm2, dd1, dd2, hh1, hh2, mi1, mi2, ss1, ss2, ?Z], 4) do
     {:ok,
      {
-       to_int(y3, y4) + (to_int(y1, y2) * 100),
+       to_int(y1, y2) * 100 + to_int(y3, y4),
        to_int(mm1, mm2),
        to_int(dd1, dd2),
        to_int(hh1, hh2),
@@ -703,15 +703,24 @@ defmodule ZtlpGateway.Attestation do
   # Walk the chain: each certificate must be verifiably signed by an
   # issuer we can reach (an intermediate in the bundle or a trusted root),
   # terminating when we land on a certificate that IS a trusted root.
+  #
+  # Intermediates may be supplied in any order: we always follow the selected
+  # issuer and keep the remaining certificates available for later links.
+  # Certificates are de-duplicated by DER fingerprint (not serial, which is
+  # only unique per issuer), and `depth` tracks how many intermediate CA
+  # certificates sit between the leaf and the certificate being validated so
+  # pathLenConstraint can be enforced.
   defp verify_chain_to_root(leaf, intermediates, root_certs) do
-    do_verify_chain([leaf | intermediates], root_certs, MapSet.new())
+    do_verify_chain([leaf | intermediates], root_certs, MapSet.new(), 0)
   end
 
-  defp do_verify_chain([cert | rest], root_certs, seen) do
-    if MapSet.member?(seen, cert_serial(cert)) do
+  defp do_verify_chain([cert | rest], root_certs, seen, depth) do
+    fp = cert_der_fingerprint(cert)
+
+    if MapSet.member?(seen, fp) do
       {:error, :certificate_chain_loop}
     else
-      seen = MapSet.put(seen, cert_serial(cert))
+      seen = MapSet.put(seen, fp)
 
       cond do
         # Certificate is (byte-identical to) a trusted root — chain done.
@@ -724,33 +733,43 @@ defmodule ZtlpGateway.Attestation do
           end
 
         true ->
-          # Find an issuer: another certificate in the bundle whose
-          # subject matches this cert's issuer AND whose signature checks.
+          # Find an issuer among the remaining bundle certs and trusted roots.
           case find_valid_issuer(cert, rest ++ root_certs, root_certs) do
             {:ok, issuer} ->
-              # Issuer must itself be a CA certificate.
-              with :ok <- validate_issuer_constraints(issuer),
+              # `depth + 1` intermediates will sit between the leaf and this
+              # issuer's issuer; the issuer itself is validated at its depth.
+              issuer_depth = depth + 1
+
+              with :ok <- validate_issuer_constraints(issuer, issuer_depth),
                    :ok <- validate_validity(issuer, "issuer") do
-                # Check if issuer is already in the rest of the chain
-                issuer_in_rest = Enum.any?(rest, fn c -> same_der?(c, issuer) end)
-                
-                if issuer_in_rest do
-                  # Issuer is already in rest, just continue with rest
-                  do_verify_chain(rest, root_certs, seen)
+                # If the issuer is a trusted root, the chain is complete.
+                if Enum.any?(root_certs, fn root -> same_der?(issuer, root) end) do
+                  :ok
                 else
-                  # Add issuer to the chain
-                  do_verify_chain(rest ++ [issuer], root_certs, seen)
+                  # Issuer is an intermediate in the bundle. Walk it next: put
+                  # it at the head of the work list so its own issuer is
+                  # resolved, keeping the other certificates available.
+                  do_verify_chain([issuer | rest], root_certs, seen, issuer_depth)
                 end
               end
 
             :error ->
-              {:error, {:chain_verification_failed, cert_serial(cert)}}
+              {:error, {:chain_verification_failed, cert_der_fingerprint(cert)}}
           end
       end
     end
   end
 
-  defp do_verify_chain([], _root_certs, _seen), do: {:error, :chain_does_not_reach_trusted_root}
+  defp do_verify_chain([], _root_certs, _seen, _depth),
+    do: {:error, :chain_does_not_reach_trusted_root}
+
+  # Fingerprint a certificate by the SHA-256 of its DER encoding, so distinct
+  # certificates are told apart even when they share a serial number.
+  defp cert_der_fingerprint(%{der: der}) when is_binary(der) do
+    :crypto.hash(:sha256, der)
+  end
+
+  defp cert_der_fingerprint(_), do: <<>>
 
   defp find_valid_issuer(cert, candidates, root_certs) do
     issuer_dn = cert.issuer
@@ -780,28 +799,49 @@ defmodule ZtlpGateway.Attestation do
   end
 
   # Verify that `cert`'s signature is valid under `issuer`'s public key.
+  # Dispatches on the issuer's key type:
+  #   - ECDSA (test PKIs, YubiKey PIV leaf keys): :crypto.verify with the raw
+  #     point and the curve derived from the algorithm OID.
+  #   - RSA (the bundled Yubico PIV Root CA, RSA-2048): :public_key.verify,
+  #     which handles RSA PKCS#1 v1.5 signatures.
+  # The certificate's own signature algorithm OID selects the digest.
   defp cert_signed_by?(cert, issuer) do
     try do
       tbs_der = :public_key.pkix_encode(:OTPTBSCertificate, tbs_of(cert), :otp)
+      sig = sig_val_of(cert)
+      digest = digest_for_signature_algorithm(signature_algorithm_of(cert))
 
-      # For ECDSA keys, extract the public key in the format :crypto.verify expects
-      verify_result = case issuer.subject_public_key_info do
-        {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, _alg_oid, _alg_params}, {:ECPoint, point}} ->
-          # ECDSA: use :crypto.verify with the raw point
-          :crypto.verify(:ecdsa, :sha256, tbs_der, sig_val_of(cert), [point, :secp256r1])
-        
+      case issuer.subject_public_key_info do
+        {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, _alg_oid, _params}, {:ECPoint, point}} ->
+          curve = ecdsa_curve_for_point(point)
+          :crypto.verify(:ecdsa, digest, tbs_der, sig, [point, curve])
+
+        {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, _alg_oid, _params}, {:RSAPublicKey, _n, _e} = rsa_key} ->
+          :public_key.verify(tbs_der, signature_algorithm_of(cert), sig, rsa_key)
+
         _ ->
-          # Fallback for non-ECDSA or unexpected formats
           false
       end
-
-      verify_result
     rescue
       _ -> false
     catch
       _, _ -> false
     end
   end
+
+  # The certificate's signature algorithm OID, used to pick the digest.
+  defp signature_algorithm_of(%{signature_algorithm: oid}) when is_tuple(oid), do: oid
+  defp signature_algorithm_of(_), do: {1, 2, 840, 113549, 1, 1, 11}
+
+  # Map a signature-algorithm OID to the :crypto.verify digest atom.
+  defp digest_for_signature_algorithm({1, 2, 840, 113549, 1, 1, 11}), do: :sha256   # sha256WithRSAEncryption
+  defp digest_for_signature_algorithm({1, 2, 840, 113549, 1, 1, 12}), do: :sha384   # sha384WithRSAEncryption
+  defp digest_for_signature_algorithm({1, 2, 840, 113549, 1, 1, 13}), do: :sha512   # sha512WithRSAEncryption
+  defp digest_for_signature_algorithm({1, 2, 840, 10045, 4, 3, 1}), do: :sha224     # ecdsa-with-SHA224
+  defp digest_for_signature_algorithm({1, 2, 840, 10045, 4, 3, 2}), do: :sha256     # ecdsa-with-SHA256
+  defp digest_for_signature_algorithm({1, 2, 840, 10045, 4, 3, 3}), do: :sha384     # ecdsa-with-SHA384
+  defp digest_for_signature_algorithm({1, 2, 840, 10045, 4, 3, 4}), do: :sha512     # ecdsa-with-SHA512
+  defp digest_for_signature_algorithm(_), do: :sha256
 
   defp sig_val_of(%{signature_value: sig}) when is_binary(sig), do: sig
   defp sig_val_of(_), do: <<>>
@@ -814,25 +854,23 @@ defmodule ZtlpGateway.Attestation do
   defp same_der?(%{der: a}, b) when is_binary(b), do: a == b
   defp same_der?(_, _), do: false
 
-  defp cert_serial(%{serial_number: sn}), do: sn
-
   # ---- Constraints ----------------------------------------------------
 
-  # BasicConstraints extension: {critical?, ca?} or absent.
+  # BasicConstraints extension: {ca?, path_len_constraint} or absent.
   defp basic_constraints(cert) do
     case find_extension(cert, @oid_basic_constraints) do
       {:ok, ext} ->
         case decode_extension_value(ext) do
           # OTP 26+: {:BasicConstraints, ca?, path_len} or {:BasicConstraints, ca?, :asn1_NOVALUE}
-          {:ok, {:BasicConstraints, ca?, _path_len}} ->
-            {:ok, %{ca?: ca?}}
+          {:ok, {:BasicConstraints, ca?, path_len}} ->
+            {:ok, %{ca?: ca?, path_len: normalize_path_len(path_len)}}
 
           # Some encoders emit a bare BOOLEAN or empty SEQUENCE.
           {:ok, true} ->
-            {:ok, %{ca?: true}}
+            {:ok, %{ca?: true, path_len: :unlimited}}
 
           {:ok, _} ->
-            {:ok, %{ca?: false}}
+            {:ok, %{ca?: false, path_len: :unlimited}}
 
           :error ->
             :error
@@ -843,28 +881,150 @@ defmodule ZtlpGateway.Attestation do
     end
   end
 
-  # Issuers must be CA certificates. We fail closed when the extension
-  # is missing AND the certificate is self-issued (a root), because real
-  # roots always carry BasicConstraints; a non-CA issuing certificate is
-  # rejected.
+  # pathLenConstraint arrives as a non-negative integer or :asn1_NOVALUE / nil
+  # (meaning "no limit"). Normalize to an integer or :unlimited.
+  defp normalize_path_len(n) when is_integer(n) and n >= 0, do: n
+  defp normalize_path_len(_), do: :unlimited
 
-  defp validate_issuer_constraints(issuer) do
-    cond do
-      same_der?(issuer, issuer) and rdn_equal?(issuer.subject, issuer.issuer) ->
-        # Self-issued (root): must be a CA.
-        case basic_constraints(issuer) do
-          {:ok, %{ca?: true}} -> :ok
-          {:ok, %{ca?: false}} -> {:error, :issuer_not_ca}
-          :error -> {:error, :issuer_missing_basic_constraints}
+  # Decode the KeyUsage extension into a set of enabled bit names.
+  # Returns {:ok, MapSet} or :error when absent/unparseable.
+  # Bit positions per RFC 5280 KeyUsage BIT STRING:
+  #   digitalSignature=0, nonRepudiation=1, keyEncipherment=2,
+  #   dataEncipherment=3, keyAgreement=4, keyCertSign=5, cRLSign=6, ...
+  defp key_usage(cert) do
+    case find_extension(cert, @oid_key_usage) do
+      {:ok, value} ->
+        case decode_key_usage_value(value) do
+          {:ok, bits} -> {:ok, bits}
+          :error -> :error
         end
 
-      true ->
-        case basic_constraints(issuer) do
-          {:ok, %{ca?: true}} -> :ok
-          {:ok, %{ca?: false}} -> {:error, :issuer_not_ca}
-          :error -> :ok  # intermediate without BC ext: signature check still applies
+      :error ->
+        :error
+    end
+  end
+
+  defp decode_key_usage_value(%{key_usage: ku}) when is_bitstring(ku), do: parse_key_usage_bits(ku)
+  defp decode_key_usage_value(bin) when is_binary(bin), do: parse_key_usage_bits(bin)
+
+  # OTP's pkix_decode_cert decodes KeyUsage into a list of named atoms
+  # (e.g. [:digitalSignature, :keyCertSign]). Map them to our internal names.
+  defp decode_key_usage_value(list) when is_list(list) do
+    names =
+      for atom <- list, name = otp_key_usage_atom_to_name(atom), do: name
+
+    case names do
+      [] -> :error
+      _ -> {:ok, MapSet.new(names)}
+    end
+  end
+
+  defp decode_key_usage_value(_), do: :error
+
+  # Map OTP KeyUsage atoms to internal bit names.
+  defp otp_key_usage_atom_to_name(:digitalSignature), do: :digital_signature
+  defp otp_key_usage_atom_to_name(:nonRepudiation), do: :non_repudiation
+  defp otp_key_usage_atom_to_name(:keyEncipherment), do: :key_encipherment
+  defp otp_key_usage_atom_to_name(:dataEncipherment), do: :data_encipherment
+  defp otp_key_usage_atom_to_name(:keyAgreement), do: :key_agreement
+  defp otp_key_usage_atom_to_name(:keyCertSign), do: :key_cert_sign
+  defp otp_key_usage_atom_to_name(:cRLSign), do: :crl_sign
+  defp otp_key_usage_atom_to_name(_), do: nil
+
+  # The decoded value may be the raw BIT STRING octets (with a leading
+  # unused-bit count byte) or an OTP-decoded KeyUsage record. The key-usage
+  # bits are read MSB-first from the first octet after the count byte.
+  defp parse_key_usage_bits(<<unused, rest::bitstring>>) when unused in 0..7 do
+    names =
+      for i <- 0..7, key_usage_bit_set?(rest, i), do: key_usage_bit_name(i)
+
+    {:ok, MapSet.new(Enum.reject(names, &is_nil/1))}
+  end
+
+  defp parse_key_usage_bits(_), do: :error
+
+  # Read bit `idx` (0 = most significant bit of the first octet) from a
+  # bitstring without consuming it.
+  defp key_usage_bit_set?(bits, idx) do
+    case bits do
+      <<_::size(idx), bit::1, _::bitstring>> -> bit == 1
+      _ -> false
+    end
+  end
+
+  defp key_usage_bit_name(0), do: :digital_signature
+  defp key_usage_bit_name(1), do: :non_repudiation
+  defp key_usage_bit_name(2), do: :key_encipherment
+  defp key_usage_bit_name(3), do: :data_encipherment
+  defp key_usage_bit_name(4), do: :key_agreement
+  defp key_usage_bit_name(5), do: :key_cert_sign
+  defp key_usage_bit_name(6), do: :crl_sign
+  defp key_usage_bit_name(_), do: nil
+
+  # Issuers must be CA certificates that may sign certificates, and must not
+  # exceed any pathLenConstraint. We fail closed when a self-issued root is
+  # missing BasicConstraints.
+  #
+  # `depth` is the number of intermediate CA certificates between the leaf and
+  # this issuer (leaf = 0). An issuer with pathLenConstraint = N may issue at
+  # most N intermediate CA certificates below itself in the chain.
+  defp validate_issuer_constraints(issuer, depth) do
+    case basic_constraints(issuer) do
+      {:ok, %{ca?: false}} ->
+        {:error, :issuer_not_ca}
+
+      {:ok, %{ca?: true, path_len: path_len}} ->
+        with :ok <- validate_path_len(path_len, depth),
+             :ok <- validate_key_usage_allows_cert_sign(issuer) do
+          :ok
+        end
+
+      :error ->
+        # Missing BasicConstraints: a self-issued root must carry it; an
+        # intermediate without it still gets the signature check (fail open on
+        # the CA flag, but key-usage is still enforced when present).
+        if self_issued?(issuer) do
+          {:error, :issuer_missing_basic_constraints}
+        else
+          validate_key_usage_allows_cert_sign(issuer)
         end
     end
+  end
+
+  # pathLenConstraint counts non-self-issued CA certificates that may follow.
+  # An issuer at `depth` may have issued at most `path_len` intermediates
+  # below it; if this issuer is itself already at `depth` intermediates deep,
+  # it must allow depth to reach it without exceeding its limit.
+  defp validate_path_len(:unlimited, _depth), do: :ok
+  defp validate_path_len(path_len, depth) when is_integer(path_len) do
+    # path_len is the max number of intermediate CA certs below the issuer.
+    # depth is how many CA certs sit between the leaf and this issuer.
+    if depth <= path_len do
+      :ok
+    else
+      {:error, {:path_length_constraint_exceeded, path_len, depth}}
+    end
+  end
+
+  # If the issuer carries a KeyUsage extension, it must permit certificate
+  # signing (keyCertSign) to act as a CA. A present-but-unpermissive
+  # KeyUsage rejects the chain.
+  defp validate_key_usage_allows_cert_sign(issuer) do
+    case key_usage(issuer) do
+      {:ok, bits} ->
+        if MapSet.member?(bits, :key_cert_sign) do
+          :ok
+        else
+          {:error, :issuer_key_usage_denies_cert_sign}
+        end
+
+      :error ->
+        :ok
+    end
+  end
+
+  defp self_issued?(%{subject: subject, issuer: issuer}) do
+    rdn_equal?(subject, issuer)
   end
 
   # ---- Extensions -----------------------------------------------------
@@ -1048,6 +1208,21 @@ defmodule ZtlpGateway.Attestation do
   end
 
   # Extract the key bytes from an SPKI structure.
+  # decode_cert/1 produces an :OTPSubjectPublicKeyInfo whose key is an
+  # {:ECPoint, point} tuple (raw EC point) or {:RSAPublicKey, n, e}; handle
+  # both so a caller supplying the correct raw key bytes binds successfully.
+  defp spki_key_bytes({:OTPSubjectPublicKeyInfo, _alg, {:ECPoint, point}}) when is_binary(point) do
+    point
+  end
+
+  defp spki_key_bytes({:OTPSubjectPublicKeyInfo, _alg, {:RSAPublicKey, _n, _e}}) do
+    <<>>
+  end
+
+  defp spki_key_bytes({:OTPSubjectPublicKeyInfo, _alg, other}) when is_binary(other) do
+    other
+  end
+
   defp spki_key_bytes({:SubjectPublicKeyInfo, _alg, bitmap}) when is_binary(bitmap) do
     # BIT STRING: first byte is the number of unused bits.
     case bitmap do
@@ -1091,17 +1266,38 @@ defmodule ZtlpGateway.Attestation do
         verify_challenge_signature(leaf, challenge, signature, algorithm)
 
       signature when is_binary(signature) ->
-        verify_challenge_signature(leaf, challenge, signature, :ecdsa_sa)
+        # Default digest for a bare signature is SHA-256 (matches the
+        # certificates this module verifies, which are ECDSA P-256 / SHA-256).
+        verify_challenge_signature(leaf, challenge, signature, :sha256)
     end
   end
 
-  defp verify_challenge_signature(leaf, challenge, signature, algorithm) do
+  # Verify a challenge signature against the leaf certificate's public key.
+  # `algorithm` is a digest atom accepted by :crypto.verify (e.g. :sha256).
+  # The leaf's key is ECDSA (Yubico PIV attestation keys are P-256), so we
+  # extract the raw point + curve and verify directly with :crypto.verify.
+  defp verify_challenge_signature(leaf, challenge, signature, algorithm) when is_atom(algorithm) do
     try do
-      pubkey = leaf.subject_public_key_info
+      case leaf.subject_public_key_info do
+        {:OTPSubjectPublicKeyInfo, _alg, {:ECPoint, point}} ->
+          curve = ecdsa_curve_for_point(point)
 
-      case :public_key.verify(challenge, algorithm, signature, pubkey) do
-        true -> :ok
-        false -> {:error, :challenge_signature_invalid}
+          case :crypto.verify(:ecdsa, algorithm, challenge, signature, [point, curve]) do
+            true -> :ok
+            false -> {:error, :challenge_signature_invalid}
+          end
+
+        {:OTPSubjectPublicKeyInfo, _alg, {:RSAPublicKey, n, e}} ->
+          # RSA fallback (e.g. a software-attested RSA leaf).
+          rsa_pub = {:RSAPublicKey, n, e}
+
+          case :public_key.verify(challenge, algorithm, signature, rsa_pub) do
+            true -> :ok
+            false -> {:error, :challenge_signature_invalid}
+          end
+
+        _ ->
+          {:error, :challenge_signature_invalid}
       end
     rescue
       _ -> {:error, :challenge_signature_invalid}
@@ -1110,28 +1306,25 @@ defmodule ZtlpGateway.Attestation do
     end
   end
 
+  # Map an EC point to its curve. P-256 points are 65 bytes (0x04 || X || Y
+  # with 32-byte coordinates); P-384/P-521 are larger.
+  defp ecdsa_curve_for_point(point) when byte_size(point) == 65, do: :secp256r1
+  defp ecdsa_curve_for_point(point) when byte_size(point) == 97, do: :secp384r1
+  defp ecdsa_curve_for_point(point) when byte_size(point) == 133, do: :secp521r1
+  defp ecdsa_curve_for_point(_), do: :secp256r1
+
   ## ------------------------------------------------------------------
   ## Helpers
   ## ------------------------------------------------------------------
 
   # Render an RDNSequence as a human-readable string for logs/details.
-  # OTP 26+ uses {:rdnSequence, [[{:AttributeTypeAndValue, {oid, type}, value}]]}
+  # OTP names are {:rdnSequence, [rdn_set, ...]} where each rdn_set is a
+  # LIST of attributes (usually one): [{:AttributeTypeAndValue, {oid, type}, value}, ...]
   defp rdn_to_string(nil), do: ""
 
   defp rdn_to_string({:rdnSequence, rdn_list}) when is_list(rdn_list) do
     rdn_list
-    |> Enum.map(fn rdn ->
-      case rdn do
-        {:AttributeTypeAndValue, {_oid, _type}, value} when is_list(value) ->
-          List.to_string(value)
-
-        {:AttributeTypeAndValue, {_oid, _type}, value} when is_binary(value) ->
-          value
-
-        _ ->
-          ""
-      end
-    end)
+    |> Enum.map(&rdn_set_to_string/1)
     |> Enum.reject(&(&1 == ""))
     |> Enum.join(", ")
   end
@@ -1150,20 +1343,35 @@ defmodule ZtlpGateway.Attestation do
 
   defp rdn_to_string(_), do: ""
 
+  defp rdn_set_to_string(attrs) when is_list(attrs) do
+    attrs
+    |> Enum.map(&attribute_to_string/1)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.join("+")
+  end
+
+  defp rdn_set_to_string(_), do: ""
+
+  defp attribute_to_string({:AttributeTypeAndValue, {_oid, _type}, value}) when is_list(value),
+    do: List.to_string(value)
+
+  defp attribute_to_string({:AttributeTypeAndValue, {_oid, _type}, value}) when is_binary(value),
+    do: value
+
+  defp attribute_to_string(_), do: ""
+
   defp rdn_equal?(a, b), do: normalize_rdn(a) == normalize_rdn(b)
 
-  defp normalize_rdn(nil), do: <<>>
+  defp normalize_rdn(nil), do: []
 
-  # OTP 26+ uses {:rdnSequence, [[{:AttributeTypeAndValue, {oid, type}, value}]]}
+  # OTP names: {:rdnSequence, [rdn_set, ...]} where each rdn_set is a LIST
+  # of attributes. Flatten every attribute across every set into a sorted
+  # list of {oid, value} pairs so issuer/subject comparison is correct
+  # (previously each set was matched as a single attribute, dropping all
+  # values to [] and making every name compare equal).
   defp normalize_rdn({:rdnSequence, rdn_list}) when is_list(rdn_list) do
     rdn_list
-    |> Enum.map(fn rdn ->
-      case rdn do
-        {:AttributeTypeAndValue, {oid, _type}, value} -> {oid, to_string(value)}
-        _ -> nil
-      end
-    end)
-    |> Enum.reject(&is_nil/1)
+    |> Enum.flat_map(&normalize_rdn_set/1)
     |> Enum.sort()
   end
 
@@ -1179,4 +1387,13 @@ defmodule ZtlpGateway.Attestation do
   end
 
   defp normalize_rdn(other), do: other
+
+  defp normalize_rdn_set(attrs) when is_list(attrs) do
+    Enum.flat_map(attrs, fn
+      {:AttributeTypeAndValue, {oid, _type}, value} -> [{oid, to_string(value)}]
+      _ -> []
+    end)
+  end
+
+  defp normalize_rdn_set(_), do: []
 end

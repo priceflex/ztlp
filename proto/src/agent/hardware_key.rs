@@ -51,6 +51,11 @@ pub const DEFAULT_NONCE_LEN: usize = 16;
 /// burst of protected requests only prompts the user once.
 pub const DEFAULT_PRESENCE_GRACE_SECS: u64 = 300;
 
+/// Answer window for the SIMPLIFIED gateway presence form
+/// (`level=3; reason=...` with no `expires=` token): 60 seconds. The
+/// canonical form keeps its own JSON-body / 300s fallbacks.
+pub const SIMPLIFIED_PRESENCE_GRACE_SECS: u64 = 60;
+
 /// Maximum tolerated future skew (seconds) when verifying a gateway
 /// presence challenge / attestation. Anything beyond this is rejected
 /// as clock-skew abuse rather than accepted as "fresh".
@@ -820,6 +825,10 @@ pub struct AssuranceAttestation {
     /// named in `device_pubkey`. Ed25519: standard signature. P-256: raw
     /// r‖s ECDSA signature.
     pub signature: [u8; 64],
+    /// Service FQDN the attestation is audience-bound to (empty when the
+    /// attestation was minted without a service binding). A touch for
+    /// service A never satisfies service B.
+    pub service: String,
 }
 
 /// Domain-separation prefix for attestation payloads.
@@ -834,6 +843,19 @@ impl AssuranceAttestation {
         timestamp_unix: i64,
         nonce: Vec<u8>,
     ) -> Result<Self, HardwareKeyError> {
+        Self::mint_for_service(handle, timestamp_unix, nonce, "")
+    }
+
+    /// Mint an attestation audience-bound to `service` (the FQDN of the
+    /// service the user confirmed presence for — a touch for service A
+    /// never satisfies service B). `service == ""` mints the service-less
+    /// form (proactive / unbound presentation).
+    pub fn mint_for_service(
+        handle: &dyn ZtlpKeyHandle,
+        timestamp_unix: i64,
+        nonce: Vec<u8>,
+        service: &str,
+    ) -> Result<Self, HardwareKeyError> {
         let pubkey = handle.public_key();
         let algorithm = handle.algorithm();
         let payload = Self::canonical_payload(
@@ -842,6 +864,7 @@ impl AssuranceAttestation {
             algorithm,
             timestamp_unix,
             &nonce,
+            service,
         );
         let signature = handle.sign(&payload)?;
         Ok(Self {
@@ -851,21 +874,24 @@ impl AssuranceAttestation {
             timestamp_unix,
             nonce,
             signature,
+            service: service.to_string(),
         })
     }
 
-    /// Canonical bytes the key signs (v3: 1-byte assurance length prefix +
-    /// 1-byte algorithm length prefix, self-delimiting so the wire parse is
-    /// unambiguous).
+    /// Canonical bytes the key signs (v4: 1-byte assurance length prefix +
+    /// 1-byte algorithm length prefix + 2-byte service length prefix,
+    /// self-delimiting so the wire parse is unambiguous).
     fn canonical_payload(
         pubkey: &[u8; 32],
         assurance: KeyAssurance,
         algorithm: KeyAlgorithm,
         timestamp_unix: i64,
         nonce: &[u8],
+        service: &str,
     ) -> Vec<u8> {
         let assurance_bytes = assurance.as_wire_str().as_bytes();
         let algo_bytes = algorithm.as_wire_str().as_bytes();
+        let service_bytes = service.as_bytes();
         let mut out = Vec::with_capacity(
             ATTESTATION_DOMAIN.len()
                 + 1
@@ -873,6 +899,8 @@ impl AssuranceAttestation {
                 + assurance_bytes.len()
                 + 1
                 + algo_bytes.len()
+                + 2
+                + service_bytes.len()
                 + 8
                 + nonce.len(),
         );
@@ -882,6 +910,8 @@ impl AssuranceAttestation {
         out.extend_from_slice(assurance_bytes);
         out.push(algo_bytes.len() as u8);
         out.extend_from_slice(algo_bytes);
+        out.extend_from_slice(&(service_bytes.len() as u16).to_be_bytes());
+        out.extend_from_slice(service_bytes);
         out.extend_from_slice(&timestamp_unix.to_be_bytes());
         out.extend_from_slice(nonce);
         out
@@ -889,8 +919,8 @@ impl AssuranceAttestation {
 
     /// Serialize to the wire format (hex):
     /// `hex(payload ‖ signature)` where payload is the canonical bytes with
-    /// 1-byte length prefixes on the assurance and algorithm strings (v3,
-    /// self-delimiting).
+    /// 1-byte length prefixes on the assurance and algorithm strings and a
+    /// 2-byte length prefix on the service string (v4, self-delimiting).
     pub fn to_wire(&self) -> String {
         let payload = Self::canonical_payload(
             &self.device_pubkey,
@@ -898,25 +928,27 @@ impl AssuranceAttestation {
             self.algorithm,
             self.timestamp_unix,
             &self.nonce,
+            &self.service,
         );
         let mut bytes = payload;
         bytes.extend_from_slice(&self.signature);
         hex::encode(bytes)
     }
 
-    /// Parse a wire-form attestation (v3: 1-byte assurance + algorithm
-    /// length prefixes).
+    /// Parse a wire-form attestation (v4: 1-byte assurance + algorithm
+    /// length prefixes, 2-byte service length prefix).
     ///
     /// Canonical payload: `domain ‖ assurance_len(1) ‖ pubkey(32) ‖
-    /// assurance ‖ algo_len(1) ‖ algo ‖ ts(8 BE) ‖ nonce` followed by the
-    /// 64-byte signature. The length prefixes make the variable-length
-    /// assurance/algorithm strings unambiguous. The signature covers every
-    /// byte, so the parse is only trusted after [`AssuranceAttestation::verify`].
+    /// assurance ‖ algo_len(1) ‖ algo ‖ service_len(2 BE) ‖ service ‖
+    /// ts(8 BE) ‖ nonce` followed by the 64-byte signature. The length
+    /// prefixes make the variable-length assurance/algorithm/service
+    /// strings unambiguous. The signature covers every byte, so the parse
+    /// is only trusted after [`AssuranceAttestation::verify`].
     pub fn from_wire(wire: &str) -> Result<Self, HardwareKeyError> {
         let bytes = hex::decode(wire)
             .map_err(|e| HardwareKeyError::Malformed(format!("invalid hex: {e}")))?;
-        // Minimum: domain(17) + len(1) + pubkey(32) + assurance(>=3) + algo_len(1) + algo(>=3) + ts(8) + sig(64).
-        if bytes.len() < ATTESTATION_DOMAIN.len() + 1 + 32 + 3 + 1 + 3 + 8 + 64 {
+        // Minimum: domain(17) + len(1) + pubkey(32) + assurance(>=3) + algo_len(1) + algo(>=3) + svc_len(2) + ts(8) + sig(64).
+        if bytes.len() < ATTESTATION_DOMAIN.len() + 1 + 32 + 3 + 1 + 3 + 2 + 8 + 64 {
             return Err(HardwareKeyError::Malformed(
                 "attestation too short".to_string(),
             ));
@@ -936,7 +968,7 @@ impl AssuranceAttestation {
                 "assurance length out of range".to_string(),
             ));
         }
-        if off + 32 + assurance_len + 1 + 3 + 8 + 64 > bytes.len() {
+        if off + 32 + assurance_len + 1 + 3 + 2 + 8 + 64 > bytes.len() {
             return Err(HardwareKeyError::Malformed(
                 "truncated attestation fields".to_string(),
             ));
@@ -962,7 +994,7 @@ impl AssuranceAttestation {
                 "algorithm length out of range".to_string(),
             ));
         }
-        if off + algo_len + 8 + 64 > bytes.len() {
+        if off + algo_len + 2 + 8 + 64 > bytes.len() {
             return Err(HardwareKeyError::Malformed(
                 "truncated attestation fields".to_string(),
             ));
@@ -974,6 +1006,23 @@ impl AssuranceAttestation {
             HardwareKeyError::Malformed("unknown algorithm in attestation".to_string())
         })?;
         off += algo_len;
+
+        // v4: service FQDN length prefix (2 bytes BE) + string. The service
+        // is audience-bound data the signature covers, so a mismatching
+        // length or truncated field is malformed (never silently dropped).
+        let service_len = u16::from_be_bytes([bytes[off], bytes[off + 1]]) as usize;
+        off += 2;
+        if off + service_len + 8 + 64 > bytes.len() {
+            return Err(HardwareKeyError::Malformed(
+                "truncated attestation service field".to_string(),
+            ));
+        }
+        let service = std::str::from_utf8(&bytes[off..off + service_len])
+            .map_err(|_| {
+                HardwareKeyError::Malformed("service string is not valid UTF-8".to_string())
+            })?
+            .to_string();
+        off += service_len;
 
         let ts_array: [u8; 8] = bytes[off..off + 8].try_into().unwrap();
         let timestamp_unix = i64::from_be_bytes(ts_array);
@@ -997,7 +1046,32 @@ impl AssuranceAttestation {
             timestamp_unix,
             nonce,
             signature: sig,
+            service,
         })
+    }
+
+    /// `true` when this attestation's audience binding satisfies the
+    /// gateway's `expected_service`:
+    /// - the attestation carries no service binding (`""`): the gateway
+    ///   audience check is skipped (unbound/proactive presentation),
+    /// - an exact (case-insensitive) match, or
+    /// - a dotted-FQDN prefix/extension match: either name is a prefix of
+    ///   the other at a dot boundary, so `trs.ztlp` accepts
+    ///   `whoami.trs.ztlp` and `web.demo.ztlp` accepts `demo.ztlp`.
+    pub fn service_matches(&self, expected_service: &str) -> bool {
+        let a = self.service.trim();
+        let b = expected_service.trim();
+        if a.is_empty() || b.is_empty() {
+            return true;
+        }
+        if a.eq_ignore_ascii_case(b) {
+            return true;
+        }
+        // Prefix match at a dot boundary, in either direction.
+        let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+        long.len() > short.len()
+            && long[short.len()..].starts_with('.')
+            && long[..short.len()].eq_ignore_ascii_case(short)
     }
 
     /// Verify signature validity, pubkey binding, and freshness.
@@ -1026,6 +1100,7 @@ impl AssuranceAttestation {
             self.algorithm,
             self.timestamp_unix,
             &self.nonce,
+            &self.service,
         );
         verify_attestation_signature(
             &self.device_pubkey,
@@ -1056,6 +1131,33 @@ impl AssuranceAttestation {
             DEFAULT_ATTESTATION_FRESHNESS_SECS,
             30,
         )
+    }
+
+    /// Freshness alone (no binding/signature check): `true` when
+    /// `timestamp_unix` lies inside `[now - max_age_secs, now + skew_secs]`.
+    ///
+    /// The freshness gate a gateway checks on an incoming
+    /// `X-ZTLP-Presence-Attestation` BEFORE the (expensive) signature
+    /// verification, and the same window `PresenceRetryHandler::answer_challenge`
+    /// uses for the challenge's `expires_at`. `skew_secs` bounds how far
+    /// into the future the attestation may claim (clock-skew abuse).
+    pub fn is_fresh(&self, now_unix: u64, max_age_secs: u64, skew_secs: u64) -> bool {
+        let now = i64::try_from(now_unix).unwrap_or(i64::MAX);
+        let ts = self.timestamp_unix;
+        if ts > now {
+            // Future-dated: tolerate only small clock skew.
+            ts <= now + i64::try_from(skew_secs).unwrap_or(i64::MAX)
+        } else {
+            ts >= now - i64::try_from(max_age_secs).unwrap_or(i64::MAX)
+        }
+    }
+
+    /// `true` when the attestation's backing store is hardware-backed
+    /// (Level 2+): TPM, Secure Enclave, YubiKey PIV or FIDO2. A
+    /// [`KeyAssurance::Software`] attestation is NEVER hardware presence —
+    /// a Level 1 device cannot claim Level 3 by presenting one.
+    pub fn is_hardware(&self) -> bool {
+        self.assurance != KeyAssurance::Software
     }
 }
 
@@ -1370,6 +1472,7 @@ pub fn verify_presence_for_service(
         att.algorithm,
         att.timestamp_unix,
         &att.nonce,
+        &att.service,
     );
     // HW-5: dispatch on the declared algorithm. P-256 attestations carry a
     // binding digest (not a verification key) — see
@@ -1411,6 +1514,76 @@ pub fn verify_presence_for_service(
     }
 
     let _ = expected_service;
+    Ok(())
+}
+
+/// Level 3 (`hardware-presence`) gateway verifier for an incoming
+/// `X-ZTLP-Presence-Attestation` header (see http_injector.rs).
+///
+/// The security contract (all of (a)–(e) must hold; any failure leaves the
+/// request at its current assurance — never a fabricated upgrade):
+///
+/// - (a) **Signature**: the canonical-payload signature verifies for the
+///   attestation's own declared key — Ed25519 for the HW-1..HW-4 handles,
+///   and (via the binding-digest contract) the P-256 handles' honest
+///   digest binding for Secure Enclave / TPM keys.
+/// - (b) **Freshness**: `att.is_fresh(now, max_age_secs, MAX_CLOCK_SKEW_SECS)`.
+/// - (c) **Hardware backing**: `att.is_hardware()` — a Level 1
+///   `software` attestation NEVER satisfies Level 3.
+/// - (d) **Audience**: `expected_service` matches the attestation's bound
+///   service (exact, or prefix/zone match on the dotted FQDN labels).
+/// - (e) **Device binding**: `expected_pubkey` (the tunnel's Noise-authenticated
+///   static pubkey, resolved by the NS) equals `att.device_pubkey`, so a
+///   Level 1 device cannot spoof Level 3 with someone else's attestation.
+///
+/// `now_unix` is the verifier's clock (unix seconds). `max_age_secs` is the
+/// freshness window (callers pass 300). `expected_service` is the gateway's
+/// audience (service FQDN, e.g. `whoami.trs.ztlp`); `""` disables the
+/// audience check. Returns `Ok(())` only when every check passes.
+pub fn verify_presence_attestation(
+    att: &AssuranceAttestation,
+    expected_pubkey: &[u8; 32],
+    expected_service: &str,
+    now_unix: u64,
+    max_age_secs: u64,
+) -> Result<(), PresenceChallengeError> {
+    // (a) Signature over the canonical payload, dispatched on the declared
+    //     algorithm (Ed25519 verifies; P-256 carries the honest binding
+    //     digest — see verify_attestation_signature).
+    let payload = AssuranceAttestation::canonical_payload(
+        &att.device_pubkey,
+        att.assurance,
+        att.algorithm,
+        att.timestamp_unix,
+        &att.nonce,
+        &att.service,
+    );
+    verify_attestation_signature(&att.device_pubkey, &payload, &att.signature, att.algorithm)
+        .map_err(|_| PresenceChallengeError::BadSignature)?;
+
+    // (e) Device binding: the attested key must be the tunnel's key.
+    if att.device_pubkey != *expected_pubkey {
+        return Err(PresenceChallengeError::BadSignature);
+    }
+
+    // (b) Freshness.
+    if !att.is_fresh(now_unix, max_age_secs, MAX_CLOCK_SKEW_SECS) {
+        return Err(PresenceChallengeError::Expired);
+    }
+
+    // (c) Hardware backing: Level 1 software never claims Level 3.
+    if !att.is_hardware() {
+        return Err(PresenceChallengeError::InsufficientAssurance);
+    }
+
+    // (d) Audience: exact match, or the attestation's service is a
+    //     dotted-FQDN prefix of / extension of the gateway audience.
+    if !expected_service.is_empty() {
+        if !att.service_matches(expected_service) {
+            return Err(PresenceChallengeError::WrongService);
+        }
+    }
+
     Ok(())
 }
 
@@ -1668,8 +1841,15 @@ pub fn acquire_or_cached_presence(
     // 3. Cache miss or nonce mismatch: prompt the user exactly once.
     callback.request_presence(challenge)?;
 
-    // 4. Mint the fresh attestation bound to the challenge nonce.
-    let attestation = AssuranceAttestation::mint(handle, now_unix as i64, challenge.nonce.clone())?;
+    // 4. Mint the fresh attestation bound to the challenge nonce AND its
+    //    service (audience binding: a touch for service A never satisfies
+    //    service B).
+    let attestation = AssuranceAttestation::mint_for_service(
+        handle,
+        now_unix as i64,
+        challenge.nonce.clone(),
+        &challenge.service,
+    )?;
 
     // 5. Cache it for the grace window.
     cache.insert_with_policy(
@@ -2208,15 +2388,17 @@ impl SecureEnclaveHandle {
         }
     }
 
-    /// Create (or load) a Secure Enclave key WITHOUT forcing a per-signature
+    /// Create (or load) a Secure Enclave P-256 key WITHOUT forcing a per-signature
     /// biometric prompt (access control still pins private-key usage to this
     /// device and after-first-unlock).
     pub fn new(label: &str) -> Result<Self, HardwareKeyError> {
         Self::new_with_presence(label, true)
     }
 
-    /// Whether this key prompts for user presence on every signature.
-    pub fn require_presence(&self) -> bool {
+    /// `true` when the backing store prompts for user presence on every
+    /// signature (Level 3 hardware presence: Touch ID / the biometric sheet
+    /// on macOS Secure Enclave keys).
+    pub fn requires_user_presence(&self) -> bool {
         self.require_presence
     }
 
@@ -3245,6 +3427,13 @@ impl TpmKeyHandle {
         self.require_presence
     }
 
+    /// `true` when the backing store prompts for user presence on every
+    /// signature (Level 3 hardware presence: Windows Hello / native TPM
+    /// confirmation UX on CNG/TPM keys).
+    pub fn requires_user_presence(&self) -> bool {
+        self.require_presence
+    }
+
     /// Native TPM 2.0 availability probe (PR #195 review fix [2]).
     ///
     /// Opens the Microsoft Platform Crypto Provider (the TPM 2.0 KSP) via
@@ -3933,6 +4122,12 @@ pub struct PresenceRetryHandler {
     cache: Arc<PresenceCache>,
     handle: Arc<dyn ZtlpKeyHandle>,
     callback: Arc<dyn PresenceCallback>,
+    /// The agent's known target service FQDN (e.g. `whoami.trs.ztlp`):
+    /// binds challenges the gateway emits in the SIMPLIFIED form
+    /// (`level=3; reason=...`) that carry no `service=` token. `None`
+    /// when the caller has no target context — simplified challenges
+    /// without a service then fail closed instead of being answered blind.
+    fallback_service: Option<String>,
 }
 
 impl PresenceRetryHandler {
@@ -3947,7 +4142,30 @@ impl PresenceRetryHandler {
             cache,
             handle,
             callback,
+            fallback_service: None,
         }
+    }
+
+    /// Build a handler with the agent's known target service FQDN, used to
+    /// bind simplified-form (`level=3; reason=...`) challenges that carry
+    /// no `service=` token.
+    pub fn with_fallback_service(
+        cache: Arc<PresenceCache>,
+        handle: Arc<dyn ZtlpKeyHandle>,
+        callback: Arc<dyn PresenceCallback>,
+        fallback_service: impl Into<String>,
+    ) -> Self {
+        Self {
+            cache,
+            handle,
+            callback,
+            fallback_service: Some(fallback_service.into()),
+        }
+    }
+
+    /// The handler's fallback service (if any).
+    pub fn fallback_service(&self) -> Option<&str> {
+        self.fallback_service.as_deref()
     }
 
     /// The shared attestation cache (UI countdown + invalidation).
@@ -3968,10 +4186,12 @@ impl PresenceRetryHandler {
     /// Recognizes `HTTP/1.x 428` + `X-ZTLP-Presence-Required`. A challenge
     /// is answerable when the header carries `1;service=...;min_assurance=...;expires=...`
     /// (or the JSON challenge body supplies `service`/`min_assurance`/
-    /// `expires_at` with an agent-generated nonce); `unavailable` or a
-    /// malformed header is [`PresenceInspect::Unanswerable`].
+    /// `expires_at` with an agent-generated nonce), or the SIMPLIFIED
+    /// `level=3; reason=...` form when the handler has a fallback service
+    /// bound; `unavailable` or a malformed header is
+    /// [`PresenceInspect::Unanswerable`].
     pub fn inspect_response(&self, response: &[u8]) -> PresenceInspect {
-        inspect_presence_response(response)
+        inspect_presence_response(response, self.fallback_service())
     }
 
     /// Mint (or reuse from cache) the attestation for a parsed challenge
@@ -4023,15 +4243,18 @@ impl PresenceRetryHandler {
     ///
     /// Accepts the canonical `1;service=<fqdn>;min_assurance=<wire>;expires=<unix>`
     /// form (nonce comes from the JSON body or is agent-generated for the
-    /// proactive/nonce-less presentation). `"unavailable"` and malformed
-    /// values yield `Err(malformed)` — the caller must NOT retry.
+    /// proactive/nonce-less presentation) AND the simplified
+    /// `level=3; reason=<text>` form (service bound to the handler's
+    /// fallback service; `min_assurance` = hardware presence; `expires` =
+    /// now + 60s). `"unavailable"` and malformed values yield
+    /// `Err(malformed)` — the caller must NOT retry.
     pub fn parse_challenge_header(
         &self,
         header_value: &str,
         body_json: Option<&str>,
         now_unix: u64,
     ) -> Result<PresenceChallenge, PresenceRetryError> {
-        parse_presence_required_header(header_value, body_json, now_unix)
+        parse_presence_required_header(header_value, body_json, now_unix, self.fallback_service())
     }
 
     /// Rewrite a complete raw HTTP request, replacing any stale
@@ -4120,10 +4343,19 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// resort) is used; the nonce comes from the JSON body when present and is
 /// empty otherwise (nonce-less proactive presentation — the gateway's
 /// unbound-attestation path).
+///
+/// Simplified gateway form (accepted): `level=<n>; reason=<text>` — the
+/// shape the gateway-auth POC and simple gateways emit when they demand
+/// hardware presence without naming a service or deadline. When `service`
+/// is absent, the caller's `fallback_service` (the agent's known target
+/// FQDN) binds the challenge; `min_assurance` is hardware presence and
+/// `expires` is `now + 60s`. `unavailable` and malformed garbage still
+/// fail closed.
 fn parse_presence_required_header(
     header_value: &str,
     body_json: Option<&str>,
     now_unix: u64,
+    fallback_service: Option<&str>,
 ) -> Result<PresenceChallenge, PresenceRetryError> {
     let value = header_value.trim();
     if value.eq_ignore_ascii_case(PRESENCE_REQUIRED_UNAVAILABLE) {
@@ -4136,6 +4368,11 @@ fn parse_presence_required_header(
     let mut service: Option<String> = None;
     let mut min_assurance: Option<KeyAssurance> = None;
     let mut expires: Option<u64> = None;
+    // Simplified-form detection: a `level=` token (the POC gateway's
+    // "level=3; reason=presence_required" shape). When present and the
+    // canonical form carries no service, the challenge is answered with
+    // the agent's known target service.
+    let mut has_level_token = false;
     for part in value.split(';') {
         let part = part.trim();
         if part.is_empty() || part == "1" {
@@ -4148,6 +4385,17 @@ fn parse_presence_required_header(
         };
         match k.trim().to_ascii_lowercase().as_str() {
             "service" => service = Some(v.trim().to_string()),
+            "level" => {
+                has_level_token = true;
+                // level=3 is the hardware-presence demand; other levels are
+                // not presence challenges we can answer.
+                let n = v.trim();
+                if n != "3" {
+                    return Err(PresenceRetryError::Malformed(format!(
+                        "presence header demands level {n} (only level=3 hardware presence is answerable)"
+                    )));
+                }
+            }
             "min_assurance" => {
                 min_assurance = Some(KeyAssurance::from_wire_str(v.trim()).ok_or_else(|| {
                     PresenceRetryError::Malformed(format!(
@@ -4164,17 +4412,41 @@ fn parse_presence_required_header(
                     ))
                 })?);
             }
+            // `reason=` and any other unrecognised tokens are advisory; the
+            // presence demand is carried by the level token (or the canonical
+            // fields). They never carry binding data, so ignoring them is safe.
             _ => {}
         }
+    }
+    // Simplified form ("level=3; reason=...") with no service= token: bind
+    // the challenge to the agent's known target service. Without one, the
+    // challenge is malformed (a touch for service A must never be minted
+    // blind).
+    if has_level_token && service.is_none() {
+        service = fallback_service
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
     }
     let service = service.filter(|s| !s.is_empty()).ok_or_else(|| {
         PresenceRetryError::Malformed("presence header carries no service= parameter".to_string())
     })?;
+    // Simplified form: hardware presence is the demand → min_assurance is
+    // the highest hardware level (Secure Enclave prompts everywhere; any
+    // hardware handle satisfies it). Canonical form still requires an
+    // explicit min_assurance=.
+    let min_assurance =
+        min_assurance.or_else(|| has_level_token.then_some(KeyAssurance::SecureEnclave));
     let min_assurance = min_assurance.ok_or_else(|| {
         PresenceRetryError::Malformed(
             "presence header carries no min_assurance= parameter".to_string(),
         )
     })?;
+    // Simplified form: no expires= token → 60s answer window (the canonical
+    // form keeps its JSON-body / 300s fallbacks below).
+    let mut expires = expires;
+    if has_level_token && expires.is_none() {
+        expires = Some(now_unix.saturating_add(SIMPLIFIED_PRESENCE_GRACE_SECS));
+    }
 
     // Nonce + expiry fallbacks from the JSON challenge body, when present.
     //
@@ -4206,7 +4478,7 @@ fn parse_presence_required_header(
             match parsed {
                 Ok(ch) => {
                     nonce = ch.nonce;
-                    if expires.is_none() {
+                    if expires.is_none() && !has_level_token {
                         expires = Some(ch.expires_at);
                     }
                 }
@@ -4230,7 +4502,7 @@ fn parse_presence_required_header(
 
 /// Inspect one raw HTTP response for a presence challenge (see
 /// [`PresenceRetryHandler::inspect_response`]).
-fn inspect_presence_response(response: &[u8]) -> PresenceInspect {
+fn inspect_presence_response(response: &[u8], fallback_service: Option<&str>) -> PresenceInspect {
     // Only a 428 can carry a challenge; cheap status-line scan first so
     // the common (non-428) path costs one substring search.
     let head_end = match find_head_end(response) {
@@ -4264,7 +4536,7 @@ fn inspect_presence_response(response: &[u8]) -> PresenceInspect {
     } else {
         Some(body_json.as_str())
     };
-    match parse_presence_required_header(&header_value, body_json, now_unix) {
+    match parse_presence_required_header(&header_value, body_json, now_unix, fallback_service) {
         Ok(challenge) if challenge.is_expired(now_unix) => PresenceInspect::Unanswerable(format!(
             "presence challenge expired at {}",
             challenge.expires_at

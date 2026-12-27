@@ -54,11 +54,34 @@ fn main() {
         Ok(s) if s.success() => {
             println!("cargo:rustc-link-search=native={out_dir}");
             println!("cargo:rustc-link-lib=static=ztlp_se_bridge");
+            if !sdk_root.is_empty() {
+                println!("cargo:rustc-link-search=native={sdk_root}/usr/lib/swift");
+            }
+            if let Ok(out) = std::process::Command::new("xcrun")
+                .args(["--find", "swiftc"])
+                .output()
+            {
+                if out.status.success() {
+                    let swiftc_path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if let Some(toolchain_lib) = std::path::Path::new(&swiftc_path)
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .map(|p| p.join("lib/swift/macosx"))
+                    {
+                        println!("cargo:rustc-link-search=native={}", toolchain_lib.display());
+                    }
+                }
+            }
+            println!("cargo:rustc-link-search=native=/usr/lib/swift");
+            println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
             println!("cargo:rustc-link-lib=framework=CryptoKit");
             println!("cargo:rustc-link-lib=framework=Security");
             println!("cargo:rustc-link-lib=framework=Foundation");
-            // Swift runtime lives in /usr/lib/swift on macOS.
-            println!("cargo:rustc-link-arg=-L/usr/lib/swift");
+            println!("cargo:rustc-link-lib=dylib=swiftCore");
+            println!("cargo:rustc-link-lib=dylib=swiftFoundation");
+            println!("cargo:rustc-link-lib=dylib=swiftDarwin");
+            println!("cargo:rustc-link-lib=dylib=swiftDispatch");
+            println!("cargo:rustc-link-lib=dylib=swiftObjectiveC");
         }
         Ok(s) => {
             println!(

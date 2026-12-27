@@ -7,6 +7,7 @@ class Service < ApplicationRecord
 
   belongs_to :gateway
   has_many :policy_rules, dependent: :destroy
+  has_many :resource_acls, dependent: :destroy
   # The edit form also edits the gateway's settings (one gateway per service, slice 4).
   accepts_nested_attributes_for :gateway, update_only: true
 

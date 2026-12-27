@@ -3,17 +3,17 @@
 ## v0.42.0 — 2026-12-27
 
 - **Assurance Publishing & Agent Hotfixes (PRs #220, #221, #222):**
-  - `B-4`: Propagate device `assurance` through encrypted/plaintext enrollment, NS `DEVICE` (`0x10`) records, and gateway header injection; progressive downgrade on encrypted enrollment responses.
+  - `B-4`: Propagate device `assurance` through encrypted/plaintext enrollment, NS `KEY` (`0x01`) records, and gateway header injection; progressive downgrade on encrypted enrollment responses.
   - `B-2/B-3/B-5`: macOS app per-sheet re-enroll consent and agent hotfixes.
   - `B-6`: Unambiguous legacy relay HMAC fallback and `ztlp-bootstrap` compose/envset hardening.
 - **Admin Panel Phases 2B, 3A, 3B, and 4 (PRs #224, #228, #232, #235):**
   - `ADM-2B`: CSV bulk user import and ActionMailer enrollment invitations.
-  - `ADM-3A`: Agent fleet check-in (`POST /api/v1/devices/:id/checkin`) with monotonic replay protection, online/offline status, and version drift tracking.
+  - `ADM-3A`: Agent fleet check-in (`POST /api/v1/devices/:node_id/checkin`) with monotonic replay protection, online/offline status, and version drift tracking.
   - `ADM-3B`: Signed device policy pull (`policy_pull.rs`, Ed25519 envelope verification, IPv6-aware async relay bind).
-  - `ADM-4`: IdP directory sync (Entra, Google, LDAP) and per-resource ACLs.
+  - `ADM-4`: IdP directory sync (Entra ID and Google Workspace) and per-resource ACLs.
 - **Relay, Gateway & Hardware Security (PRs #223, #225, #226, #227, #230, #231, #233):**
   - `GW-RELOAD`: Live gateway policy hot-reload without restart.
-  - `ADM-143`: Relay-side HELLO sender/zone pre-check and restart-resilient gateway/client-route replay protection.
+  - `ADM-143`: Relay-side HELLO sender/zone pre-check and gateway/client-route replay caches that survive `UdpListener` restarts.
   - `HW-8`: YubiKey PIV X.509 attestation verification (OTP 26 ECDSA/RSA SPKI binding).
   - `REL-V3`: Ed25519 identity-signed relay frames (`0x10`/`0x11`) with dual-mode rollout (`hmac`/`both`/`identity`).
   - `OBS-1`: Unified structured JSON audit logging across `proto`, `ns`, `relay`, and `gateway`.

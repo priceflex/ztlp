@@ -1,0 +1,88 @@
+<% content_for :title, "Import users - ZTLP Directory" %>
+<div class="page-head">
+  <div>
+    <h1>Import users from CSV</h1>
+    <p class="lede">Paste CSV text (columns: username, display_name, email, role, groups). Groups are semicolon-separated.</p>
+  </div>
+</div>
+
+<%= form_with url: "/users/import", method: :post, local: true, class: "stack" do |f| %>
+  <div class="panel">
+    <div class="panel-b">
+      <div class="field">
+        <%= f.label :csv_text, "CSV text" %>
+        <%= f.text_area :csv_text, value: @csv_text, rows: 12, class: "mono", placeholder: "username,display_name,email,role,groups", required: true %>
+        <p class="hint">Max <%= Ztlp::CsvUserImporter::MAX_ROWS %> rows. Cells starting with = + - @ (CSV formula injection) are rejected.</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="actions">
+    <%= f.submit "Preview import", class: "btn primary" %>
+    <a class="btn" href="<%= users_path %>">Cancel</a>
+  </div>
+<% end %>
+
+<% if @result && @result.rows.any? %>
+  <div class="panel">
+    <div class="panel-h"><h2>Preview (<%= @result.rows.size %> row<%= 's' if @result.rows.size != 1 %>)</h2></div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Username</th>
+            <th>Display name</th>
+            <th>Email</th>
+            <th>Role</th>
+            <th>Groups</th>
+          </tr>
+        </thead>
+        <tbody>
+          <% @result.rows.each do |row| %>
+            <tr>
+              <td class="mono"><%= row[:username] %></td>
+              <td><%= row[:display_name] %></td>
+              <td><%= row[:email] %></td>
+              <td><%= row[:role] %></td>
+              <td><%= row[:groups].join(", ") %></td>
+            </tr>
+          <% end %>
+        </tbody>
+      </table>
+    </div>
+
+    <%# Commit: the same CSV text rides through a hidden field. %>
+    <%= form_with url: "/users/import/commit", method: :post, local: true do |cf| %>
+      <%= cf.hidden_field :csv_text, value: @csv_text %>
+      <div class="actions">
+        <%= cf.submit "Commit import", class: "btn primary", data: { confirm: "Create #{@result.rows.size} user(s) in #{@zone.name}?" } %>
+      </div>
+    <% end %>
+  </div>
+<% end %>
+
+<% if @result && @result.errors.any? %>
+  <div class="warn">
+    <strong>Import errors:</strong>
+    <ul>
+      <% @result.errors.each do |err| %>
+        <li><%= err %></li>
+      <% end %>
+    </ul>
+  </div>
+<% end %>
+
+<% if @result && @result.row_errors.any? %>
+  <div class="warn">
+    <strong>Row errors:</strong>
+    <ul>
+      <% @result.row_errors.each do |err| %>
+        <li><%= err %></li>
+      <% end %>
+    </ul>
+  </div>
+<% end %>
+
+<% if @no_rows %>
+  <div class="hint">No rows in CSV.</div>
+<% end %>

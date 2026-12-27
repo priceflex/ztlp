@@ -898,6 +898,25 @@ impl AgentConfig {
         Ok(cfg)
     }
 
+    /// Like [`Self::load_merged`], but reports whether the agent.toml on disk
+    /// carries an EXPLICIT `[tunnel] relays = []` — the signature an applied
+    /// zone policy leaves when the policy's relay list is empty (PR #229).
+    /// An explicit empty list is the operator's/policy's choice: it must NOT
+    /// be backfilled from `config.toml`'s enrollment `relay`, or a relay the
+    /// policy removed would return after every restart. A genuinely unset
+    /// relay field keeps the enrollment backfill.
+    fn agent_toml_has_explicit_empty_relays(agent_config_path: &Path) -> bool {
+        std::fs::read_to_string(agent_config_path)
+            .ok()
+            .and_then(|doc| doc.parse::<toml_edit::DocumentMut>().ok())
+            .and_then(|doc| {
+                let table = doc.get("tunnel")?.as_table_like()?;
+                let relays = table.get("relays")?.as_array()?;
+                Some(relays.is_empty())
+            })
+            .unwrap_or(false)
+    }
+
     /// Resolve the identity file path, expanding `~` to home dir.
     pub fn identity_path(&self) -> PathBuf {
         expand_tilde(&self.identity.path)
@@ -938,7 +957,9 @@ impl AgentConfig {
                 cfg.ns.servers = vec![ns_server];
             }
         }
-        if cfg.tunnel.relays.0.is_empty() {
+        if cfg.tunnel.relays.0.is_empty()
+            && !Self::agent_toml_has_explicit_empty_relays(agent_config_path)
+        {
             if let Some(relay) = cli.relay {
                 cfg.tunnel.relays = RelayAddrs(vec![relay]);
             }

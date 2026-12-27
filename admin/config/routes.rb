@@ -146,6 +146,12 @@ Rails.application.routes.draw do
   # config/initializers/rack_attack.rb).
   scope "api/v1", module: :api do
     post "enrollments/:token_id/redeem", to: "enrollments#redeem", as: :redeem_enrollment
+
+    # Slice 12 (Phase 3B): the SIGNED agent policy pull (spec §11). The device
+    # authenticates with its own Ed25519 key over the canonical request string
+    # (X-ZTLP-Timestamp + X-ZTLP-Signature headers); the response policy is
+    # signed with the zone authority key. Machine-to-machine, like redeem.
+    get "devices/:node_id/policy", to: "device_policies#show", as: :device_policy
   end
 
   # ADM-3A (Admin Panel Spec §11 Phase 3): the SIGNED fleet check-in endpoint.

@@ -62,6 +62,9 @@ pub mod fleet_checkin;
 pub mod port_broker;
 // Per-user (unelevated) agent support: freeze/thaw, health probe, machine CA.
 pub mod peruser;
+// Admin Panel Phase 3B (spec §11): signed agent policy pull — verification
+// of the panel's zone-authority signature and application to AgentConfig.
+pub mod policy_pull;
 pub mod proxy;
 pub(crate) mod reconnect;
 pub mod renewal;

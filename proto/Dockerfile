@@ -55,6 +55,10 @@ RUN find src ../crypto/src -name '*.rs' -exec touch {} + && \
 
 # ── Stage 1b: Test target (optional) ─────────────────────────
 FROM builder AS test
+# Copy the policy envelope fixture used by policy_pull tests (cross-language fixture).
+# The include_str! path is ../../../admin/test/fixtures/policy_envelope_fixture.json
+# relative to proto/src/agent/policy_pull.rs, so we need /build/admin/test/fixtures/.
+COPY admin/test/fixtures/policy_envelope_fixture.json ./admin/test/fixtures/
 RUN cargo test --release --no-run
 CMD ["cargo", "test", "--release"]
 

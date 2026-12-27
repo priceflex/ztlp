@@ -6379,6 +6379,9 @@ async fn resolve_identity_bundle(
         let assurance = ztlp_proto::http_injector::normalize_assurance_wire(&assurance);
         let resolver = UdpNsResolver::with_trust(&ns, Some(t));
         let group = policy.matched_group_for(&owner, audience, &resolver).await;
+        let peer_pubkey = hex::decode(&pubkey_lower)
+            .ok()
+            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
         return ztlp_proto::http_injector::IdentityBundle {
             owner_email: if owner.is_empty() {
                 admin_map.get(&pubkey_lower).cloned().unwrap_or_default()
@@ -6391,7 +6394,7 @@ async fn resolve_identity_bundle(
             assurance,
             pubkey_fingerprint: fingerprint,
             crypto_suite: Some(crypto_suite_wire_name(crypto_suite).to_string()),
-            peer_pubkey: None,
+            peer_pubkey,
         };
     }
     let (owner, zone, assurance) = match ns_query_raw(&device_name, &ns, 0x10).await {
@@ -6418,6 +6421,9 @@ async fn resolve_identity_bundle(
     let resolver = UdpNsResolver::new(&ns);
     let group = policy.matched_group_for(&owner, audience, &resolver).await;
 
+    let peer_pubkey = hex::decode(&pubkey_lower)
+        .ok()
+        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
     ztlp_proto::http_injector::IdentityBundle {
         owner_email: if owner.is_empty() {
             admin_map.get(&pubkey_lower).cloned().unwrap_or_default()
@@ -6430,7 +6436,7 @@ async fn resolve_identity_bundle(
         assurance,
         pubkey_fingerprint: fingerprint,
         crypto_suite: Some(crypto_suite_wire_name(crypto_suite).to_string()),
-        peer_pubkey: None,
+        peer_pubkey,
     }
 }
 

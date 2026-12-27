@@ -1097,21 +1097,21 @@ impl AssuranceAttestation {
         if a.eq_ignore_ascii_case(b) {
             return true;
         }
-        // Prefix match at a dot boundary, in either direction.
-        // Use strip_prefix to avoid byte-index panics on multibyte UTF-8
-        // (Greptile PR #237 P2 fix).
-        let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+        // Prefix match at a dot boundary, in either direction (ASCII case-insensitive).
+        // Use strip_prefix on lowercased copies to avoid byte-index panics on
+        // multibyte UTF-8 while preserving case-insensitive host matching.
+        let a_low = a.to_ascii_lowercase();
+        let b_low = b.to_ascii_lowercase();
+        let (long, short) = if a_low.len() >= b_low.len() {
+            (a_low.as_str(), b_low.as_str())
+        } else {
+            (b_low.as_str(), a_low.as_str())
+        };
         if long.len() <= short.len() {
             return false;
         }
-        if let Some(rest) = long.strip_prefix(short) {
-            // Check that the boundary is a dot
-            if rest.starts_with('.') {
-                // Verify the prefix matches case-insensitively
-                return long[..short.len()].eq_ignore_ascii_case(short);
-            }
-        }
-        false
+        long.strip_prefix(short)
+            .is_some_and(|rest| rest.starts_with('.'))
     }
 
     /// Verify signature validity, pubkey binding, and freshness.
@@ -2864,12 +2864,12 @@ mod macos_hk {
                 K_CF_STRING_ENCODING_UTF8,
             )
         };
+        unsafe { CFRelease(desc_ptr) };
         if ok {
             let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
             let desc = String::from_utf8_lossy(&buf[..end]);
             format!("CFError code {code}: {desc}")
         } else {
-            unsafe { CFRelease(desc_ptr) };
             format!("CFError code {code}")
         }
     }

@@ -167,7 +167,13 @@ where
 
             if has_body {
                 debug!("Cannot retry request with body (not implemented in this helper)");
-                return Err(ForwardResult::Forwarded428);
+                return Ok(ForwardedStreams {
+                    client_read,
+                    client_write,
+                    q_send,
+                    q_recv,
+                    first_response,
+                });
             }
 
             // Verify the challenge names the service we're actually talking to
@@ -181,7 +187,13 @@ where
                     "428 challenge service '{}' does not match target '{}'; not retrying",
                     challenge.service, target_service
                 );
-                return Err(ForwardResult::Forwarded428);
+                return Ok(ForwardedStreams {
+                    client_read,
+                    client_write,
+                    q_send,
+                    q_recv,
+                    first_response,
+                });
             }
 
             // Mint the attestation (this may prompt the user).
@@ -189,11 +201,23 @@ where
                 Ok(wire) => wire,
                 Err(PresenceRetryError::Expired(ts)) => {
                     warn!("Presence challenge expired at {}", ts);
-                    return Err(ForwardResult::Forwarded428);
+                    return Ok(ForwardedStreams {
+                        client_read,
+                        client_write,
+                        q_send,
+                        q_recv,
+                        first_response,
+                    });
                 }
                 Err(e) => {
                     warn!("Failed to mint presence attestation: {}", e);
-                    return Err(ForwardResult::Forwarded428);
+                    return Ok(ForwardedStreams {
+                        client_read,
+                        client_write,
+                        q_send,
+                        q_recv,
+                        first_response,
+                    });
                 }
             };
 
@@ -203,7 +227,13 @@ where
                     Ok(rewritten) => rewritten,
                     Err(e) => {
                         warn!("Failed to attach attestation to retry request: {}", e);
-                        return Err(ForwardResult::Forwarded428);
+                        return Ok(ForwardedStreams {
+                            client_read,
+                            client_write,
+                            q_send,
+                            q_recv,
+                            first_response,
+                        });
                     }
                 };
 

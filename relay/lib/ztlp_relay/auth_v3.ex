@@ -270,12 +270,17 @@ defmodule ZtlpRelay.AuthV3 do
   #
   # Trusted NS pubkey lookup (W4) does not exist yet, so the gate is
   # FAIL-CLOSED: every V3 frame is rejected with `:unknown_pubkey`
-  # unless the operator has explicitly enrolled the pubkey via
-  # `enroll_pubkey/1` (an offline-grant mechanism for controlled
-  # migrations). Once W4 lands, `check_authorization/2` will consult the
-  # NS and the offline grants become the interim path only.
+  # unless the operator has explicitly enrolled the pubkey for that
+  # zone via `enroll_pubkey/2` (an offline-grant mechanism for
+  # controlled migrations). Once W4 lands, `check_authorization/2`
+  # will consult the NS and the offline grants become the interim path
+  # only.
+  #
+  # Each enrolled key is bound to the zone it was granted (review
+  # comment #3 — CWE-863): a key enrolled for zone A cannot act in
+  # zone B, even though its signature verifies.
   defp check_authorization(_frame_type, parsed) do
-    if enrolled?(parsed.pubkey) do
+    if enrolled_for_zone?(parsed.pubkey, parsed.zone_id) do
       :ok
     else
       {:error, :unknown_pubkey}
@@ -283,7 +288,8 @@ defmodule ZtlpRelay.AuthV3 do
   end
 
   @doc """
-  Enroll an Ed25519 public key as permitted to submit V3 frames.
+  Enroll an Ed25519 public key as permitted to submit V3 frames for a
+  zone.
 
   This is the offline-grant path: operators run it out-of-band (admin
   console / provisioning hook) after verifying identity through a
@@ -291,29 +297,43 @@ defmodule ZtlpRelay.AuthV3 do
   table, which `ensure_tables/0` creates. When W4 (NS pubkey lookup)
   lands, this table remains as the offline-grant fallback.
 
+  Rows are keyed by the SHA-256 hash of the pubkey (review comments
+  #1/#4), so distinct keys — and the same key granted for two zones —
+  coexist instead of overwriting each other. The granted zone is stored
+  with the row and enforced by `enrolled_for_zone?/2` (review comment
+  #3).
+
   Returns `:ok`.
   """
-  @spec enroll_pubkey(binary()) :: :ok
-  def enroll_pubkey(pubkey) when byte_size(pubkey) == 32 do
+  @spec enroll_pubkey(binary(), String.t()) :: :ok
+  def enroll_pubkey(pubkey, zone) when byte_size(pubkey) == 32 and is_binary(zone) do
     ensure_tables()
-    :ets.insert(:ztlp_relay_v3_enrolled, {:pubkey, :crypto.hash(:sha256, pubkey)})
+    :ets.insert(:ztlp_relay_v3_enrolled, {enroll_row_key(pubkey, zone), :enrolled})
     :ok
   end
 
-  def enroll_pubkey(_), do: :ok
+  def enroll_pubkey(_pubkey, _zone), do: :ok
 
   @doc """
-  Check whether a pubkey has been enrolled (offline grant or, once W4
-  lands, NS lookup).
+  Check whether a pubkey is enrolled and granted for `zone`.
   """
-  @spec enrolled?(binary()) :: boolean()
-  def enrolled?(pubkey) when byte_size(pubkey) == 32 do
+  @spec enrolled_for_zone?(binary(), String.t()) :: boolean()
+  def enrolled_for_zone?(pubkey, zone) when byte_size(pubkey) == 32 and is_binary(zone) do
     ensure_tables()
-
-    match?([_], :ets.match_object(:ztlp_relay_v3_enrolled, {:pubkey, :crypto.hash(:sha256, pubkey)}))
+    :ets.member(:ztlp_relay_v3_enrolled, enroll_row_key(pubkey, zone))
   end
 
-  def enrolled?(_), do: false
+  def enrolled_for_zone?(_pubkey, _zone), do: false
+
+  # Enrollment row key: {sha256(pubkey), zone}. Using the hash as the
+  # leading key component keeps distinct keys in distinct rows (review
+  # comments #1/#4); the zone component binds each grant to its zone
+  # (review comment #3 — CWE-863). The atom tag keeps the key shape
+  # distinct from any other tuple that could appear in this table.
+  defp enroll_row_key(pubkey, zone) do
+    hash = :crypto.hash(:sha256, pubkey)
+    {:crypto_hash, hash, zone}
+  end
 
   defp check_signature(:client_route_v3, parsed) do
     signed_data =
@@ -406,8 +426,16 @@ defmodule ZtlpRelay.AuthV3 do
   @doc """
   Check if a frame has been replayed and record it.
 
-  Returns `true` if the exact frame was already seen while its replay
-  protection was still active, `false` otherwise (and records it).
+  Returns:
+    - `:ok` — the frame is fresh and has been recorded.
+    - `{:error, :replayed_nonce}` — the exact frame was already seen
+      while its replay protection was still active.
+    - `{:error, :replay_cache_full}` — the replay cache is over capacity
+      and could not be reduced by purging expired rows. The caller must
+      REJECT the frame (fail closed) BEFORE any routing or registration
+      side effect (review comment #5): unexpired replay records are
+      never evicted, so evicting one would let a captured frame be
+      accepted again.
 
   Replay protection covers the FULL validity period of the frame's
   timestamp: an entry expires at `max(timestamp, now) + @window_s +
@@ -420,12 +448,11 @@ defmodule ZtlpRelay.AuthV3 do
   accepted while byte-identical replays are rejected (review comments
   #3/#14).
 
-  Expired entries are purged opportunistically and the table is capped at
-  `@max_cache_rows`; when the cap is reached the oldest entries are evicted
-  first (fail-open on the oldest replay records, never on fresh ones) so
-  memory stays bounded (review comments #5/#9 — CWE-770).
+  Expired entries are purged opportunistically (once per
+  `@purge_interval_s`) to keep memory bounded.
   """
-  @spec check_and_record_nonce(binary(), integer()) :: boolean()
+  @spec check_and_record_nonce(binary(), integer()) ::
+          :ok | {:error, :replayed_nonce} | {:error, :replay_cache_full}
   def check_and_record_nonce(replay_key, frame_timestamp) do
     ensure_tables()
 
@@ -437,20 +464,33 @@ defmodule ZtlpRelay.AuthV3 do
     case :ets.lookup(:ztlp_relay_v3_cache, replay_key) do
       [{^replay_key, stored_expiry}] when now <= stored_expiry ->
         # Replayed within the protection window
-        true
+        {:error, :replayed_nonce}
 
       _ ->
-        # Not replayed (or expired) — record it
+        # Not replayed (or expired) — record it, then enforce the cap.
+        # If the cache is still full afterwards, roll back the insert
+        # and fail closed so the frame is rejected before any side effect.
         :ets.insert(:ztlp_relay_v3_cache, {replay_key, expiry})
-        maybe_enforce_cache_cap()
-        false
+
+        case maybe_enforce_cache_cap() do
+          {:error, :replay_cache_full} ->
+            :ets.delete(:ztlp_relay_v3_cache, replay_key)
+            {:error, :replay_cache_full}
+
+          _ ->
+            :ok
+        end
     end
   end
 
   # Opportunistic purge of expired rows: runs at most once per
   # @purge_interval_s so the hot path stays cheap. Uses a select-delete
   # over the expiry column.
-  @spec maybe_enforce_cache_cap() :: :ok
+  #
+  # Returns :ok if the purge succeeded, or {:error, :replay_cache_full}
+  # if the cache is still over capacity after purging (review comment #5:
+  # unexpired replay records are never evicted; the caller fails closed).
+  @spec maybe_enforce_cache_cap() :: :ok | {:error, :replay_cache_full}
   defp maybe_enforce_cache_cap do
     now = System.system_time(:second)
     last_purge = :ets.whereis(:ztlp_relay_v3_purge_meta) |> safe_lookup_last_purge()
@@ -458,10 +498,8 @@ defmodule ZtlpRelay.AuthV3 do
     if last_purge == nil || now - last_purge >= @purge_interval_s do
       store_last_purge(now)
       purge_expired(now)
-      enforce_row_cap()
+      enforce_row_cap(now)
     end
-
-    :ok
   end
 
   defp safe_lookup_last_purge(:undefined), do: nil
@@ -490,31 +528,27 @@ defmodule ZtlpRelay.AuthV3 do
     :ok
   end
 
-  # Hard cap on replay-cache rows. When the cap is reached, the oldest
-  # entries (by expiry, i.e. the ones closest to expiring) are evicted
-  # first. Evicting an old replay record is fail-open only for frames
-  # that were recorded longest ago; fresh frames are never evicted.
-  defp enforce_row_cap do
+  # Hard cap on replay-cache rows. Unexpired replay records are NEVER
+  # evicted (review comment #5): evicting a live record would let the
+  # same still-valid signed frame be accepted again as a replay (e.g. a
+  # captured GATEWAY_REGISTER_V3 re-registered from another UDP source).
+  # Only records past their expiry are purged (see `purge_expired/1`).
+  # When capacity is exhausted and no expired rows can be freed, the
+  # caller (the insert path) fails closed with `{:error,
+  # :replay_cache_full}` BEFORE any routing or registration side effect.
+  defp enforce_row_cap(now) do
     if :ets.info(:ztlp_relay_v3_cache, :name) != :undefined do
       count = :ets.info(:ztlp_relay_v3_cache, :size)
 
       if count > @max_cache_rows do
-        to_evict = count - @max_cache_rows
+        # One-pass purge of everything already expired; live rows remain.
+        purge_expired(now)
 
-        :ztlp_relay_v3_cache
-        |> :ets.select([{{:_, :"$1"}, [], [:"$1"]}])
-        |> Enum.sort()
-        |> Enum.take(to_evict)
-        |> Enum.each(fn expiry ->
-          # Delete every row whose expiry matches one of the oldest values.
-          :ets.select_delete(:ztlp_relay_v3_cache, [
-            {{:_, expiry}, [], [true]}
-          ])
-        end)
+        if :ets.info(:ztlp_relay_v3_cache, :size) > @max_cache_rows do
+          {:error, :replay_cache_full}
+        end
       end
     end
-
-    :ok
   end
 
   @doc """

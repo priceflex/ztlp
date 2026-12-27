@@ -74,18 +74,17 @@ defmodule ZtlpRelay.AuthV3Test do
   # deterministic test key, then enroll the pubkey so the authorization
   # gate passes. Used by the positive verification tests so their
   # assertions are unconditional (review comments #6/#16).
-  defp build_fresh_client_route(timestamp) do
+  defp build_fresh_client_route(timestamp, zone \\ "test.ztlp") do
     {_pub, priv} = :crypto.generate_key(:eddsa, :ed25519, @test_seed)
     pubkey = :crypto.generate_key(:eddsa, :ed25519, @test_seed) |> elem(0)
 
     node_id = <<1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16>>
-    zone = "test.ztlp"
     service = "test-service"
 
     signed_data = AuthV3.client_route_v3_signed_data(node_id, zone, service, timestamp)
     signature = :crypto.sign(:eddsa, :none, signed_data, [priv, :ed25519])
 
-    AuthV3.enroll_pubkey(pubkey)
+    AuthV3.enroll_pubkey(pubkey, zone)
 
     %{
       node_id: node_id,
@@ -285,10 +284,10 @@ defmodule ZtlpRelay.AuthV3Test do
       key = AuthV3.frame_replay_key(:client_route_v3, parsed)
 
       # First call should not be replayed
-      refute AuthV3.check_and_record_nonce(key, now)
+      assert :ok = AuthV3.check_and_record_nonce(key, now)
 
       # Second call with the same frame key should be replayed
-      assert AuthV3.check_and_record_nonce(key, now)
+      assert {:error, :replayed_nonce} = AuthV3.check_and_record_nonce(key, now)
     end
 
     test "check_and_record_nonce accepts fresh frames from the same identity (review comments #3/#14)" do
@@ -322,8 +321,8 @@ defmodule ZtlpRelay.AuthV3Test do
 
       refute key1 == key2
 
-      refute AuthV3.check_and_record_nonce(key1, now)
-      refute AuthV3.check_and_record_nonce(key2, now + 30)
+      assert :ok = AuthV3.check_and_record_nonce(key1, now)
+      assert :ok = AuthV3.check_and_record_nonce(key2, now + 30)
     end
 
     test "check_and_record_nonce rejects byte-identical replays" do
@@ -343,8 +342,8 @@ defmodule ZtlpRelay.AuthV3Test do
 
       key = AuthV3.frame_replay_key(:client_route_v3, parsed)
 
-      refute AuthV3.check_and_record_nonce(key, now)
-      assert AuthV3.check_and_record_nonce(key, now)
+      assert :ok = AuthV3.check_and_record_nonce(key, now)
+      assert {:error, :replayed_nonce} = AuthV3.check_and_record_nonce(key, now)
     end
 
     test "replay protection outlives a future-dated timestamp (review comment #8)" do
@@ -354,10 +353,10 @@ defmodule ZtlpRelay.AuthV3Test do
       future_ts = now + 300
       key = :crypto.strong_rand_bytes(32)
 
-      refute AuthV3.check_and_record_nonce(key, future_ts)
+      assert :ok = AuthV3.check_and_record_nonce(key, future_ts)
 
       # Still within the timestamp's validity window → replay rejected
-      assert AuthV3.check_and_record_nonce(key, future_ts)
+      assert {:error, :replayed_nonce} = AuthV3.check_and_record_nonce(key, future_ts)
 
       # After the full validity window + margin, the entry may expire.
       # Simulate by checking the stored expiry is beyond now+300.
@@ -382,11 +381,11 @@ defmodule ZtlpRelay.AuthV3Test do
 
       key = AuthV3.frame_replay_key(:client_route_v3, parsed)
 
-      AuthV3.check_and_record_nonce(key, now)
+      assert :ok = AuthV3.check_and_record_nonce(key, now)
       AuthV3.clear_cache()
 
       # After clearing, should not be replayed
-      refute AuthV3.check_and_record_nonce(key, now)
+      assert :ok = AuthV3.check_and_record_nonce(key, now)
     end
 
     test "expired entries are purged (review comments #5/#9)" do
@@ -399,10 +398,51 @@ defmodule ZtlpRelay.AuthV3Test do
 
       # A fresh record triggers the opportunistic purge
       fresh_key = :crypto.strong_rand_bytes(32)
-      refute AuthV3.check_and_record_nonce(fresh_key, now)
+      assert :ok = AuthV3.check_and_record_nonce(fresh_key, now)
 
       # The stale entry should have been removed
       refute :ets.member(:ztlp_relay_v3_cache, stale_key)
+    end
+
+    test "unexpired replay records are never evicted at the cache cap (review comment #5)" do
+      # The old cap enforcement deleted unexpired rows at the cap, which
+      # let a captured, still-valid frame be accepted again as new. The
+      # cache must instead fail closed with {:error, :replay_cache_full}
+      # while every live row stays inside its replay window.
+      now = System.system_time(:second)
+
+      # Reset the purge meta so the next insert runs a full purge + cap
+      # cycle (cap enforcement is opportunistic — once per minute).
+      if :ets.info(:ztlp_relay_v3_purge_meta, :name) != :undefined do
+        :ets.delete_all_objects(:ztlp_relay_v3_purge_meta)
+      end
+
+      # Fill the cache to the cap with rows that are all still live.
+      cap = 100_000
+
+      for i <- 1..cap do
+        key = <<i::64, "filler"::binary>>
+        # Expiry well beyond now so every row is unexpired.
+        :ets.insert(:ztlp_relay_v3_cache, {key, now + 100_000})
+      end
+
+      # A new frame now hits the cap: it must be REJECTED (fail closed),
+      # not silently evict a live record. The purge cycle runs on this
+      # insert; nothing expired, so the cap cannot be freed.
+      new_key = :crypto.strong_rand_bytes(32)
+      assert {:error, :replay_cache_full} = AuthV3.check_and_record_nonce(new_key, now)
+
+      # The rejected frame's key must NOT have been recorded.
+      refute :ets.member(:ztlp_relay_v3_cache, new_key)
+
+      # An already-recorded, still-valid frame stays rejected as a replay
+      # throughout its validity window — the eviction never forgets it.
+      existing_key = <<1::64, "filler"::binary>>
+      assert {:error, :replayed_nonce} = AuthV3.check_and_record_nonce(existing_key, now)
+      assert {:error, :replayed_nonce} = AuthV3.check_and_record_nonce(existing_key, now)
+
+      # All cap rows are still present: nothing unexpired was evicted.
+      assert :ets.info(:ztlp_relay_v3_cache, :size) == cap
     end
   end
 
@@ -431,7 +471,7 @@ defmodule ZtlpRelay.AuthV3Test do
       }
 
       # Make sure this pubkey is not enrolled from a previous test
-      refute AuthV3.enrolled?(pubkey)
+      refute AuthV3.enrolled_for_zone?(pubkey, zone)
 
       assert {:error, :unknown_pubkey} = AuthV3.verify_v3_frame(:client_route_v3, parsed)
     end
@@ -439,8 +479,78 @@ defmodule ZtlpRelay.AuthV3Test do
     test "enrolled pubkey passes the authorization gate" do
       parsed = build_fresh_client_route(System.system_time(:second))
 
-      assert AuthV3.enrolled?(parsed.pubkey)
+      assert AuthV3.enrolled_for_zone?(parsed.pubkey, parsed.zone_id)
       assert {:ok, :identity} = AuthV3.verify_v3_frame(:client_route_v3, parsed)
+    end
+
+    test "distinct pubkeys both stay enrolled (review comments #1/#4)" do
+      # The old implementation keyed every row under the atom :pubkey,
+      # so enrolling B erased A and A's frames failed with
+      # :unknown_pubkey. Rows are now keyed by the pubkey hash.
+      pubkey_a = :crypto.generate_key(:eddsa, :ed25519, @test_seed) |> elem(0)
+      pubkey_b = :crypto.generate_key(:eddsa, :ed25519, :binary.copy(<<0x77>>, 32)) |> elem(0)
+
+      refute pubkey_a == pubkey_b
+
+      assert :ok = AuthV3.enroll_pubkey(pubkey_a, "test.ztlp")
+      assert :ok = AuthV3.enroll_pubkey(pubkey_b, "test.ztlp")
+
+      assert AuthV3.enrolled_for_zone?(pubkey_a, "test.ztlp")
+      assert AuthV3.enrolled_for_zone?(pubkey_b, "test.ztlp")
+
+      # Enrolling the second key must not have erased the first.
+      refute :ets.info(:ztlp_relay_v3_enrolled, :size) == 1
+    end
+
+    test "enrolled key is rejected for a zone it was not granted (review comment #3)" do
+      # An enrolled key for zone A must not be able to act in zone B,
+      # even though its signature verifies against its own pubkey
+      # (CWE-863: incorrect authorization).
+      {_pub, priv} = :crypto.generate_key(:eddsa, :ed25519, @test_seed)
+      pubkey = :crypto.generate_key(:eddsa, :ed25519, @test_seed) |> elem(0)
+      node_id = <<1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16>>
+      service = "test-service"
+      now = System.system_time(:second)
+
+      # Enroll the key for zone A only.
+      assert :ok = AuthV3.enroll_pubkey(pubkey, "granted.ztlp")
+      assert AuthV3.enrolled_for_zone?(pubkey, "granted.ztlp")
+
+      # A correctly-signed frame claiming zone B: the signature verifies
+      # (it was signed with this key over zone B's signed material), but
+      # the grant check must reject it because the key was never granted
+      # zone B.
+      signed_b = AuthV3.client_route_v3_signed_data(node_id, "other.ztlp", service, now)
+      sig_b = :crypto.sign(:eddsa, :none, signed_b, [priv, :ed25519])
+
+      other_zone_parsed = %{
+        node_id: node_id,
+        zone_id: "other.ztlp",
+        service: service,
+        timestamp: now,
+        pubkey: pubkey,
+        signature: sig_b
+      }
+
+      refute AuthV3.enrolled_for_zone?(pubkey, "other.ztlp")
+
+      assert {:error, :unknown_pubkey} =
+               AuthV3.verify_v3_frame(:client_route_v3, other_zone_parsed)
+
+      # The matching-zone case (signed over the granted zone) succeeds.
+      signed_a = AuthV3.client_route_v3_signed_data(node_id, "granted.ztlp", service, now)
+      sig_a = :crypto.sign(:eddsa, :none, signed_a, [priv, :ed25519])
+
+      granted_parsed = %{
+        node_id: node_id,
+        zone_id: "granted.ztlp",
+        service: service,
+        timestamp: now,
+        pubkey: pubkey,
+        signature: sig_a
+      }
+
+      assert {:ok, :identity} = AuthV3.verify_v3_frame(:client_route_v3, granted_parsed)
     end
   end
 

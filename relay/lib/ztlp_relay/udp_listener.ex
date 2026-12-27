@@ -1496,26 +1496,34 @@ defmodule ZtlpRelay.UdpListener do
         # full validity window (review comment #8).
         replay_key = ZtlpRelay.AuthV3.frame_replay_key(:client_route_v3, parsed)
 
-        if ZtlpRelay.AuthV3.check_and_record_nonce(replay_key, parsed.timestamp) do
-          Logger.warning(
-            "[UdpListener] CLIENT_ROUTE_V3 from #{inspect(sender)} rejected: " <>
-              "replayed nonce (zone=#{escape_for_log(parsed.zone_id)})"
-          )
-        else
-          # Authorization stub: for now, accept any valid signature.
-          # W4 will add NS pubkey lookup here.
-          Logger.info(
-            "[UdpListener] CLIENT_ROUTE_V3 from #{inspect(sender)} verified " <>
-              "with Ed25519 identity (zone=#{escape_for_log(parsed.zone_id)})"
-          )
+        case ZtlpRelay.AuthV3.check_and_record_nonce(replay_key, parsed.timestamp) do
+          :ok ->
+            # Authorization stub: for now, accept any valid signature.
+            # W4 will add NS pubkey lookup here.
+            Logger.info(
+              "[UdpListener] CLIENT_ROUTE_V3 from #{inspect(sender)} verified " <>
+                "with Ed25519 identity (zone=#{escape_for_log(parsed.zone_id)})"
+            )
 
-          do_install_client_route(
-            sender,
-            parsed.node_id,
-            parsed.service,
-            :v3,
-            parsed.zone_id
-          )
+            do_install_client_route(
+              sender,
+              parsed.node_id,
+              parsed.service,
+              :v3,
+              parsed.zone_id
+            )
+
+          {:error, :replayed_nonce} ->
+            Logger.warning(
+              "[UdpListener] CLIENT_ROUTE_V3 from #{inspect(sender)} rejected: " <>
+                "replayed nonce (zone=#{escape_for_log(parsed.zone_id)})"
+            )
+
+          {:error, :replay_cache_full} ->
+            Logger.warning(
+              "[UdpListener] CLIENT_ROUTE_V3 from #{inspect(sender)} rejected: " <>
+                "replay cache full (zone=#{escape_for_log(parsed.zone_id)})"
+            )
         end
       else
         {:error, reason} ->
@@ -1574,30 +1582,38 @@ defmodule ZtlpRelay.UdpListener do
         # timestamp's full validity window (review comment #8).
         replay_key = ZtlpRelay.AuthV3.frame_replay_key(:gateway_register_v3, parsed)
 
-        if ZtlpRelay.AuthV3.check_and_record_nonce(replay_key, parsed.timestamp) do
-          Logger.warning(
-            "[UdpListener] GATEWAY_REGISTER_V3 from #{inspect(sender)} rejected: " <>
-              "replayed nonce (zone=#{escape_for_log(parsed.zone_id)})"
-          )
-        else
-          # Authorization stub: for now, accept any valid signature.
-          # W4 will add NS pubkey lookup here.
-          Logger.info(
-            "[UdpListener] GATEWAY_REGISTER_V3 from #{inspect(sender)} verified " <>
-              "with Ed25519 identity (zone=#{escape_for_log(parsed.zone_id)})"
-          )
+        case ZtlpRelay.AuthV3.check_and_record_nonce(replay_key, parsed.timestamp) do
+          :ok ->
+            # Authorization stub: for now, accept any valid signature.
+            # W4 will add NS pubkey lookup here.
+            Logger.info(
+              "[UdpListener] GATEWAY_REGISTER_V3 from #{inspect(sender)} verified " <>
+                "with Ed25519 identity (zone=#{escape_for_log(parsed.zone_id)})"
+            )
 
-          # V3 uses the zone-keyed routing key (same as V2). The service field
-          # is carried for diagnostics but routing is by zone.
-          v3_routing_key = "gw:" <> parsed.zone_id
+            # V3 uses the zone-keyed routing key (same as V2). The service field
+            # is carried for diagnostics but routing is by zone.
+            v3_routing_key = "gw:" <> parsed.zone_id
 
-          guard_timestamp_then_register(
-            sender,
-            parsed.node_id,
-            v3_routing_key,
-            parsed.ttl,
-            parsed.timestamp
-          )
+            guard_timestamp_then_register(
+              sender,
+              parsed.node_id,
+              v3_routing_key,
+              parsed.ttl,
+              parsed.timestamp
+            )
+
+          {:error, :replayed_nonce} ->
+            Logger.warning(
+              "[UdpListener] GATEWAY_REGISTER_V3 from #{inspect(sender)} rejected: " <>
+                "replayed nonce (zone=#{escape_for_log(parsed.zone_id)})"
+            )
+
+          {:error, :replay_cache_full} ->
+            Logger.warning(
+              "[UdpListener] GATEWAY_REGISTER_V3 from #{inspect(sender)} rejected: " <>
+                "replay cache full (zone=#{escape_for_log(parsed.zone_id)})"
+            )
         end
       else
         {:error, reason} ->

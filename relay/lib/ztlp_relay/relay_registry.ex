@@ -90,20 +90,24 @@ defmodule ZtlpRelay.RelayRegistry do
   """
   @spec lookup(binary()) :: {:ok, relay_info()} | :error
   def lookup(node_id) do
-    case :ets.lookup(@table_name, node_id) do
-      [{^node_id, address, role, metrics, last_seen, status}] ->
-        {:ok,
-         %{
-           node_id: node_id,
-           address: address,
-           role: role,
-           metrics: metrics,
-           last_seen: last_seen,
-           status: status
-         }}
+    if :ets.whereis(@table_name) == :undefined do
+      :error
+    else
+      case :ets.lookup(@table_name, node_id) do
+        [{^node_id, address, role, metrics, last_seen, status}] ->
+          {:ok,
+           %{
+             node_id: node_id,
+             address: address,
+             role: role,
+             metrics: metrics,
+             last_seen: last_seen,
+             status: status
+           }}
 
-      [] ->
-        :error
+        [] ->
+          :error
+      end
     end
   end
 

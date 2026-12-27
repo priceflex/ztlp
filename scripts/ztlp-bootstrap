@@ -109,7 +109,7 @@ yes_no() { # yes_no "question" y|n  -> 0 = yes
 hex64()   { openssl rand -hex 32; }
 alnum48() { local s; while :; do s="$(tr -dc A-Za-z0-9 </dev/urandom | head -c 48)"; [[ "$s" =~ [g-zG-Z] ]] && { echo "$s"; return; }; done; }
 envget()  { [[ -f "$1" ]] && grep -E "^$2=" "$1" | head -1 | cut -d= -f2- || true; }
-envset()  { local f="$1" k="$2" v="$3"; touch "$f"; chmod 600 "$f"; grep -qE "^$k=" "$f" || echo "$k=$v" >> "$f"; }
+envset()  { local f="$1" k="$2" v="$3"; touch "$f"; chmod 600 "$f"; grep -qE "^$k=" "$f" || { [[ ! -s "$f" || -z "$(tail -c1 "$f")" ]] || echo >> "$f"; echo "$k=$v" >> "$f"; }; }
 # SEC-203 canonical zone slug — MUST stay byte-identical to
 # ZtlpRelay.HmacSecrets.slugify_zone/1 (relay/lib/ztlp_relay/hmac_secrets.ex):
 #   "." -> _DOT_   "_" -> _UNDER_   single "-" -> _DASH_
@@ -490,8 +490,16 @@ relay_stack_secret() { # relay_stack_secret <slug>
     else
       # No legacy var present: insert the canonical var into the relay
       # service's environment block (mapping style).
+      # Greptile #1 / CodeRabbit #4: the generated compose indents `relay:`
+      # under `services:`, so match the indented service line and stop the
+      # scan at the next sibling service at the same indent level.
       awk -v slug="$slug" '
         /^[[:space:]]+relay:/ { in_relay=1 }
+        {
+          if (match($0, /[^ ]/)) ind = RSTART - 1
+          else ind = 0
+          if (in_relay && ind == 2 && $0 ~ /:/ && $0 !~ /^[[:space:]]+relay:/) in_relay=0
+        }
         in_relay && /^[[:space:]]+environment:/ { print; print "      ZTLP_HMAC_SECRET_" slug ": \"${ZTLP_HMAC_SECRET_" slug "}\""; in_relay=0; next }
         { print }
       ' "$tmp" > "$tmp.new" && mv "$tmp.new" "$tmp"
@@ -504,8 +512,13 @@ relay_stack_secret() { # relay_stack_secret <slug>
     # layouts — list-style environment, no environment block — fail here; the
     # working compose file is left untouched.
     if ! awk -v slug="$slug" '
-      /^[^[:space:]]/ { in_relay = ($0 ~ /^[[:space:]]*relay:/) }
-      in_relay && $0 ~ ("ZTLP_HMAC_SECRET_" slug ":") { found = 1 }
+      /^[[:space:]]+relay:/ { in_relay=1 }
+      {
+        if (match($0, /[^ ]/)) ind = RSTART - 1
+        else ind = 0
+        if (in_relay && ind == 2 && $0 ~ /:/ && $0 !~ /^[[:space:]]+relay:/) in_relay=0
+      }
+      in_relay && index($0, "ZTLP_HMAC_SECRET_" slug ":") > 0 { found = 1 }
       END { exit !found }
     ' "$tmp"; then
       rm -f "$tmp"
@@ -519,9 +532,11 @@ relay_stack_secret() { # relay_stack_secret <slug>
   # retries after an earlier failed update — while an already-configured
   # relay is not restarted needlessly (its in-memory ETS session routing
   # table survives routine admin commands, Greptile #1).
-  if docker inspect --format '{{.State.Running}}' ztlp-relay 2>/dev/null | grep -q true \
-     && docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' ztlp-relay 2>/dev/null \
-        | grep -q "^ZTLP_HMAC_SECRET_${slug}="; then
+  # Greptile #2: compare the full variable VALUE, not just presence.
+  local running_env
+  running_env="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' ztlp-relay 2>/dev/null)"
+  if [[ "$(docker inspect --format '{{.State.Running}}' ztlp-relay 2>/dev/null)" == "true" ]] \
+     && grep -q "^ZTLP_HMAC_SECRET_${slug}=${secret}$" <<< "$running_env"; then
     log "relay: running container already carries ZTLP_HMAC_SECRET_${slug}; leaving it alone"
     return 0
   fi

@@ -251,6 +251,22 @@ defmodule ZtlpRelay.GatewayForwarder do
   end
 
   @doc """
+  Look up a dynamic gateway registration by its source address ({ip, port}
+  as seen by the relay). Returns `{:ok, %{zone: zone | nil, service_name: name}}`
+  when the address has a live (non-expired) registration, `:error` otherwise.
+
+  ADM-143 CodeRabbit r30: the second-peer admission gate uses this to
+  resolve a registered gateway's zone when it joins a half-open session —
+  gateways install no client-zone claim, so the HELLO pre-check would
+  otherwise deny them under `require_known_zone`.
+  """
+  @spec lookup_by_sender({:inet.ip_address(), :inet.port_number()}) ::
+          {:ok, %{zone: String.t() | nil, service_name: String.t()}} | :error
+  def lookup_by_sender(address) do
+    GenServer.call(__MODULE__, {:lookup_by_sender, address})
+  end
+
+  @doc """
   Returns the set of all known gateway IP addresses (both static config
   and dynamically registered). Used by the relay to recognize packets from
   gateways whose source IP differs from the registered peer_b (e.g., AWS
@@ -852,6 +868,35 @@ defmodule ZtlpRelay.GatewayForwarder do
     case hit do
       nil -> {:reply, :error, state}
       gw -> {:reply, {:ok, gw.service_name}, state}
+    end
+  end
+
+  def handle_call({:lookup_by_sender, address}, _from, state) do
+    now = System.monotonic_time(:second)
+
+    hit =
+      Enum.find(state.dynamic_gateways, fn gw ->
+        gw.address == address and gw.expires_at > now
+      end)
+
+    case hit do
+      nil ->
+        {:reply, :error, state}
+
+      gw ->
+        zone =
+          cond do
+            String.starts_with?(gw.service_name, "gw:") ->
+              String.replace_prefix(gw.service_name, "gw:", "")
+
+            String.starts_with?(gw.service_name, "gw-") ->
+              String.replace_prefix(gw.service_name, "gw-", "")
+
+            true ->
+              nil
+          end
+
+        {:reply, {:ok, %{zone: zone, service_name: gw.service_name}}, state}
     end
   end
 

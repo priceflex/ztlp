@@ -2039,10 +2039,41 @@ defmodule ZtlpRelay.UdpListener do
   # Known peers (peer_a retransmits, peer_b retransmits, gateway
   # migration updates) are never gated here — legitimate retransmits
   # keep working byte-for-byte. When strict mode is off (the default),
-  # `admit_fresh_hello?/1` is a passthrough and every caller below is
-  # a no-op check.
-  defp admit_second_peer?(sender) do
-    admit_fresh_hello?(sender)
+  # `HelloPrecheck.check_and_log/2` is a passthrough and every caller
+  # below is a no-op check.
+  #
+  # ADM-143 CodeRabbit r30: the zone claim resolution also consults the
+  # GatewayForwarder's dynamic gateway registry. When a registered gateway
+  # joins a half-open session (peer_b == nil), it installs no client-zone
+  # claim in ETS, so `hello_precheck_zone/1` returns nil and the strict
+  # pre-check would deny the gateway's HELLO/HELLO_ACK with
+  # `:no_zone_claim`. `second_peer_zone/1` falls back to the live
+  # registration's service name (`gw:<zone>` / `gw-<zone>`) so the
+  # gateway presents its own authenticated zone. Unknown senders still
+  # fail closed.
+  defp admit_second_peer_with_gateway?(sender) do
+    case HelloPrecheck.check_and_log(second_peer_zone(sender), sender) do
+      :allow -> true
+      {:deny, _reason} -> false
+    end
+  end
+
+  # ADM-143 CodeRabbit r30: resolve the sender's zone claim for a
+  # second-peer join. Client-zone claim first (regular clients); then the
+  # registered-gateway fallback. Only authenticated, live registrations
+  # yield a zone claim; everyone else is unscoped (nil).
+  defp second_peer_zone(sender) do
+    case hello_precheck_zone(sender) do
+      nil ->
+        # Not a client — check if this is a registered gateway.
+        case GatewayForwarder.lookup_by_sender(sender) do
+          {:ok, gateway_info} -> gateway_info[:zone]
+          :error -> nil
+        end
+
+      zone ->
+        zone
+    end
   end
 
   # ADM-143 review fix (Greptile #1 / CodeRabbit #4): top-of-`handle_info`
@@ -2166,8 +2197,12 @@ defmodule ZtlpRelay.UdpListener do
           # who learns an active half-open SessionID must not be able to
           # complete the handshake (and have their packets forwarded to
           # peer_a) without passing the configured IP/zone policy.
+          # ADM-143 CodeRabbit r30: also resolve the sender's zone from
+          # the gateway registry when it is not a client (registered gateways
+          # have no client-zone claim). Fail-closed for unknown senders.
+          # See `admit_second_peer_with_gateway?/1` for the full rationale.
           peer_b == nil and is_pid(pid) ->
-            if admit_second_peer?(sender) do
+            if admit_second_peer_with_gateway?(sender) do
               case Session.set_peer_b(pid, sender) do
                 :ok ->
                   Logger.debug(
@@ -2306,8 +2341,12 @@ defmodule ZtlpRelay.UdpListener do
           # ADM-143 CodeRabbit security fix: strict admission pre-check
           # BEFORE recording the sender as peer_b — see the HELLO branch
           # above for the full rationale.
+          # ADM-143 CodeRabbit r30: also resolve the sender's zone from
+          # the gateway registry when it is not a client (registered gateways
+          # have no client-zone claim). Fail-closed for unknown senders.
+          # See `admit_second_peer_with_gateway?/1` for the full rationale.
           peer_b == nil and is_pid(pid) ->
-            if admit_second_peer?(sender) do
+            if admit_second_peer_with_gateway?(sender) do
               case Session.set_peer_b(pid, sender) do
                 :ok ->
                   Logger.debug(
@@ -2489,8 +2528,13 @@ defmodule ZtlpRelay.UdpListener do
       # to peer_a without passing the configured IP/zone policy. The
       # known-peer branches above are untouched so legitimate retransmits
       # keep working byte-for-byte.
+      #
+      # ADM-143 CodeRabbit r30: also resolve the sender's zone from
+      # the gateway registry when it is not a client (registered gateways
+      # have no client-zone claim). Fail-closed for unknown senders.
+      # See `admit_second_peer_with_gateway?/1` for the full rationale.
       peer_b == nil and sender != peer_a and is_pid(pid) ->
-        if admit_second_peer?(sender) do
+        if admit_second_peer_with_gateway?(sender) do
           case Session.set_peer_b(pid, sender) do
             :ok ->
               Logger.debug(

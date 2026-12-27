@@ -1639,6 +1639,97 @@ defmodule ZtlpRelay.HelloPrecheckTest do
       :gen_udp.close(peer_b_sock)
     end
 
+    test "strict on + require_known_zone: registered gateway second-peer join is admitted via its registration zone (CodeRabbit r30)", %{
+      secret_a: secret_a
+    } do
+      # The reviewer's scenario: a client HELLO arrives before any gateway
+      # is available, leaving the session half-open with peer_b == nil. A
+      # registered gateway then replies. Gateways install no client-zone
+      # claim, so without the gateway-registry fallback the strict
+      # pre-check would deny the reply with :no_zone_claim under
+      # require_known_zone and the client would have to wait out a full
+      # HELLO retransmit interval.
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+      System.put_env("ZTLP_RELAY_ALLOWED_ZONES", @zone_a)
+      System.put_env("ZTLP_RELAY_REQUIRE_KNOWN_ZONE", "true")
+
+      session_id = :crypto.strong_rand_bytes(12)
+      peer_a = {{127, 0, 0, 1}, 41_006}
+
+      {:ok, pid} =
+        Session.start_link(
+          session_id: session_id,
+          peer_a: peer_a,
+          peer_b: nil,
+          timeout_ms: 30_000,
+          half_open_timeout_ms: 30_000
+        )
+
+      SessionRegistry.register_session(session_id, peer_a, nil, pid)
+
+      # Register a zone-A gateway via a real, HMAC-signed GATEWAY_REGISTER_V2
+      # frame so the fallback only ever sees authenticated registrations.
+      gw = register_zone_gateway(@zone_a, secret_a)
+      gw_addr = {gw.addr, gw.port}
+
+      # The gateway sends HELLO_ACK as the second peer.
+      hello_ack =
+        Packet.build_handshake(:hello_ack, session_id)
+        |> Packet.serialize()
+
+      :gen_udp.send(gw.sock, {127, 0, 0, 1}, UdpListener.get_port(), hello_ack)
+
+      # The gateway must be admitted: peer_b recorded, session ESTABLISHED,
+      # no pre-check rejections.
+      assert wait_for_established(session_id, gw_addr, 2_000) == :ok,
+             "registered gateway second-peer join must be admitted under require_known_zone"
+
+      assert Stats.get_stats().hello_precheck_rejected_total == 0
+
+      Session.close(pid)
+      SessionRegistry.unregister_session(session_id)
+      :gen_udp.close(gw.sock)
+    end
+
+    test "strict on + require_known_zone: unregistered sender still denied :no_zone_claim (fail-closed, CodeRabbit r30)" do
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+      System.put_env("ZTLP_RELAY_ALLOWED_ZONES", @zone_a)
+      System.put_env("ZTLP_RELAY_REQUIRE_KNOWN_ZONE", "true")
+
+      session_id = :crypto.strong_rand_bytes(12)
+      peer_a = {{127, 0, 0, 1}, 41_007}
+
+      {:ok, pid} =
+        Session.start_link(
+          session_id: session_id,
+          peer_a: peer_a,
+          peer_b: nil,
+          timeout_ms: 30_000,
+          half_open_timeout_ms: 30_000
+        )
+
+      SessionRegistry.register_session(session_id, peer_a, nil, pid)
+
+      # No GATEWAY_REGISTER and no client-zone claim — fail closed.
+      {:ok, attacker} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+
+      hello_ack =
+        Packet.build_handshake(:hello_ack, session_id)
+        |> Packet.serialize()
+
+      :gen_udp.send(attacker, {127, 0, 0, 1}, UdpListener.get_port(), hello_ack)
+      Process.sleep(150)
+
+      assert {:ok, {^peer_a, nil, ^pid}} = SessionRegistry.lookup_session(session_id)
+      assert Session.get_state(pid).status == :half_open
+
+      assert Stats.get_stats().hello_precheck_rejected_total >= 1
+
+      Session.close(pid)
+      SessionRegistry.unregister_session(session_id)
+      :gen_udp.close(attacker)
+    end
+
     test "strict on + transit role: blocked sender cannot learn peer_b via Transit.accept_packet?" do
       # The transit branch of handle_admitted_packet calls
       # Transit.accept_packet?/2, whose own second-peer path also runs

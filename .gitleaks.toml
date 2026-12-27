@@ -80,6 +80,15 @@ regexes = [
   '''^06984504bf07f1cd8462fd9909dcd39cd3e04beb96100a3bbe45eb6113025103$''',
   # proto/src/bin/ztlp-cli.rs:16497 — Rust unit test dummy secret.
   '''^Qk7mP2xV9nL4wT8cR3hB6yZ1dF5gJ0sA9eU2iO7pK4tN3vX8$''',
+  # ── ADM-3A fleet check-in golden vector (deterministic cross-language) ──
+  # admin/test/controllers/api_device_checkins_test.rb:324 +
+  # proto/src/agent/fleet_checkin.rs:204 — the Ed25519 PUBLIC key derived
+  # from the deterministic test seed [0x01..0x20], pinned in both the Rust
+  # builder tests and the Rails twin so both sides prove they sign the same
+  # canonical message. A public key is not a credential (it cannot sign),
+  # and the seed is a fixed, intentionally-public test vector (0102...1f20),
+  # not real key material.
+  '''^79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664$''',
 
   # ── Stress-test baseline logs (per-run ephemeral session keys) ────────
   # stress/results-baseline-20260314/logs/**/server.log — committed baseline

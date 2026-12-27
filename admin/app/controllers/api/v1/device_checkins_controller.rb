@@ -93,7 +93,7 @@ class Api::V1::DeviceCheckinsController < ActionController::Base
       return render_unauthorized("Stale replay (a newer check-in was already accepted).")
     end
 
-    # ADM-3A R1: validate telemetry strings BEFORE writing anything. A 422
+    # ADM-3A R2: validate telemetry strings BEFORE writing anything. A 422
     # response must leave the device row completely untouched (no
     # last_checkin_at / last_seen_at / agent_version / platform write).
     updates = {}
@@ -112,23 +112,38 @@ class Api::V1::DeviceCheckinsController < ActionController::Base
       updates[:platform] = platform
     end
 
-    # All validations passed: write the telemetry and advance the check-in
-    # timestamp to the REQUEST's signed timestamp (not wall time) so the
-    # monotonic guard above can compare against it on the next request.
-    # The CAS also catches a same-instant racing check-in.
+    # ADM-3A R2 (Greptile #1, P1): write the ordering timestamp, the received
+    # timestamp and the telemetry in ONE conditional update — a single CAS
+    # statement with no gap between the timestamp write and the telemetry
+    # write. A concurrent check-in that advanced the row between the replay
+    # guard above and this statement makes the WHERE clause match zero rows
+    # (affected count 0), which we refuse. The previous split
+    # (update_all timestamps + device.update! telemetry) let an older report
+    # land under a newer last_checkin_at when it lost the race.
+    #
+    # last_checkin_at stores the agent's SIGNED timestamp (ordering only —
+    # see the guard above). last_checkin_received_at stores the PANEL's wall
+    # time and drives the Online/Offline badge, so a slow or fast agent clock
+    # (±300 s skew tolerated at the edge) cannot shift the 15-minute window
+    # (Greptile #2, P2).
     now = Time.current
     request_ts = Time.zone.at(timestamp.to_i)
-    unless Device.where(id: device.id)
-                 .where("last_checkin_at IS NULL OR last_checkin_at < ?", request_ts)
-                 .update_all(last_seen_at: now, last_checkin_at: request_ts)
-      # Row advanced between guard and write: refuse without writing.
+    checkin_columns = { last_seen_at: now, last_checkin_at: request_ts,
+                        last_checkin_received_at: now }
+    checkin_columns.merge!(updates) unless updates.empty?
+    checkin_columns[:health_json] = Ztlp::Ed25519.canonical_json(health_blob(body)) if body["health"].is_a?(Hash)
+
+    affected = Device.where(id: device.id)
+                     .where("last_checkin_at IS NULL OR last_checkin_at < ?", request_ts)
+                     .update_all(checkin_columns)
+    if affected.zero?
+      # Row advanced between the guard and the CAS: refuse without writing.
       return render_unauthorized("Concurrent check-in detected (try again).")
     end
 
-    # Only a real Hash is stored; an explicit null is treated as absent.
-    updates[:health_json] = Ztlp::Ed25519.canonical_json(health_blob(body)) if body["health"].is_a?(Hash)
-    device.update!(updates) unless updates.empty?
-
+    # Re-read so the audit row and response report the telemetry just
+    # written (update_all bypasses the in-memory instance).
+    device.reload
     AuditLog.record!("device.checkin", ip: request.remote_ip, status: "ok",
                      details: { device: device.name, node_id: device.node_id_hex,
                                 agent_version: device.agent_version })

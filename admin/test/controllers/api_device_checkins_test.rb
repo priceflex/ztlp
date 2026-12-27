@@ -14,8 +14,10 @@
 # ADM-3A R1: header names are X-Fleet-* (not X-ZTLP-*) because the hosted
 # gateway strips incoming X-ZTLP-* headers and injects its own.
 #
-# On success the device row gains last_seen_at, last_checkin_at,
-# agent_version, platform and a bounded health_json.
+# On success the device row gains last_seen_at, last_checkin_at (the agent's
+# signed timestamp, ordering only), last_checkin_received_at (panel wall time,
+# drives the Online/Offline badge), agent_version, platform and a bounded
+# health_json.
 #
 # Refusals (all JSON, nothing written):
 #   401 — missing/unsigned request, bad signature, stale timestamp
@@ -75,7 +77,12 @@ class ApiDeviceCheckinsTest < ActionDispatch::IntegrationTest
     assert_equal "ok", payload["status"]
 
     @device.reload
-    assert_operator @device.last_checkin_at, :>=, before - 1.minute
+    # last_checkin_at holds the agent's SIGNED timestamp (ordering clock).
+    # The default timestamp: Time.current.to_i is "now", so it should be >=
+    # the test's start time (within a second of truncation).
+    assert_operator @device.last_checkin_at.to_i, :>=, before.to_i - 1
+    # last_checkin_received_at holds the PANEL's wall time (badge clock).
+    assert_operator @device.last_checkin_received_at, :>=, before - 1.minute
     assert_operator @device.last_seen_at, :>=, before - 1.minute
     assert_equal "0.35.17", @device.agent_version
     assert_equal "macos", @device.platform
@@ -284,7 +291,7 @@ class ApiDeviceCheckinsTest < ActionDispatch::IntegrationTest
     assert_nil @device.last_checkin_at
   end
 
-  # --------------------------------------- ADM-3A R1: replay protection
+  # --------------------------------------- ADM-3A R2: replay protection
 
   test "replaying an older signed request is 401 (newer check-in already accepted)" do
     # Request A at T=100, then request B at T=200 (both valid, same key).
@@ -307,6 +314,51 @@ class ApiDeviceCheckinsTest < ActionDispatch::IntegrationTest
     assert_equal "0.35.17", @device.agent_version # B's version, not A's
   end
 
+  test "a losing racer cannot overwrite newer telemetry (Greptile #1, single CAS)" do
+    # Greptile #1 (P1): the old code wrote timestamps via update_all and THEN
+    # telemetry via device.update! — two statements. A concurrent check-in
+    # that advanced the row between them let the loser's telemetry land under
+    # the winner's newer last_checkin_at. The controller now writes the
+    # ordering timestamp, received timestamp and telemetry in ONE conditional
+    # update, so a request that loses the timestamp race is refused with 401
+    # and writes NOTHING.
+    #
+    # Simulate the race at the DB level: after the guard read, another writer
+    # advances last_checkin_at past this request's timestamp. The CAS
+    # (WHERE last_checkin_at IS NULL OR last_checkin_at < ?) then matches
+    # zero rows and the request is refused.
+    t_race = Time.current.to_i
+    @device.update_columns(last_checkin_at: Time.zone.at(t_race + 5))
+
+    post_checkin(@device, @device_seed, @body, timestamp: t_race)
+    assert_response :unauthorized
+
+    # Nothing from the loser was written: telemetry and both clocks stand.
+    @device.reload
+    assert_equal Time.zone.at(t_race + 5), @device.last_checkin_at
+    assert_nil @device.last_checkin_received_at
+    assert_nil @device.health_json
+    assert_equal "0.35.16", @device.agent_version # unchanged
+  end
+
+  test "check-in stores the received time separately from the signed timestamp (Greptile #2)" do
+    # Greptile #2 (P2): the endpoint accepts clocks up to ±300 s off. A
+    # slow-clock agent signs an old timestamp; the badge must still measure
+    # from the panel's RECEIVED time, not the agent's clock.
+    t_base = Time.current.to_i
+    skewed_ts = t_base - 290 # near the edge of the ±300 s window
+
+    post_checkin(@device, @device_seed, @body, timestamp: skewed_ts)
+    assert_response :success
+
+    @device.reload
+    # The ordering clock holds the agent's signed (skewed) timestamp...
+    assert_equal Time.zone.at(skewed_ts), @device.last_checkin_at
+    # ...while the badge clock holds the panel's wall time (now).
+    assert_operator @device.last_checkin_received_at.to_i, :>=, t_base - 1
+    assert @device.online? # received moments ago — online despite the slow clock
+  end
+
   # ----------------------------- ADM-3A R1: Rust golden vector cross-check
 
   test "golden vector from Rust fleet_checkin.rs produces the same signature" do
@@ -318,6 +370,10 @@ class ApiDeviceCheckinsTest < ActionDispatch::IntegrationTest
     # This test proves both implementations sign the same canonical message.
 
     # The seed for this vector (hex encoding of [0x01..0x20]).
+    # gitleaks:allow — deterministic test vectors pinned in BOTH the Rust
+    # builder tests (proto/src/agent/fleet_checkin.rs) and this twin; the
+    # seed is the fixed 0102...1f20 sequence and the pubkey is its public
+    # key (cannot sign). Neither is real key material. See .gitleaks.toml.
     golden_seed = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
     golden_node_id = "000102030405060708090a0b0c0d0e0f"
     golden_timestamp = 1_790_000_000

@@ -198,9 +198,11 @@ mod tests {
     /// message, the body serialization, or the signing flow breaks this test.
     /// The Rails twin (admin/test/controllers/api_device_checkins_test.rb)
     /// signs the same canonical shape with the same seed.
+    // gitleaks:allow — deterministic test vector (seed [0x01..0x20]), not a secret.
     const GOLDEN_SIGNATURE: &str = "331c133cd330092ce22fff6a09bbce7e2ec635b922807d2ff2a416fd60b7f359fc3bf3338e7f246f1c36ae2fee71487470ba7af00a5b3cb31ca9b84fbc15c204";
     /// The Ed25519 public key for SEED (the `signing_pubkey_hex` the panel
     /// stores for this device).
+    // gitleaks:allow — deterministic test vector (public key, not a credential).
     const GOLDEN_PUBKEY: &str = "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664";
 
     #[test]

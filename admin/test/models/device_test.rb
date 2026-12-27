@@ -3,8 +3,12 @@
 # ADM-3A (Admin Panel Spec §11 Phase 3): agent fleet check-in — the
 # Device model's online/offline and version-drift helpers.
 #
-# online?            — checked in (last_checkin_at) within the last 15 min.
+# online?            — last accepted check-in (last_checkin_received_at, the
+#                      panel's RECEIVED time) within the last 15 min.
 #                      Never-checked-in devices fall back to last_seen_at.
+#                      ADM-3A R2: the reference is the received time, NOT the
+#                      agent's signed last_checkin_at (agent clock skew up to
+#                      ±300 s must not shift the window).
 # version_drifted?   — the device's agent_version differs from the target.
 # fleet_online?      — badge state for the Devices UI (enrolled + online).
 require "test_helper"
@@ -19,14 +23,19 @@ class DeviceFleetCheckinTest < ActiveSupport::TestCase
   end
 
   # ---------------------------------------------------------------- online?
+  #
+  # ADM-3A R2: online? measures last_checkin_received_at (panel wall time),
+  # not the agent's signed last_checkin_at. A fast-clock agent's signed
+  # timestamp 20 minutes old must NOT keep the device online; a slow-clock
+  # agent's signed timestamp 10 minutes old must NOT drop it offline.
 
-  test "online? is true when last_checkin_at is within 15 minutes" do
-    d = build(last_checkin_at: 14.minutes.ago)
+  test "online? is true when last_checkin_received_at is within 15 minutes" do
+    d = build(last_checkin_received_at: 14.minutes.ago)
     assert d.online?
   end
 
-  test "online? is false when last_checkin_at is older than 15 minutes" do
-    d = build(last_checkin_at: 16.minutes.ago)
+  test "online? is false when last_checkin_received_at is older than 15 minutes" do
+    d = build(last_checkin_received_at: 16.minutes.ago)
     refute d.online?
   end
 
@@ -36,16 +45,32 @@ class DeviceFleetCheckinTest < ActiveSupport::TestCase
   end
 
   test "online? falls back to last_seen_at for devices that never checked in" do
-    d = build(last_checkin_at: nil, last_seen_at: 5.minutes.ago)
+    d = build(last_checkin_received_at: nil, last_seen_at: 5.minutes.ago)
     assert d.online?
 
-    stale = build(last_checkin_at: nil, last_seen_at: 2.hours.ago)
+    stale = build(last_checkin_received_at: nil, last_seen_at: 2.hours.ago)
     refute stale.online?
   end
 
-  test "online? prefers last_checkin_at over an older last_seen_at" do
-    d = build(last_checkin_at: 1.minute.ago, last_seen_at: 3.hours.ago)
+  test "online? prefers last_checkin_received_at over an older last_seen_at" do
+    d = build(last_checkin_received_at: 1.minute.ago, last_seen_at: 3.hours.ago)
     assert d.online?
+  end
+
+  test "online? ignores the agent's signed last_checkin_at (clock skew, Greptile #2)" do
+    # Fast clock: signed timestamp 20 minutes in the future-ish relative to
+    # received time — but the RECEIVED time is 16 minutes old, so the device
+    # is offline regardless of what the agent's clock claims.
+    fast = build(last_checkin_received_at: 16.minutes.ago,
+                 last_checkin_at: 20.minutes.from_now)
+    refute fast.online?
+
+    # Slow clock: signed timestamp is 10 minutes old (would look "online" if
+    # measured against the agent clock) but the panel received it 16 minutes
+    # ago — offline is correct.
+    slow = build(last_checkin_received_at: 16.minutes.ago,
+                 last_checkin_at: 10.minutes.ago)
+    refute slow.online?
   end
 
   # ------------------------------------------------------- version_drifted?
@@ -82,19 +107,19 @@ class DeviceFleetCheckinTest < ActiveSupport::TestCase
   # ------------------------------------------------------------ fleet badge
 
   test "fleet_online? is true only for enrolled devices that checked in recently" do
-    fresh = build(status: "enrolled", last_checkin_at: 1.minute.ago)
+    fresh = build(status: "enrolled", last_checkin_received_at: 1.minute.ago)
     assert fresh.fleet_online?
 
-    stale = build(status: "enrolled", last_checkin_at: 1.hour.ago)
+    stale = build(status: "enrolled", last_checkin_received_at: 1.hour.ago)
     refute stale.fleet_online?
 
-    disabled = build(status: "disabled", last_checkin_at: 1.minute.ago)
+    disabled = build(status: "disabled", last_checkin_received_at: 1.minute.ago)
     refute disabled.fleet_online?
 
-    revoked = build(status: "revoked", last_checkin_at: 1.minute.ago)
+    revoked = build(status: "revoked", last_checkin_received_at: 1.minute.ago)
     refute revoked.fleet_online?
 
-    pending = build(status: "pending", last_checkin_at: 1.minute.ago)
+    pending = build(status: "pending", last_checkin_received_at: 1.minute.ago)
     refute pending.fleet_online?
   end
 end

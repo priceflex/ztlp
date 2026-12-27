@@ -257,7 +257,7 @@ class DevicesControllerTest < ActionDispatch::IntegrationTest
   test "index shows the online/offline badge and drift indicator (ADM-3A)" do
     # alice-mbp checked in 2 minutes ago on 0.35.17; fleet target is 0.35.18
     # -> online + drift. fileserver01/laptop1 never checked in -> offline.
-    @laptop.update!(last_checkin_at: 2.minutes.ago, agent_version: "0.35.17")
+    @laptop.update!(last_checkin_received_at: 2.minutes.ago, agent_version: "0.35.17")
     get devices_path(target_version: "0.35.18")
     assert_response :success
 
@@ -278,7 +278,7 @@ class DevicesControllerTest < ActionDispatch::IntegrationTest
   end
 
   test "index omits the drift indicator when every device is on the target version" do
-    @laptop.update!(last_checkin_at: 2.minutes.ago, agent_version: "0.35.18")
+    @laptop.update!(last_checkin_received_at: 2.minutes.ago, agent_version: "0.35.18")
     @server.update!(agent_version: "0.35.18")
     @laptop1.update!(agent_version: "0.35.18")
     get devices_path(target_version: "0.35.18")
@@ -287,14 +287,14 @@ class DevicesControllerTest < ActionDispatch::IntegrationTest
   end
 
   test "index omits the drift indicator when no target version is given" do
-    @laptop.update!(last_checkin_at: 2.minutes.ago, agent_version: "0.35.17")
+    @laptop.update!(last_checkin_received_at: 2.minutes.ago, agent_version: "0.35.17")
     get devices_path
     assert_response :success
     refute_includes response.body, "drift"
   end
 
   test "show renders fleet check-in telemetry (ADM-3A)" do
-    @laptop.update!(last_checkin_at: 2.minutes.ago, agent_version: "0.35.17",
+    @laptop.update!(last_checkin_received_at: 2.minutes.ago, agent_version: "0.35.17",
                     health_json: { "tunnels" => 3, "dns_healthy" => true }.to_json)
     get device_path(@laptop)
     assert_response :success

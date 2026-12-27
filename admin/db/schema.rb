@@ -67,6 +67,7 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_27_000001) do
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
     t.datetime "last_checkin_at"
+    t.datetime "last_checkin_received_at"
     t.text "health_json"
     t.index ["node_id_hex"], name: "idx_devices_node_id", unique: true
     t.index ["ns_name"], name: "idx_devices_ns_name", unique: true

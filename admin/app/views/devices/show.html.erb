@@ -23,8 +23,10 @@
     <dl class="kv"><dt>Platform</dt><dd><%= @device.platform.presence || "unknown" %></dd></dl>
     <dl class="kv"><dt>Enrolled</dt><dd><%= @device.enrolled_at ? @device.enrolled_at.strftime("%Y-%m-%d %H:%M UTC") : "—" %></dd></dl>
     <dl class="kv"><dt>Last seen</dt><dd><%= @device.last_seen_at ? l(@device.last_seen_at, format: :short) : "never" %></dd></dl>
-    <dl class="kv"><dt>Last check-in</dt><dd><%= @device.last_checkin_at ? l(@device.last_checkin_at, format: :short) : "never" %>
-      <%# ADM-3A: online/offline badge (checked in within 15 minutes) %>
+    <dl class="kv"><dt>Last check-in</dt><dd><%= @device.last_checkin_received_at ? l(@device.last_checkin_received_at, format: :short) : "never" %>
+      <%# ADM-3A R2: badge measures the panel-received time (agent clock skew
+          must not shift the 15-minute window); last_checkin_at keeps the
+          signed timestamp for replay ordering only %>
       <span class="badge <%= @device.fleet_online? ? "ok" : "bad" %>"><%= @device.fleet_online? ? "Online" : "Offline" %></span></dd></dl>
     <% health = @device.health %>
     <% if health.present? %>

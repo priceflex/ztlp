@@ -32,17 +32,24 @@ class Device < ApplicationRecord
 
   # ------------------------------------------------- ADM-3A: fleet check-in
 
-  # Online = the agent checked in (or was last seen) within the last 15
-  # minutes. Devices that never POSTed a signed check-in fall back to
-  # last_seen_at (written by enrollment redeem / reconcile) so a freshly
+  # Online = the agent's signed check-in was RECEIVED (last_checkin_received_at,
+  # panel wall time) within the last 15 minutes. Never-checked-in devices fall
+  # back to last_seen_at (written by enrollment redeem / reconcile) so a freshly
   # enrolled device is not shown as offline before its first check-in.
   # ADM-3A R1: also fall back to enrolled_at (set by DevicePickup.check for
   # automatically enrolled devices) so the initial online reference covers
   # that path, not just manual redemption.
+  #
+  # ADM-3A R2 (Greptile #2): the reference is the RECEIVED time, never the
+  # agent's signed timestamp (last_checkin_at). The endpoint accepts clocks up
+  # to ±300 s ahead or behind, so a slow-clock agent storing its own timestamp
+  # would appear offline after ten minutes and a fast-clock agent could stay
+  # "online" for twenty. last_checkin_at remains the ORDERING clock for the
+  # replay guard only.
   ONLINE_WINDOW = 15.minutes
 
   def checkin_reference_at
-    last_checkin_at || last_seen_at || enrolled_at
+    last_checkin_received_at || last_seen_at || enrolled_at
   end
 
   def online?(now = Time.current)

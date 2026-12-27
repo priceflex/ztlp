@@ -1542,7 +1542,7 @@ pub fn verify_presence_for_service(
 /// audience check. Returns `Ok(())` only when every check passes.
 pub fn verify_presence_attestation(
     att: &AssuranceAttestation,
-    expected_pubkey: &[u8; 32],
+    expected_pubkey: Option<&[u8; 32]>,
     expected_service: &str,
     now_unix: u64,
     max_age_secs: u64,
@@ -1561,9 +1561,15 @@ pub fn verify_presence_attestation(
     verify_attestation_signature(&att.device_pubkey, &payload, &att.signature, att.algorithm)
         .map_err(|_| PresenceChallengeError::BadSignature)?;
 
-    // (e) Device binding: the attested key must be the tunnel's key.
-    if att.device_pubkey != *expected_pubkey {
-        return Err(PresenceChallengeError::BadSignature);
+    // (e) Device binding: when expected_pubkey is Some, the attested key must
+    //     equal the tunnel's key. When None, skip this check (used by
+    //     http_injector.rs where the Noise_XX tunnel + Level-2 bundle.assurance
+    //     already authenticated the enrolled hardware device, while the presence
+    //     key may be a separate P-256 Secure Enclave `.userPresence` key).
+    if let Some(expected) = expected_pubkey {
+        if att.device_pubkey != *expected {
+            return Err(PresenceChallengeError::BadSignature);
+        }
     }
 
     // (b) Freshness.

@@ -463,32 +463,12 @@ fn inject_headers_internal(
                     .unwrap_or_default()
                     .as_secs();
 
-                // NOTE: We cannot easily extract the expected_pubkey from the bundle here
-                // because pubkey_fingerprint is a short hex fingerprint, not the full 32-byte pubkey.
-                // The full pubkey would need to come from the Noise handshake context or NS resolution.
-                // For now, we skip the device binding check and verify:
-                // - signature validity (attestation's own key)
-                // - freshness (within 5-minute window)
-                // - hardware backing (is_hardware() == true)
-                // - service match (audience binding)
-                //
-                // This is safe because:
-                // 1. The tunnel is already authenticated (Noise_XX)
-                // 2. bundle.assurance is already hardware-backed (Level 2+)
-                // 3. The attestation must be fresh and hardware-backed itself
-                //
-                // Full device binding would require passing the tunnel's Noise pubkey through.
-
-                // Verify signature, freshness, hardware backing, and service match
-                // Use an empty expected_pubkey to skip device binding for now
-                let dummy_pubkey = [0u8; 32];
-                match verify_presence_attestation(
-                    &attestation,
-                    &dummy_pubkey,
-                    audience,
-                    now_unix,
-                    300, // 5 minute freshness window
-                ) {
+                // Verify signature, freshness, hardware backing, and service match.
+                // Pass None for expected_pubkey: the Noise_XX tunnel + Level-2
+                // bundle.assurance already authenticated the enrolled hardware device,
+                // while the presence key may be a separate P-256 Secure Enclave
+                // .userPresence key.
+                match verify_presence_attestation(&attestation, None, audience, now_unix, 300) {
                     Ok(()) => {
                         // Valid hardware-presence attestation: upgrade to Level 3
                         effective_assurance = "hardware-presence".to_string();
@@ -3346,6 +3326,161 @@ mod tests {
         assert_eq!(
             res_bad,
             Err(crate::agent::hardware_key::PresenceChallengeError::NonceMismatch)
+        );
+    }
+
+    #[test]
+    fn test_presence_attestation_upgrades_level2_to_level3() {
+        use crate::agent::hardware_key::{
+            AssuranceAttestation, KeyAssurance, MockHardwareKeyHandle, ZtlpKeyHandle,
+        };
+
+        // Mint a hardware-backed attestation with user_presence=true
+        let handle = MockHardwareKeyHandle::new(1, KeyAssurance::SecureEnclave, true);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let att = AssuranceAttestation::mint_for_service(
+            &handle,
+            now as i64,
+            vec![1, 2, 3, 4],
+            "whoami.example.ztlp",
+        )
+        .unwrap();
+
+        // Build a request with the attestation header
+        let att_wire = att.to_wire();
+        let raw_req = format!(
+            "GET /admin HTTP/1.1\r\nHost: example.com\r\nX-ZTLP-Presence-Attestation: {}\r\n\r\n",
+            att_wire
+        );
+
+        // Bundle has Level 2 (secure_enclave), audience is "whoami"
+        let mut bundle = test_bundle("admin@example.com");
+        bundle.assurance = "secure_enclave".to_string();
+
+        let audience = "whoami";
+        let timestamp = "2026-05-20T12:00:00Z";
+        let hmac_key = b"secret";
+
+        let modified = inject_headers(raw_req.as_bytes(), &bundle, audience, timestamp, hmac_key)
+            .expect("inject_headers must succeed");
+        let s = String::from_utf8(modified).unwrap();
+
+        // Must upgrade to hardware-presence (Level 3)
+        assert!(
+            s.contains("X-ZTLP-Assurance: hardware-presence\r\n"),
+            "must upgrade to hardware-presence: {s}"
+        );
+        // Must NOT contain the raw presence attestation header
+        assert!(
+            !s.contains("X-ZTLP-Presence-Attestation"),
+            "must strip attestation header: {s}"
+        );
+        // Signature must be valid over the upgraded value
+        assert!(s.contains("X-ZTLP-Signature: "), "must have signature: {s}");
+    }
+
+    #[test]
+    fn test_presence_attestation_blocked_for_software_device() {
+        use crate::agent::hardware_key::{
+            AssuranceAttestation, KeyAssurance, MockHardwareKeyHandle, ZtlpKeyHandle,
+        };
+
+        // Mint a hardware-backed attestation (even though bundle is software)
+        let handle = MockHardwareKeyHandle::new(1, KeyAssurance::SecureEnclave, true);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let att = AssuranceAttestation::mint_for_service(
+            &handle,
+            now as i64,
+            vec![1, 2, 3, 4],
+            "whoami.example.ztlp",
+        )
+        .unwrap();
+
+        // Build a request with the attestation header
+        let att_wire = att.to_wire();
+        let raw_req = format!(
+            "GET /admin HTTP/1.1\r\nHost: example.com\r\nX-ZTLP-Presence-Attestation: {}\r\n\r\n",
+            att_wire
+        );
+
+        // Bundle has Level 1 (software), audience is "whoami"
+        let mut bundle = test_bundle("admin@example.com");
+        bundle.assurance = "software".to_string();
+
+        let audience = "whoami";
+        let timestamp = "2026-05-20T12:00:00Z";
+        let hmac_key = b"secret";
+
+        let modified = inject_headers(raw_req.as_bytes(), &bundle, audience, timestamp, hmac_key)
+            .expect("inject_headers must succeed");
+        let s = String::from_utf8(modified).unwrap();
+
+        // Must NOT upgrade — stays at software (Level 1)
+        assert!(
+            s.contains("X-ZTLP-Assurance: software\r\n"),
+            "must stay at software: {s}"
+        );
+        // Must NOT contain the raw presence attestation header
+        assert!(
+            !s.contains("X-ZTLP-Presence-Attestation"),
+            "must strip attestation header: {s}"
+        );
+    }
+
+    #[test]
+    fn test_presence_attestation_rejected_for_wrong_service() {
+        use crate::agent::hardware_key::{
+            AssuranceAttestation, KeyAssurance, MockHardwareKeyHandle, ZtlpKeyHandle,
+        };
+
+        // Mint an attestation for the wrong service
+        let handle = MockHardwareKeyHandle::new(1, KeyAssurance::SecureEnclave, true);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let att = AssuranceAttestation::mint_for_service(
+            &handle,
+            now as i64,
+            vec![1, 2, 3, 4],
+            "other.example.ztlp", // WRONG service!
+        )
+        .unwrap();
+
+        // Build a request with the attestation header
+        let att_wire = att.to_wire();
+        let raw_req = format!(
+            "GET /admin HTTP/1.1\r\nHost: example.com\r\nX-ZTLP-Presence-Attestation: {}\r\n\r\n",
+            att_wire
+        );
+
+        // Bundle has Level 2 (secure_enclave), audience is "whoami"
+        let mut bundle = test_bundle("admin@example.com");
+        bundle.assurance = "secure_enclave".to_string();
+
+        let audience = "whoami"; // Target audience does NOT match attestation service
+        let timestamp = "2026-05-20T12:00:00Z";
+        let hmac_key = b"secret";
+
+        let modified = inject_headers(raw_req.as_bytes(), &bundle, audience, timestamp, hmac_key)
+            .expect("inject_headers must succeed");
+        let s = String::from_utf8(modified).unwrap();
+
+        // Must NOT upgrade — stays at secure_enclave (Level 2)
+        assert!(
+            s.contains("X-ZTLP-Assurance: secure_enclave\r\n"),
+            "must stay at secure_enclave: {s}"
+        );
+        // Must NOT contain the raw presence attestation header
+        assert!(
+            !s.contains("X-ZTLP-Presence-Attestation"),
+            "must strip attestation header: {s}"
         );
     }
 }

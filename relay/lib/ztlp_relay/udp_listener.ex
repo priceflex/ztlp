@@ -934,7 +934,7 @@ defmodule ZtlpRelay.UdpListener do
               :legacy -> nil
             end
 
-          do_install_client_route(sender, node_id, service_name, :v1, verified_zone)
+          do_install_client_route(sender, node_id, service_name, :v1, verified_zone, verified_zone)
         else
           Logger.warning(
             "[UdpListener] CLIENT_ROUTE from #{inspect(sender)} rejected: timestamp too old " <>
@@ -948,7 +948,7 @@ defmodule ZtlpRelay.UdpListener do
             "service=#{escape_for_log(service_name)} (mode=dev)"
         )
 
-        do_install_client_route(sender, node_id, service_name, :v1, nil)
+        do_install_client_route(sender, node_id, service_name, :v1, nil, nil)
 
       {:ok, :unverified_staging} ->
         Logger.warning(
@@ -958,7 +958,7 @@ defmodule ZtlpRelay.UdpListener do
             "before promoting to prod."
         )
 
-        do_install_client_route(sender, node_id, service_name, :v1, nil)
+        do_install_client_route(sender, node_id, service_name, :v1, nil, nil)
 
       {:error, :bad_hmac} ->
         Logger.warning(
@@ -1133,17 +1133,36 @@ defmodule ZtlpRelay.UdpListener do
   #   * `:v2` (`CLIENT_ROUTE_V2`): an explicit signed zone claim. The
   #     zone-keyed `gw:<zone>` lookup runs FIRST (authoritative tenant
   #     isolation), with the raw service/NodeID fallback behind it.
-  #     `precheck_zone` is the signed zone_id.
+  #     `lookup_zone` is the zone_id used for route selection; `claim_zone`
+  #     is the AUTHENTICATED HELLO zone claim (nil for unverified frames —
+  #     CodeRabbit re-review #1).
   #   * `:v1` (`CLIENT_ROUTE`): the raw service_name is looked up first,
   #     then the NodeID pin — the historical V1 lookup order, preserved
-  #     byte-for-byte. `precheck_zone` is the zone derived from the
+  #     byte-for-byte. `lookup_zone` is the zone derived from the
   #     per-zone HMAC key (verified class only) and is used ONLY for
   #     `ZonePrecheck.check/2`; it must NEVER trigger the V2 zone-keyed
   #     pick priority. A V1 frame signed with zone-a's key still routes
   #     by service/NodeID, and a cross-zone fallback (e.g. onto a
   #     `gw:<zone_b>` registration) is denied by the pre-check instead of
   #     being re-keyed onto `gw:<zone_a>`.
-  defp do_install_client_route(sender, node_id, service_name, lookup_mode, precheck_zone) do
+  #
+  # `claim_zone` is the sender's AUTHENTICATED HELLO zone claim (CodeRabbit
+  # re-review #1): only an authenticated zone may be non-nil there, so an
+  # unsigned route can never satisfy the HELLO allowlist or
+  # `require_known_zone`. A non-nil claim is stored as `{:client_zone,
+  # sender}` for `hello_precheck_zone/1` and CLEARED on unscoped
+  # replacements (CodeRabbit re-review #2). Route selection is driven by
+  # `lookup_zone` and is unchanged for unauthenticated routes (the unverified
+  # dev/staging branches pass the wire zone_id as `lookup_zone` but nil as
+  # `claim_zone`).
+  defp do_install_client_route(
+         sender,
+         node_id,
+         service_name,
+         lookup_mode,
+         lookup_zone,
+         claim_zone
+       ) do
     case GenServer.whereis(GatewayForwarder) do
       nil ->
         Logger.warning(
@@ -1173,9 +1192,13 @@ defmodule ZtlpRelay.UdpListener do
         # an arbitrary tenant. Only a real, non-zero NodeID is tried.
         pick_result =
           cond do
-            # V2 path: zone-keyed lookup first (authoritative tenant isolation)
-            lookup_mode == :v2 and is_binary(precheck_zone) and byte_size(precheck_zone) > 0 ->
-              v2_key = "gw:" <> precheck_zone
+            # V2 path: zone-keyed lookup first (authoritative tenant isolation).
+            # `lookup_zone` is the zone used for route selection (the signed
+            # zone_id for authenticated V2 frames, or the unverified zone_id
+            # for dev/staging — CodeRabbit re-review #1 keeps route selection
+            # unchanged for unauthenticated routes).
+            lookup_mode == :v2 and is_binary(lookup_zone) and byte_size(lookup_zone) > 0 ->
+              v2_key = "gw:" <> lookup_zone
 
               # Use the dedicated exact-service-name lookup for V2 zone keys.
               # A 13-byte zone produces a 16-byte `"gw:" <> zone` key that
@@ -1194,8 +1217,13 @@ defmodule ZtlpRelay.UdpListener do
                 # registration. The selected registration is authoritative:
                 # when several registrations share one {ip, port}, a reverse
                 # address→service lookup could return the wrong zone.
+                #
+                # CodeRabbit re-review #1: the pre-check uses `lookup_zone`
+                # (the route-selection zone), NOT `claim_zone` (the HELLO
+                # claim). Unverified frames have nil `claim_zone` but still
+                # need the cross-zone guard on `lookup_zone`.
                 {:ok, {gw_addr, selected_service_name, _selected_node_id}} ->
-                  case ZonePrecheck.check(precheck_zone, selected_service_name) do
+                  case ZonePrecheck.check(lookup_zone, selected_service_name) do
                     :allow ->
                       {:ok, gw_addr}
 
@@ -1206,16 +1234,20 @@ defmodule ZtlpRelay.UdpListener do
                   end
 
                 :error ->
-                  pick_fallback_gateway(service_name, node_id, precheck_zone)
+                  # Fallback: pass `claim_zone` (the authenticated HELLO claim)
+                  # to the fallback pre-check. For unverified frames this is
+                  # nil, which means the fallback runs without a zone guard —
+                  # this matches V1 unverified behavior.
+                  pick_fallback_gateway(service_name, node_id, claim_zone)
               end
 
-            # V1 path (and V2 with an empty zone): raw service_name first,
+            # V1 path (and V2 with an empty/nil zone): raw service_name first,
             # then NodeID — the historical V1 lookup order, byte-for-byte.
-            # `precheck_zone` (when non-nil) is the VERIFIED per-zone key
+            # `lookup_zone` (when non-nil) is the VERIFIED per-zone key
             # claim and is passed as the pre-check zone ONLY: it never
             # re-keys the lookup.
             true ->
-              pick_fallback_gateway(service_name, node_id, precheck_zone)
+              pick_fallback_gateway(service_name, node_id, lookup_zone)
           end
 
         case pick_result do
@@ -1242,7 +1274,18 @@ defmodule ZtlpRelay.UdpListener do
             # V1/legacy admissions store nothing (nil claim). The entry is
             # swept by the same client_route TTL sweeper — it is added to
             # the sweeper's delete match below.
-            case precheck_zone do
+            #
+            # ADM-143 CodeRabbit re-review #2: an unscoped replacement
+            # (nil/empty `claim_zone`) must DELETE any earlier
+            # `{:client_zone, sender}` claim instead of leaving it intact.
+            # Otherwise the stale claim keeps satisfying `require_known_zone`
+            # on fresh HELLOs until the sweeper fires, even though the
+            # replacement admission carried no authenticated zone.
+            #
+            # CodeRabbit re-review #1: only the AUTHENTICATED `claim_zone`
+            # reaches this store — the unverified dev/staging branches pass
+            # nil, so an unsigned route never populates the HELLO zone claim.
+            case claim_zone do
               zone when is_binary(zone) and byte_size(zone) > 0 ->
                 :ets.insert(
                   :ztlp_forwarded_quic_tuples,
@@ -1250,7 +1293,7 @@ defmodule ZtlpRelay.UdpListener do
                 )
 
               _ ->
-                :ok
+                :ets.delete(:ztlp_forwarded_quic_tuples, {:client_zone, sender})
             end
 
             Logger.info(
@@ -1361,7 +1404,7 @@ defmodule ZtlpRelay.UdpListener do
         now = System.system_time(:second)
 
         if abs(now - timestamp) <= 300 do
-          do_install_client_route(sender, node_id, service_name, :v2, zone_id)
+          do_install_client_route(sender, node_id, service_name, :v2, zone_id, zone_id)
         else
           Logger.warning(
             "[UdpListener] CLIENT_ROUTE_V2 from #{inspect(sender)} rejected: " <>
@@ -1375,7 +1418,11 @@ defmodule ZtlpRelay.UdpListener do
             "service=#{escape_for_log(service_name)} zone=#{escape_for_log(zone_id)} (mode=dev)"
         )
 
-        do_install_client_route(sender, node_id, service_name, :v2, zone_id)
+        # CodeRabbit re-review #1: pass zone_id as lookup_zone (for gw:<zone>
+        # route selection — unchanged) but nil as claim_zone (so it is NOT
+        # stored as the sender's HELLO zone claim). Unauthenticated routes
+        # must not satisfy require_known_zone.
+        do_install_client_route(sender, node_id, service_name, :v2, zone_id, nil)
 
       {:ok, :unverified_staging} ->
         Logger.warning(
@@ -1385,7 +1432,11 @@ defmodule ZtlpRelay.UdpListener do
             "before promoting to prod."
         )
 
-        do_install_client_route(sender, node_id, service_name, :v2, zone_id)
+        # CodeRabbit re-review #1: pass zone_id as lookup_zone (for gw:<zone>
+        # route selection — unchanged) but nil as claim_zone (so it is NOT
+        # stored as the sender's HELLO zone claim). Unauthenticated routes
+        # must not satisfy require_known_zone.
+        do_install_client_route(sender, node_id, service_name, :v2, zone_id, nil)
 
       {:error, :bad_hmac} ->
         Logger.warning(
@@ -1904,8 +1955,18 @@ defmodule ZtlpRelay.UdpListener do
   # relay holds for the sender at this point is the zone checked at
   # CLIENT_ROUTE admission, recorded in `:ztlp_forwarded_quic_tuples`
   # as `{:client_zone, sender} -> {zone, inserted_at}` by
-  # `do_install_client_route/5`. A sender with such a route presents
+  # `do_install_client_route/6`. A sender with such a route presents
   # that zone as its claim; a sender without one is unscoped (nil).
+  #
+  # CodeRabbit re-review #1: only AUTHENTICATED zone claims reach this
+  # store. The unverified dev/staging CLIENT_ROUTE_V2 branches pass nil
+  # as `claim_zone`, so an unsigned route never populates `{:client_zone,
+  # sender}` and can never satisfy the HELLO allowlist or
+  # `require_known_zone`.
+  #
+  # CodeRabbit re-review #2: an unscoped replacement CLIENT_ROUTE (nil
+  # `claim_zone`) DELETES any earlier claim instead of leaving it intact,
+  # so the stored claim always matches the latest admission.
   #
   # A claim older than @client_route_ttl_ms is treated as EXPIRED and
   # yields nil: the sweeper deletes stale claims on the same TTL, but
@@ -2435,7 +2496,7 @@ defmodule ZtlpRelay.UdpListener do
   # SEC-7 / M3 note: a *fresh* HELLO carries no authenticated zone claim, so
   # there is nothing zone-comparable here — cross-tenant isolation for
   # zone-scoped clients is enforced at CLIENT_ROUTE admission
-  # (`do_install_client_route/5` + `ZtlpRelay.ZonePrecheck`), which installs
+  # (`do_install_client_route/6` + `ZtlpRelay.ZonePrecheck`), which installs
   # the `{:client_map, sender}` route that confines that client's subsequent
   # packets (HELLO included) to its own zone's gateway. A zone-A client's
   # HELLO therefore rides its zone-checked client_map and can never be

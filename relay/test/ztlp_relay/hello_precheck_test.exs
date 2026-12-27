@@ -190,7 +190,7 @@ defmodule ZtlpRelay.HelloPrecheckTest do
 
   # Install a zone-scoped client_map route + zone claim for `sender`
   # pointing at the zone-A gateway, bypassing the wire (the claim is
-  # normally installed by do_install_client_route/5).
+  # normally installed by do_install_client_route/6).
   defp plant_zone_claim(sender, zone) do
     ensure_quic_tuple_table()
 
@@ -200,6 +200,52 @@ defmodule ZtlpRelay.HelloPrecheckTest do
     )
 
     :ok
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CLIENT_ROUTE_V2 wire builders (CodeRabbit re-review #1/#2 coverage).
+  # ─────────────────────────────────────────────────────────────────────
+
+  defp sign_client_route_v2(zone_id, node_id, service_name, ts, secret) do
+    zone_len = byte_size(zone_id)
+    svc_len = byte_size(service_name)
+
+    signed =
+      <<0x0F, zone_len::8, zone_id::binary, node_id::binary, svc_len::8, service_name::binary,
+        ts::64-signed>>
+
+    :crypto.mac(:hmac, :sha256, secret, signed)
+  end
+
+  defp build_client_route_v2(zone_id, node_id, service_name, ts, hmac) do
+    zone_len = byte_size(zone_id)
+    svc_len = byte_size(service_name)
+
+    <<0x5A, 0x37, 0x0F, zone_len::8, zone_id::binary, node_id::binary, svc_len::8,
+      service_name::binary, ts::64-signed, hmac::binary>>
+  end
+
+  # Send a real CLIENT_ROUTE_V2 frame from a fresh UDP socket and return
+  # {sender, node_id, sock}. `secret` nil → unsigned frame (garbage HMAC),
+  # which only dev/staging modes accept.
+  defp send_client_route_v2(zone_id, service_name, secret) do
+    node_id = :crypto.strong_rand_bytes(16)
+    ts = System.system_time(:second)
+
+    hmac =
+      case secret do
+        nil -> :crypto.strong_rand_bytes(32)
+        s -> sign_client_route_v2(zone_id, node_id, service_name, ts, s)
+      end
+
+    packet = build_client_route_v2(zone_id, node_id, service_name, ts, hmac)
+
+    {:ok, sock} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+    {:ok, client_port} = :inet.port(sock)
+    sender = {{127, 0, 0, 1}, client_port}
+    :gen_udp.send(sock, {127, 0, 0, 1}, UdpListener.get_port(), packet)
+    Process.sleep(60)
+    {sender, node_id, sock}
   end
 
   # Install a zone-scoped client_map route for `sender` pointing at the
@@ -609,7 +655,7 @@ defmodule ZtlpRelay.HelloPrecheckTest do
       sender = {{127, 0, 0, 1}, route_port}
 
       # Sign a REAL V1 CLIENT_ROUTE with a dedicated test secret under the
-      # "adm143-route-test" service zone so do_install_client_route/5
+      # "adm143-route-test" service zone so do_install_client_route/6
       # accepts it and installs client_map + client_zone like production.
       route_secret = :crypto.strong_rand_bytes(32)
       zone_slug = HmacSecrets.slugify_zone(service_name)
@@ -830,19 +876,262 @@ defmodule ZtlpRelay.HelloPrecheckTest do
       :gen_udp.close(gw_a.sock)
     end
 
-    test "fresh zone claim still satisfies require_known_zone" do
+    test "fresh zone claim still satisfies require_known_zone (resolved through the listener)", %{
+      secret_a: secret_a
+    } do
+      gw_a = register_zone_gateway(@zone_a, secret_a)
+
       System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
       System.put_env("ZTLP_RELAY_REQUIRE_KNOWN_ZONE", "true")
 
-      sender = {{127, 0, 0, 1}, 61_003}
-      plant_zone_claim(sender, @zone_a)
+      # Exercise the FULL listener resolution path instead of calling
+      # HelloPrecheck.check/2 with @zone_a directly (CodeRabbit re-review
+      # #3): a real authenticated CLIENT_ROUTE_V2 installs the
+      # {:client_zone, sender} claim via do_install_client_route/6, then a
+      # fresh HELLO from the same sender must be resolved through
+      # hello_precheck_zone/1 and forwarded to the gateway.
+      service_name = "gw-#{@zone_a}"
+      {route_sender, _node_id, route_sock} =
+        send_client_route_v2(@zone_a, service_name, secret_a)
 
-      # The pre-check gate resolves the sender's claim from ETS exactly
-      # like the wire path does. A fresh claim yields the zone and passes
-      # the known-zone requirement; an EXPIRED claim (tested above) does
-      # not. Exercise the same resolution the listener uses by planting a
-      # claim and checking HelloPrecheck with the resolved zone.
-      assert HelloPrecheck.check(@zone_a, sender) == :allow
+      # The authenticated route installed the zone claim.
+      assert [{_, {@zone_a, _ts}}] =
+               :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_zone, route_sender})
+
+      hello = fresh_hello()
+      :gen_udp.send(route_sock, {127, 0, 0, 1}, UdpListener.get_port(), hello)
+
+      # The gateway receives the forwarded HELLO: the fresh claim resolved
+      # through the listener satisfied require_known_zone.
+      assert {:ok, {_relay_ip, _relay_port, received}} =
+               :gen_udp.recv(gw_a.sock, 0, 2_000),
+             "fresh authenticated zone claim must satisfy require_known_zone"
+
+      assert received == hello
+      assert Stats.get_stats().hello_precheck_rejected_total == 0
+
+      :gen_udp.close(route_sock)
+      :gen_udp.close(gw_a.sock)
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CodeRabbit re-review #1: unauthenticated CLIENT_ROUTE_V2 zones must
+  # NOT satisfy the HELLO allowlist or require_known_zone in dev/staging.
+  # ─────────────────────────────────────────────────────────────────────
+
+  describe "unauthenticated V2 route cannot plant a HELLO zone claim (CodeRabbit #1)" do
+    test "dev mode: unsigned V2 route + fresh HELLO is denied under strict + require_known_zone",
+         %{secret_a: secret_a} do
+      gw_a = register_zone_gateway(@zone_a, secret_a)
+
+      System.put_env("ZTLP_RELAY_HMAC_MODE", "dev")
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+      System.put_env("ZTLP_RELAY_REQUIRE_KNOWN_ZONE", "true")
+
+      # Register a gateway for the unconfigured zone so the route can resolve.
+      # The zone has NO secret, so the V2 route is :unverified_dev.
+      unconfigured_zone = "unconfigured-zone.example.ztlp"
+      unconfigured_gw = register_zone_gateway(unconfigured_zone, :crypto.strong_rand_bytes(32))
+
+      # Unsigned V2 route for the unconfigured zone → dev mode admits it as
+      # :unverified_dev, but it must NOT store a zone claim.
+      service_name = "gw-#{unconfigured_zone}"
+      {route_sender, _node_id, route_sock} =
+        send_client_route_v2(unconfigured_zone, service_name, nil)
+
+      # The route was admitted (client_map installed) but NO zone claim was
+      # stored — the unauthenticated zone_id never reached the claim store.
+      assert [{_, {_gw_addr, _ts}}] =
+               :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, route_sender})
+
+      assert :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_zone, route_sender}) == [],
+             "unauthenticated V2 route must NOT store a HELLO zone claim"
+
+      # Fresh HELLO from the same sender: no authenticated zone claim →
+      # denied under require_known_zone even though the route is installed.
+      hello = fresh_hello()
+      :gen_udp.send(route_sock, {127, 0, 0, 1}, UdpListener.get_port(), hello)
+
+      assert {:error, :timeout} = :gen_udp.recv(gw_a.sock, 0, 300),
+             "HELLO after an unauthenticated V2 route must be denied (no zone claim)"
+
+      assert Stats.get_stats().hello_precheck_rejected_total >= 1
+
+      :gen_udp.close(route_sock)
+      :gen_udp.close(unconfigured_gw.sock)
+      :gen_udp.close(gw_a.sock)
+    end
+
+    test "staging mode: unsigned V2 route + fresh HELLO is denied under strict + require_known_zone",
+         %{secret_a: secret_a} do
+      gw_a = register_zone_gateway(@zone_a, secret_a)
+
+      System.put_env("ZTLP_RELAY_HMAC_MODE", "staging")
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+      System.put_env("ZTLP_RELAY_REQUIRE_KNOWN_ZONE", "true")
+
+      # Register a gateway for the unconfigured zone so the route resolves.
+      unconfigured_zone = "unconfigured-zone.example.ztlp"
+      unconfigured_gw = register_zone_gateway(unconfigured_zone, :crypto.strong_rand_bytes(32))
+
+      # Unsigned V2 route for an UNCONFIGURED zone → :unverified_staging.
+      service_name = "gw-#{unconfigured_zone}"
+      {route_sender, _node_id, route_sock} =
+        send_client_route_v2(unconfigured_zone, service_name, nil)
+
+      assert :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_zone, route_sender}) == [],
+             "unauthenticated V2 route must NOT store a HELLO zone claim (staging)"
+
+      hello = fresh_hello()
+      :gen_udp.send(route_sock, {127, 0, 0, 1}, UdpListener.get_port(), hello)
+
+      assert {:error, :timeout} = :gen_udp.recv(gw_a.sock, 0, 300),
+             "HELLO after an unauthenticated V2 route must be denied (staging)"
+
+      assert Stats.get_stats().hello_precheck_rejected_total >= 1
+
+      :gen_udp.close(route_sock)
+      :gen_udp.close(unconfigured_gw.sock)
+      :gen_udp.close(gw_a.sock)
+    end
+
+    test "authenticated V2 route still admits the HELLO (control case)", %{
+      secret_a: secret_a
+    } do
+      gw_a = register_zone_gateway(@zone_a, secret_a)
+
+      System.put_env("ZTLP_RELAY_HMAC_MODE", "dev")
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+      System.put_env("ZTLP_RELAY_REQUIRE_KNOWN_ZONE", "true")
+
+      # Signed V2 route with the real zone-A secret → authenticated claim
+      # (class :primary, since secret_a is configured for zone_a).
+      service_name = "gw-#{@zone_a}"
+      {route_sender, _node_id, route_sock} =
+        send_client_route_v2(@zone_a, service_name, secret_a)
+
+      assert [{_, {@zone_a, _ts}}] =
+               :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_zone, route_sender})
+
+      hello = fresh_hello()
+      :gen_udp.send(route_sock, {127, 0, 0, 1}, UdpListener.get_port(), hello)
+
+      assert {:ok, {_relay_ip, _relay_port, received}} =
+               :gen_udp.recv(gw_a.sock, 0, 2_000),
+             "authenticated V2 route must still admit the HELLO"
+
+      assert received == hello
+      assert Stats.get_stats().hello_precheck_rejected_total == 0
+
+      :gen_udp.close(route_sock)
+      :gen_udp.close(gw_a.sock)
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CodeRabbit re-review #2: an unscoped replacement CLIENT_ROUTE must
+  # clear the earlier zone claim.
+  # ─────────────────────────────────────────────────────────────────────
+
+  describe "unscoped replacement clears the zone claim (CodeRabbit #2)" do
+    test "scoped→unscoped V1 replacement: fresh HELLO rejected with :no_zone_claim", %{
+      secret_a: secret_a
+    } do
+      gw_a = register_zone_gateway(@zone_a, secret_a)
+
+      System.put_env("ZTLP_RELAY_HMAC_MODE", "dev")
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+      System.put_env("ZTLP_RELAY_REQUIRE_KNOWN_ZONE", "true")
+
+      {:ok, client} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+      {:ok, client_port} = :inet.port(client)
+      sender = {{127, 0, 0, 1}, client_port}
+
+      # Step 1: authenticated V1 route (signed with zone-A's key) installs
+      # the zone claim.
+      route_secret = :crypto.strong_rand_bytes(32)
+      zone_slug = HmacSecrets.slugify_zone(@zone_a)
+      env_key = "ZTLP_HMAC_SECRET_#{zone_slug}"
+      prev_secret = System.get_env(env_key)
+      System.put_env(env_key, Base.encode16(route_secret))
+
+      service_name = "gw-#{@zone_a}"
+      ts = System.system_time(:second)
+
+      signed =
+        <<0x0B, gw_a.node_id::binary, byte_size(service_name)::8, service_name::binary,
+          ts::64-signed>>
+
+      hmac = :crypto.mac(:hmac, :sha256, route_secret, signed)
+
+      v1_frame =
+        <<0x5A, 0x37, 0x0B, gw_a.node_id::binary, byte_size(service_name)::8,
+          service_name::binary, ts::64-signed, hmac::binary>>
+
+      :gen_udp.send(client, {127, 0, 0, 1}, UdpListener.get_port(), v1_frame)
+
+      assert wait_for_route_installed(sender, 2_000) == :ok
+
+      assert [{_, {@zone_a, _ts}}] =
+               :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_zone, sender})
+
+      # Step 2: unscoped replacement. The QUIC fast-path bypass intercepts
+      # frames from senders with an installed {:client_map, sender} entry,
+      # so delete the client_map first (simulating the route having expired
+      # or been swept while the zone claim lingered — the exact scenario
+      # CodeRabbit re-review #2 describes). The replacement then reaches
+      # handle_client_route and do_install_client_route/6.
+      :ets.delete(:ztlp_forwarded_quic_tuples, {:client_map, sender})
+
+      plain_service = "adm143-unscoped-replace"
+
+      {:ok, plain_gw} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, plain_port} = :inet.port(plain_gw)
+
+      GatewayForwarder.register_dynamic_gateway(
+        {{127, 0, 0, 1}, plain_port},
+        :crypto.strong_rand_bytes(16),
+        plain_service,
+        60
+      )
+
+      Process.sleep(50)
+
+      ts2 = System.system_time(:second)
+      plain_node_id = :crypto.strong_rand_bytes(16)
+
+      # Unsigned V1 replacement (dev mode admits it; nil claim).
+      v1_replacement =
+        <<0x5A, 0x37, 0x0B, plain_node_id::binary, byte_size(plain_service)::8,
+          plain_service::binary, ts2::64-signed, 0::256>>
+
+      :gen_udp.send(client, {127, 0, 0, 1}, UdpListener.get_port(), v1_replacement)
+      Process.sleep(150)
+
+      # The earlier zone claim must be GONE — the unscoped replacement
+      # cleared it (CodeRabbit re-review #2).
+      assert :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_zone, sender}) == [],
+             "unscoped replacement must delete the earlier zone claim"
+
+      # Step 3: fresh HELLO from the same sender → no zone claim →
+      # denied with :no_zone_claim under require_known_zone.
+      hello = fresh_hello()
+      :gen_udp.send(client, {127, 0, 0, 1}, UdpListener.get_port(), hello)
+
+      assert {:error, :timeout} = :gen_udp.recv(gw_a.sock, 0, 300),
+             "HELLO after an unscoped replacement must be rejected (:no_zone_claim)"
+
+      assert Stats.get_stats().hello_precheck_rejected_total >= 1
+
+      # Restore env + close sockets.
+      if prev_secret,
+        do: System.put_env(env_key, prev_secret),
+        else: System.delete_env(env_key)
+
+      :gen_udp.close(client)
+      :gen_udp.close(plain_gw)
+      :gen_udp.close(gw_a.sock)
     end
   end
 

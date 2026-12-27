@@ -272,11 +272,14 @@ defmodule ZtlpGateway.Attestation do
     with {:ok, chain} <- parse_attestation_chain(attestation_data),
          {:ok, verified} <- verify_x509_chain(chain, opts),
          {:ok, piv_info} <- extract_yubikey_piv_info(verified.leaf),
-         :ok <- verify_public_key_binding(verified.leaf, opts),
+         # Reject leaves whose key is neither an EC point nor an RSA key
+         # before deriving a key_id or comparing a claimed key.
+         {:ok, leaf_key_material} <- public_key_material(verified.leaf.subject_public_key_info),
+         :ok <- verify_public_key_binding(leaf_key_material, opts),
          :ok <- verify_challenge_binding(verified.leaf, challenge, opts) do
       # Derive key_id from the leaf's public key material (raw EC point or RSA key).
       # This is stable and unique per key, avoiding SPKI re-encoding issues.
-      key_id = :crypto.hash(:sha256, public_key_material(verified.leaf.subject_public_key_info))
+      key_id = :crypto.hash(:sha256, leaf_key_material)
 
       Logger.info(
         "[Attestation] YubiKey attestation verified, serial=#{piv_info.serial}, " <>
@@ -527,20 +530,31 @@ defmodule ZtlpGateway.Attestation do
   end
 
   # Extract the leaf's public key material for key_id derivation.
-  # Returns the raw EC point or a canonical binary encoding of the RSA key.
-  # This is stable and unique per key.
-  defp public_key_material({:OTPSubjectPublicKeyInfo, _alg, {:ECPoint, point}}) when is_binary(point) do
-    point
+  # Returns {:ok, binary} with the raw EC point or a canonical binary
+  # encoding of the RSA key (stable and unique per key), or an error for
+  # unsupported key types (Ed25519, DSA, ...) — never a shared sentinel.
+  #
+  # The algorithm OID is checked explicitly because OTP decodes Ed25519
+  # (OID 1.3.101.112) and X25519 (OID 1.3.101.110) SPKIs as {:ECPoint, ...}
+  # tuples, which would otherwise be mistaken for ECDSA keys.
+  defp public_key_material({:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, oid, _params},
+                            {:ECPoint, point}})
+       when is_binary(point) do
+    if oid in [{1, 2, 840, 10045, 2, 1}, {1, 2, 840, 10045, 3, 1, 7}] do
+      {:ok, point}
+    else
+      {:error, {:unsupported_public_key_type, :leaf_key}}
+    end
   end
 
   defp public_key_material({:OTPSubjectPublicKeyInfo, _alg, {:RSAPublicKey, n, e}}) when is_integer(n) and is_integer(e) do
     # Canonical encoding: length-prefixed big-endian n and e.
     n_bin = encode_bigint(n)
     e_bin = encode_bigint(e)
-    <<(byte_size(n_bin))::32, n_bin::binary, (byte_size(e_bin))::32, e_bin::binary>>
+    {:ok, <<(byte_size(n_bin))::32, n_bin::binary, (byte_size(e_bin))::32, e_bin::binary>>}
   end
 
-  defp public_key_material(_), do: <<0>>
+  defp public_key_material(_), do: {:error, {:unsupported_public_key_type, :leaf_key}}
 
   # Encode a positive integer as a minimal big-endian binary (no leading zeros).
   defp encode_bigint(0), do: <<0>>
@@ -1063,8 +1077,9 @@ defmodule ZtlpGateway.Attestation do
   defp key_usage_bit_name(_), do: nil
 
   # Issuers must be CA certificates that may sign certificates, and must not
-  # exceed any pathLenConstraint. We fail closed when a self-issued root is
-  # missing BasicConstraints.
+  # exceed any pathLenConstraint. Every issuer (root or intermediate) must
+  # explicitly declare CA:TRUE via BasicConstraints; a trusted signature
+  # alone is not sufficient authorization.
   #
   # `subordinates` is the number of CA certificates directly below this issuer
   # in the validated chain (the leaf and the issuer itself are not counted).
@@ -1082,14 +1097,10 @@ defmodule ZtlpGateway.Attestation do
         end
 
       :error ->
-        # Missing BasicConstraints: a self-issued root must carry it; an
-        # intermediate without it still gets the signature check (fail open on
-        # the CA flag, but key-usage is still enforced when present).
-        if self_issued?(issuer) do
-          {:error, :issuer_missing_basic_constraints}
-        else
-          validate_key_usage_allows_cert_sign(issuer)
-        end
+        # BasicConstraints absent: an issuer must explicitly declare CA:TRUE
+        # before it can authorize subordinate certificates. A trusted
+        # signature alone is not sufficient authorization.
+        {:error, :issuer_missing_basic_constraints}
     end
   end
 
@@ -1123,10 +1134,6 @@ defmodule ZtlpGateway.Attestation do
       :error ->
         :ok
     end
-  end
-
-  defp self_issued?(%{subject: subject, issuer: issuer}) do
-    rdn_equal?(subject, issuer)
   end
 
   # ---- Extensions -----------------------------------------------------
@@ -1202,13 +1209,15 @@ defmodule ZtlpGateway.Attestation do
   # look preformatted are accepted, not arbitrary binaries.
   defp decode_piv_value(value, :serial) do
     case value do
+      # Native: bare 4-byte big-endian integer (no DER wrapper). Checked
+      # FIRST so a native serial whose first byte happens to equal the DER
+      # INTEGER tag (0x02) is not misread as a DER-wrapped value.
+      <<n::big-32>> when byte_size(<<n::big-32>>) == 4 ->
+        {:ok, Integer.to_string(n)}
+
       # Native: DER INTEGER (tag 2) wrapping a 4-byte big-endian value.
       <<2, len, rest::binary>> when byte_size(rest) == len ->
         decode_native_serial_der(rest)
-
-      # Native: bare 4-byte big-endian integer (no DER wrapper).
-      <<n::big-32>> when byte_size(<<n::big-32>>) == 4 ->
-        {:ok, Integer.to_string(n)}
 
       # Compatibility: DER PrintableString / IA5String wrapper.
       <<19, len, data::binary-size(len)>> ->
@@ -1337,9 +1346,10 @@ defmodule ZtlpGateway.Attestation do
 
   # When opts[:claimed_public_key] is provided, the leaf certificate's
   # public key must match it (either as a raw EC point or RSA key material,
-  # or as DER SPKI). We compare against the raw key material extracted from
-  # the certificate's SPKI.
-  defp verify_public_key_binding(leaf, opts) do
+  # or as DER SPKI). We compare against the leaf's already-extracted raw key
+  # material (validated as EC or RSA before this call), so an unsupported key
+  # type can never match via the <<0>> sentinel.
+  defp verify_public_key_binding(leaf_key_material, opts) do
     case Keyword.get(opts, :claimed_public_key) do
       nil ->
         :ok
@@ -1351,15 +1361,9 @@ defmodule ZtlpGateway.Attestation do
 
       claimed when is_binary(claimed) ->
         # Compare against the raw public key material (EC point or RSA key bytes).
-        leaf_key_material = public_key_material(leaf.subject_public_key_info)
-
         cond do
           # Direct match against raw key material.
           leaf_key_material == claimed ->
-            :ok
-
-          # Also check against the SPKI-embedded key bytes (legacy compatibility).
-          spki_key_bytes(leaf.subject_public_key_info) == claimed ->
             :ok
 
           true ->
@@ -1370,34 +1374,6 @@ defmodule ZtlpGateway.Attestation do
         {:error, {:invalid_claimed_public_key, :not_binary}}
     end
   end
-
-  # Extract the key bytes from an SPKI structure.
-  # decode_cert/1 produces an :OTPSubjectPublicKeyInfo whose key is an
-  # {:ECPoint, point} tuple (raw EC point) or {:RSAPublicKey, n, e}; handle
-  # both so a caller supplying the correct raw key bytes binds successfully.
-  defp spki_key_bytes({:OTPSubjectPublicKeyInfo, _alg, {:ECPoint, point}}) when is_binary(point) do
-    point
-  end
-
-  defp spki_key_bytes({:OTPSubjectPublicKeyInfo, _alg, {:RSAPublicKey, _n, _e}}) do
-    <<>>
-  end
-
-  defp spki_key_bytes({:OTPSubjectPublicKeyInfo, _alg, other}) when is_binary(other) do
-    other
-  end
-
-  defp spki_key_bytes({:SubjectPublicKeyInfo, _alg, bitmap}) when is_binary(bitmap) do
-    # BIT STRING: first byte is the number of unused bits.
-    case bitmap do
-      <<0, key::binary>> -> key
-      <<_unused, key::binary>> -> key
-      _ -> bitmap
-    end
-  end
-
-  defp spki_key_bytes(bin) when is_binary(bin), do: bin
-  defp spki_key_bytes(_), do: :unsupported
 
   # ---- Challenge binding ------------------------------------------------
 

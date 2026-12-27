@@ -856,6 +856,7 @@ defmodule ZtlpGateway.AttestationTest.CertHelper do
        ) do
     days = abs(days_between(valid_from, valid_to))
     serial = Keyword.get(opts, :serial, "3")
+    piv_serial_der = Keyword.get(opts, :piv_serial_der, "ASN1:PRINTABLESTRING:12345678")
 
     # Write extensions file (plain format for -extfile)
     ext_path = Path.join(Path.dirname(csr_path), "leaf.cnf")
@@ -865,7 +866,7 @@ defmodule ZtlpGateway.AttestationTest.CertHelper do
     subjectKeyIdentifier=hash
     authorityKeyIdentifier=keyid,issuer
     1.3.6.1.4.1.41482.3.3=ASN1:PRINTABLESTRING:5.4.3
-    1.3.6.1.4.1.41482.3.7=ASN1:PRINTABLESTRING:12345678
+    1.3.6.1.4.1.41482.3.7=#{piv_serial_der}
     1.3.6.1.4.1.41482.3.8=DER:020101020102
     1.3.6.1.4.1.41482.3.9=DER:01
     """)
@@ -886,6 +887,244 @@ defmodule ZtlpGateway.AttestationTest.CertHelper do
         "#{days}",
         "-set_serial",
         serial,
+        "-extfile",
+        ext_path
+      ])
+
+    File.rm(ext_path)
+    :ok
+  end
+
+  @doc """
+  Generate a chain whose LEAF carries a native (unwrapped) serial extension
+  whose first byte is 0x02 — the same byte as the DER INTEGER tag. Before the
+  Greptile R7 fix, `decode_piv_value/2` matched the DER-wrapper clause first
+  and decoded `<<2, 2, 0, 1>>` as "1" (or similar) instead of the correct
+  4-byte big-endian value 33685505. The serial is emitted as raw DER:
+  1.3.6.1.4.1.41482.3.7 = DER:020402020001 (OCTET STRING wrapping
+  INTEGER 0x02020001).
+  Returns %{root_der, intermediate_der, leaf_der}.
+  """
+  def generate_chain_with_native_serial_prefix_0x02 do
+    tmp_dir = Path.join(System.tmp_dir!(), "cert_helper_#{:erlang.unique_integer([:positive])}")
+    File.mkdir_p!(tmp_dir)
+
+    try do
+      root_key = Path.join(tmp_dir, "root.key")
+      intermediate_key = Path.join(tmp_dir, "intermediate.key")
+      leaf_key = Path.join(tmp_dir, "leaf.key")
+      generate_ec_key(root_key)
+      generate_ec_key(intermediate_key)
+      generate_ec_key(leaf_key)
+
+      root_csr = Path.join(tmp_dir, "root.csr")
+      intermediate_csr = Path.join(tmp_dir, "intermediate.csr")
+      leaf_csr = Path.join(tmp_dir, "leaf.csr")
+      root_cert = Path.join(tmp_dir, "root.crt")
+      intermediate_cert = Path.join(tmp_dir, "intermediate.crt")
+      leaf_cert = Path.join(tmp_dir, "leaf.crt")
+
+      valid_from = DateTime.add(DateTime.utc_now(), -86400, :second)
+      valid_to = DateTime.add(DateTime.utc_now(), 86400 * 365, :second)
+
+      create_csr(root_key, root_csr, "NativeSerial02 Root CA")
+      create_self_signed_cert(root_key, root_csr, root_cert, valid_from, valid_to, serial: "1")
+
+      create_csr(intermediate_key, intermediate_csr, "NativeSerial02 Intermediate CA")
+      create_ca_cert(
+        intermediate_key,
+        intermediate_csr,
+        root_cert,
+        root_key,
+        intermediate_cert,
+        valid_from,
+        valid_to
+      )
+
+      create_csr(leaf_key, leaf_csr, "NativeSerial02 Leaf")
+      # Serial extension value: DER OCTET STRING contents are the raw 4-byte
+      # big-endian integer 0x02020001 (first byte = DER INTEGER tag 0x02).
+      create_leaf_cert_with_piv_extensions(
+        leaf_key,
+        leaf_csr,
+        intermediate_cert,
+        intermediate_key,
+        leaf_cert,
+        valid_from,
+        valid_to,
+        serial: "3",
+        piv_serial_der: "DER:02020001"
+      )
+
+      %{
+        root_der: pem_to_der(File.read!(root_cert)),
+        intermediate_der: pem_to_der(File.read!(intermediate_cert)),
+        leaf_der: pem_to_der(File.read!(leaf_cert))
+      }
+    after
+      File.rm_rf!(tmp_dir)
+    end
+  end
+
+  @doc """
+  Generate a chain whose LEAF carries an Ed25519 public key. Ed25519 is not an
+  EC point or an RSA key, so the attestation verifier must reject the leaf with
+  {:unsupported_public_key_type, :leaf_key} rather than deriving a shared
+  key_id from the old <<0>> sentinel (CodeRabbit R7 fix #2).
+  Returns %{root_der, intermediate_der, leaf_der}.
+  """
+  def generate_chain_with_ed25519_leaf do
+    tmp_dir = Path.join(System.tmp_dir!(), "cert_helper_#{:erlang.unique_integer([:positive])}")
+    File.mkdir_p!(tmp_dir)
+
+    try do
+      root_key = Path.join(tmp_dir, "root.key")
+      intermediate_key = Path.join(tmp_dir, "intermediate.key")
+      generate_ec_key(root_key)
+      generate_ec_key(intermediate_key)
+
+      # Ed25519 leaf key pair.
+      leaf_priv_pem = Path.join(tmp_dir, "leaf_ed25519.pem")
+      {_out, 0} = System.cmd("openssl", ["genpkey", "-algorithm", "ed25519", "-out", leaf_priv_pem])
+
+      root_csr = Path.join(tmp_dir, "root.csr")
+      intermediate_csr = Path.join(tmp_dir, "intermediate.csr")
+      leaf_csr = Path.join(tmp_dir, "leaf.csr")
+      root_cert = Path.join(tmp_dir, "root.crt")
+      intermediate_cert = Path.join(tmp_dir, "intermediate.crt")
+      leaf_cert = Path.join(tmp_dir, "leaf.crt")
+
+      valid_from = DateTime.add(DateTime.utc_now(), -86400, :second)
+      valid_to = DateTime.add(DateTime.utc_now(), 86400 * 365, :second)
+
+      create_csr(root_key, root_csr, "Ed25519 Leaf Root CA")
+      create_self_signed_cert(root_key, root_csr, root_cert, valid_from, valid_to, serial: "1")
+
+      create_csr(intermediate_key, intermediate_csr, "Ed25519 Leaf Intermediate CA")
+      create_ca_cert(
+        intermediate_key,
+        intermediate_csr,
+        root_cert,
+        root_key,
+        intermediate_cert,
+        valid_from,
+        valid_to
+      )
+
+      create_csr(leaf_priv_pem, leaf_csr, "Ed25519 Leaf")
+      create_leaf_cert_with_piv_extensions(
+        leaf_priv_pem,
+        leaf_csr,
+        intermediate_cert,
+        intermediate_key,
+        leaf_cert,
+        valid_from,
+        valid_to,
+        serial: "3"
+      )
+
+      %{
+        root_der: pem_to_der(File.read!(root_cert)),
+        intermediate_der: pem_to_der(File.read!(intermediate_cert)),
+        leaf_der: pem_to_der(File.read!(leaf_cert))
+      }
+    after
+      File.rm_rf!(tmp_dir)
+    end
+  end
+
+  @doc """
+  Generate a chain whose INTERMEDIATE lacks the BasicConstraints extension.
+  Before the CodeRabbit R7 fix #3, a non-self-issued intermediate without
+  BasicConstraints fell through to the KeyUsage check and passed when
+  KeyUsage was also absent — a trusted signature alone authorized it as a CA.
+  The verifier must now reject it with :issuer_missing_basic_constraints.
+  Returns %{root_der, intermediate_der, leaf_der}.
+  """
+  def generate_chain_with_intermediate_missing_basic_constraints do
+    tmp_dir = Path.join(System.tmp_dir!(), "cert_helper_#{:erlang.unique_integer([:positive])}")
+    File.mkdir_p!(tmp_dir)
+
+    try do
+      root_key = Path.join(tmp_dir, "root.key")
+      intermediate_key = Path.join(tmp_dir, "intermediate.key")
+      leaf_key = Path.join(tmp_dir, "leaf.key")
+      generate_ec_key(root_key)
+      generate_ec_key(intermediate_key)
+      generate_ec_key(leaf_key)
+
+      root_csr = Path.join(tmp_dir, "root.csr")
+      intermediate_csr = Path.join(tmp_dir, "intermediate.csr")
+      leaf_csr = Path.join(tmp_dir, "leaf.csr")
+      root_cert = Path.join(tmp_dir, "root.crt")
+      intermediate_cert = Path.join(tmp_dir, "intermediate.crt")
+      leaf_cert = Path.join(tmp_dir, "leaf.crt")
+
+      valid_from = DateTime.add(DateTime.utc_now(), -86400, :second)
+      valid_to = DateTime.add(DateTime.utc_now(), 86400 * 365, :second)
+
+      create_csr(root_key, root_csr, "NoBC Root CA")
+      create_self_signed_cert(root_key, root_csr, root_cert, valid_from, valid_to, serial: "1")
+
+      create_csr(intermediate_key, intermediate_csr, "NoBC Intermediate CA")
+      # Intermediate signed by root but WITHOUT BasicConstraints and without
+      # KeyUsage — must be rejected as an issuer.
+      create_cert_with_no_extensions(
+        intermediate_key,
+        intermediate_csr,
+        root_cert,
+        root_key,
+        intermediate_cert,
+        valid_from,
+        valid_to
+      )
+
+      create_csr(leaf_key, leaf_csr, "NoBC Leaf")
+      create_leaf_cert_with_piv_extensions(
+        leaf_key,
+        leaf_csr,
+        intermediate_cert,
+        intermediate_key,
+        leaf_cert,
+        valid_from,
+        valid_to,
+        serial: "3"
+      )
+
+      %{
+        root_der: pem_to_der(File.read!(root_cert)),
+        intermediate_der: pem_to_der(File.read!(intermediate_cert)),
+        leaf_der: pem_to_der(File.read!(leaf_cert))
+      }
+    after
+      File.rm_rf!(tmp_dir)
+    end
+  end
+
+  # Create a certificate with NO extensions (no BasicConstraints, no KeyUsage).
+  defp create_cert_with_no_extensions(_key_path, csr_path, parent_cert_path, parent_key_path, cert_path, valid_from, valid_to) do
+    days = abs(days_between(valid_from, valid_to))
+
+    ext_path = Path.join(Path.dirname(csr_path), "intermediate_empty.cnf")
+    File.write!(ext_path, "")
+
+    {_output, 0} =
+      System.cmd("openssl", [
+        "x509",
+        "-req",
+        "-in",
+        csr_path,
+        "-CA",
+        parent_cert_path,
+        "-CAkey",
+        parent_key_path,
+        "-CAcreateserial",
+        "-out",
+        cert_path,
+        "-days",
+        "#{days}",
+        "-set_serial",
+        "2",
         "-extfile",
         ext_path
       ])

@@ -8,8 +8,14 @@ pub struct SuiteId(pub u16);
 impl SuiteId {
     pub const DEFAULT_CLASSIC: SuiteId = SuiteId(0x0001);
     pub const DEFAULT_HYBRID_KEX: SuiteId = SuiteId(0x0002);
+    /// Hybrid signatures: X25519 + ML-KEM-768 KEX, Ed25519 + ML-DSA-65 sigs.
+    /// Spec: `docs/reference/ml-dsa-signature-spec.md` §2.
+    pub const DEFAULT_HYBRID: SuiteId = SuiteId(0x0003);
     pub const FIPS_CLASSIC: SuiteId = SuiteId(0x0101);
     pub const FIPS_HYBRID_KEX: SuiteId = SuiteId(0x0102);
+    /// FIPS hybrid signatures: P-256 + ML-KEM-768 KEX, ECDSA P-256 + ML-DSA-65 sigs.
+    /// Spec: `docs/reference/ml-dsa-signature-spec.md` §2.
+    pub const FIPS_HYBRID: SuiteId = SuiteId(0x0103);
 
     pub fn family(self) -> Family {
         match self.0 >> 8 {
@@ -71,7 +77,12 @@ pub enum SigAlg {
     Ed25519,
     EcdsaP256Sha256,
     Composite(&'static [SigAlg]),
+    /// ML-DSA-65 (FIPS 204, NIST L3). Suite 0x0003 / 0x0103 pair it with
+    /// Ed25519 / ECDSA P-256 in a `Composite`. Wire format and suite
+    /// registry: `docs/reference/ml-dsa-signature-spec.md`.
     MlDsa65,
+    /// ML-DSA-87 (FIPS 204, NIST L5, CNSA 2.0 TOP SECRET). Reserved for
+    /// suite 0x0104 (FIPS-PQ).
     MlDsa87,
     SlhDsaSha2_128s,
 }
@@ -171,6 +182,36 @@ impl SuiteRegistry {
             aead: AeadAlg::Aes256Gcm,
             hash: HashAlg::Sha256,
             record_sig: SigAlg::EcdsaP256Sha256,
+            token_mac: MacAlg::HmacSha256,
+            legacy_derivation: false,
+            lifecycle: SuiteLifecycle::Experimental,
+        });
+        // PQ-7: hybrid signature suites (ML-DSA-65 composites).
+        // Spec: docs/reference/ml-dsa-signature-spec.md §2.
+        // Both are registered Experimental/Disabled until the ML-DSA signing
+        // path in backend/default.rs is wired end-to-end (S12).
+        registry.register(Suite {
+            id: SuiteId::DEFAULT_HYBRID,
+            name: "DEFAULT-HYBRID",
+            noise_pattern: "Noise_XXhfs_25519+Kyber1024_ChaChaPoly_BLAKE2s",
+            kem: Some(KemAlg::MlKem768),
+            static_key: KeyType::X25519,
+            aead: AeadAlg::ChaCha20Poly1305,
+            hash: HashAlg::Blake2s,
+            record_sig: SigAlg::Composite(&[SigAlg::Ed25519, SigAlg::MlDsa65]),
+            token_mac: MacAlg::HmacBlake2s,
+            legacy_derivation: false,
+            lifecycle: SuiteLifecycle::Experimental,
+        });
+        registry.register(Suite {
+            id: SuiteId::FIPS_HYBRID,
+            name: "FIPS-HYBRID",
+            noise_pattern: "Noise_XXhfs_P256+Kyber1024_AESGCM_SHA256",
+            kem: Some(KemAlg::MlKem768),
+            static_key: KeyType::P256,
+            aead: AeadAlg::Aes256Gcm,
+            hash: HashAlg::Sha256,
+            record_sig: SigAlg::Composite(&[SigAlg::EcdsaP256Sha256, SigAlg::MlDsa65]),
             token_mac: MacAlg::HmacSha256,
             legacy_derivation: false,
             lifecycle: SuiteLifecycle::Experimental,

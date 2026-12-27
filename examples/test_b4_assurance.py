@@ -43,6 +43,11 @@ class TestB4AssuranceWireStrings(unittest.TestCase):
         """whoami should read the assurance field from the signed gateway headers."""
         # B-4: exercise whoami_app.verify() directly with properly signed headers.
         secret = "test-secret"
+        # Fixed timestamp for deterministic verification
+        fixed_ts = "2026-12-27T00:00:00Z"
+        # Fixed verification time matching the timestamp (UTC)
+        fixed_now = datetime(2026, 12, 27, 0, 0, 0, tzinfo=timezone.utc)
+        
         fields = {
             "authenticated": "1",
             "admin-email": "user@example.com",
@@ -51,7 +56,7 @@ class TestB4AssuranceWireStrings(unittest.TestCase):
             "group": "staff",
             "assurance": "secure_enclave",
             "audience": "whoami.example.com",
-            "timestamp": "2026-12-27T00:00:00Z",
+            "timestamp": fixed_ts,
         }
         # Sign the headers
         canonical = "\n".join(sorted(f"x-ztlp-{k}:{v}" for k, v in fields.items()))
@@ -62,7 +67,7 @@ class TestB4AssuranceWireStrings(unittest.TestCase):
         with patch.object(whoami_app, "SECRET", secret), \
              patch.object(whoami_app, "AUDIENCE", fields["audience"]), \
              patch.object(whoami_app, "MAX_AGE", 999999):
-            out = whoami_app.verify(headers)
+            out = whoami_app.verify(headers, now=fixed_now)
             self.assertTrue(out["verified"], 
                             f"Signed headers must verify, got reason: {out['reason']}")
             self.assertEqual(out["assurance"], "secure_enclave")
@@ -80,7 +85,7 @@ class TestB4AssuranceWireStrings(unittest.TestCase):
             with patch.object(whoami_app, "SECRET", secret), \
                  patch.object(whoami_app, "AUDIENCE", fields["audience"]), \
                  patch.object(whoami_app, "MAX_AGE", 999999):
-                out = whoami_app.verify(headers)
+                out = whoami_app.verify(headers, now=fixed_now)
                 self.assertTrue(out["verified"], f"Re-signed header must verify for {wire}")
                 self.assertEqual(out["assurance"], wire)
     
@@ -141,8 +146,8 @@ class TestB4AssuranceWireStrings(unittest.TestCase):
         # then Records.device_data publishes "device-bound" as the level-3 wire
         # string. The gateway must accept this value so /level/2 succeeds.
         level, label, desc = gateway_app.parse_assurance_level("device-bound")
-        self.assertGreaterEqual(level, 2,
-                                "'device-bound' should be hardware-backed (level >= 2)")
+        self.assertEqual(level, 2, 
+                                "'device-bound' must map to exactly level 2 (hardware-backed)")
 
 
 if __name__ == '__main__':

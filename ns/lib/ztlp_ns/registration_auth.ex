@@ -394,19 +394,26 @@ defmodule ZtlpNs.RegistrationAuth do
       data
       |> Map.delete("enrollment_ref")
       |> Map.delete(:enrollment_ref)
-      |> Map.delete("assurance")
-      |> Map.delete(:assurance)
-      |> Map.delete("key_source")
-      |> Map.delete(:key_source)
 
-    with :key <- type,
-         {:ok, existing} <- Store.lookup(name, :key),
-         true <- same_field?(existing.data, data, "public_key") do
-      data = maybe_preserve_field(data, existing.data, "enrollment_ref")
-      data = maybe_preserve_field(data, existing.data, "assurance")
-      maybe_preserve_field(data, existing.data, "key_source")
+    # Assurance and key_source scrubbing only applies to KEY records
+    if type == :key do
+      data =
+        data
+        |> Map.delete("assurance")
+        |> Map.delete(:assurance)
+        |> Map.delete("key_source")
+        |> Map.delete(:key_source)
+
+      with {:ok, existing} <- Store.lookup(name, :key),
+           true <- same_field?(existing.data, data, "public_key") do
+        data = maybe_preserve_field(data, existing.data, "enrollment_ref")
+        data = maybe_preserve_field(data, existing.data, "assurance")
+        maybe_preserve_field(data, existing.data, "key_source")
+      else
+        _ -> data
+      end
     else
-      _ -> data
+      data
     end
   end
 

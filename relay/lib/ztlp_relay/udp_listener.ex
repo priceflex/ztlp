@@ -36,6 +36,7 @@ defmodule ZtlpRelay.UdpListener do
     Packet,
     VipTcpTerminator,
     ZonePrecheck,
+    HelloPrecheck,
     Transit
   }
 
@@ -330,6 +331,15 @@ defmodule ZtlpRelay.UdpListener do
           [
             {
               {{:client_map, :"$1"}, {:"$2", :"$3"}},
+              [{:<, :"$3", cutoff}],
+              [true]
+            },
+            # ADM-143: zone claims installed at CLIENT_ROUTE admission age
+            # out with the same TTL as the client_map route they belong to.
+            # The claim is refreshed on every accepted CLIENT_ROUTE for the
+            # same sender, so a live client's claim survives the sweep.
+            {
+              {{:client_zone, :"$1"}, {"$2", :"$3"}},
               [{:<, :"$3", cutoff}],
               [true]
             },
@@ -1196,6 +1206,23 @@ defmodule ZtlpRelay.UdpListener do
               {{:client_map, sender}, {gateway_addr, inserted_at}}
             )
 
+            # ADM-143: record the sender's zone claim alongside the route
+            # so the fresh-HELLO pre-check (`hello_precheck_zone/1`) can
+            # present it. Only V2 zone-scoped admissions carry a claim;
+            # V1/legacy admissions store nothing (nil claim). The entry is
+            # swept by the same client_route TTL sweeper — it is added to
+            # the sweeper's delete match below.
+            case precheck_zone do
+              zone when is_binary(zone) and byte_size(zone) > 0 ->
+                :ets.insert(
+                  :ztlp_forwarded_quic_tuples,
+                  {{:client_zone, sender}, {zone, inserted_at}}
+                )
+
+              _ ->
+                :ok
+            end
+
             Logger.info(
               "[UdpListener] CLIENT_ROUTE accepted: client=#{inspect(sender)} " <>
                 "service=#{escape_for_log(service_name)} gateway=#{inspect(gateway_addr)} " <>
@@ -1795,6 +1822,37 @@ defmodule ZtlpRelay.UdpListener do
     end
   end
 
+  # ADM-143: fresh-HELLO admission gate. Resolves the sender's zone
+  # claim (if any) and runs it through `ZtlpRelay.HelloPrecheck`.
+  # Returns true when the HELLO may proceed to gateway forwarding /
+  # half-open session creation, false when the pre-check denied it
+  # (the denial was already logged and counted by the pre-check).
+  defp admit_fresh_hello?(sender) do
+    case HelloPrecheck.check_and_log(hello_precheck_zone(sender), sender) do
+      :allow -> true
+      {:deny, _reason} -> false
+    end
+  end
+
+  # ADM-143: resolve the sender's zone claim for the HELLO pre-check.
+  #
+  # A fresh HELLO has no signed zone field. The only zone binding the
+  # relay holds for the sender at this point is the zone checked at
+  # CLIENT_ROUTE admission, recorded in `:ztlp_forwarded_quic_tuples`
+  # as `{:client_zone, sender} -> {zone, inserted_at}` by
+  # `do_install_client_route/5`. A sender with such a route presents
+  # that zone as its claim; a sender without one is unscoped (nil).
+  defp hello_precheck_zone(sender) do
+    if :ets.info(:ztlp_forwarded_quic_tuples, :name) != :undefined do
+      case :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_zone, sender}) do
+        [{{:client_zone, ^sender}, {zone, _inserted_at}}] when is_binary(zone) -> zone
+        _ -> nil
+      end
+    else
+      nil
+    end
+  end
+
   # HELLO packets — first message of a new handshake.
   # If gateways are configured, forward the HELLO to a gateway and track
   # the session for bidirectional forwarding (client <-> relay <-> gateway).
@@ -1887,10 +1945,34 @@ defmodule ZtlpRelay.UdpListener do
               Stats.increment(:dropped_no_admission)
           end
         else
-          if GatewayForwarder.enabled?() do
-            forward_hello_to_gateway(session_id, data, sender, parsed, state)
+          # ADM-143: sender/zone pre-check for fresh HELLO admission.
+          #
+          # A fresh HELLO carries no authenticated zone claim of its own
+          # (the zone binding is installed later, at CLIENT_ROUTE
+          # admission). When the operator enables strict pre-check
+          # (`ZTLP_RELAY_STRICT_ZONE_PRECHECK=true`), the relay consults
+          # the sender-IP blocklist and the zone allowlist/blocklist
+          # BEFORE spending any gateway-forwarding or session-creation
+          # work on this packet. A HELLO from a sender with an
+          # already-installed zone-scoped client_map route carries that
+          # route's zone as its claim; otherwise the claim is nil.
+          #
+          # Rejections are SILENT (no reply packet — the sender sees a
+          # timeout, same as every other relay refusal) and counted in
+          # `hello_precheck_rejected_total` so operators can observe
+          # flood drops. When strict mode is not configured (the
+          # default), `HelloPrecheck.check_and_log/2` is a passthrough
+          # and behavior is byte-for-byte identical to before.
+          if admit_fresh_hello?(sender) do
+            if GatewayForwarder.enabled?() do
+              forward_hello_to_gateway(session_id, data, sender, parsed, state)
+            else
+              create_half_open_session(session_id, sender)
+            end
           else
-            create_half_open_session(session_id, sender)
+            # Already logged + counted by HelloPrecheck.check_and_log/2.
+            # Fail closed: no session, no forwarding, no reply.
+            :ok
           end
         end
     end

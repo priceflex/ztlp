@@ -1282,8 +1282,14 @@ const GC_INTERVAL: Duration = Duration::from_secs(60);
 /// INVARIANT: DNS_RESPONSE_TTL_SECS * 10 <= VIP_IDLE_TIMEOUT_SECS
 /// (DNS TTL should be at least 10x shorter than VIP idle timeout for safety margin)
 ///
+/// CR #6 / GT #2: The VIP *allocation* lifetime (VIP_ALLOCATION_TTL_SECS,
+/// in dns.rs) is what `VipPool::allocate` uses, renewed on every DNS answer.
+/// This constant is the *idle-reap* window for allocations that have gone
+/// unanswered (no DNS traffic). Both must satisfy the margins below.
+///
 /// Current values:
 /// - DNS_RESPONSE_TTL_SECS = 30 (in dns.rs)
+/// - VIP_ALLOCATION_TTL_SECS = 300 (in dns.rs, renewed per DNS answer)
 /// - VIP_IDLE_TIMEOUT_SECS = 600 (10 minutes, this constant)
 /// - 30 * 10 = 300 <= 600 ✓
 const VIP_IDLE_TIMEOUT_SECS: u64 = 600;
@@ -1293,6 +1299,19 @@ const VIP_IDLE_TIMEOUT_SECS: u64 = 600;
 const _: () = assert!(
     super::dns::DNS_RESPONSE_TTL_SECS as u64 * 10 <= VIP_IDLE_TIMEOUT_SECS,
     "INVARIANT VIOLATION: DNS TTL must be at least 10x shorter than VIP idle timeout"
+);
+
+/// CR #6 / GT #2: the VIP allocation lifetime must never exceed the idle-reap
+/// window (an allocation outliving the reap window would be GC'd while DNS
+/// still answers for it) and must comfortably outlive the DNS response TTL
+/// (a cached answer must stay backed by a live VIP).
+const _: () = assert!(
+    super::dns::VIP_ALLOCATION_TTL_SECS as u64 <= VIP_IDLE_TIMEOUT_SECS,
+    "INVARIANT VIOLATION: VIP allocation TTL must not exceed the idle-reap window"
+);
+const _: () = assert!(
+    super::dns::VIP_ALLOCATION_TTL_SECS >= super::dns::DNS_RESPONSE_TTL_SECS * 5,
+    "INVARIANT VIOLATION: VIP allocation TTL must outlive the DNS response TTL with margin"
 );
 
 /// Handshake timeout for on-demand tunnel establishment.

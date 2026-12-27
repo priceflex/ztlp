@@ -163,6 +163,27 @@ final class EnrollmentViewModel: ObservableObject {
         daemonEnrollWarning = nil
     }
 
+    /// B-5 FIX: an EXPLICIT user-initiated Re-enroll (the Settings "Re-enroll
+    /// Device" button) must pass `replace_identity: true` so the daemon's
+    /// `ztlp setup` child runs with `--force` and replaces the stale/revoked
+    /// identity instead of refusing "already enrolled". The daemon side
+    /// (proto/src/agent/control.rs `enroll_replace_approved`) additionally
+    /// requires an advisory check-in report (not_registered/revoked), so this
+    /// flag alone never moves a healthy identity.
+    ///
+    /// Pure + unit-tested: only a genuine re-enroll (already enrolled, or the
+    /// daemon says the NS has no record) asks for replacement.
+    nonisolated static func replaceIdentityForEnroll(isEnrolled: Bool, checkInState: String?) -> Bool? {
+        // A Re-enroll over an existing identity, or when the NS definitively
+        // does not know / has revoked this device, wants replacement.
+        let advisoryWantsReplacement = checkInState == "not_registered" || checkInState == "revoked"
+        if isEnrolled || advisoryWantsReplacement {
+            return true
+        }
+        // Fresh enroll (not enrolled, NS knows nothing bad): no flag.
+        nil
+    }
+
     enum DaemonEnrollResult { case success, failure(String) }
 
     /// Pure, unit-tested: send a typed relay secret only when the token
@@ -190,12 +211,22 @@ final class EnrollmentViewModel: ObservableObject {
     /// enrollment (see enroll()).
     private func enrollDaemon(_ tokenInfo: EnrollmentTokenInfo) async -> DaemonEnrollResult {
         do {
+            // B-5 FIX: an explicit Re-enroll (device already enrolled, or the
+            // NS has no record / revoked this device) passes
+            // `replace_identity: true` so the daemon's `ztlp setup` child
+            // runs with `--force` and replaces the stale identity instead of
+            // refusing "already enrolled". A fresh enroll passes nothing.
+            let checkInState = await AgentControlClient.lastCheckInState()
             let response = try await AgentControlClient.send(
                 cmd: "enroll",
                 name: hostNameForEnrollment(),
                 enrollmentURI: tokenInfo.rawURI,
                 relaySecret: Self.relaySecretToSend(token: tokenInfo, typed: relaySecret),
-                relay: Self.relayOverrideToSend(token: tokenInfo, typed: relayOverride)
+                relay: Self.relayOverrideToSend(token: tokenInfo, typed: relayOverride),
+                replaceIdentity: Self.replaceIdentityForEnroll(
+                    isEnrolled: configuration.isEnrolled,
+                    checkInState: checkInState
+                )
             )
             if !response.ok {
                 return .failure(Self.userFacingEnrollError(response.error ?? "unknown error"))

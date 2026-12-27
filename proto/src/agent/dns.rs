@@ -62,6 +62,23 @@ const FLAGS_RESPONSE_SERVFAIL: u16 = 0x8582;
 /// (DNS TTL should be at least 10x shorter than VIP idle timeout for safety margin)
 pub const DNS_RESPONSE_TTL_SECS: u32 = 30;
 
+/// B-3 FIX (CR #6, GT #2): VIP allocation lifetime — the time an existing
+/// allocation stays valid WITHOUT being renewed by a DNS answer.
+///
+/// CR #6: The DNS response TTL (30s) is what OS resolvers cache. The VIP
+/// allocation itself must outlive the cached answer by a comfortable margin
+/// so a client that reconnects while its cached A record is still valid
+/// still finds a live VIP (and its listeners). The 600-second
+/// `VIP_IDLE_TIMEOUT_SECS` in daemon.rs is the *reaping* timeout for idle
+/// allocations; this constant is the *allocation* lifetime handed to
+/// `VipPool::allocate`. It is renewed on every DNS answer (see
+/// `allocate_resolved_vip`), so an actively-resolved name never expires.
+///
+/// INVARIANT: VIP_ALLOCATION_TTL_SECS <= VIP_IDLE_TIMEOUT_SECS
+/// (an allocation must never outlive the idle-reap window, or GC would
+/// remove it while DNS still answers for it)
+pub const VIP_ALLOCATION_TTL_SECS: u32 = 300;
+
 /// Default TTL for ZTLP DNS responses (30 seconds, see DNS_RESPONSE_TTL_SECS).
 const DEFAULT_TTL: u32 = DNS_RESPONSE_TTL_SECS;
 
@@ -97,14 +114,30 @@ impl DnsResolverState {
     /// Allocate (or reuse) a VIP for a freshly NS-resolved name, cache the
     /// peer address/NodeID on the entry, and persist the name→ip map.
     ///
+    /// CR #6 / GT #2 FIX: The VIP allocation lifetime is
+    /// [`VIP_ALLOCATION_TTL_SECS`] (300s), NOT the DNS response TTL (30s).
+    /// Every DNS answer for an existing name RENEWS the allocation's
+    /// expiry, so a name that keeps resolving never expires while its
+    /// cached A record (30s TTL) is still being answered. Before this fix
+    /// the allocation used the 30s DNS TTL, so a cached answer could outlive
+    /// the allocation and the GC would remove the VIP out from under live
+    /// clients (listeners closed while the OS still answered the name).
+    ///
     /// Returns `None` when the pool is exhausted.
     pub fn allocate_resolved_vip(
         &mut self,
         ztlp_name: &str,
         resolution: &proxy::NsResolution,
     ) -> Option<Ipv4Addr> {
-        let ttl = Duration::from_secs(DEFAULT_TTL as u64);
+        // CR #6 FIX: renew with the longer allocation lifetime.
+        let ttl = Duration::from_secs(VIP_ALLOCATION_TTL_SECS as u64);
         let ip = self.vip_pool.allocate(ztlp_name, Some(ttl))?;
+        // CR #6 FIX: `VipPool::allocate` returns the existing entry WITHOUT
+        // refreshing its expiry. Renew explicitly so answering DNS always
+        // extends the allocation's validity.
+        if let Some(entry) = self.vip_pool.lookup_name_mut(ztlp_name) {
+            entry.expires_at = Some(std::time::Instant::now() + ttl);
+        }
         // Store the resolved peer address AND NodeID.
         //
         // The NodeID matters for the automatic tunnel dialer's CLIENT_ROUTE
@@ -1090,6 +1123,72 @@ mod tests {
             .unwrap();
         assert!(!path.exists());
         assert_eq!(st.restore_vips(), 0);
+    }
+
+    /// CR #6 / GT #2: the VIP allocation lifetime is renewed on every DNS
+    /// answer and outlives the DNS response TTL. A cached answer (30s TTL)
+    /// must stay backed by a live allocation (300s, renewed) — the GC must
+    /// not remove it while the name keeps resolving.
+    #[test]
+    fn vip_allocation_is_renewed_on_every_dns_answer() {
+        let (mut st, _path) = state_with_persist("renew");
+        st.vip_state_path = None;
+        let name = "wiki.office.example.ztlp";
+        let res = fake_resolution(name);
+
+        // First answer: allocation created with the LONG allocation TTL.
+        let ip = st.allocate_resolved_vip(name, &res).expect("allocated");
+        let first_expiry = st
+            .vip_pool
+            .lookup_name(name)
+            .expect("entry")
+            .expires_at
+            .expect("expiry set");
+        // The allocation lifetime must be well beyond the DNS response TTL.
+        assert!(
+            VIP_ALLOCATION_TTL_SECS >= DNS_RESPONSE_TTL_SECS * 5,
+            "allocation TTL must outlive the DNS TTL with margin"
+        );
+
+        // Simulate time passing: rewind the expiry to near-now, then answer
+        // DNS again. The renewal must push it back out.
+        {
+            let entry = st.vip_pool.lookup_name_mut(name).unwrap();
+            entry.expires_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        }
+        let ip2 = st.allocate_resolved_vip(name, &res).expect("re-allocated");
+        assert_eq!(ip, ip2, "the same name keeps its address");
+        let renewed = st
+            .vip_pool
+            .lookup_name(name)
+            .unwrap()
+            .expires_at
+            .expect("expiry set after renewal");
+        assert!(
+            renewed
+                > first_expiry - std::time::Duration::from_secs(VIP_ALLOCATION_TTL_SECS as u64 - 5),
+            "the expiry must be renewed on re-answer"
+        );
+        // And the renewed allocation survives an immediate GC tick.
+        assert_eq!(
+            st.vip_pool.gc_expired(),
+            0,
+            "a renewed allocation must not be GC'd"
+        );
+        assert!(st.vip_pool.lookup_name(name).is_some());
+    }
+
+    /// CR #6 / GT #2: an UNanswered allocation does expire (the allocation
+    /// TTL is not infinite) — the idle-reap path still works.
+    #[test]
+    fn unanswered_vip_allocation_still_expires() {
+        let mut pool = VipPool::new("127.100.0.0/24").unwrap();
+        // Allocate with a 0-second TTL to simulate an already-expired entry.
+        pool.allocate("dead.ztlp", Some(Duration::from_secs(0)))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(pool.gc_expired(), 1, "an expired allocation is reaped");
+        assert!(pool.lookup_name("dead.ztlp").is_none());
     }
 
     // ── per-user agent: health name + freeze (2026-10-29) ─────────────

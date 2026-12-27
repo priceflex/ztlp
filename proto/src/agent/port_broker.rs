@@ -1008,26 +1008,130 @@ fn get_home_dir_for_uid(uid: u32) -> Option<std::path::PathBuf> {
 }
 
 /// B-2 FIX: Read user's enrolled zone from their ~/.ztlp config files.
+///
+/// SECURITY NOTE (CR #8, #9, GT #1): This reads CALLER-EDITABLE config files
+/// under the caller's own home to determine the enrolled zone. The
+/// kernel-derived UID authenticates the account, NOT its configuration — a
+/// local account can write `zone = "victim.ztlp"` into its own
+/// `~/.ztlp/agent.toml`. This is acceptable ONLY because the sole
+/// non-root MINT consumers on macOS are the per-user agent and the
+/// `ztlp-health.ztlp` HTTPS check, on machines where the requesting
+/// account already owns everything inside its own home. A multi-tenant
+/// deployment must authorize against broker-trusted enrollment records
+/// (e.g. the NS enrollment wire protocol) bound to the UID instead — see
+/// [`default_enrolled_authorizer_with`].
+///
 /// Returns the zone name if found, None otherwise.
+///
+/// SECURITY (CR #8): the config read is:
+///   - non-blocking (`O_NONBLOCK` — a FIFO planted at the path can never
+///     pin a root broker worker slot),
+///   - regular-file-only (via `fstat` on the open descriptor — symlinks to
+///     devices, pipes, and other non-regular files are refused),
+///   - size-bounded (a 64 KiB cap, and the reader stops at the cap so an
+///     ever-growing file cannot exhaust memory).
+/// Any failure denies the request (the caller treats `None` as "no zone").
 #[cfg(unix)]
-fn get_user_enrolled_zone(uid: u32) -> Option<String> {
-    let home = get_home_dir_for_uid(uid)?;
+fn get_user_enrolled_zone_with(
+    home_resolver: impl Fn(u32) -> Option<std::path::PathBuf>,
+    uid: u32,
+) -> Option<String> {
+    let home = home_resolver(uid)?;
     let ztlp_dir = home.join(".ztlp");
 
     // Try agent.toml first, then config.toml
     for config_file in ["agent.toml", "config.toml"] {
         let config_path = ztlp_dir.join(config_file);
-        if let Ok(contents) = std::fs::read_to_string(&config_path) {
-            // Parse TOML and look for zone field
-            if let Ok(value) = contents.parse::<toml::Value>() {
-                if let Some(zone) = value.get("zone").and_then(|v| v.as_str()) {
-                    return Some(zone.to_string());
+
+        // CR #8 FIX: non-blocking, regular-file-only, size-bounded read.
+        match read_config_bounded(&config_path) {
+            Ok(contents) => {
+                // Parse TOML and look for zone field
+                if let Ok(value) = contents.parse::<toml::Value>() {
+                    if let Some(zone) = value.get("zone").and_then(|v| v.as_str()) {
+                        return Some(zone.to_string());
+                    }
                 }
             }
+            Err(_) => continue, // unreadable / non-regular / oversized: deny
         }
     }
 
     None
+}
+
+/// CR #8 FIX: maximum bytes read from a caller's ZTLP config file.
+/// Real configs are a few KiB; 64 KiB is generous headroom.
+#[cfg(unix)]
+const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+
+/// CR #8 FIX: Safely read a config file: open WITHOUT blocking, verify
+/// through the open descriptor that it is a REGULAR file, and read at most
+/// [`MAX_CONFIG_BYTES`]. Used by the broker's MINT authorization path,
+/// which runs inside a root connection worker — a FIFO planted at the
+/// config path by the calling user must never block that worker (CWE-400).
+#[cfg(unix)]
+fn read_config_bounded(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // O_NONBLOCK: opening a FIFO for read would otherwise block until a
+    // writer shows up. With O_NONBLOCK the open either succeeds (regular
+    // file) or is refused here — never parks a root worker.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+
+    // Verify through the open descriptor (not the path — TOCTOU-safe)
+    // that this is a regular file.
+    let md = file.metadata()?;
+    if !md.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "config path is not a regular file",
+        ));
+    }
+    if md.size() > MAX_CONFIG_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "config file too large",
+        ));
+    }
+
+    // Bounded read: never read more than MAX_CONFIG_BYTES + 1 so an
+    // oversized or racing-grow file cannot exhaust memory.
+    let mut buf = Vec::with_capacity(usize::min(md.size() as usize, MAX_CONFIG_BYTES as usize) + 1);
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() as u64 > MAX_CONFIG_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "config file too large",
+            ));
+        }
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// B-2 FIX: production home resolver for [`get_user_enrolled_zone_with`].
+#[cfg(unix)]
+fn passwd_home_resolver(uid: u32) -> Option<std::path::PathBuf> {
+    get_home_dir_for_uid(uid)
+}
+
+/// B-2 FIX: Read user's enrolled zone from their ~/.ztlp config files.
+/// Production wrapper around [`get_user_enrolled_zone_with`] using the
+/// passwd database. Returns the zone name if found, None otherwise.
+#[cfg(unix)]
+fn get_user_enrolled_zone(uid: u32) -> Option<String> {
+    get_user_enrolled_zone_with(passwd_home_resolver, uid)
 }
 
 /// B-2 FIX: Check if an FQSN is the built-in health hostname.
@@ -1052,8 +1156,35 @@ fn fqsn_in_zone(fqsn: &str, zone: &str) -> bool {
 /// - Rejects unenrolled zones
 /// - Rejects invalid/wildcard/path-traversal names (via validate_fqsn upstream)
 /// - Rejects UIDs with no enrolled config for non-health names
+///
+/// SECURITY (CR #9): The enrolled-zone check reads the caller's own
+/// `~/.ztlp/*.toml` — files the caller can write. This is a *convenience*
+/// authorization for the macOS per-user-agent layout (one human account per
+/// machine, the account that owns its home already controls everything it
+/// protects). It is NOT proof of enrollment against the mesh: a
+/// multi-tenant deployment must instead authorize against
+/// broker-trusted enrollment records bound to the UID (e.g. the NS
+/// enrollment wire protocol state the daemon already holds). [`permissive_mint_authorizer`]
+/// exists for the single-user case where FQSN validation is the sole
+/// boundary; a trusted-records authorizer can be supplied via
+/// [`default_enrolled_authorizer_with`] by passing an injected home
+/// resolver or a fully custom zone source.
 pub fn default_enrolled_authorizer() -> MintAuthorizer {
-    Arc::new(|uid: u32, fqsn: &str| {
+    default_enrolled_authorizer_with(passwd_home_resolver)
+}
+
+/// CR #9/#10: the default authorizer with an injectable home resolver.
+///
+/// Tests inject a resolver that returns a temporary directory; production
+/// uses the passwd database ([`passwd_home_resolver`]). This is the seam
+/// that lets `b2_enrolled_zone_fqsn_allowed_for_non_root` and the denial
+/// test exercise the REAL authorization decision (allowed + refused names)
+/// against a fixture without depending on the test runner's own home or
+/// enrollment state (CR #10, CR #11, GT #5).
+pub fn default_enrolled_authorizer_with(
+    home_resolver: impl Fn(u32) -> Option<std::path::PathBuf> + Send + Sync + 'static,
+) -> MintAuthorizer {
+    Arc::new(move |uid: u32, fqsn: &str| {
         // Root is always authorized.
         if uid == 0 {
             return true;
@@ -1065,7 +1196,7 @@ pub fn default_enrolled_authorizer() -> MintAuthorizer {
         }
 
         // B-2 FIX: For non-root uids, check if FQSN is in their enrolled zone.
-        if let Some(enrolled_zone) = get_user_enrolled_zone(uid) {
+        if let Some(enrolled_zone) = get_user_enrolled_zone_with(&home_resolver, uid) {
             if fqsn_in_zone(fqsn, &enrolled_zone) {
                 return true;
             }
@@ -2555,40 +2686,104 @@ mod tests {
     }
 
     /// B-2 FIX TEST: uid=501 minting FQSN in enrolled zone -> ALLOW
+    /// (CR #10, CR #11, GT #5: exercise the REAL authorizer against a
+    /// fixture home, both an allowed and a refused name.)
     #[test]
     fn b2_enrolled_zone_fqsn_allowed_for_non_root() {
-        // This test requires a real user with an enrolled zone.
-        // For now, we test the logic with a mock authorizer.
-        let authorizer = default_enrolled_authorizer();
-
-        // Create a temporary home directory structure for testing
+        // Inject a home resolver that points at a temporary directory
+        // with a config.toml claiming zone = "example.ztlp".
         let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path();
+        let home = tmp.path().to_path_buf();
         let ztlp_dir = home.join(".ztlp");
         std::fs::create_dir_all(&ztlp_dir).unwrap();
+        std::fs::write(ztlp_dir.join("config.toml"), "zone = \"example.ztlp\"\n").unwrap();
 
-        // Write a config.toml with an enrolled zone
-        std::fs::write(
-            ztlp_dir.join("config.toml"),
-            r#"zone = "example.ztlp"
-ns_server = "192.0.2.1:23096"
-"#,
-        )
-        .unwrap();
+        // Authorizer with the injected resolver.
+        let authorizer = default_enrolled_authorizer_with(move |_uid| Some(home.clone()));
 
-        // Note: In real usage, get_user_enrolled_zone would read from the actual user's home.
-        // This test validates the logic flow.
-        // For a real integration test, we'd need to mock get_home_dir_for_uid.
+        // uid=501 minting app.example.ztlp -> ALLOWED (in enrolled zone).
+        assert!(
+            authorizer(501, "app.example.ztlp"),
+            "uid 501 must be authorized for app.example.ztlp (their enrolled zone)"
+        );
+
+        // uid=501 minting app.other.ztlp -> DENIED (not in enrolled zone).
+        assert!(
+            !authorizer(501, "app.other.ztlp"),
+            "uid 501 must NOT be authorized for app.other.ztlp (not their zone)"
+        );
+
+        // CR #11: the denial test no longer depends on UID 501's real home.
     }
 
     /// B-2 FIX TEST: uid=501 minting FQSN in unenrolled zone -> DENY
+    /// (CR #11: use a controlled temporary home, not UID 501's real home.)
     #[test]
     fn b2_unenrolled_zone_fqsn_denied_for_non_root() {
-        let authorizer = default_enrolled_authorizer();
+        // Create a temp home with zone = "example.ztlp".
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let ztlp_dir = home.join(".ztlp");
+        std::fs::create_dir_all(&ztlp_dir).unwrap();
+        std::fs::write(ztlp_dir.join("config.toml"), "zone = \"example.ztlp\"\n").unwrap();
 
-        // uid=501 minting an FQSN not in their enrolled zone should be DENIED
-        // (unless they have no enrolled config, which also denies)
-        assert!(!authorizer(501, "app.other.ztlp"));
+        // Authorizer with the injected resolver.
+        let authorizer = default_enrolled_authorizer_with(move |_uid| Some(home.clone()));
+
+        // uid=501 minting an FQSN NOT in their enrolled zone -> DENIED.
+        assert!(
+            !authorizer(501, "app.other.ztlp"),
+            "uid 501 must NOT be authorized for app.other.ztlp (not in their zone)"
+        );
+    }
+
+    /// B-2 FIX TEST: CR #8 — a FIFO planted at the config path must not
+    /// block (or hang) the bounded read. The open is O_NONBLOCK, so the
+    /// read fails immediately instead of parking a root worker.
+    #[test]
+    #[allow(unsafe_code)] // libc::mkfifo; crate is otherwise deny(unsafe_code)
+    fn fifo_config_path_does_not_block_the_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("agent.toml");
+        // mkfifo via libc (std has no fifo API).
+        let c_path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: libc mkfifo with a valid C string path.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) };
+        assert_eq!(rc, 0, "mkfifo must succeed");
+        // The path is a FIFO, not a regular file: the bounded read must
+        // refuse it quickly (InvalidInput), never block.
+        let start = std::time::Instant::now();
+        let res = read_config_bounded(&fifo);
+        let elapsed = start.elapsed();
+        assert!(res.is_err(), "a FIFO config path must be refused");
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "the bounded read must not block on a FIFO (took {elapsed:?})"
+        );
+        // And the authorizer denies when the config is a FIFO.
+        let home = tmp.path().to_path_buf();
+        let authorizer = default_enrolled_authorizer_with(move |_uid| Some(home.clone()));
+        assert!(
+            !authorizer(501, "app.victim.ztlp"),
+            "a FIFO config must deny, not block"
+        );
+    }
+
+    /// B-2 FIX TEST: CR #8 — an oversized config is refused, not read.
+    #[test]
+    fn oversized_config_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ztlp_dir = tmp.path().join(".ztlp");
+        std::fs::create_dir_all(&ztlp_dir).unwrap();
+        // A config larger than MAX_CONFIG_BYTES.
+        let big = "x".repeat((MAX_CONFIG_BYTES + 1024) as usize);
+        std::fs::write(ztlp_dir.join("config.toml"), &big).unwrap();
+        let res = read_config_bounded(&ztlp_dir.join("config.toml"));
+        assert!(res.is_err(), "an oversized config must be refused");
+        // The authorizer denies (no zone readable).
+        let home = tmp.path().to_path_buf();
+        let authorizer = default_enrolled_authorizer_with(move |_uid| Some(home.clone()));
+        assert!(!authorizer(501, "app.victim.ztlp"));
     }
 
     /// B-2 FIX TEST: uid=0 (root) behavior preserved

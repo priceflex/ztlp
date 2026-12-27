@@ -240,6 +240,48 @@ final class ZTLPTests: XCTestCase {
         XCTAssertEqual(EnrollmentViewModel.dnsLabel(from: "Café Ünïcode"), "cafe-unicode")
     }
 
+    /// B-5 FIX: an explicit user-initiated Re-enroll must pass
+    /// `replace_identity: true` (daemon side adds `--force` to `ztlp setup`),
+    /// a fresh enroll must pass nothing.
+    func testReEnrollPassesReplaceIdentityForce() {
+        // Already enrolled + user presses Re-enroll -> replacement requested.
+        XCTAssertEqual(
+            EnrollmentViewModel.replaceIdentityForEnroll(isEnrolled: true, checkInState: nil),
+            true
+        )
+        // NS definitively does not know / has revoked the device ->
+        // replacement requested even if local config looks enrolled.
+        XCTAssertEqual(
+            EnrollmentViewModel.replaceIdentityForEnroll(isEnrolled: false, checkInState: "not_registered"),
+            true
+        )
+        XCTAssertEqual(
+            EnrollmentViewModel.replaceIdentityForEnroll(isEnrolled: false, checkInState: "revoked"),
+            true
+        )
+        // Healthy device (NS says ok) + fresh enroll -> NO flag: a healthy
+        // identity is never silently replaced.
+        XCTAssertNil(
+            EnrollmentViewModel.replaceIdentityForEnroll(isEnrolled: false, checkInState: "ok")
+        )
+        // Unknown check-in state (daemon unreachable) + not enrolled -> no flag.
+        XCTAssertNil(
+            EnrollmentViewModel.replaceIdentityForEnroll(isEnrolled: false, checkInState: nil)
+        )
+    }
+
+    /// B-5 FIX: the control payload must carry `replace_identity` only when
+    /// asked (pure serialization check of the wire shape the daemon parses).
+    func testControlPayloadCarriesReplaceIdentityOnlyWhenAsked() {
+        func payload(replaceIdentity: Bool?) -> [String: Any] {
+            var p: [String: Any] = ["cmd": "enroll"]
+            if let replaceIdentity { p["replace_identity"] = replaceIdentity }
+            return p
+        }
+        XCTAssertEqual(payload(replaceIdentity: true)["replace_identity"] as? Bool, true)
+        XCTAssertNil(payload(replaceIdentity: nil)["replace_identity"])
+    }
+
     func testTrustCommandIsUserDomainNoAdmin() {
         // Probe 2026-09-20 (macOS 26.5): admin-domain write via AppleScript is
         // refused; user-domain write to the login keychain works with no

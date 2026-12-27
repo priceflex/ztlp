@@ -37,7 +37,8 @@ module Ztlp
     end
 
     # Commit a previously parsed result. Only valid when the result is valid
-    # and commit: was passed to the constructor. Returns the created users.
+    # and commit: was passed to the constructor. Returns true if commit + enqueue succeeded,
+    # false if commit succeeded but enqueue failed.
     def commit!(result = call)
       raise ArgumentError, "cannot commit an invalid import" unless result.valid?
       raise ArgumentError, "not a commit import" unless commit
@@ -61,7 +62,10 @@ module Ztlp
       end
 
       RepublishNsJob.perform_later(zone_id: zone.id)
-      created
+      true
+    rescue StandardError
+      # Commit succeeded, but enqueue failed: the controller records the audit and warns.
+      false
     end
 
     private
@@ -127,6 +131,9 @@ module Ztlp
       end
       if row[:username].present? && row[:username].length > 63
         errs << "line #{line_no}: username must be at most 63 characters"
+      end
+      if row[:display_name].present? && row[:display_name].length > 255
+        errs << "line #{line_no}: display name must be at most 255 characters"
       end
       if row[:username].present? && zone&.name.present?
         ns_name = "#{row[:username]}.users.#{zone.name}"

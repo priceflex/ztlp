@@ -183,6 +183,17 @@ class EnrollmentsController < ApplicationController
                                 "Set it in the environment to enable email delivery."
     end
 
+    unless @enrollment.pending?
+      return redirect_to enrollment_path(@enrollment),
+                         alert: "This enrollment is no longer pending (status: #{@enrollment.status}). " \
+                                "An invitation would not be usable."
+    end
+
+    if @enrollment.expired?
+      return redirect_to enrollment_path(@enrollment),
+                         alert: "This enrollment has expired. Mint a new token to send an invitation."
+    end
+
     user = @enrollment.user
     if user.blank?
       return redirect_to enrollment_path(@enrollment),
@@ -196,8 +207,13 @@ class EnrollmentsController < ApplicationController
 
     # The operator can explicitly opt in to including the token URI (the email
     # then carries the one-time URI; default is off so the email carries only
-    # the code + instructions).
+    # the code + instructions). If the token is no longer available, reject.
     include_token = params[:include_token].present?
+    if include_token && @enrollment.token_uri_ct.blank?
+      return redirect_to enrollment_path(@enrollment),
+                         alert: "Cannot include token URI: the one-time reveal has already occurred. " \
+                                "Mint a new enrollment to obtain a fresh token."
+    end
 
     EnrollmentMailer.invitation(@enrollment, include_token: include_token).deliver_now
     audit!("enrollment.invite", target: @enrollment, status: "ok",

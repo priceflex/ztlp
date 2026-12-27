@@ -33,7 +33,10 @@ class EnrollmentMailer < ApplicationMailer
 
     mail(to: user.email,
          from: ENV.fetch("SMTP_FROM", "noreply@example.ztlp"),
-         subject: "You're invited to join #{@zone.name}")
+         subject: "You're invited to join #{@zone.name}") do |format|
+      format.text { render :invitation }
+      format.html { render :invitation }
+    end
   end
 
   private

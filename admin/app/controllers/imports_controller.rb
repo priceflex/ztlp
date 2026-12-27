@@ -30,9 +30,17 @@ class ImportsController < ApplicationController
     @result = importer.call
 
     if @result.valid?
-      created = importer.commit!(@result)
-      audit!("user.import", status: "ok", details: { count: created.size, zone: @zone.name })
-      redirect_to users_path, notice: "Imported #{created.size} user(s)."
+      created_count = @result.rows.size
+      if importer.commit!(@result)
+        audit!("user.import", status: "ok", details: { count: created_count, zone: @zone.name })
+        redirect_to users_path, notice: "Imported #{ created_count } user(s)."
+      else
+        # Commit succeeded (users + groups written), but RepublishNsJob enqueue failed.
+        audit!("user.import", status: "ok", details: { count: created_count, zone: @zone.name })
+        Rails.logger.error("CSV import commit succeeded but RepublishNsJob enqueue failed for zone #{@zone.name}")
+        redirect_to users_path, alert: "Imported #{ created_count } user(s), but publication could not be queued. " \
+                                       "The name server will be republished within six hours by the periodic job."
+      end
     else
       flash.now[:alert] = "Import rejected: #{(@result.errors + @result.row_errors).join('; ')}"
       render :new, status: :unprocessable_entity

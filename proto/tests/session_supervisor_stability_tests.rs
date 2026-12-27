@@ -411,6 +411,11 @@ async fn test_explicit_removal_preserves_history_while_session_active() {
 
     // Verify history is preserved after explicit removal
     let stats_removed = supervisor.get_stats().await;
+    // CodeRabbit PR233 #3: assert the active session was actually cleared
+    assert_eq!(
+        stats_removed.active_sessions, 0,
+        "Active session should be cleared after explicit remove_session"
+    );
     assert_eq!(
         stats_removed.restarts_in_window, restarts_before,
         "restarts_in_window should be preserved after explicit removal: before={}, after={}",

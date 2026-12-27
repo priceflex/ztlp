@@ -517,19 +517,37 @@ impl SessionSupervisor {
         // snapshot, to prevent a replacement crash's history from being overwritten.
         let current = recent.get(&key);
 
+        // CodeRabbit PR233 #2 (comments #1 and #2):
+        // - Filter merged timestamps against the restart-window cutoff so
+        //   retained history and merge work stay bounded by the window even
+        //   under max_sessions=1 churn.
+        // - Do not refresh recorded_at merely because a healthy session is
+        //   departing; retain the prior record's age so an expired breaker is
+        //   not renewed by a healthy completion.
+        let cutoff = Instant::now()
+            .checked_sub(self.config.restart_window)
+            .unwrap_or_else(Instant::now);
+
         let merged = match current {
             Some(current_info) => {
-                let mut merged_times = current_info.restart_times.clone();
+                let mut merged_times: Vec<Instant> =
+                    current_info.restart_times.iter().copied().collect();
                 for t in times {
                     if !merged_times.contains(t) {
                         merged_times.push(*t);
                     }
                 }
+
+                // Keep only timestamps still inside the restart window.
+                merged_times.retain(|t| *t >= cutoff);
+
                 RecentFailureInfo {
                     restart_times: merged_times,
                     // Preserve prior breaker state; never let a merge erase it.
                     circuit_breaker_open: circuit_open || current_info.circuit_breaker_open,
-                    recorded_at: Instant::now(),
+                    // Keep the original recorded_at; do not renew the retention
+                    // window on a healthy completion.
+                    recorded_at: current_info.recorded_at,
                     generation: generation.max(current_info.generation),
                 }
             }

@@ -67,9 +67,11 @@ defmodule ZtlpGateway.StructuredAudit do
   def audit(event_type, severity, opts \\ []) do
     event = build_event(event_type, severity, opts)
 
-    # Comment #4: Attempt both destinations independently and return any errors afterward.
+    # Comment #4 (PR #230 r8): Attempt both destinations independently and return any errors afterward.
     # File errors should not skip Logger, and Logger errors should not skip file.
     # Validate first - if invalid, return error before attempting sinks.
+    # Comment #1/#5 (PR #230 r8): Use String.to_charlist/1 (not graphemes) and <<c::utf8>> (not <<c>>)
+    # to preserve multi-byte Unicode in JSON encoding.
     with :ok <- validate_event(event) do
       file_result = emit_to_file(event)
       logger_result = emit_to_logger(event)
@@ -131,6 +133,32 @@ defmodule ZtlpGateway.StructuredAudit do
       event.severity not in ["debug", "info", "warn", "error"] ->
         {:error, "severity must be debug, info, warn, or error"}
 
+      # Comment #8 (PR #230 r8): Reject non-string actor, target, outcome before sinks.
+      # has_control_chars? returns false for non-binary values, so check type explicitly.
+      not (is_nil(event.actor) or is_binary(event.actor)) ->
+        {:error, "actor must be a string or nil"}
+
+      not (is_nil(event.target) or is_binary(event.target)) ->
+        {:error, "target must be a string or nil"}
+
+      not (is_nil(event.outcome) or is_binary(event.outcome)) ->
+        {:error, "outcome must be a string or nil"}
+
+      # Comment #4 (PR #230 r8): Reject invalid UTF-8 instead of raising.
+      # String.to_charlist/1 raises Protocol.UndefinedError on invalid UTF-8.
+      not (is_nil(event.actor) or String.valid?(event.actor)) ->
+        {:error, "actor must be valid UTF-8"}
+
+      not (is_nil(event.target) or String.valid?(event.target)) ->
+        {:error, "target must be valid UTF-8"}
+
+      not (is_nil(event.outcome) or String.valid?(event.outcome)) ->
+        {:error, "outcome must be valid UTF-8"}
+
+      # Comment #1/#5: Guard nested details for invalid UTF-8 in binary map keys/values.
+      not valid_details?(event.details) ->
+        {:error, "details must contain valid UTF-8"}
+
       has_control_chars?(event.actor) ->
         {:error, "actor contains control characters"}
 
@@ -144,6 +172,24 @@ defmodule ZtlpGateway.StructuredAudit do
         :ok
     end
   end
+
+  # Comment #4 (PR #230 r8): Check details map for invalid UTF-8 in nested binary values/keys.
+  defp valid_details?(nil), do: true
+
+  defp valid_details?(map) when is_map(map) do
+    Enum.all?(map, fn {k, v} -> valid_details_value?(k) and valid_details_value?(v) end)
+  end
+
+  defp valid_details?(list) when is_list(list) do
+    Enum.all?(list, &valid_details_value?/1)
+  end
+
+  defp valid_details?(_), do: true
+
+  defp valid_details_value?(bin) when is_binary(bin), do: String.valid?(bin)
+  defp valid_details_value?(map) when is_map(map), do: valid_details?(map)
+  defp valid_details_value?(list) when is_list(list), do: valid_details?(list)
+  defp valid_details_value?(_), do: true
 
   @doc """
   Emit an event to the JSON-lines file (if configured).
@@ -191,13 +237,18 @@ defmodule ZtlpGateway.StructuredAudit do
     |> IO.iodata_to_binary()
   end
 
-  # Comment #1/#5: Check Unicode codepoints rather than matching graphemes as single bytes.
+  # Comment #1/#5 (PR #230 r8): Check Unicode codepoints rather than matching graphemes as single bytes.
   # Use String.to_charlist/1 and reject c < 0x20 or c in 0x7F..0x9F (DEL + C1 control chars).
+  # Guard on String.valid?/1 so invalid UTF-8 is handled before codepoint conversion.
   defp has_control_chars?(nil), do: false
 
   defp has_control_chars?(str) when is_binary(str) do
-    String.to_charlist(str)
-    |> Enum.any?(fn c -> c < 0x20 or (c >= 0x7F and c <= 0x9F) end)
+    if String.valid?(str) do
+      String.to_charlist(str)
+      |> Enum.any?(fn c -> c < 0x20 or (c >= 0x7F and c <= 0x9F) end)
+    else
+      false
+    end
   end
 
   defp has_control_chars?(_), do: false
@@ -220,7 +271,9 @@ defmodule ZtlpGateway.StructuredAudit do
   end
 
   @doc false
-  # Minimal JSON encoder — matches ZtlpGateway.AuditCollector.json_encode
+  # Comment #1/#5 (PR #230 r8): Minimal JSON encoder with proper Unicode handling.
+  # Matches ZtlpGateway.AuditCollector.json_encode.
+  # escape_control_chars/1 now uses <<c::utf8>> (not <<c>>) to preserve multi-byte codepoints.
   def encode_json(nil), do: "null"
   def encode_json(true), do: "true"
   def encode_json(false), do: "false"
@@ -228,7 +281,8 @@ defmodule ZtlpGateway.StructuredAudit do
   def encode_json(n) when is_float(n), do: Float.to_string(n)
   def encode_json(a) when is_atom(a), do: encode_json(Atom.to_string(a))
 
-  # Comment #2/#6: Escape all JSON control characters (U+0000–U+001F), including nested values and keys.
+  # Comment #2/#6 (PR #230 r8): Escape all JSON control characters (U+0000–U+001F), including nested values and keys.
+  # Note: escape_control_chars/1 uses <<c::utf8>> to preserve multi-byte Unicode.
   def encode_json(s) when is_binary(s) do
     escaped =
       s
@@ -242,14 +296,21 @@ defmodule ZtlpGateway.StructuredAudit do
     "\"" <> escaped <> "\""
   end
 
-  # Comment #7: Exclude structs from the generic map encoder.
+  # Comment #7 (PR #230 r8): Exclude structs from the generic map encoder.
   # A struct without an Enumerable implementation matches this map clause, then raises in Enum.map.
   # Guard with `not is_struct(map)` so structs reach the existing encode_json(other) fallback.
+  # Comment #3 (PR #230 r8): Convert non-atom, non-binary map keys with inspect/1 (not to_string/1).
   def encode_json(map) when is_map(map) and not is_struct(map) do
     pairs =
       map
       |> Enum.map(fn {k, v} ->
-        key = if is_atom(k), do: Atom.to_string(k), else: to_string(k)
+        key =
+          cond do
+            is_atom(k) -> Atom.to_string(k)
+            is_binary(k) -> k
+            true -> inspect(k)
+          end
+
         encode_json(key) <> ":" <> encode_json(v)
       end)
       |> Enum.join(",")
@@ -264,7 +325,9 @@ defmodule ZtlpGateway.StructuredAudit do
 
   def encode_json(other), do: encode_json(inspect(other))
 
-  # Helper: escape all U+0000–U+001F control characters that aren't already handled
+  # Comment #5 (PR #230 r8): Preserve UTF-8 when rebuilding each codepoint.
+  # String.to_charlist/1 at line 271 produces Unicode codepoints, but `<<c>>` writes
+  # only the low 8 bits. Use `<<c::utf8>>` to correctly encode multi-byte codepoints.
   defp escape_control_chars(str) do
     # Split into codepoints and escape any that are < 0x20 (except those already handled above)
     str
@@ -276,7 +339,8 @@ defmodule ZtlpGateway.StructuredAudit do
           :io_lib.format("\\u~4.16.0B", [c]) |> IO.iodata_to_binary()
 
         true ->
-          <<c>>
+          # Comment #5 (PR #230 r8): Use <<c::utf8>> instead of <<c>> to preserve multi-byte Unicode.
+          <<c::utf8>>
       end
     end)
     |> IO.iodata_to_binary()

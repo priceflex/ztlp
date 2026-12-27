@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Check that a string contains no C0 control characters (U+0000–U+001F),
 /// DEL (U+007F), or C1 control characters (U+0080–U+009F).
@@ -164,6 +164,11 @@ impl AuditEvent {
             }
         }
 
+        // Comment #8 (PR #230 r8): Validate schema_version == 1 (already done above, but
+        // ensure consistency with Elixir validate_event/1).
+        // Comment #9 (PR #230 r8): Validate timestamp format (non-empty, ISO 8601 UTC)
+        // already done above.
+
         Ok(())
     }
 }
@@ -179,6 +184,27 @@ pub struct JsonFileSink {
     path: PathBuf,
     max_bytes: usize,
     file: Mutex<File>,
+    // Comment #9 (PR #230 r8): Serialize length observation, append, and rollback across writers.
+    // Use a process-wide file lock to coordinate concurrent JsonFileSink instances targeting the same path.
+    file_lock: Arc<Mutex<()>>,
+}
+
+/// Global registry of file locks keyed by canonicalized path.
+/// Ensures all JsonFileSink instances targeting the same path share one mutex.
+fn get_file_lock(path: &Path) -> Arc<Mutex<()>> {
+    // Canonicalize to handle symlinks and relative paths
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+
+    static FILE_LOCKS: OnceLock<Mutex<std::collections::HashMap<PathBuf, Arc<Mutex<()>>>>> =
+        OnceLock::new();
+    let locks = FILE_LOCKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+
+    // Guard against poisoned lock (should not happen in normal operation)
+    let mut locks = locks.lock().unwrap_or_else(|e| e.into_inner());
+    locks
+        .entry(canonical)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
 }
 
 impl JsonFileSink {
@@ -195,31 +221,33 @@ impl JsonFileSink {
             .open(&path)
             .map_err(|e| format!("Failed to open audit log file: {}", e))?;
 
+        // Comment #9 (PR #230 r8): Retrieve the shared file lock for this path.
+        let file_lock = get_file_lock(&path);
+
         Ok(Self {
             path,
             max_bytes,
             file: Mutex::new(file),
+            file_lock,
         })
     }
 
-    /// Check file size and rotate if needed (placeholder for future rotation).
-    fn check_size(&self, file: &File) -> io::Result<()> {
+    /// Check file size and reject oversized records before writing.
+    fn check_size(&self, file: &File, record_len: usize) -> io::Result<()> {
         if self.max_bytes == 0 {
             return Ok(());
         }
 
         let metadata = file.metadata()?;
-        if metadata.len() as usize > self.max_bytes {
-            // Comment #3/#10: File-size limits do nothing — enforce the limit
-            // before writing by returning an error. Future: implement rotation.
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!(
-                    "audit log file size {} exceeds max_bytes {}",
-                    metadata.len(),
-                    self.max_bytes
-                ),
-            ));
+        let current_size = metadata.len() as usize;
+
+        // Comment #2/#10 (PR #230 r8): Check current size + record length BEFORE writing.
+        // If the record does not fit, return an error without modifying the file.
+        if current_size + record_len > self.max_bytes {
+            return Err(io::Error::other(format!(
+                "audit log record would exceed max_bytes: current {} + record {} > max {}",
+                current_size, record_len, self.max_bytes
+            )));
         }
 
         Ok(())
@@ -236,19 +264,26 @@ impl AuditSink for JsonFileSink {
     fn emit(&self, event: &AuditEvent) -> Result<(), String> {
         event.validate()?;
 
+        // Comment #9 (PR #230 r8): Serialize length observation, append, and rollback
+        // across all JsonFileSink instances targeting the same path.
+        let _file_guard = self
+            .file_lock
+            .lock()
+            .map_err(|e| format!("Failed to acquire file lock: {}", e))?;
+
         let mut file = self
             .file
             .lock()
             .map_err(|e| format!("Failed to lock audit file: {}", e))?;
 
-        self.check_size(&file)
+        let json_line = event.to_json_line();
+        let record_len = json_line.len();
+
+        // Comment #2/#10 (PR #230 r8): Check current size + record length BEFORE writing.
+        self.check_size(&file, record_len)
             .map_err(|e| format!("Failed to check file size: {}", e))?;
 
-        let json_line = event.to_json_line();
-        let record_len = json_line.as_bytes().len();
-
-        // Comment #11: Recover partial records before accepting further appends.
-        // If a previous write was interrupted, truncate back to the original length.
+        // Comment #9 (PR #230 r8): Record length BEFORE append for rollback on write error.
         let pre_write_len = file
             .metadata()
             .map_err(|e| format!("Failed to get file metadata: {}", e))?
@@ -256,34 +291,27 @@ impl AuditSink for JsonFileSink {
 
         let result = file.write_all(json_line.as_bytes());
         if let Err(ref e) = result {
-            // Recovery: truncate back to original length to avoid partial records
-            file.set_len(pre_write_len as u64).map_err(|re| {
-                format!(
-                    "Failed to truncate after write error ({}): recovery failed: {}",
-                    e, re
-                )
-            })?;
+            // Comment #9 (PR #230 r8): Recovery — truncate back to original length ONLY if we
+            // actually wrote partial bytes. With the file lock held, no other instance can append
+            // between our length observation and rollback, so this is safe.
+            if file
+                .metadata()
+                .map_err(|e| format!("Failed to get file metadata for rollback: {}", e))?
+                .len() as usize
+                > pre_write_len
+            {
+                file.set_len(pre_write_len as u64).map_err(|re| {
+                    format!(
+                        "Failed to truncate after write error ({}): recovery failed: {}",
+                        e, re
+                    )
+                })?;
+            }
             return Err(format!("Failed to write audit event: {}", e));
         }
 
         file.flush()
             .map_err(|e| format!("Failed to flush audit file: {}", e))?;
-
-        // Comment #3/#10: Enforce max_bytes before next append
-        // (already checked above, but verify final size)
-        if self.max_bytes > 0 {
-            let final_len = file
-                .metadata()
-                .map_err(|e| format!("Failed to get final file size: {}", e))?
-                .len() as usize;
-            if final_len > self.max_bytes {
-                // File exceeds limit - truncate to enforce max
-                file.set_len(self.max_bytes as u64)
-                    .map_err(|e| format!("Failed to truncate to max_bytes: {}", e))?;
-                file.flush()
-                    .map_err(|e| format!("Failed to flush after truncation: {}", e))?;
-            }
-        }
 
         Ok(())
     }
@@ -560,7 +588,8 @@ mod tests {
 
     #[test]
     fn test_unicode_names_in_actor() {
-        // Comment #1/#5: Unicode names should work (not crash)
+        // Comment #1/#5 (PR #230 r8): Unicode names should work (not crash).
+        // The <<c::utf8>> fix in the Elixir encoder preserves multi-byte codepoints.
         let event = AuditEvent::new("proto", "enroll", "info").with_actor("josé");
         assert!(event.validate().is_ok());
 
@@ -573,7 +602,9 @@ mod tests {
 
     #[test]
     fn test_del_and_c1_control_chars_rejected() {
-        // Comment #5: reject DEL (0x7F) and C1 control chars (0x80-0x9F)
+        // Comment #5 (PR #230 r8): reject DEL (0x7F) and C1 control chars (0x80-0x9F).
+        // Note: String.to_charlist/1 raises on invalid UTF-8, so we guard with String.valid?/1
+        // in the Elixir encoder. In Rust, str is guaranteed valid UTF-8 by the type system.
         let event = AuditEvent::new("proto", "enroll", "info").with_actor("user\x7Fname");
         assert!(event.validate().is_err());
 
@@ -589,7 +620,7 @@ mod tests {
         use std::io::Write;
         use tempfile::NamedTempFile;
 
-        // Comment #3/#10: enforce max_bytes
+        // Comment #2/#10 (PR #230 r8): Reject oversized records BEFORE writing.
         let temp = NamedTempFile::new().unwrap();
         let path = temp.path();
 
@@ -602,10 +633,47 @@ mod tests {
         let sink = JsonFileSink::new(path, 10).unwrap();
         let event = AuditEvent::new("proto", "test", "info");
 
-        // Should fail because file already exceeds max_bytes
+        // Should fail because the record would exceed max_bytes
         let result = sink.emit(&event);
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("exceeds max_bytes"));
+        assert!(result.unwrap_err().contains("would exceed max_bytes"));
+
+        // Verify file was NOT modified (comment #10: return error without changing the file)
+        let content = std::fs::read(path).unwrap();
+        assert_eq!(content, b"initial data that exceeds limit");
+    }
+
+    #[test]
+    fn test_max_bytes_zero_is_unlimited() {
+        use tempfile::NamedTempFile;
+
+        // Comment #10 (PR #230 r8): Preserve unlimited output when max_bytes == 0.
+        let temp = NamedTempFile::new().unwrap();
+        let sink = JsonFileSink::new(temp.path(), 0).unwrap();
+
+        for i in 0..100 {
+            let event = AuditEvent::new("proto", "test", "info").with_actor(format!("actor-{}", i));
+            assert!(sink.emit(&event).is_ok());
+        }
+    }
+
+    #[test]
+    fn test_record_exactly_at_max_bytes_allowed() {
+        use tempfile::NamedTempFile;
+
+        // Comment #10 (PR #230 r8): A record that fits exactly is allowed.
+        let temp = NamedTempFile::new().unwrap();
+        let path = temp.path();
+
+        // Create a sink with a known max_bytes
+        let event = AuditEvent::new("proto", "test", "info");
+        let record_len = event.to_json_line().len();
+
+        let sink = JsonFileSink::new(path, record_len).unwrap();
+        assert!(sink.emit(&event).is_ok());
+
+        // Next record should fail (file now has 1 record, adding another would exceed)
+        assert!(sink.emit(&event).is_err());
     }
 
     #[test]

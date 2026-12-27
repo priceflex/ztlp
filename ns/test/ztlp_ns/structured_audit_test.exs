@@ -5,11 +5,12 @@ defmodule ZtlpNs.StructuredAuditTest do
 
   describe "audit/3" do
     test "emits enroll event with schema_version 1" do
-      event = StructuredAudit.build_event("enroll", "info",
-        actor: "device-001@zone.ztlp",
-        target: "cert-authority",
-        outcome: "success"
-      )
+      event =
+        StructuredAudit.build_event("enroll", "info",
+          actor: "device-001@zone.ztlp",
+          target: "cert-authority",
+          outcome: "success"
+        )
 
       assert event.schema_version == 1
       assert event.component == "ns"
@@ -21,10 +22,11 @@ defmodule ZtlpNs.StructuredAuditTest do
     end
 
     test "emits auth_fail event with warn severity" do
-      event = StructuredAudit.build_event("auth_fail", "warn",
-        actor: "unknown@peer.ztlp",
-        outcome: "rejected"
-      )
+      event =
+        StructuredAudit.build_event("auth_fail", "warn",
+          actor: "unknown@peer.ztlp",
+          outcome: "rejected"
+        )
 
       assert event.schema_version == 1
       assert event.event_type == "auth_fail"
@@ -34,11 +36,12 @@ defmodule ZtlpNs.StructuredAuditTest do
     end
 
     test "emits policy_deny event" do
-      event = StructuredAudit.build_event("policy_deny", "warn",
-        actor: "client@node.ztlp",
-        target: "restricted-service.ztlp",
-        outcome: "denied"
-      )
+      event =
+        StructuredAudit.build_event("policy_deny", "warn",
+          actor: "client@node.ztlp",
+          target: "restricted-service.ztlp",
+          outcome: "denied"
+        )
 
       assert event.schema_version == 1
       assert event.event_type == "policy_deny"
@@ -47,11 +50,12 @@ defmodule ZtlpNs.StructuredAuditTest do
     end
 
     test "emits revoke event" do
-      event = StructuredAudit.build_event("revoke", "info",
-        actor: "admin@ns.ztlp",
-        target: "device-001@zone.ztlp",
-        outcome: "revoked"
-      )
+      event =
+        StructuredAudit.build_event("revoke", "info",
+          actor: "admin@ns.ztlp",
+          target: "device-001@zone.ztlp",
+          outcome: "revoked"
+        )
 
       assert event.schema_version == 1
       assert event.event_type == "revoke"
@@ -66,9 +70,10 @@ defmodule ZtlpNs.StructuredAuditTest do
     end
 
     test "includes optional details map" do
-      event = StructuredAudit.build_event("enroll", "info",
-        details: %{method: "noise_xx", handshake_ms: 299}
-      )
+      event =
+        StructuredAudit.build_event("enroll", "info",
+          details: %{method: "noise_xx", handshake_ms: 299}
+        )
 
       assert event.details == %{method: "noise_xx", handshake_ms: 299}
     end
@@ -76,9 +81,7 @@ defmodule ZtlpNs.StructuredAuditTest do
 
   describe "validate_event/1" do
     test "validates valid event" do
-      event = StructuredAudit.build_event("enroll", "info",
-        actor: "user@example.ztlp"
-      )
+      event = StructuredAudit.build_event("enroll", "info", actor: "user@example.ztlp")
 
       assert StructuredAudit.validate_event(event) == :ok
     end
@@ -91,18 +94,14 @@ defmodule ZtlpNs.StructuredAuditTest do
     end
 
     test "rejects control chars in actor" do
-      event = StructuredAudit.build_event("enroll", "info",
-        actor: "user\nname"
-      )
+      event = StructuredAudit.build_event("enroll", "info", actor: "user\nname")
 
       assert {:error, "actor contains control characters"} =
                StructuredAudit.validate_event(event)
     end
 
     test "rejects control chars in target" do
-      event = StructuredAudit.build_event("enroll", "info",
-        target: "target\r"
-      )
+      event = StructuredAudit.build_event("enroll", "info", target: "target\r")
 
       assert {:error, "target contains control characters"} =
                StructuredAudit.validate_event(event)
@@ -178,10 +177,11 @@ defmodule ZtlpNs.StructuredAuditTest do
       log_path = Path.join(tmp_dir, "audit.log")
       System.put_env("ZTLP_AUDIT_LOG_PATH", log_path)
 
-      event = StructuredAudit.build_event("enroll", "info",
-        actor: "device-001@zone.ztlp",
-        outcome: "success"
-      )
+      event =
+        StructuredAudit.build_event("enroll", "info",
+          actor: "device-001@zone.ztlp",
+          outcome: "success"
+        )
 
       assert StructuredAudit.emit_to_file(event) == :ok
 
@@ -229,50 +229,98 @@ defmodule ZtlpNs.StructuredAuditTest do
                StructuredAudit.audit("test", "invalid")
     end
   end
+
   describe "regression tests for PR #230 review comments" do
-    # Comment #1/#5: Unicode names should not crash
+    # Comment #1/#5 (PR #230 r8): Unicode names should not crash.
+    # Tests assert :ok return value; the encoding itself is covered by the
+    # <<c::utf8>> fix in escape_control_chars/1.
     test "accepts unicode actor names" do
       assert StructuredAudit.audit("enroll", "info", actor: "josé") == :ok
       assert StructuredAudit.audit("enroll", "info", actor: "Müller") == :ok
       assert StructuredAudit.audit("enroll", "info", actor: "日本語") == :ok
     end
 
+    # Comment #5 (PR #230 r8): Assert that Unicode round-trips through JSON encoding.
+    test "preserves unicode in encoded JSON" do
+      event = StructuredAudit.build_event("enroll", "info", details: %{name: "josé"})
+      json = StructuredAudit.encode_json(event)
+      # The encoded JSON should contain the valid UTF-8 representation of "josé"
+      assert json =~ ~s("name":"josé")
+      # Verify it's valid UTF-8 (String.valid?/1 would raise if not)
+      assert String.valid?(json)
+    end
+
     # Comment #2/#6: Control characters should be escaped in JSON
     test "escapes control characters in details" do
-      event = StructuredAudit.build_event("enroll", "info",
-        details: %{message: <<0>>}
-      )
+      event = StructuredAudit.build_event("enroll", "info", details: %{message: <<0>>})
 
       json = StructuredAudit.encode_json(event)
       refute json =~ <<0>>
       assert json =~ "\\u0000"
     end
 
-    # Comment #4: File errors should not skip Logger
+    # Comment #4 (PR #230 r8): File errors should not skip Logger.
+    # Capture Logger output and assert it contains the audit event.
     @tag :tmp_dir
     test "attempts logger even when file write fails", %{tmp_dir: tmp_dir} do
       # Point to a path with a nonexistent directory component to force file write failure
       bad_path = Path.join([tmp_dir, "nonexistent_dir", "audit.log"])
       System.put_env("ZTLP_AUDIT_LOG_PATH", bad_path)
 
-      # Per comment #4: both sinks are attempted independently. The Logger
-      # sink still records the event; the file error is surfaced afterward.
-      result = StructuredAudit.audit("enroll", "info", actor: "test")
-      assert {:error, msg} = result
-      assert msg =~ "failed to write audit log"
+      # Capture Logger output to verify the event was logged even though the file write failed.
+      # Per comment #4: both sinks are attempted independently; the Logger sink still records
+      # the event, and the file error is surfaced afterward.
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          result = StructuredAudit.audit("enroll", "info", actor: "test")
+          assert {:error, msg} = result
+          assert msg =~ "failed to write audit log"
+        end)
+
+      assert log =~ ~s("event_type":"enroll")
+      assert log =~ ~s("actor":"test")
 
       System.delete_env("ZTLP_AUDIT_LOG_PATH")
     end
 
-    # Comment #7: Structs should not crash the map encoder
+    # Comment #7 (PR #230 r8): Structs should not crash the map encoder.
+    # Use an actual struct (without Enumerable) to prove the `not is_struct` guard works.
     test "handles structs in details without crashing" do
-      # Create a struct-like map (without Enumerable impl)
-      event = StructuredAudit.build_event("enroll", "info",
-        details: %{key: "value"}
-      )
+      # %URI{} is a struct without Enumerable implementation
+      uri_struct = %URI{path: "/audit", scheme: "https"}
+      event = StructuredAudit.build_event("enroll", "info", details: %{uri: uri_struct})
 
-      # This should not raise
-      assert StructuredAudit.encode_json(event) =~ "key"
+      # This should not raise; the struct should be encoded via the inspect/1 fallback
+      assert StructuredAudit.encode_json(event) =~ "uri"
+    end
+
+    # Comment #8 (PR #230 r8): Reject non-string actor, target, outcome before sinks.
+    test "rejects non-string actor, target, outcome" do
+      event = StructuredAudit.build_event("enroll", "info", actor: 42)
+      assert {:error, "actor must be a string or nil"} = StructuredAudit.validate_event(event)
+
+      event = StructuredAudit.build_event("enroll", "info", target: 3.14)
+      assert {:error, "target must be a string or nil"} = StructuredAudit.validate_event(event)
+
+      event = StructuredAudit.build_event("enroll", "info", outcome: %{key: "value"})
+      assert {:error, "outcome must be a string or nil"} = StructuredAudit.validate_event(event)
+    end
+
+    # Comment #4 (PR #230 r8): Reject invalid UTF-8 instead of raising.
+    test "rejects invalid UTF-8 in actor, target, outcome, and details" do
+      event = StructuredAudit.build_event("enroll", "info", actor: <<255, 254, 253>>)
+      assert {:error, "actor must be valid UTF-8"} = StructuredAudit.validate_event(event)
+
+      event = StructuredAudit.build_event("enroll", "info", target: <<128, 129>>)
+      assert {:error, "target must be valid UTF-8"} = StructuredAudit.validate_event(event)
+
+      event = StructuredAudit.build_event("enroll", "info", outcome: <<200, 201, 202>>)
+      assert {:error, "outcome must be valid UTF-8"} = StructuredAudit.validate_event(event)
+
+      event =
+        StructuredAudit.build_event("enroll", "info", details: %{peer_id: <<255, 254, 253>>})
+
+      assert {:error, "details must contain valid UTF-8"} = StructuredAudit.validate_event(event)
     end
 
     # Comment #1/#5: DEL and C1 control chars should be rejected

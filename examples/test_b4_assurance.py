@@ -7,22 +7,27 @@ from the enrollment packet correctly.
 import sys
 import unittest
 from unittest.mock import patch, MagicMock
-
-# Add examples to path
-sys.path.insert(0, '/home/trs/ztlp-wt-fix-b4/examples/whoami')
-sys.path.insert(0, '/home/trs/ztlp-wt-fix-b4/examples/gateway-auth-poc')
-
-# Import the modules
+from pathlib import Path
 import importlib.util
 
+# Build paths relative to this test file's location (not absolute worktree paths)
+_examples_dir = Path(__file__).resolve().parent
+_whoami_app_path = _examples_dir / 'whoami' / 'app.py'
+_gateway_app_path = _examples_dir / 'gateway-auth-poc' / 'app.py'
+
+# Add examples to path
+sys.path.insert(0, str(_examples_dir / 'whoami'))
+sys.path.insert(0, str(_examples_dir / 'gateway-auth-poc'))
+
+# Import the modules
 # Load whoami app
-spec_whoami = importlib.util.spec_from_file_location("whoami_app", "/home/trs/ztlp-wt-fix-b4/examples/whoami/app.py")
+spec_whoami = importlib.util.spec_from_file_location("whoami_app", str(_whoami_app_path))
 whoami_app = importlib.util.module_from_spec(spec_whoami)
 sys.modules['whoami_app'] = whoami_app
 spec_whoami.loader.exec_module(whoami_app)
 
 # Load gateway-auth-poc app
-spec_gateway = importlib.util.spec_from_file_location("gateway_app", "/home/trs/ztlp-wt-fix-b4/examples/gateway-auth-poc/app.py")
+spec_gateway = importlib.util.spec_from_file_location("gateway_app", str(_gateway_app_path))
 gateway_app = importlib.util.module_from_spec(spec_gateway)
 sys.modules['gateway_app'] = gateway_app
 spec_gateway.loader.exec_module(gateway_app)
@@ -32,24 +37,28 @@ class TestB4AssuranceWireStrings(unittest.TestCase):
     """Test that both apps parse the canonical wire strings from proto/enrollment."""
     
     def test_whoami_displays_assurance_fields(self):
-        """whoami should display the assurance and key_source fields from the gateway response."""
-        # Mock the gateway response with B-4 fields
-        mock_response = MagicMock()
-        mock_response.headers = {
-            'X-ZTLP-NodeID': 'test-node-123',
-            'X-ZTLP-Zone': 'example.ztlp',
-            'X-ZTLP-Assurance': 'secure_enclave',
-            'X-ZTLP-Key-Source': 'secure-enclave',
-            'X-ZTLP-Key-Assurance-Mode': 'hw',
+        """whoami should read the assurance field from the signed gateway headers."""
+        # B-4: exercise whoami_app.verify() directly — the old test only
+        # echoed headers it placed in a mock, so it passed even if whoami
+        # stopped reading assurance entirely (Greptile #6).
+        headers = {
+            "X-ZTLP-authenticated": "1",
+            "X-ZTLP-admin-email": "user@example.com",
+            "X-ZTLP-device-name": "test-device",
+            "X-ZTLP-zone": "example.ztlp",
+            "X-ZTLP-group": "staff",
+            "X-ZTLP-assurance": "secure_enclave",
+            "X-ZTLP-audience": "whoami.example.com",
+            "X-ZTLP-timestamp": "2026-12-27T00:00:00Z",
         }
-        mock_response.status_code = 200
-        mock_response.text = '{"node_id": "test-node-123"}'
-        
-        with patch('requests.get', return_value=mock_response):
-            # The whoami app should parse and display these fields
-            # We're just testing that the fields are present in the response
-            self.assertEqual(mock_response.headers['X-ZTLP-Assurance'], 'secure_enclave')
-            self.assertEqual(mock_response.headers['X-ZTLP-Key-Source'], 'secure-enclave')
+        out = whoami_app.verify(headers)
+        self.assertEqual(out["assurance"], "secure_enclave")
+        self.assertEqual(out["zone"], "example.ztlp")
+        self.assertTrue(out["via_ztlp"])
+        # And the device-bound / hardware spellings flow through verbatim too.
+        for wire in ("device-bound", "hardware", "tpm", "software", "unknown"):
+            out = whoami_app.verify(dict(headers, **{"X-ZTLP-assurance": wire}))
+            self.assertEqual(out["assurance"], wire)
     
     def test_gateway_auth_poc_parse_assurance_level(self):
         """gateway-auth-poc should parse canonical wire strings to levels."""

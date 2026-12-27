@@ -295,6 +295,7 @@ pub async fn enroll_with_token(
     let mut encrypted = false;
     let mut eph_pub = [0u8; 32];
     let mut eph_scalar = [0u8; 32];
+    let ns_key = token.ns_key.unwrap_or([0u8; 32]);
     let packet = match token.ns_key {
         Some(ns_key) => {
             let (pkt, pub_, scalar) = crate::enroll_crypto::seal_encrypted_enroll_request(
@@ -324,42 +325,118 @@ pub async fn enroll_with_token(
             )
             .into());
         }
-        if should_retry_enroll_without_signing_key(&buf[..*len]) {
-            // Older NS: enroll with the legacy request (no automatic renewal).
-            // B-4: the retry drops the signing key AND the assurance/key_source
-            // fields — an NS that answers 0x08 0x06 to the signing-key
-            // extension cannot parse the v0.42 trailing fields either.
-            let legacy_body = build_enroll_packet(
-                &token_bin,
-                pubkey_bytes,
-                node_id_bytes,
-                &full_name,
-                addr_str,
-                None,
-                None,
-                None,
-            );
-            let legacy = if encrypted {
-                let (pkt, pub_, scalar) = crate::enroll_crypto::seal_encrypted_enroll_request(
-                    &mut rand::thread_rng(),
-                    &legacy_body,
-                    &token.ns_key.unwrap(),
-                )?;
-                eph_pub = pub_;
-                eph_scalar = scalar;
-                pkt
-            } else {
-                [&[0x07u8][..], &legacy_body].concat()
-            };
-            sock.send_to(&legacy, ns_addr).await?;
-            reply = timeout(Duration::from_secs(10), sock.recv_from(&mut buf)).await;
-            // SEC-176: validate the retry reply's sender too.
-            if let Ok(Ok((_, sender))) = &reply {
-                if sender != &ns_addr {
-                    return Err(format!(
-                        "enrollment retry reply from unexpected sender {sender}, expected {ns_addr}"
-                    )
-                    .into());
+        // SEC-226 / B-4: for the encrypted channel the 0x08 0x06 error
+        // arrives wrapped in an 0x27 ENCRYPTED_ENROLL_RESPONSE. Decrypt the
+        // reply BEFORE deciding whether to retry, or the plaintext check
+        // below never fires and the legacy fallback is dead on arrival.
+        let decrypted: Option<Vec<u8>> = if encrypted {
+            match &reply {
+                Ok(Ok((len, _))) => crate::enroll_crypto::open_encrypted_enroll_response(
+                    &buf[..*len],
+                    &eph_pub,
+                    &eph_scalar,
+                    &ns_key,
+                )
+                .ok(),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let check_body: &[u8] = match decrypted {
+            Some(ref d) => d.as_slice(),
+            None => {
+                &buf[..reply
+                    .as_ref()
+                    .map(|r| r.as_ref().map(|(l, _)| *l).unwrap_or(0))
+                    .unwrap_or(0)]
+            }
+        };
+        if should_retry_enroll_without_signing_key(check_body) {
+            // The NS answered 0x08 0x06 (invalid format) — it does not know
+            // one of the trailing extensions. Retry with progressive
+            // downgrade so a partially-modern server still yields a
+            // renewable record:
+            //   1. v0.35.19 format — signing key only (no assurance/key_source).
+            //      Servers that understand signing_public_key but not the B-4
+            //      trailing fields land here, and the KEY record keeps the
+            //      signing key so the agent CAN renew (B-4 review fix: the
+            //      old retry dropped the signing key too, producing records
+            //      that silently expired).
+            //   2. Legacy format — neither extension.
+            let first_retry: Option<&[u8; 32]> = Some(&signing_pubkey);
+            for retry_body in [
+                build_enroll_packet(
+                    &token_bin,
+                    pubkey_bytes,
+                    node_id_bytes,
+                    &full_name,
+                    addr_str,
+                    first_retry,
+                    None,
+                    None,
+                ),
+                build_enroll_packet(
+                    &token_bin,
+                    pubkey_bytes,
+                    node_id_bytes,
+                    &full_name,
+                    addr_str,
+                    None,
+                    None,
+                    None,
+                ),
+            ] {
+                let legacy = if encrypted {
+                    let (pkt, pub_, scalar) = crate::enroll_crypto::seal_encrypted_enroll_request(
+                        &mut rand::thread_rng(),
+                        &retry_body,
+                        &ns_key,
+                    )?;
+                    eph_pub = pub_;
+                    eph_scalar = scalar;
+                    pkt
+                } else {
+                    [&[0x07u8][..], &retry_body].concat()
+                };
+                sock.send_to(&legacy, ns_addr).await?;
+                reply = timeout(Duration::from_secs(10), sock.recv_from(&mut buf)).await;
+                // SEC-176: validate the retry reply's sender too.
+                if let Ok(Ok((_, sender))) = &reply {
+                    if sender != &ns_addr {
+                        return Err(format!(
+                            "enrollment retry reply from unexpected sender {sender}, expected {ns_addr}"
+                        )
+                        .into());
+                    }
+                }
+                // Only escalate to the next (more aggressive) downgrade when
+                // THIS reply is again an invalid-format error; a 0x08 0x00
+                // success or a real error must stop the loop.
+                let body = if encrypted {
+                    match &reply {
+                        Ok(Ok((len, _))) => {
+                            match crate::enroll_crypto::open_encrypted_enroll_response(
+                                &buf[..*len],
+                                &eph_pub,
+                                &eph_scalar,
+                                &ns_key,
+                            ) {
+                                Ok(d) => d,
+                                Err(_) => vec![],
+                            }
+                        }
+                        _ => vec![],
+                    }
+                } else {
+                    buf[..reply
+                        .as_ref()
+                        .map(|r| r.as_ref().map(|(l, _)| *l).unwrap_or(0))
+                        .unwrap_or(0)]
+                        .to_vec()
+                };
+                if !should_retry_enroll_without_signing_key(&body) {
+                    break;
                 }
             }
         }
@@ -1926,6 +2003,11 @@ mod tests {
         // Coarse legacy values pass through
         assert_eq!(normalize_assurance_wire("hardware"), "hardware");
         assert_eq!(normalize_assurance_wire("unknown"), "unknown");
+
+        // B-4: admin "device-bound" wire string (level 3, published by
+        // Records.device_data) must survive gateway normalization instead of
+        // collapsing to "unknown".
+        assert_eq!(normalize_assurance_wire("device-bound"), "device-bound");
 
         // Garbage maps to unknown
         assert_eq!(normalize_assurance_wire("garbage"), "unknown");

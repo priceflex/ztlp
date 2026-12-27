@@ -1422,7 +1422,10 @@ defmodule ZtlpNs.Enrollment do
       "1" -> "software"
       v when v in ["2", "3"] -> "tpm"
       "4" -> "yubikey"
-      v when v in ["hardware", "unknown"] -> v
+      # B-4: "device-bound" is the admin Ztlp::Assurance wire string for level 3
+      # (published by Records.device_data); pass it through so hardware-enrolled
+      # devices don't collapse to "unknown" in gateway normalization.
+      v when v in ["hardware", "unknown", "device-bound"] -> v
       _ -> "unknown"
     end
   end

@@ -11695,6 +11695,8 @@ async fn gateway_enroll_exchange(
         name,
         "",
         Some(&signing_pubkey),
+        None,
+        None,
     );
     // SEC-226 (SEC-73 + SEC-89): with a pinned NS key (flag 0x10) the gateway
     // enrollment rides the authenticated encrypted channel (0x26) instead of
@@ -18182,6 +18184,8 @@ mod tests {
                 "whoami.trs.ztlp",
                 "",
                 Some(&id.signing_key().verifying_key().to_bytes()),
+                None,
+                None,
             );
             assert_eq!(enrolls[0], [&[0x07u8][..], &expected].concat());
         }
@@ -19987,7 +19991,7 @@ mod tests {
     fn build_enroll_packet_without_signing_key_is_the_legacy_wire_format() {
         let pk = [7u8; 32];
         let nid = [9u8; 16];
-        let pkt = build_enroll_packet(b"TOK", &pk, &nid, "a.trs.ztlp", "", None);
+        let pkt = build_enroll_packet(b"TOK", &pk, &nid, "a.trs.ztlp", "", None, None, None);
         let expected_len = 2 + 3 + 32 + 16 + 2 + "a.trs.ztlp".len() + 2;
         assert_eq!(pkt.len(), expected_len);
         assert_eq!(
@@ -20002,8 +20006,8 @@ mod tests {
         let pk = [7u8; 32];
         let nid = [9u8; 16];
         let sk = [0xABu8; 32];
-        let legacy = build_enroll_packet(b"TOK", &pk, &nid, "a.trs.ztlp", "", None);
-        let pkt = build_enroll_packet(b"TOK", &pk, &nid, "a.trs.ztlp", "", Some(&sk));
+        let legacy = build_enroll_packet(b"TOK", &pk, &nid, "a.trs.ztlp", "", None, None, None);
+        let pkt = build_enroll_packet(b"TOK", &pk, &nid, "a.trs.ztlp", "", Some(&sk), None, None);
         assert_eq!(&pkt[..legacy.len()], legacy.as_slice());
         assert_eq!(&pkt[legacy.len()..legacy.len() + 2], &[0x00, 0x20]);
         assert_eq!(&pkt[legacy.len() + 2..], &sk);

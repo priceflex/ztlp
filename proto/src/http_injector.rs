@@ -249,7 +249,11 @@ pub struct IdentityBundle {
 ///   `"tpm"` is WRONG (we cannot know the chip), so `"hardware"` maps to
 ///   itself and is reported as unverified by callers that need a level;
 ///   `"software"` and `"unknown"` pass through;
-/// - numeric HW-6 levels (`"1"`.."`"4"`) map to their canonical wire string
+/// - `"device-bound"` (admin Ztlp::Assurance wire for level 3, published by
+///   admin `Records.device_data` and the NS roundtrip) passes through — it
+///   is a legitimate admin-side assurance spelling, and dropping it to
+///   `unknown` made hardware-enrolled devices look unassured in whoami;
+/// - numeric HW-6 levels (`"1"`..`"4"`) map to their canonical wire string
 ///   (1 → software, 2 → tpm, 3 → tpm, 4 → yubikey);
 /// - anything else maps to `"unknown"` (never fabricated).
 ///
@@ -295,8 +299,9 @@ pub fn normalize_assurance_wire(raw: &str) -> String {
     }
     // Coarse legacy vocabulary: pass through verbatim so older backends
     // that switched on "hardware"/"software"/"unknown" keep working.
+    // "device-bound" (admin level-3 wire string) also passes through.
     match trimmed {
-        "hardware" | "software" | "unknown" => trimmed.to_string(),
+        "hardware" | "software" | "unknown" | "device-bound" => trimmed.to_string(),
         _ => "unknown".to_string(),
     }
 }

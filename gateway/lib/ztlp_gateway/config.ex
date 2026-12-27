@@ -94,43 +94,56 @@ defmodule ZtlpGateway.Config do
   end
 
   def get(:policies) do
-    case System.get_env("ZTLP_GATEWAY_POLICIES") do
-      nil ->
-        Application.get_env(:ztlp_gateway, :policies, [])
+    # [PR #223 review #8/#13] When the config watcher has persisted converted
+    # runtime rules (%{service:, allow:} shape — the shape PolicyEngine.init/1
+    # accepts), prefer them over the raw YAML-shaped :policies list. Without
+    # this, a gateway that loaded YAML policies through the watcher and then
+    # restarted PolicyEngine would crash: init/1 pattern-matches
+    # %{service:, allow:} and the stored YAML-shaped maps raise
+    # FunctionClauseError.
+    case Application.fetch_env(:ztlp_gateway, :runtime_policies) do
+      {:ok, runtime_rules} when is_list(runtime_rules) ->
+        runtime_rules
 
-      env ->
-        # Parse entries and group by service. Format is "identity:service",
-        # but BOTH sides can legitimately contain colons: identity patterns
-        # like "role:admin" or "group:techs@zone.ztlp", and service names
-        # like "tcp:443". A naive first-colon or last-colon split breaks
-        # one side or the other (e.g. "role:admin:admin-panel" naively
-        # split on the first colon gives identity="role",
-        # service="admin:admin-panel" -- wrong on both counts).
-        #
-        # Fix: explicitly recognize the "role:" and "group:" identity
-        # prefixes and consume exactly two colon-delimited segments for
-        # those, then treat everything else as the service (which may
-        # itself contain colons, e.g. "tcp:443"). Plain identities
-        # (exact names, "*") just split on the first colon as before.
-        entries =
-          env
-          |> String.split(",", trim: true)
-          |> Enum.map(&parse_policy_entry/1)
-          |> Enum.reject(&is_nil/1)
+      _ ->
+        case System.get_env("ZTLP_GATEWAY_POLICIES") do
+          nil ->
+            Application.get_env(:ztlp_gateway, :policies, [])
 
-        # Group by service and build policy rules
-        entries
-        |> Enum.group_by(fn {svc, _} -> svc end, fn {_, id} -> id end)
-        |> Enum.map(fn {service, identities} ->
-          allow =
-            if Enum.member?(identities, "*") do
-              :all
-            else
-              identities
-            end
+          env ->
+            # Parse entries and group by service. Format is "identity:service",
+            # but BOTH sides can legitimately contain colons: identity patterns
+            # like "role:admin" or "group:techs@zone.ztlp", and service names
+            # like "tcp:443". A naive first-colon or last-colon split breaks
+            # one side or the other (e.g. "role:admin:admin-panel" naively
+            # split on the first colon gives identity="role",
+            # service="admin:admin-panel" -- wrong on both counts).
+            #
+            # Fix: explicitly recognize the "role:" and "group:" identity
+            # prefixes and consume exactly two colon-delimited segments for
+            # those, then treat everything else as the service (which may
+            # itself contain colons, e.g. "tcp:443"). Plain identities
+            # (exact names, "*") just split on the first colon as before.
+            entries =
+              env
+              |> String.split(",", trim: true)
+              |> Enum.map(&parse_policy_entry/1)
+              |> Enum.reject(&is_nil/1)
 
-          %{service: service, allow: allow}
-        end)
+            # Group by service and build policy rules
+            entries
+            |> Enum.group_by(fn {svc, _} -> svc end, fn {_, id} -> id end)
+            |> Enum.map(fn {service, identities} ->
+              allow =
+                if Enum.member?(identities, "*") do
+                  :all
+                else
+                  identities
+                end
+
+              %{service: service, allow: allow}
+            end)
+        end
     end
   end
 

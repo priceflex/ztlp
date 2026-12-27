@@ -5,11 +5,39 @@ defmodule ZtlpGateway.PolicyHotReloadTest do
 
   @moduletag :config_watcher
 
+  # App env keys the tests mutate through ConfigWatcher / apply_to_app_env.
+  # [PR #223 review #12] Snapshot these in setup and restore them in on_exit
+  # so tests do not leak settings (`:port`, `:backends`, YAML-shaped
+  # `:policies`, `:runtime_policies`) into later tests — without restore,
+  # suite results depend on execution order.
+  @tracked_env_keys [
+    :port,
+    :backends,
+    :policies,
+    :runtime_policies,
+    :default_policy,
+    :zone,
+    :relay,
+    :stun,
+    :nat,
+    :admin_users,
+    :log_level
+  ]
+
   setup do
     # Clean up any existing rules
     for {svc, _} <- PolicyEngine.rules() do
       PolicyEngine.delete_rule(svc)
     end
+
+    # Snapshot application settings (value == nil means "key was absent").
+    original_env =
+      Map.new(@tracked_env_keys, fn key ->
+        {key, Application.get_env(:ztlp_gateway, key)}
+      end)
+
+    original_rules =
+      Map.new(PolicyEngine.rules(), fn {svc, allow} -> {svc, allow} end)
 
     # Create temp directory for config files
     tmp_dir = Path.join(System.tmp_dir!(), "ztlp_policy_hot_reload_test_#{:rand.uniform(1_000_000)}")
@@ -18,9 +46,23 @@ defmodule ZtlpGateway.PolicyHotReloadTest do
 
     on_exit(fn ->
       File.rm_rf!(tmp_dir)
-      # Clean up rules after test
+
+      # Restore application settings (delete keys that were absent before).
+      for {key, value} <- original_env do
+        if is_nil(value) do
+          Application.delete_env(:ztlp_gateway, key)
+        else
+          Application.put_env(:ztlp_gateway, key, value)
+        end
+      end
+
+      # Clean up rules after test and restore the original rule set.
       for {svc, _} <- PolicyEngine.rules() do
         PolicyEngine.delete_rule(svc)
+      end
+
+      for {svc, allow} <- original_rules do
+        PolicyEngine.put_rule(svc, allow)
       end
     end)
 
@@ -30,7 +72,7 @@ defmodule ZtlpGateway.PolicyHotReloadTest do
   describe "convert_policies/1" do
     test "converts wildcard zone to :all" do
       policies = [%{zone: "*", action: :allow, backends: ["web", "api"]}]
-      result = PolicyHotReload.convert_policies(policies)
+      assert {:ok, result} = PolicyHotReload.convert_policies(policies)
 
       assert length(result) == 2
       assert %{service: "web", allow: :all} in result
@@ -39,7 +81,7 @@ defmodule ZtlpGateway.PolicyHotReloadTest do
 
     test "converts specific zone to allow list" do
       policies = [%{zone: "*.ops.ztlp", action: :allow, backends: ["ssh"]}]
-      result = PolicyHotReload.convert_policies(policies)
+      assert {:ok, result} = PolicyHotReload.convert_policies(policies)
 
       assert length(result) == 1
       assert %{service: "ssh", allow: ["*.ops.ztlp"]} in result
@@ -50,23 +92,72 @@ defmodule ZtlpGateway.PolicyHotReloadTest do
         %{zone: "*.ops.ztlp", action: :allow, backends: ["web"]},
         %{zone: "admin.ztlp", action: :allow, backends: ["ssh"]}
       ]
-      result = PolicyHotReload.convert_policies(policies)
+      assert {:ok, result} = PolicyHotReload.convert_policies(policies)
 
       assert length(result) == 2
       assert %{service: "web", allow: ["*.ops.ztlp"]} in result
       assert %{service: "ssh", allow: ["admin.ztlp"]} in result
     end
 
-    test "skips malformed policies" do
+    test "combines allow patterns for the same service into one rule" do
+      # [PR #223 review #18] Two allow entries targeting the same service
+      # must merge into ONE rule — writing them separately would let the
+      # last write overwrite the other and revoke earlier zones.
+      policies = [
+        %{zone: "*.ops.ztlp", action: :allow, backends: ["web"]},
+        %{zone: "*.dev.ztlp", action: :allow, backends: ["web"]}
+      ]
+      assert {:ok, result} = PolicyHotReload.convert_policies(policies)
+
+      assert length(result) == 1
+      assert %{service: "web", allow: patterns} = hd(result)
+      assert "*.ops.ztlp" in patterns
+      assert "*.dev.ztlp" in patterns
+    end
+
+    test "wildcard zone subsumes other patterns for the service" do
+      policies = [
+        %{zone: "*.ops.ztlp", action: :allow, backends: ["web"]},
+        %{zone: "*", action: :allow, backends: ["web"]}
+      ]
+      assert {:ok, result} = PolicyHotReload.convert_policies(policies)
+
+      assert [%{service: "web", allow: :all}] = result
+    end
+
+    # [PR #223 review #20] A malformed entry must REJECT the whole list —
+    # silently dropping it would delete rules for services the conversion
+    # no longer produced, contradicting the documented promise to keep the
+    # last-known-good policy.
+    test "rejects malformed policies instead of skipping them" do
       policies = [
         %{zone: "*.ops.ztlp", action: :allow, backends: ["web"]},
         %{invalid: true},
         %{zone: "admin.ztlp", action: :allow, backends: ["api"]}
       ]
-      result = PolicyHotReload.convert_policies(policies)
 
-      # Should skip the malformed one and process the valid ones
-      assert length(result) == 2
+      assert {:error, reason} = PolicyHotReload.convert_policies(policies)
+      assert reason =~ "policies[1]"
+    end
+
+    # [PR #223 review #19] Deny entries are valid YAML (validation preserves
+    # action: :deny) but the engine cannot represent them. Dropping a deny
+    # silently is NOT fail-closed (a deny + wildcard allow would become
+    # allow-all), so the conversion must reject the list.
+    test "rejects deny policies instead of silently dropping them" do
+      policies = [
+        %{zone: "blocked.ztlp", action: :deny, backends: ["web"]},
+        %{zone: "*", action: :allow, backends: ["web"]}
+      ]
+
+      assert {:error, reason} = PolicyHotReload.convert_policies(policies)
+      assert reason =~ "deny"
+    end
+
+    test "rejects non-list backends" do
+      policies = [%{zone: "*.ops.ztlp", action: :allow, backends: "web"}]
+      assert {:error, reason} = PolicyHotReload.convert_policies(policies)
+      assert reason =~ "backends"
     end
   end
 
@@ -115,6 +206,23 @@ defmodule ZtlpGateway.PolicyHotReloadTest do
       assert {:ok, _changes} = PolicyHotReload.apply_policies(policies)
       assert PolicyEngine.authorize?("anyone.at.all", "public")
       assert PolicyEngine.authorize?("", "public")
+    end
+
+    # [PR #223 review #20] A malformed list must be rejected BEFORE any
+    # mutation: existing rules stay intact and the caller gets an error.
+    test "rejects malformed list without touching existing rules" do
+      PolicyEngine.put_rule("web", ["*.ops.ztlp"])
+
+      policies = [
+        %{zone: "*.ops.ztlp", action: :allow, backends: ["web"]},
+        "not-a-map"
+      ]
+
+      assert {:error, reason} = PolicyHotReload.apply_policies(policies)
+      assert reason =~ "policies[1]"
+
+      # Existing rule untouched (last-known-good retained)
+      assert PolicyEngine.authorize?("node1.ops.ztlp", "web")
     end
   end
 
@@ -198,6 +306,88 @@ defmodule ZtlpGateway.PolicyHotReloadTest do
       assert match?({:error, _}, result)
 
       # Last-known-good policy must still be in effect (fail-safe)
+      assert PolicyEngine.authorize?("node1.ops.ztlp", "web")
+    end
+
+    # [PR #223 review #16] A duplicate `policies` key must be rejected by the
+    # parser (YAML 1.2 requires unique keys) — otherwise the second key
+    # silently replaces the first and an empty list wipes every rule.
+    test "duplicate policies key is rejected before any rule mutation", %{
+      config_path: config_path
+    } do
+      valid_yaml = """
+      port: 23097
+
+      policies:
+        - zone: "*.ops.ztlp"
+          action: "allow"
+          backends:
+            - "web"
+      """
+
+      File.write!(config_path, valid_yaml)
+
+      start_supervised!(
+        {ConfigWatcher, [config_path: config_path, poll_interval_ms: 60_000, name: ConfigWatcher]}
+      )
+
+      assert PolicyEngine.authorize?("node1.ops.ztlp", "web")
+
+      # Same file with a duplicate `policies` key: the second (empty) list
+      # must NOT be applied — the parser rejects the document.
+      duplicate_yaml = """
+      port: 23098
+
+      policies:
+        - zone: "*.ops.ztlp"
+          action: "allow"
+          backends:
+            - "web"
+      policies: []
+      """
+
+      Process.sleep(100)
+      File.write!(config_path, duplicate_yaml)
+
+      result = ConfigWatcher.reload()
+      assert match?({:error, _}, result)
+
+      # Last-known-good policy retained (fail-safe)
+      assert PolicyEngine.authorize?("node1.ops.ztlp", "web")
+    end
+
+    # [PR #223 review #16b] An omitted `policies` key must NOT trigger a
+    # reload — editing an unrelated key should leave the rules untouched.
+    test "omitted policies key does not clear existing rules", %{config_path: config_path} do
+      valid_yaml = """
+      port: 23097
+
+      policies:
+        - zone: "*.ops.ztlp"
+          action: "allow"
+          backends:
+            - "web"
+      """
+
+      File.write!(config_path, valid_yaml)
+
+      start_supervised!(
+        {ConfigWatcher, [config_path: config_path, poll_interval_ms: 60_000, name: ConfigWatcher]}
+      )
+
+      assert PolicyEngine.authorize?("node1.ops.ztlp", "web")
+
+      # Edit an unrelated key only — no `policies` key in the new file.
+      no_policies_yaml = """
+      port: 23098
+      """
+
+      Process.sleep(100)
+      File.write!(config_path, no_policies_yaml)
+
+      {:ok, _changes} = ConfigWatcher.reload()
+
+      # Rules untouched — the watcher must not treat "key absent" as "clear all"
       assert PolicyEngine.authorize?("node1.ops.ztlp", "web")
     end
   end

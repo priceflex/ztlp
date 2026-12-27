@@ -123,10 +123,21 @@ defmodule ZtlpGateway.Application do
   end
 
   # Poll interval for the config watcher; overridable via env for tests.
+  # [PR #223 review #15] Validate the env value: String.to_integer/1 raises on
+  # non-integer text (crashing start/2 before the supervision tree starts),
+  # 0 spins the watcher, and a negative value fails watcher init/1. Accept
+  # only values that parse completely as a positive integer; fall back to
+  # 30_000 otherwise.
   defp config_watcher_poll_interval_ms do
     case System.get_env("ZTLP_GATEWAY_CONFIG_POLL_MS") do
-      nil -> 30_000
-      v -> String.to_integer(v)
+      nil ->
+        30_000
+
+      v ->
+        case Integer.parse(v) do
+          {n, ""} when n > 0 -> n
+          _ -> 30_000
+        end
     end
   end
 

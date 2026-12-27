@@ -39,7 +39,8 @@ defmodule ZtlpRelay.GatewayForwarder do
           node_id: binary(),
           service_name: String.t(),
           expires_at: integer(),
-          registered_at: integer()
+          registered_at: integer(),
+          authenticated: boolean()
         }
 
   @type state :: %{
@@ -232,10 +233,11 @@ defmodule ZtlpRelay.GatewayForwarder do
           {:inet.ip_address(), non_neg_integer()},
           binary(),
           String.t(),
-          non_neg_integer()
+          non_neg_integer(),
+          boolean()
         ) :: :ok
-  def register_dynamic_gateway(address, node_id, service_name, ttl) do
-    GenServer.cast(__MODULE__, {:register_dynamic, address, node_id, service_name, ttl})
+  def register_dynamic_gateway(address, node_id, service_name, ttl, authenticated \\ false) do
+    GenServer.cast(__MODULE__, {:register_dynamic, address, node_id, service_name, ttl, authenticated})
   end
 
   @doc "List currently registered dynamic gateways."
@@ -363,7 +365,7 @@ defmodule ZtlpRelay.GatewayForwarder do
   end
 
   @impl true
-  def handle_cast({:register_dynamic, address, node_id, service_name, ttl}, state) do
+  def handle_cast({:register_dynamic, address, node_id, service_name, ttl, authenticated}, state) do
     blocked = Config.blocked_gateway_addresses()
 
     if MapSet.member?(blocked, address) do
@@ -394,7 +396,8 @@ defmodule ZtlpRelay.GatewayForwarder do
         node_id: node_id,
         service_name: service_name,
         expires_at: expires_at,
-        registered_at: System.monotonic_time(:millisecond)
+        registered_at: System.monotonic_time(:millisecond),
+        authenticated: authenticated
       }
 
       # Setup NAT 5-tuple table for transparent 0.0.0.0 bypass via the Elixir relay.
@@ -885,15 +888,19 @@ defmodule ZtlpRelay.GatewayForwarder do
 
       gw ->
         zone =
-          cond do
-            String.starts_with?(gw.service_name, "gw:") ->
-              String.replace_prefix(gw.service_name, "gw:", "")
+          if gw.authenticated do
+            cond do
+              String.starts_with?(gw.service_name, "gw:") ->
+                String.replace_prefix(gw.service_name, "gw:", "")
 
-            String.starts_with?(gw.service_name, "gw-") ->
-              String.replace_prefix(gw.service_name, "gw-", "")
+              String.starts_with?(gw.service_name, "gw-") ->
+                String.replace_prefix(gw.service_name, "gw-", "")
 
-            true ->
-              nil
+              true ->
+                nil
+            end
+          else
+            nil
           end
 
         {:reply, {:ok, %{zone: zone, service_name: gw.service_name}}, state}

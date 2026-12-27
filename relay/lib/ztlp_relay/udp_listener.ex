@@ -503,7 +503,7 @@ defmodule ZtlpRelay.UdpListener do
     case ZtlpRelay.HmacSecrets.verify_with_policy(zone_id, signed_data, hmac) do
       {:ok, :primary} ->
         log_v1_deprecation_if_zone_keyed(zone_id, sender)
-        guard_timestamp_then_register(sender, node_id, service_name, ttl, timestamp)
+        guard_timestamp_then_register(sender, node_id, service_name, ttl, timestamp, true)
 
       {:ok, :grace} ->
         log_v1_deprecation_if_zone_keyed(zone_id, sender)
@@ -513,7 +513,7 @@ defmodule ZtlpRelay.UdpListener do
             "with grace key — sender should upgrade to current primary key."
         )
 
-        guard_timestamp_then_register(sender, node_id, service_name, ttl, timestamp)
+        guard_timestamp_then_register(sender, node_id, service_name, ttl, timestamp, true)
 
       {:ok, :legacy} ->
         Logger.warning(
@@ -522,7 +522,7 @@ defmodule ZtlpRelay.UdpListener do
             "ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)}."
         )
 
-        guard_timestamp_then_register(sender, node_id, service_name, ttl, timestamp)
+        guard_timestamp_then_register(sender, node_id, service_name, ttl, timestamp, true)
 
       {:ok, :unverified_dev} ->
         Logger.debug(
@@ -607,11 +607,11 @@ defmodule ZtlpRelay.UdpListener do
     end
   end
 
-  defp guard_timestamp_then_register(sender, node_id, service_name, ttl, timestamp) do
+  defp guard_timestamp_then_register(sender, node_id, service_name, ttl, timestamp, authenticated) do
     now = System.system_time(:second)
 
     if abs(now - timestamp) <= 300 do
-      do_register_gateway(sender, node_id, service_name, ttl)
+      do_register_gateway(sender, node_id, service_name, ttl, authenticated)
     else
       Logger.warning(
         "[UdpListener] GATEWAY_REGISTER from #{inspect(sender)} rejected: timestamp too old " <>
@@ -620,7 +620,7 @@ defmodule ZtlpRelay.UdpListener do
     end
   end
 
-  defp do_register_gateway(sender, node_id, service_name, ttl) do
+  defp do_register_gateway(sender, node_id, service_name, ttl, authenticated \\ false) do
     # Ensure GatewayForwarder is running
     case GenServer.whereis(GatewayForwarder) do
       nil ->
@@ -629,7 +629,7 @@ defmodule ZtlpRelay.UdpListener do
         )
 
       _pid ->
-        GatewayForwarder.register_dynamic_gateway(sender, node_id, service_name, ttl)
+        GatewayForwarder.register_dynamic_gateway(sender, node_id, service_name, ttl, authenticated)
     end
   end
 
@@ -690,7 +690,7 @@ defmodule ZtlpRelay.UdpListener do
               "service=#{escape_for_log(service_name)} (#{class})"
           )
 
-          guard_timestamp_then_register(gw_addr, node_id, service_name, ttl, timestamp)
+          guard_timestamp_then_register(gw_addr, node_id, service_name, ttl, timestamp, true)
         else
           {:error, :bad_addr} ->
             Logger.warning(
@@ -865,7 +865,7 @@ defmodule ZtlpRelay.UdpListener do
           )
         end
 
-        guard_timestamp_then_register(sender, node_id, v2_routing_key, ttl, timestamp)
+        guard_timestamp_then_register(sender, node_id, v2_routing_key, ttl, timestamp, true)
 
       {:ok, :legacy} ->
         # V2 frames carry an explicit zone_id; falling back to the legacy
@@ -879,7 +879,7 @@ defmodule ZtlpRelay.UdpListener do
             "and remove the legacy fallback."
         )
 
-        guard_timestamp_then_register(sender, node_id, v2_routing_key, ttl, timestamp)
+        guard_timestamp_then_register(sender, node_id, v2_routing_key, ttl, timestamp, true)
 
       {:ok, :unverified_dev} ->
         Logger.debug(
@@ -2049,8 +2049,8 @@ defmodule ZtlpRelay.UdpListener do
   # pre-check would deny the gateway's HELLO/HELLO_ACK with
   # `:no_zone_claim`. `second_peer_zone/1` falls back to the live
   # registration's service name (`gw:<zone>` / `gw-<zone>`) so the
-  # gateway presents its own authenticated zone. Unknown senders still
-  # fail closed.
+  # gateway presents its own AUTHENTICATED zone. Unknown senders and
+  # UNVERIFIED (dev/staging) registrations still fail closed.
   defp admit_second_peer_with_gateway?(sender) do
     case HelloPrecheck.check_and_log(second_peer_zone(sender), sender) do
       :allow -> true

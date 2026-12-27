@@ -1,13 +1,17 @@
 defmodule ZtlpRelay.HmacSecretsFallbackTest do
   @moduledoc """
-  B-6 regression tests: SEC-203 `_DOT_` canonical env-var fallback to
-  legacy underscore form + deprecation warning.
+  B-6 regression tests: SEC-203 `_DOT_` canonical env-var precedence,
+  legacy underscore fallback with ambiguity refusal, and warn-once
+  deprecation logging.
 
-  These tests verify that:
-  1. `_DOT_` canonical env vars take precedence over legacy underscore form
-  2. Legacy vars work as fallback when `_DOT_` var is absent (with warning)
-  3. Ambiguous collision protection is preserved (SEC-203)
-  4. Deprecation warnings are logged when legacy vars are used
+  These tests verify:
+  1. `_DOT_`/`_DASH_` canonical env vars take precedence over legacy form
+  2. Legacy vars work as fallback ONLY when the legacy name is provably
+     unambiguous (no internal underscore — Greptile B-6 review #1)
+  3. Ambiguous legacy names (e.g. `ACME_ZTLP` shared by "acme.ztlp",
+     "acme-ztlp", "acme_ztlp") are REFUSED, even in :prod
+  4. Each legacy variable's deprecation/refusal warning fires at most
+     once per memo generation (Greptile B-6 review #5)
   """
 
   use ExUnit.Case, async: false
@@ -40,12 +44,19 @@ defmodule ZtlpRelay.HmacSecretsFallbackTest do
     end
   end
 
+  # Each test gets a fresh warn-once memo generation so a warning from a
+  # previous test cannot silence this test's expectation (and vice versa).
+  setup do
+    HmacSecrets.reset_legacy_warning_memo!()
+    :ok
+  end
+
   # ── _DOT_ precedence ──────────────────────────────────────────
 
   describe "canonical _DOT_ env var precedence" do
     test "_DOT_ var takes precedence over legacy var when both set" do
       # Zone "acme.ztlp" → canonical slug "ACME_DOT_ZTLP"
-      # Legacy would be "ACME_ZTLP" (if it existed)
+      # Legacy would be "ACME_ZTLP" (ambiguous, but canonical wins anyway)
       dot_secret = String.duplicate("d", 32)
       legacy_secret = String.duplicate("l", 32)
       data = "test payload"
@@ -58,7 +69,10 @@ defmodule ZtlpRelay.HmacSecretsFallbackTest do
         ],
         fn ->
           # When both are set, _DOT_ (canonical) must win
-          assert {:ok, :primary} = HmacSecrets.verify("acme.ztlp", data, :crypto.mac(:hmac, :sha256, dot_secret, data))
+          assert {:ok, :primary} =
+                   HmacSecrets.verify("acme.ztlp", data,
+                     :crypto.mac(:hmac, :sha256, dot_secret, data)
+                   )
         end
       )
     end
@@ -76,70 +90,150 @@ defmodule ZtlpRelay.HmacSecretsFallbackTest do
         ],
         fn ->
           # _DOT_ takes precedence
-          assert {:ok, :primary} = HmacSecrets.verify("foo.bar", data, :crypto.mac(:hmac, :sha256, dot_secret, data))
+          assert {:ok, :primary} =
+                   HmacSecrets.verify("foo.bar", data,
+                     :crypto.mac(:hmac, :sha256, dot_secret, data)
+                   )
         end
       )
     end
   end
 
-  # ── Legacy fallback ───────────────────────────────────────────
+  # ── Legacy fallback: unambiguous names only ───────────────────
 
-  describe "legacy underscore fallback" do
-    test "legacy var works when _DOT_ var is absent" do
+  describe "legacy underscore fallback (unambiguous names)" do
+    test "legacy var works when _DOT_ var is absent AND legacy name is unambiguous" do
+      # Greptile B-6 review #1: the legacy name must be provably unique.
+      # "acme" has no punctuation: legacy slug == canonical slug == "ACME",
+      # so this exercises the no-fallback-needed path (canonical lookup).
       legacy_secret = String.duplicate("x", 32)
       data = "test"
 
       with_env(
         [
-          {"ZTLP_HMAC_SECRET_ACME_DOT_ZTLP", nil},  # _DOT_ absent
-          {"ZTLP_HMAC_SECRET_ACME_ZTLP", Base.encode16(legacy_secret)},  # legacy present
+          {"ZTLP_HMAC_SECRET_ACME", Base.encode16(legacy_secret)},
           {"ZTLP_RELAY_REGISTRATION_SECRET", nil}
         ],
         fn ->
-          # Legacy should work as fallback
-          assert {:ok, :primary} = HmacSecrets.verify("acme.ztlp", data, :crypto.mac(:hmac, :sha256, legacy_secret, data))
+          assert {:ok, :primary} =
+                   HmacSecrets.verify("acme", data,
+                     :crypto.mac(:hmac, :sha256, legacy_secret, data)
+                   )
         end
       )
     end
 
-    test "legacy fallback logs deprecation warning" do
-      legacy_secret = String.duplicate("y", 32)
+    test "unpunctuated zone uses its (single-segment) var without fallback" do
+      # "singlezone" → slug "SINGLEZONE" — one alphanumeric run, no
+      # punctuation, so canonical == legacy and no fallback is involved.
+      secret = String.duplicate("s", 32)
       data = "payload"
-
-      log =
-        capture_log(fn ->
-          with_env(
-            [
-              {"ZTLP_HMAC_SECRET_TECH_DOT_ROCKSTARS_DOT_ZTLP", nil},
-              {"ZTLP_HMAC_SECRET_TECH_ROCKSTARS_ZTLP", Base.encode16(legacy_secret)},
-              {"ZTLP_RELAY_REGISTRATION_SECRET", nil}
-            ],
-            fn ->
-              assert {:ok, :primary} = HmacSecrets.verify("tech.rockstars.ztlp", data, :crypto.mac(:hmac, :sha256, legacy_secret, data))
-            end
-          )
-        end)
-
-      # Should log a deprecation warning mentioning both forms
-      assert log =~ "deprecat" or log =~ "legacy" or log =~ "_DOT_"
-    end
-
-    test "legacy fallback with comma-separated keys" do
-      primary = String.duplicate("p", 32)
-      grace = String.duplicate("g", 32)
-      data = "rotating"
 
       with_env(
         [
-          {"ZTLP_HMAC_SECRET_ZONE_DOT_A", nil},
-          {"ZTLP_HMAC_SECRET_ZONE_A", "#{Base.encode16(primary)},#{Base.encode16(grace)}"},
+          {"ZTLP_HMAC_SECRET_SINGLEZONE", Base.encode16(secret)},
           {"ZTLP_RELAY_REGISTRATION_SECRET", nil}
         ],
         fn ->
-          # Primary should match
-          assert {:ok, :primary} = HmacSecrets.verify("zone.a", data, :crypto.mac(:hmac, :sha256, primary, data))
-          # Grace should also match
-          assert {:ok, :grace} = HmacSecrets.verify("zone.a", data, :crypto.mac(:hmac, :sha256, grace, data))
+          assert {:ok, :primary} =
+                   HmacSecrets.verify("singlezone", data,
+                     :crypto.mac(:hmac, :sha256, secret, data)
+                   )
+        end
+      )
+    end
+  end
+
+  # ── Legacy fallback: ambiguous names refused (Greptile #1) ────
+
+  describe "legacy fallback refuses ambiguous names" do
+    test "shared legacy var does NOT authenticate either punctuated zone" do
+      # Greptile B-6 review #1, exact scenario: only
+      # ZTLP_HMAC_SECRET_ACME_ZTLP configured. Both "acme.ztlp" and
+      # "acme-ztlp" (and "acme_ztlp") collapse to that legacy name, so
+      # the fallback must be refused for ALL of them — in :prod mode.
+      legacy_secret = String.duplicate("k", 32)
+      data = "shared credential attempt"
+      hmac = :crypto.mac(:hmac, :sha256, legacy_secret, data)
+
+      with_env(
+        [
+          {"ZTLP_RELAY_HMAC_MODE", "prod"},
+          {"ZTLP_HMAC_SECRET_ACME_DOT_ZTLP", nil},
+          {"ZTLP_HMAC_SECRET_ACME_DASH_ZTLP", nil},
+          {"ZTLP_HMAC_SECRET_ACME_UNDER_ZTLP", nil},
+          {"ZTLP_HMAC_SECRET_ACME_ZTLP", Base.encode16(legacy_secret)},
+          {"ZTLP_RELAY_REGISTRATION_SECRET", nil}
+        ],
+        fn ->
+          for zone <- ["acme.ztlp", "acme-ztlp", "acme_ztlp"] do
+            assert {:error, :no_secret_configured_prod} =
+                     HmacSecrets.verify_with_policy(zone, data, hmac),
+                   "zone #{zone} must NOT inherit the ambiguous legacy var"
+          end
+        end
+      )
+    end
+
+    test "refusal is logged once per legacy variable name" do
+      legacy_secret = String.duplicate("m", 32)
+      data = "warn once"
+      hmac = :crypto.mac(:hmac, :sha256, legacy_secret, data)
+
+      with_env(
+        [
+          {"ZTLP_HMAC_MODE", "prod"},
+          {"ZTLP_HMAC_SECRET_ACME_DOT_ZTLP", nil},
+          {"ZTLP_HMAC_SECRET_ACME_DASH_ZTLP", nil},
+          {"ZTLP_HMAC_SECRET_ACME_ZTLP", Base.encode16(legacy_secret)},
+          {"ZTLP_RELAY_REGISTRATION_SECRET", nil}
+        ],
+        fn ->
+          log =
+            capture_log(fn ->
+              # Multiple lookups across zones + repeated reads (the V1
+              # registration path reads the secrets twice per frame).
+              for _ <- 1..3 do
+                HmacSecrets.verify("acme.ztlp", data, hmac)
+                HmacSecrets.verify("acme-ztlp", data, hmac)
+              end
+            end)
+
+          refusals = log |> String.split("REFUSED") |> length() |> Kernel.-(1)
+          assert refusals == 1,
+                 "expected exactly one REFUSED warning for ZTLP_HMAC_SECRET_ACME_ZTLP, got #{refusals}"
+        end
+      )
+    end
+
+    test "distinct legacy variables each warn independently" do
+      secret_a = String.duplicate("a", 32)
+      secret_b = String.duplicate("b", 32)
+      data = "two vars"
+
+      with_env(
+        [
+          {"ZTLP_HMAC_MODE", "prod"},
+          {"ZTLP_HMAC_SECRET_FOO_DOT_BAR", nil},
+          {"ZTLP_HMAC_SECRET_FOO_BAR", Base.encode16(secret_a)},
+          {"ZTLP_HMAC_SECRET_BAZ_DOT_QUX", nil},
+          {"ZTLP_HMAC_SECRET_BAZ_QUX", Base.encode16(secret_b)},
+          {"ZTLP_RELAY_REGISTRATION_SECRET", nil}
+        ],
+        fn ->
+          log =
+            capture_log(fn ->
+              HmacSecrets.verify("foo.bar", data,
+                :crypto.mac(:hmac, :sha256, secret_a, data)
+              )
+
+              HmacSecrets.verify("baz.qux", data,
+                :crypto.mac(:hmac, :sha256, secret_b, data)
+              )
+            end)
+
+          assert log =~ "ZTLP_HMAC_SECRET_FOO_BAR"
+          assert log =~ "ZTLP_HMAC_SECRET_BAZ_QUX"
         end
       )
     end
@@ -164,16 +258,23 @@ defmodule ZtlpRelay.HmacSecretsFallbackTest do
         ],
         fn ->
           # Each zone verifies with its own secret
-          assert {:ok, :primary} = HmacSecrets.verify("acme.ztlp", data, :crypto.mac(:hmac, :sha256, secret_dot, data))
-          assert {:ok, :primary} = HmacSecrets.verify("acme-ztlp", data, :crypto.mac(:hmac, :sha256, secret_dash, data))
+          assert {:ok, :primary} =
+                   HmacSecrets.verify("acme.ztlp", data,
+                     :crypto.mac(:hmac, :sha256, secret_dot, data)
+                   )
+
+          assert {:ok, :primary} =
+                   HmacSecrets.verify("acme-ztlp", data,
+                     :crypto.mac(:hmac, :sha256, secret_dash, data)
+                   )
         end
       )
     end
 
     test "legacy fallback does NOT silently collide different zones" do
-      # If "acme.ztlp" and "acme-ztlp" both fall back to legacy,
-      # they must still be distinguishable (or both fail)
-      # This test ensures the fallback doesn't break SEC-203 guarantees
+      # If "acme.ztlp" has a canonical secret and "acme-ztlp" only has
+      # the (ambiguous, now-refused) legacy name, the dash zone must
+      # fail closed instead of borrowing the dot zone's credential.
       secret1 = String.duplicate("c", 32)
       secret2 = String.duplicate("d", 32)
       data = "collision test"
@@ -181,14 +282,22 @@ defmodule ZtlpRelay.HmacSecretsFallbackTest do
       with_env(
         [
           {"ZTLP_HMAC_SECRET_ACME_DOT_ZTLP", Base.encode16(secret1)},
-          {"ZTLP_HMAC_SECRET_ACME_DASH_ZTLP", nil},  # no secret for dash zone
+          {"ZTLP_HMAC_SECRET_ACME_DASH_ZTLP", nil},
+          {"ZTLP_HMAC_SECRET_ACME_ZTLP", Base.encode16(secret2)},
           {"ZTLP_RELAY_REGISTRATION_SECRET", nil}
         ],
         fn ->
-          # acme.ztlp works
-          assert {:ok, :primary} = HmacSecrets.verify("acme.ztlp", data, :crypto.mac(:hmac, :sha256, secret1, data))
-          # acme-ztlp fails (no secret, no legacy fallback configured)
-          assert {:error, :no_secret} = HmacSecrets.verify("acme-ztlp", data, :crypto.mac(:hmac, :sha256, secret2, data))
+          # acme.ztlp works with its canonical secret
+          assert {:ok, :primary} =
+                   HmacSecrets.verify("acme.ztlp", data,
+                     :crypto.mac(:hmac, :sha256, secret1, data)
+                   )
+
+          # acme-ztlp fails: its legacy name is ambiguous and refused
+          assert {:error, :no_secret} =
+                   HmacSecrets.verify("acme-ztlp", data,
+                     :crypto.mac(:hmac, :sha256, secret2, data)
+                   )
         end
       )
     end
@@ -204,7 +313,10 @@ defmodule ZtlpRelay.HmacSecretsFallbackTest do
           {"ZTLP_RELAY_REGISTRATION_SECRET", nil}
         ],
         fn ->
-          assert {:ok, :primary} = HmacSecrets.verify("acme---corp", data, :crypto.mac(:hmac, :sha256, secret, data))
+          assert {:ok, :primary} =
+                   HmacSecrets.verify("acme---corp", data,
+                     :crypto.mac(:hmac, :sha256, secret, data)
+                   )
         end
       )
     end
@@ -213,7 +325,9 @@ defmodule ZtlpRelay.HmacSecretsFallbackTest do
   # ── Integration: verify_with_policy with fallback ─────────────
 
   describe "verify_with_policy with legacy fallback" do
-    test "prod mode accepts legacy var when _DOT_ absent" do
+    test "prod mode refuses ambiguous legacy var (fail-closed)" do
+      # Greptile B-6 review #1: in :prod the ambiguous fallback must not
+      # be accepted — the frame is rejected with :no_secret_configured_prod.
       legacy_secret = String.duplicate("z", 32)
       data = "prod test"
 
@@ -225,7 +339,10 @@ defmodule ZtlpRelay.HmacSecretsFallbackTest do
           {"ZTLP_RELAY_REGISTRATION_SECRET", nil}
         ],
         fn ->
-          assert {:ok, :primary} = HmacSecrets.verify_with_policy("prod.zone", data, :crypto.mac(:hmac, :sha256, legacy_secret, data))
+          assert {:error, :no_secret_configured_prod} =
+                   HmacSecrets.verify_with_policy("prod.zone", data,
+                     :crypto.mac(:hmac, :sha256, legacy_secret, data)
+                   )
         end
       )
     end
@@ -242,7 +359,8 @@ defmodule ZtlpRelay.HmacSecretsFallbackTest do
           {"ZTLP_RELAY_REGISTRATION_SECRET", nil}
         ],
         fn ->
-          assert {:ok, :unverified_dev} = HmacSecrets.verify_with_policy("dev.zone", data, zero_hmac)
+          assert {:ok, :unverified_dev} =
+                   HmacSecrets.verify_with_policy("dev.zone", data, zero_hmac)
         end
       )
     end
@@ -263,7 +381,10 @@ defmodule ZtlpRelay.HmacSecretsFallbackTest do
         ],
         fn ->
           # Should work normally (no fallback needed)
-          assert {:ok, :primary} = HmacSecrets.verify("acme", data, :crypto.mac(:hmac, :sha256, secret, data))
+          assert {:ok, :primary} =
+                   HmacSecrets.verify("acme", data,
+                     :crypto.mac(:hmac, :sha256, secret, data)
+                   )
         end
       )
     end
@@ -276,12 +397,16 @@ defmodule ZtlpRelay.HmacSecretsFallbackTest do
       with_env(
         [
           {"ZTLP_HMAC_SECRET_EMPTY_DOT_TEST", Base.encode16(dot_secret)},
-          {"ZTLP_HMAC_SECRET_EMPTY_TEST", ""},  # empty legacy
+          {"ZTLP_HMAC_SECRET_EMPTY_TEST", ""},
+          # empty legacy
           {"ZTLP_RELAY_REGISTRATION_SECRET", nil}
         ],
         fn ->
           # _DOT_ should win (legacy is empty/invalid)
-          assert {:ok, :primary} = HmacSecrets.verify("empty.test", data, :crypto.mac(:hmac, :sha256, dot_secret, data))
+          assert {:ok, :primary} =
+                   HmacSecrets.verify("empty.test", data,
+                     :crypto.mac(:hmac, :sha256, dot_secret, data)
+                   )
         end
       )
     end
@@ -293,16 +418,86 @@ defmodule ZtlpRelay.HmacSecretsFallbackTest do
       with_env(
         [
           {"ZTLP_HMAC_SECRET_GOOD_DOT_TEST", nil},
-          {"ZTLP_HMAC_SECRET_GOOD_TEST", "not-valid-base64-or-hex!!!", },
+          {"ZTLP_HMAC_SECRET_GOOD_TEST", "not-valid-base64-or-hex!!!"},
           {"ZTLP_RELAY_REGISTRATION_SECRET", nil}
         ],
         fn ->
-          # Malformed legacy should be rejected, not crash
-          # The raw string "not-valid-base64-or-hex!!!" is < 16 bytes or malformed
-          # depending on decode_secret logic, but should not crash
-          result = HmacSecrets.verify("good.test", data, :crypto.mac(:hmac, :sha256, good_secret, data))
+          # Malformed legacy should be rejected, not crash. The legacy
+          # name GOOD_TEST is ambiguous (internal underscore) so the
+          # fallback is refused before decoding even matters.
+          result =
+            HmacSecrets.verify("good.test", data,
+              :crypto.mac(:hmac, :sha256, good_secret, data)
+            )
+
           # Should either be :no_secret or :bad_hmac, not a crash
           assert result in [{:error, :no_secret}, {:error, :bad_hmac}]
+        end
+      )
+    end
+  end
+
+  # ── Warn-once behavior (Greptile #5) ──────────────────────────
+
+  describe "warn-once deprecation logging" do
+    test "repeated lookups of the same legacy var log the warning once" do
+      # Greptile B-6 review #5: gateway refreshes read the secret every
+      # registration tick; the deprecation warning must not flood logs.
+      secret = String.duplicate("w", 32)
+      data = "tick tick tick"
+      hmac = :crypto.mac(:hmac, :sha256, secret, data)
+
+      with_env(
+        [
+          {"ZTLP_RELAY_HMAC_MODE", "prod"},
+          {"ZTLP_HMAC_SECRET_ACME_DOT_ZTLP", nil},
+          {"ZTLP_HMAC_SECRET_ACME_ZTLP", Base.encode16(secret)},
+          {"ZTLP_RELAY_REGISTRATION_SECRET", nil}
+        ],
+        fn ->
+          log =
+            capture_log(fn ->
+              for _ <- 1..10 do
+                HmacSecrets.verify("acme.ztlp", data, hmac)
+              end
+            end)
+
+          warnings = log |> String.split("ZTLP_HMAC_SECRET_ACME_ZTLP") |> length() |> Kernel.-(1)
+          # The var name appears in the single warning message only.
+          assert warnings == 1,
+                 "expected 1 warning mentioning the legacy var, got #{warnings}"
+        end
+      )
+    end
+
+    test "reset_legacy_warning_memo! re-arms the warning" do
+      secret = String.duplicate("r", 32)
+      data = "rearm"
+      hmac = :crypto.mac(:hmac, :sha256, secret, data)
+
+      with_env(
+        [
+          {"ZTLP_RELAY_HMAC_MODE", "prod"},
+          {"ZTLP_HMAC_SECRET_ACME_DOT_ZTLP", nil},
+          {"ZTLP_HMAC_SECRET_ACME_ZTLP", Base.encode16(secret)},
+          {"ZTLP_RELAY_REGISTRATION_SECRET", nil}
+        ],
+        fn ->
+          log1 =
+            capture_log(fn ->
+              HmacSecrets.verify("acme.ztlp", data, hmac)
+            end)
+
+          assert log1 =~ "REFUSED"
+
+          HmacSecrets.reset_legacy_warning_memo!()
+
+          log2 =
+            capture_log(fn ->
+              HmacSecrets.verify("acme.ztlp", data, hmac)
+            end)
+
+          assert log2 =~ "REFUSED"
         end
       )
     end

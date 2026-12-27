@@ -110,7 +110,57 @@ hex64()   { openssl rand -hex 32; }
 alnum48() { local s; while :; do s="$(tr -dc A-Za-z0-9 </dev/urandom | head -c 48)"; [[ "$s" =~ [g-zG-Z] ]] && { echo "$s"; return; }; done; }
 envget()  { [[ -f "$1" ]] && grep -E "^$2=" "$1" | head -1 | cut -d= -f2- || true; }
 envset()  { local f="$1" k="$2" v="$3"; touch "$f"; chmod 600 "$f"; grep -qE "^$k=" "$f" || echo "$k=$v" >> "$f"; }
-zone_slug() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | sed -E 's/\./_DOT_/g; s/-+/_DASH_/g; s/[^A-Z0-9]+/_/g; s/_+/_/g; s/^_//; s/_$//'; }
+# SEC-203 canonical zone slug — MUST stay byte-identical to
+# ZtlpRelay.HmacSecrets.slugify_zone/1 (relay/lib/ztlp_relay/hmac_secrets.ex):
+#   "." -> _DOT_   "_" -> _UNDER_   single "-" -> _DASH_
+#   N>1 consecutive dashes -> _DASH_X<hex N>_   other non-alnum runs -> _
+#   collapse _+ runs, trim _
+zone_slug() {
+  local s out="" i c dash_run=0
+  s="$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')"
+  s="${s//_/__US___}"  # protect literal underscores with a sentinel
+  for (( i=0; i<${#s}; i++ )); do
+    c="${s:$i:1}"
+    if [[ "$c" == "-" ]]; then (( dash_run++ )); continue; fi
+    if (( dash_run > 0 )); then
+      if (( dash_run == 1 )); then out+="_DASH_"; else out+="_DASH_X$(printf '%x' "$dash_run")_"; fi
+      dash_run=0
+    fi
+    case "$c" in
+      .) out+="_DOT_" ;;
+      [A-Z0-9]) out+="$c" ;;
+      *) out+="_" ;;  # sentinel char; restored to _UNDER_ below
+    esac
+  done
+  if (( dash_run > 0 )); then
+    if (( dash_run == 1 )); then out+="_DASH_"; else out+="_DASH_X$(printf '%x' "$dash_run")_"; fi
+  fi
+  out="${out//__US___/_UNDER_}"
+  out="$(printf '%s' "$out" | sed -E 's/_+/_/g; s/^_//; s/_$//')"
+  printf '%s' "$out"
+}
+# Pre-SEC-203 legacy slug: every non-alphanumeric run -> single underscore.
+zone_slug_legacy() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | sed -E 's/[^A-Z0-9]+/_/g; s/_+/_/g; s/^_//; s/_$//'; }
+# Greptile B-6 #4: preserve a saved zone secret when the slug changes (zone
+# renamed, or an install predates the SEC-203 _DOT_/_DASH_ encoding). Copies
+# ZTLP_HMAC_SECRET_<old> to ZTLP_HMAC_SECRET_<new>; never overwrites an
+# existing value, so fresh installs and already-migrated envs are untouched.
+migrate_hmac_secret() { # migrate_hmac_secret <env-file> <new-slug> <old-slug...>
+  local f="$1" new="$2" old v
+  shift 2
+  [[ -f "$f" ]] || return 0
+  [[ -n "$(envget "$f" "ZTLP_HMAC_SECRET_${new}")" ]] && return 0
+  for old in "$@"; do
+    [[ -n "$old" && "$old" != "$new" ]] || continue
+    v="$(envget "$f" "ZTLP_HMAC_SECRET_${old}")"
+    if [[ -n "$v" ]]; then
+      echo "ZTLP_HMAC_SECRET_${new}=$v" >> "$f"; chmod 600 "$f"
+      log "migrated saved zone secret: ZTLP_HMAC_SECRET_${old} -> ZTLP_HMAC_SECRET_${new}"
+      return 0
+    fi
+  done
+  return 0
+}
 save_state() {
   cat > "$STATE" <<EOF
 ZONE=$ZONE
@@ -193,9 +243,14 @@ gateway_compose() { # (re)write the admin gateway compose, including admin-devic
     echo "    volumes:"
     echo "      - ./data:/data"
     echo "    command:"
+    # Greptile B-6 #2: pass the generated env-var name explicitly so the
+    # gateway's resolve_v2_config reads exactly the var we export above
+    # instead of deriving the legacy pre-SEC-203 slug (empty secret =>
+    # prod relay rejects the registration).
     for a in listen --gateway --bind "0.0.0.0:${GW_PORT}" --key /data/identity.json \
              --forward "admin:127.0.0.1:${PANEL_PORT}" --ns-server "127.0.0.1:${NS_PORT}" --relay "${PUBLIC_IP}:${RELAY_PORT}" \
-             --service-name admin --zone "$ZONE" --ns-register-name "admin.${ZONE}" --max-sessions 100 \
+             --service-name admin --zone "$ZONE" --zone-hmac-secret-env "ZTLP_HMAC_SECRET_${slug}" \
+             --ns-register-name "admin.${ZONE}" --max-sessions 100 \
              --policy /data/policy.toml --no-punch --no-advertise-interface "$iface" \
              --http-inject-headers --header-hmac-secret '${GATEWAY_HEADER_SECRET}'; do
       echo "      - \"$a\""
@@ -383,12 +438,20 @@ backup_now() {
 }
 
 # ─── follow-up modes ─────────────────────────────────────────────────────────
+# Greptile B-6 #4: every mode that rewrites the gateway compose must first
+# migrate any saved pre-SEC-203 zone secret to the current var name, or the
+# gateway restarts with an empty signing secret.
+migrate_zone_secret() {
+  migrate_hmac_secret "$ENVF" "$(zone_slug "$ZONE")" "$(zone_slug_legacy "$ZONE")"
+  migrate_hmac_secret "$GDIR/.env" "$(zone_slug "$ZONE")" "$(zone_slug_legacy "$ZONE")"
+}
 case "$MODE" in
   mint)
     load_state; ask DEVICE_NAME "Device name for this token" "laptop"
     mint_token "$DEVICE_NAME"; exit 0;;
   admin-device)
     load_state; [[ "$ADMIN" == y ]] || die "the admin panel is not installed here"
+    migrate_zone_secret
     [[ "$ADMIN_DEVICE" =~ ^[0-9a-fA-F]{64}=[a-z0-9][a-z0-9._-]*$ ]] || die "expected <64-hex static_public_key>=<panel username>"
     key="$(printf '%s' "${ADMIN_DEVICE%%=*}" | tr 'A-F' 'a-f')"; ADMIN_DEVICE="${key}=${ADMIN_DEVICE#*=}"
     map_device "$key" "${ADMIN_DEVICE#*=}"
@@ -405,6 +468,7 @@ case "$MODE" in
     preregister_gateway "$gname" "$gkey"; exit 0;;
   unlink)
     load_state; [[ "$ADMIN" == y ]] || die "the admin panel is not installed here"
+    migrate_zone_secret
     key="$UNLINK"
     if [[ ! "$key" =~ ^[0-9a-f]{64}$ ]]; then
       d="${UNLINK%".${ZONE}"}"
@@ -423,6 +487,7 @@ case "$MODE" in
     exit 0;;
   link-admin)
     load_state; [[ "$ADMIN" == y ]] || die "the admin panel is not installed here"
+    migrate_zone_secret
     ask DEVICE_NAME "Enrolled device name (as given to ztlp setup --name)" "${ADMIN_USER}-laptop"
     ask ADMIN_USER "Panel username" "${ADMIN_USER:-admin}"
     ask ADMIN_NAME "Full name (used only if the panel is not claimed yet)" "$ADMIN_USER"
@@ -447,6 +512,11 @@ if [[ "$ADMIN" == y ]]; then
   [[ "$DEVICE_NAME" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "computer name: lowercase letters, digits and - only"
 fi
 SLUG="$(zone_slug "$ZONE")"
+# Greptile B-6 #4: an install predating the SEC-203 _DOT_/_DASH_ encoding (or
+# with a since-renamed zone) has its saved secret under the old var name.
+# Copy it to the new name BEFORE the compose files are rewritten, so a rerun
+# never generates a fresh random secret and the gateway keeps its credential.
+migrate_hmac_secret "$ENVF" "$SLUG" "$(zone_slug_legacy "$ZONE")"
 log "zone=$ZONE  public=$PUBLIC_IP  admin panel=$ADMIN  install dir=$DIR"
 log "reminder: the box's cloud firewall must allow UDP ${RELAY_PORT}-${NS_PORT} from the internet"
 
@@ -677,6 +747,9 @@ R="$(panel_task "zone:import_authority[/data/za.json]" 2>&1 | tail -1)"; shred -
 
 step "6/7 Admin gateway (admin.$ZONE)"
 mkdir -p "$GDIR/data"; chmod 700 "$GDIR"
+# Greptile B-6 #4: migrate the gateway's own saved secret too (an older
+# install may have it under the pre-SEC-203 name in $GDIR/.env).
+migrate_hmac_secret "$GDIR/.env" "$SLUG" "$(zone_slug_legacy "$ZONE")"
 envset "$GDIR/.env" "ZTLP_HMAC_SECRET_${SLUG}" "$(envget "$ENVF" "ZTLP_HMAC_SECRET_${SLUG}")"
 envset "$GDIR/.env" GATEWAY_HEADER_SECRET "$(envget "$ADIR/.env" GATEWAY_HEADER_SECRET)"
 cat > "$GDIR/data/policy.toml" <<'EOF'

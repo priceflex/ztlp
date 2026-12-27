@@ -1151,10 +1151,11 @@ defmodule ZtlpRelay.UdpListener do
   # unsigned route can never satisfy the HELLO allowlist or
   # `require_known_zone`. A non-nil claim is stored as `{:client_zone,
   # sender}` for `hello_precheck_zone/1` and CLEARED on unscoped
-  # replacements (CodeRabbit re-review #2). Route selection is driven by
-  # `lookup_zone` and is unchanged for unauthenticated routes (the unverified
-  # dev/staging branches pass the wire zone_id as `lookup_zone` but nil as
-  # `claim_zone`).
+  # replacements (CodeRabbit re-review #2). Route selection — including the
+  # service/NodeID fallback pre-check — is driven by `lookup_zone` and is
+  # unchanged for unauthenticated routes (the unverified dev/staging
+  # branches pass the wire zone_id as `lookup_zone` but nil as `claim_zone`;
+  # Greptile PR #225).
   defp do_install_client_route(
          sender,
          node_id,
@@ -1234,11 +1235,21 @@ defmodule ZtlpRelay.UdpListener do
                   end
 
                 :error ->
-                  # Fallback: pass `claim_zone` (the authenticated HELLO claim)
-                  # to the fallback pre-check. For unverified frames this is
-                  # nil, which means the fallback runs without a zone guard —
-                  # this matches V1 unverified behavior.
-                  pick_fallback_gateway(service_name, node_id, claim_zone)
+                  # Fallback: pass `lookup_zone` (the route-selection zone)
+                  # to the fallback pre-check — NOT `claim_zone`.
+                  #
+                  # Greptile PR #225: an unverified V2 frame has nil
+                  # `claim_zone` but a non-nil `lookup_zone` (the wire
+                  # zone_id). When the authoritative `gw:<zone>` lookup
+                  # misses, the service/NodeID fallback can select another
+                  # tenant's gateway; the pre-check must then evaluate the
+                  # packet's own zone against the selected registration.
+                  # Passing nil here would let `ZonePrecheck.check(nil, _)`
+                  # allow the route, reinstating the cross-tenant routing
+                  # leak that ADM-143 closes. `claim_zone` remains the
+                  # stored HELLO claim only (see the `{:client_zone, ...}`
+                  # store below) — it is never the route-selection zone.
+                  pick_fallback_gateway(service_name, node_id, lookup_zone)
               end
 
             # V1 path (and V2 with an empty/nil zone): raw service_name first,

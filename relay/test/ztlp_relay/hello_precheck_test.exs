@@ -1027,12 +1027,68 @@ defmodule ZtlpRelay.HelloPrecheckTest do
       :gen_udp.close(route_sock)
       :gen_udp.close(gw_a.sock)
     end
-  end
 
-  # ─────────────────────────────────────────────────────────────────────
-  # CodeRabbit re-review #2: an unscoped replacement CLIENT_ROUTE must
-  # clear the earlier zone claim.
-  # ─────────────────────────────────────────────────────────────────────
+    # Greptile PR #225: the V2 zone-keyed pick's service/NodeID FALLBACK
+    # must pre-check on `lookup_zone` (the wire zone_id), NOT `claim_zone`.
+    # An unverified V2 frame has nil `claim_zone`, so passing it to the
+    # fallback let `ZonePrecheck.check(nil, _)` allow the route — and a
+    # NodeID pin onto another tenant's `gw:<zone_b>` registration would
+    # reinstall the cross-tenant routing leak ADM-143 closes. The route
+    # must be DENIED and the denial counted, even though the frame is
+    # unverified (dev/staging) and carries no HELLO claim.
+    test "dev mode: unsigned V2 route whose NodeID fallback hits a zone-B gateway is denied (Greptile #1)",
+         %{secret_b: secret_b} do
+      # ONLY a zone-B gateway exists, registered under gw:<zone_b>. The
+      # unverified V2 frame carries an UNCONFIGURED wire zone (so dev mode
+      # admits it as :unverified_dev with lookup_zone = that zone) but pins
+      # the zone-B gateway's NodeID. The authoritative gw:<unconfigured>
+      # lookup misses and the NodeID fallback resolves onto the zone-B
+      # registration — the pre-check must then evaluate the wire zone
+      # (lookup_zone) against gw:<zone_b> and DENY.
+      gw_b = register_zone_gateway(@zone_b, secret_b)
+
+      System.put_env("ZTLP_RELAY_HMAC_MODE", "dev")
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+
+      {:ok, client} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+      {:ok, client_port} = :inet.port(client)
+      sender = {{127, 0, 0, 1}, client_port}
+
+      # A zone with NO configured per-zone secret: dev mode returns
+      # :unverified_dev (lookup_zone = this zone, claim_zone = nil). The
+      # garbage HMAC never reaches the fallback because verify/3 returns
+      # :no_secret (not :bad_hmac) for an unconfigured zone.
+      unconfigured_zone = "unconfigured-zone.example.ztlp"
+
+      ts = System.system_time(:second)
+      packet =
+        build_client_route_v2(
+          unconfigured_zone,
+          gw_b.node_id,
+          "ssh",
+          ts,
+          :crypto.strong_rand_bytes(32)
+        )
+
+      :gen_udp.send(client, {127, 0, 0, 1}, UdpListener.get_port(), packet)
+      Process.sleep(80)
+
+      # The fallback pre-check must evaluate the wire zone (lookup_zone)
+      # against the selected gw:<zone_b> registration and DENY — no route
+      # planted, no HELLO claim stored.
+      assert :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender}) == [],
+             "unverified V2 route must NOT fall back onto a cross-zone gateway"
+
+      assert :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_zone, sender}) == [],
+             "denied route must NOT store a HELLO zone claim"
+
+      assert Stats.get_stats().zone_precheck_denials >= 1,
+             "cross-zone fallback denial must be counted"
+
+      :gen_udp.close(client)
+      :gen_udp.close(gw_b.sock)
+    end
+  end
 
   describe "unscoped replacement clears the zone claim (CodeRabbit #2)" do
     test "scoped→unscoped V1 replacement: fresh HELLO rejected with :no_zone_claim", %{

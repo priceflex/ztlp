@@ -37,8 +37,12 @@ module Ztlp
     end
 
     # Commit a previously parsed result. Only valid when the result is valid
-    # and commit: was passed to the constructor. Returns true if commit + enqueue succeeded,
-    # false if commit succeeded but enqueue failed.
+    # and commit: was passed to the constructor.
+    #
+    # Returns true when commit + enqueue succeeded.
+    # Returns :enqueue_failed when the users were committed but the publication
+    # job could not be queued (the controller warns; the periodic job republishes).
+    # Raises when the transaction itself fails (nothing was imported).
     def commit!(result = call)
       raise ArgumentError, "cannot commit an invalid import" unless result.valid?
       raise ArgumentError, "not a commit import" unless commit
@@ -61,11 +65,16 @@ module Ztlp
         end
       end
 
-      RepublishNsJob.perform_later(zone_id: zone.id)
-      true
-    rescue StandardError
-      # Commit succeeded, but enqueue failed: the controller records the audit and warns.
-      false
+      # Enqueue failures are the only thing that should be swallowed here:
+      # a failed transaction above must propagate so the controller cannot
+      # record a success audit for an import that wrote nothing.
+      begin
+        RepublishNsJob.perform_later(zone_id: zone.id)
+      rescue StandardError
+        :enqueue_failed
+      else
+        true
+      end
     end
 
     private

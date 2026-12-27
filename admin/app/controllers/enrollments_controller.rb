@@ -209,15 +209,38 @@ class EnrollmentsController < ApplicationController
     # then carries the one-time URI; default is off so the email carries only
     # the code + instructions). If the token is no longer available, reject.
     include_token = params[:include_token].present?
-    if include_token && @enrollment.token_uri_ct.blank?
+
+    # Serialize the token check, delivery, and audit under a row lock so a
+    # concurrent `result` request cannot clear token_uri_ct between the check
+    # and delivery. Reload inside the transaction defeats the stale copy.
+    # No return inside the transaction block (it would commit on exit); the
+    # unavailable-token alert is handled after the transaction.
+    unavailable_token = false
+    ActiveRecord::Base.transaction do
+      enrollment_locked = @zone.enrollments.lock.find(params[:id])
+
+      if include_token && enrollment_locked.token_uri_ct.blank?
+        unavailable_token = true
+      else
+        EnrollmentMailer.invitation(enrollment_locked, include_token: include_token).deliver_now
+
+        # Audit failure must not replace the success path: the email is already
+        # delivered, and a duplicate resend would create a second invitation.
+        begin
+          audit!("enrollment.invite", target: enrollment_locked, status: "ok",
+                                     details: { user: user.username, include_token: include_token })
+        rescue StandardError => audit_err
+          Rails.logger.error("enrollment invite audit #{params[:id]}: #{audit_err.class}: #{audit_err.message}")
+        end
+      end
+    end
+
+    if unavailable_token
       return redirect_to enrollment_path(@enrollment),
                          alert: "Cannot include token URI: the one-time reveal has already occurred. " \
                                 "Mint a new enrollment to obtain a fresh token."
     end
 
-    EnrollmentMailer.invitation(@enrollment, include_token: include_token).deliver_now
-    audit!("enrollment.invite", target: @enrollment, status: "ok",
-                               details: { user: user.username, include_token: include_token })
     redirect_to enrollment_path(@enrollment),
                 notice: "Invitation emailed to #{user.email}."
   rescue StandardError => e

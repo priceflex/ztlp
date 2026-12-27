@@ -13,6 +13,11 @@ module Ztlp
     HEX32 = /\A[0-9a-f]{64}\z/
     HEX64 = /\A[0-9a-f]{128}\z/
 
+    # Raised when a seed cannot produce a key (wrong length, corrupt bytes):
+    # callers that must fail closed (policy signing, NS registration) rescue
+    # this instead of leaking an OpenSSL exception.
+    class SignError < StandardError; end
+
     module_function
 
     def valid_pubkey_hex?(hex)
@@ -56,6 +61,16 @@ module Ztlp
     def sign(seed_hex:, message:)
       key = OpenSSL::PKey.new_raw_private_key("ED25519", [ seed_hex ].pack("H*"))
       key.sign(nil, message).unpack1("H*")
+    rescue OpenSSL::PKey::PKeyError, ArgumentError => e
+      raise SignError, "invalid Ed25519 seed (#{e.class})"
+    end
+
+    # The 32-byte Ed25519 public key (hex) a seed produces — the counterpart
+    # of sign/1 for callers that must report WHOSE key signed something.
+    def pubkey_hex(seed_hex:)
+      OpenSSL::PKey.new_raw_private_key("ED25519", [ seed_hex ].pack("H*")).raw_public_key.unpack1("H*")
+    rescue OpenSSL::PKey::PKeyError, ArgumentError => e
+      raise SignError, "invalid Ed25519 seed (#{e.class})"
     end
 
     def deep_sort(obj)

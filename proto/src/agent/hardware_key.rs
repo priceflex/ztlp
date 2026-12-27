@@ -1056,8 +1056,8 @@ impl AssuranceAttestation {
     ///   audience check is skipped (unbound/proactive presentation),
     /// - an exact (case-insensitive) match, or
     /// - a dotted-FQDN prefix/extension match: either name is a prefix of
-    ///   the other at a dot boundary, so `trs.ztlp` accepts
-    ///   `whoami.trs.ztlp` and `web.demo.ztlp` accepts `demo.ztlp`.
+    ///   the other at a dot boundary, so `example.ztlp` accepts
+    ///   `whoami.example.ztlp` and `web.demo.ztlp` accepts `demo.ztlp`.
     pub fn service_matches(&self, expected_service: &str) -> bool {
         let a = self.service.trim();
         let b = expected_service.trim();
@@ -1538,7 +1538,7 @@ pub fn verify_presence_for_service(
 ///
 /// `now_unix` is the verifier's clock (unix seconds). `max_age_secs` is the
 /// freshness window (callers pass 300). `expected_service` is the gateway's
-/// audience (service FQDN, e.g. `whoami.trs.ztlp`); `""` disables the
+/// audience (service FQDN, e.g. `whoami.example.ztlp`); `""` disables the
 /// audience check. Returns `Ok(())` only when every check passes.
 pub fn verify_presence_attestation(
     att: &AssuranceAttestation,
@@ -4128,7 +4128,7 @@ pub struct PresenceRetryHandler {
     cache: Arc<PresenceCache>,
     handle: Arc<dyn ZtlpKeyHandle>,
     callback: Arc<dyn PresenceCallback>,
-    /// The agent's known target service FQDN (e.g. `whoami.trs.ztlp`):
+    /// The agent's known target service FQDN (e.g. `whoami.example.ztlp`):
     /// binds challenges the gateway emits in the SIMPLIFIED form
     /// (`level=3; reason=...`) that carry no `service=` token. `None`
     /// when the caller has no target context — simplified challenges

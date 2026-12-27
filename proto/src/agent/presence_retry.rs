@@ -40,7 +40,7 @@ pub enum ForwardResult {
 /// * `q_recv` - QUIC recv stream from tunnel
 /// * `initial_request` - Already-buffered request head (up to and including CRLFCRLF)
 /// * `handler` - Presence retry handler (holds cache + key handle + callback)
-/// * `target_service` - The service FQDN (e.g., "whoami.trs.ztlp")
+/// * `target_service` - The service FQDN (e.g., "whoami.example.ztlp")
 ///
 /// # Returns
 /// `ForwardResult::Success` on success, or an error variant describing what happened.

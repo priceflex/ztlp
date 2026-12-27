@@ -30,6 +30,10 @@ class DevicesController < ApplicationController
 
   def index
     @status = FILTERS.map(&:first).include?(params[:status]) ? params[:status] : "all"
+    # ADM-3A: optional fleet target version (?target_version=) drives the
+    # drift indicator. Empty/absent = no drift comparison (honest: the panel
+    # does not guess a target).
+    @target_version = params[:target_version].to_s.strip
 
     scope = @zone.devices.includes(:user).order(:name)
     scope = scope.where(status: @status) unless @status == "all"
@@ -37,6 +41,7 @@ class DevicesController < ApplicationController
   end
 
   def show
+    @target_version = params[:target_version].to_s.strip
     render layout: false if drawer_request?
   end
 

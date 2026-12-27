@@ -1,6 +1,15 @@
 # Post-Quantum Migration for ZTLP (Zero-Trust Layer Protocol)
 
-**Version:** 1.0 | **Date:** 2026-03-11
+**Version:** 1.1 | **Date:** 2026-12-27
+
+> **PQ-7 note (2026-12-27):** This document is the original migration sketch and
+> contains claims that were never implemented (negotiation rules, `min_crypto_suite`,
+> latency benchmarks). The authoritative design is
+> `docs/plans/2026-12-04-crypto-agility-engine.md` and the authoritative
+> ML-DSA wire format / suite registry is
+> `docs/reference/ml-dsa-signature-spec.md`. Suite IDs below (`0x01`/`0x02`/`0x03`
+> as bare bytes) are superseded by the family/step scheme (0x0001-0x0004,
+> 0x0101-0x0104) in the crypto agility plan.
 
 ---
 

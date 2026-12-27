@@ -86,6 +86,12 @@ defmodule ZtlpGateway.Quic.Listener do
       peer_unidi_stream_count: 0
     }
 
+    # PQ-7 S5: probe the linked TLS backend for hybrid PQ (X25519MLKEM768)
+    # support and log the result. In strict mode
+    # (ZTLP_GATEWAY_QUIC_REQUIRE_HYBRID_PQ=1) a classical-only backend raises
+    # and the listener refuses to start.
+    _pq_listener_opts = ZtlpGateway.Quic.PqGroups.listener_options()
+
     case :quicer.listen(port, listen_opts) do
       {:ok, listener} ->
         bound = bound_port(listener, port)

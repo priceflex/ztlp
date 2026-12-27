@@ -102,7 +102,33 @@ public func ztlp_se_load_pubkey(
 /// Load a Secure Enclave P-256 key from its dataRepresentation blob and
 /// sign `msg` in hardware. Writes the ASN.1 DER ECDSA-P256 signature
 /// (matching SecKeyCreateSignature .ecdsaSignatureMessageX962SHA256)
-/// into sig_out. Returns 0 on success.
+/// Wrapper for a pre-computed 32-byte SHA-256 digest so CryptoKit signs the
+/// digest directly (matching `kSecKeyAlgorithmECDSASignatureDigestX962SHA256`)
+/// without hashing a second time.
+private struct PrehashedSHA256Digest: Digest {
+    static var byteCount: Int { 32 }
+    private let bytes: Data
+
+    init(_ data: Data) {
+        self.bytes = data
+    }
+
+    func withUnsafeBytes<R>(_ body: (UnsafeRawBufferPointer) throws -> R) rethrows -> R {
+        try bytes.withUnsafeBytes(body)
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(bytes)
+    }
+
+    static func == (lhs: PrehashedSHA256Digest, rhs: PrehashedSHA256Digest) -> Bool {
+        lhs.bytes == rhs.bytes
+    }
+}
+
+/// Sign a pre-hashed 32-byte SHA-256 digest with a Secure Enclave key loaded
+/// from `dataRepresentation`, writing the ASN.1 DER ECDSA signature into
+/// `sig_out`. Returns 0 on success.
 @_cdecl("ztlp_se_sign")
 public func ztlp_se_sign(
     _ blob_ptr: UnsafePointer<UInt8>,
@@ -113,13 +139,13 @@ public func ztlp_se_sign(
     _ sig_cap: Int32,
     _ sig_len_out: UnsafeMutablePointer<Int32>
 ) -> Int32 {
-    guard blob_len > 0, sig_cap > 0 else { return kZtlpSeBadArgs }
+    guard blob_len > 0, msg_len == 32, sig_cap > 0 else { return kZtlpSeBadArgs }
 
     do {
         let data = Data(bytes: blob_ptr, count: Int(blob_len))
         let key = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: data)
-        let msg = Data(bytes: msg_ptr, count: Int(msg_len))
-        let sig = try key.signature(for: msg).derRepresentation
+        let digest = PrehashedSHA256Digest(Data(bytes: msg_ptr, count: 32))
+        let sig = try key.signature(for: digest).derRepresentation
 
         guard sig.count <= Int(sig_cap) else { return kZtlpSeBufferTooSmall }
         sig.copyBytes(to: sig_out, count: sig.count)

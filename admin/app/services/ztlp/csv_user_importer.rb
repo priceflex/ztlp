@@ -92,28 +92,47 @@ module Ztlp
     end
 
     def valid_header?(table)
-      table.headers.map(&:strip) == HEADER
+      # Normalize the ACTUAL headers (strip + nil-safe) so `row_from` reads by
+      # the normalized names too — otherwise accepted-but-untrimmed header cells
+      # (" email ") silently lose their column values, and a nil header cell
+      # would raise on strip.
+      @normalized_headers = table.headers.map { |h| h.to_s.strip }
+      @normalized_headers == HEADER
     end
 
     def row_from(csv_row)
+      # Read by the NORMALIZED header names (set in valid_header?), so a header
+      # written " email " still maps to the email column instead of reading nil.
       {
-        username: csv_row["username"].to_s.strip,
-        display_name: csv_row["display_name"].to_s.strip,
-        email: csv_row["email"].to_s.strip.presence,
-        role: csv_row["role"].to_s.strip.presence || "user",
-        groups: csv_row["groups"].to_s.split(";").map(&:strip).reject(&:empty?),
+        username: csv_row[header_index("username")].to_s.strip,
+        display_name: csv_row[header_index("display_name")].to_s.strip,
+        email: csv_row[header_index("email")].to_s.strip.presence,
+        role: csv_row[header_index("role")].to_s.strip.presence || "user",
+        groups: csv_row[header_index("groups")].to_s.split(";").map(&:strip).reject(&:empty?),
         # Preserve raw values for formula injection check (before stripping)
-        _raw_username: csv_row["username"].to_s,
-        _raw_display_name: csv_row["display_name"].to_s,
-        _raw_email: csv_row["email"].to_s
+        _raw_username: csv_row[header_index("username")].to_s,
+        _raw_display_name: csv_row[header_index("display_name")].to_s,
+        _raw_email: csv_row[header_index("email")].to_s
       }
     end
+
+    # Position of a canonical column in the normalized header list.
+    def header_index(name) = @normalized_headers.index(name)
 
     def validate_row(row, seen_usernames, line_no)
       errs = []
       errs << "line #{line_no}: username is required" if row[:username].blank?
       if row[:username].present? && !row[:username].match?(Admin::USERNAME)
         errs << "line #{line_no}: username must be a lowercase DNS label"
+      end
+      if row[:username].present? && row[:username].length > 63
+        errs << "line #{line_no}: username must be at most 63 characters"
+      end
+      if row[:username].present? && zone&.name.present?
+        ns_name = "#{row[:username]}.users.#{zone.name}"
+        if ns_name.length > User::NS_NAME_MAX
+          errs << "line #{line_no}: ns_name exceeds #{User::NS_NAME_MAX} characters"
+        end
       end
       if row[:username].present? && seen_usernames[row[:username]]
         errs << "line #{line_no}: duplicate username '#{row[:username]}' in CSV"

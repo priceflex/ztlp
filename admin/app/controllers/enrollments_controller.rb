@@ -22,7 +22,7 @@
 # the new/revoke paths, mirroring the Users controller).
 class EnrollmentsController < ApplicationController
   include EnrollmentMinting
-  before_action :require_write_access, only: %i[new create revoke check]
+  before_action :require_write_access, only: %i[new create revoke check invite]
   # HW-3: revoking an enrollment token invalidates a device-enrollment secret -> require fresh
   # WebAuthn user presence within 5 minutes (transparent no-op when the admin has no credentials
   # and webauthn_required is false).
@@ -163,6 +163,51 @@ class EnrollmentsController < ApplicationController
   # pending token.
   def show
     @enrollment = @zone.enrollments.find(params[:id])
+  end
+
+  # ------------------------------------------------------------------ invite
+
+  # ADM-2B: email the enrollment invitation to the linked user. Write access
+  # required (before_action). The operator explicitly opts in to including the
+  # token URI (include_token); by default it is omitted so the email carries
+  # only the code + instructions.
+  #
+  # Missing SMTP_ADDRESS: flash a warning and no-op (never raises).
+  # User without email: flash a warning and no-op.
+  def invite
+    @enrollment = @zone.enrollments.find(params[:id])
+
+    unless EnrollmentMailer.configured?
+      return redirect_to enrollment_path(@enrollment),
+                         alert: "Invitation not sent: SMTP_ADDRESS is not configured. " \
+                                "Set it in the environment to enable email delivery."
+    end
+
+    user = @enrollment.user
+    if user.blank?
+      return redirect_to enrollment_path(@enrollment),
+                         alert: "This token has no linked user, so there is no one to invite."
+    end
+
+    if user.email.blank?
+      return redirect_to enrollment_path(@enrollment),
+                         alert: "#{user.display_name} has no email address on file."
+    end
+
+    # The operator can explicitly opt in to including the token URI (the email
+    # then carries the one-time URI; default is off so the email carries only
+    # the code + instructions).
+    include_token = params[:include_token].present?
+
+    EnrollmentMailer.invitation(@enrollment, include_token: include_token).deliver_now
+    audit!("enrollment.invite", target: @enrollment, status: "ok",
+                               details: { user: user.username, include_token: include_token })
+    redirect_to enrollment_path(@enrollment),
+                notice: "Invitation emailed to #{user.email}."
+  rescue StandardError => e
+    Rails.logger.error("enrollment invite #{params[:id]}: #{e.class}: #{e.message}")
+    redirect_to enrollment_path(@enrollment),
+                alert: "Invitation failed to send (#{e.class.name.demodulize}). Check the mailer logs."
   end
 
   # ------------------------------------------------------------------ revoke

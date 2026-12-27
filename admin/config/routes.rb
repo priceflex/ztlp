@@ -57,17 +57,19 @@ Rails.application.routes.draw do
     end
   end
 
+  # ADM-2B: CSV bulk user import. Declared BEFORE `resources :users` so the
+  # static path `/users/import` wins over the `:id` member route (users#show),
+  # which would otherwise match `id="import"` and never reach ImportsController.
+  get  "users/import",        to: "imports#new",     as: :import_users
+  post "users/import",        to: "imports#preview"
+  post "users/import/commit", to: "imports#create", as: :commit_users_import
+
   resources :users, only: %i[index show new create edit update] do
     member do
       post :disable
       post :enable
       post :revoke
       post :adopt_device
-    end
-    collection do
-      get "import", to: "imports#new", as: :import_users
-      post "import", to: "imports#preview"
-      post "import/commit", to: "imports#create", as: :commit_users_import
     end
   end
 
@@ -107,6 +109,7 @@ Rails.application.routes.draw do
     member do
       post :revoke
       post :check
+      post :invite
       get :result
     end
   end

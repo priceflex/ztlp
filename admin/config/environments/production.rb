@@ -6,15 +6,23 @@ Rails.application.configure do
   # ADM-2B: enrollment invitation emails. SMTP_ADDRESS configures the delivery
   # seam; when it is unset EnrollmentMailer.configured? is false and the
   # controller no-ops with a flash warning instead of raising.
+  #
+  # TLS is REQUIRED (Greptile review): :plain login credentials must never
+  # travel in the clear.
+  #   - enable_starttls: :always — delivery raises when the server does not
+  #     advertise STARTTLS (fail closed; no plaintext fallback).
+  #   - implicit TLS (port 465 SMTPS): set SMTP_TLS=1 — then the connection is
+  #     wrapped in TLS from the first byte (enable_starttls must stay off, the
+  #     two are mutually exclusive in the mail gem).
+  smtp_tls = ENV["SMTP_TLS"].to_s == "1"
   config.action_mailer.delivery_method = :smtp
   config.action_mailer.smtp_settings = {
     address: ENV.fetch("SMTP_ADDRESS", nil).to_s.split(":").first,
     port: Integer(ENV.fetch("SMTP_PORT", "587")),
     user_name: ENV.fetch("SMTP_USER_NAME", nil),
     password: ENV.fetch("SMTP_PASSWORD", nil),
-    authentication: :plain,
-    enable_starttls_auto: true
-  }.compact_blank
+    authentication: :plain
+  }.merge(smtp_tls ? { tls: true } : { enable_starttls: :always }).compact_blank
   config.action_mailer.default_url_options = { host: ENV.fetch("ZTLP_PANEL_PUBLIC_HOST", "localhost") }
   # Settings specified here will take precedence over those in config/application.rb.
 

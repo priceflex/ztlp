@@ -23,7 +23,7 @@ class CsvUserImporterTest < ActiveSupport::TestCase
   end
 
   def csv(*rows)
-    (["username,display_name,email,role,groups"] + rows).join("\n")
+    ([ "username,display_name,email,role,groups" ] + rows).join("\n")
   end
 
   # ---------------------------------------------------------------- parse
@@ -151,6 +151,43 @@ class CsvUserImporterTest < ActiveSupport::TestCase
 
     refute result.valid?
     assert result.errors.any? || result.row_errors.any?
+  end
+
+  test "oversize username (over the model limit) is a row error, not a crash" do
+    long = "a" * 64 # User.username allows at most 63
+    result = Ztlp::CsvUserImporter.new(zone: @zone, csv_text: csv(
+      "#{long},Too Long,toolong@example.com,user,"
+    )).call
+
+    refute result.valid?
+    assert_includes result.row_errors.join(" "), "63"
+  end
+
+  test "username that makes an oversized ns_name is a row error" do
+    # ns_name = "<username>.users.<zone.name>" must stay within User::NS_NAME_MAX (255).
+    # Zone DNS labels max 63 chars; a 63-char label + a 63-char label + ".users." + a
+    # 63-char username pushes it past the cap (the model would reject it at create!
+    # time; preview must catch it first).
+    long_zone = Zone.create!(name: "#{'z' * 63}.#{"y" * 63}.#{"x" * 63}.ztlp",
+                             ns_addr: "127.0.0.1:23096")
+    username = "a" * 63
+    result = Ztlp::CsvUserImporter.new(zone: long_zone, csv_text: csv(
+      "#{username},Long Zone,uz@example.com,user,"
+    )).call
+
+    refute result.valid?
+    assert_includes result.row_errors.join(" "), "ns_name"
+  end
+
+  test "headers with surrounding whitespace still map their column values" do
+    # " email " (untrimmed) must NOT silently drop the email/groups values.
+    padded = "username,display_name, email ,role, groups \nalice,Alice Anderson,alice@example.com,user,eng\n"
+    result = Ztlp::CsvUserImporter.new(zone: @zone, csv_text: padded).call
+
+    assert result.valid?, result.errors.inspect
+    row = result.rows.first
+    assert_equal "alice@example.com", row[:email]
+    assert_equal %w[eng], row[:groups]
   end
 
   # ---------------------------------------------------------------- commit

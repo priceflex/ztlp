@@ -13,6 +13,7 @@ Rails.application.configure do
   # ADM-2B: enrollment invitation emails. The test framework swaps the
   # delivery method for :test (ActionMailer::Base.deliveries); this only
   # pins the URL host used in invitation links.
+  config.action_mailer.delivery_method = :test
   config.action_mailer.default_url_options = { host: "test.host" }
   # Settings specified here will take precedence over those in config/application.rb.
 

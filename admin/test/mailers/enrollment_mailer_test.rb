@@ -83,8 +83,10 @@ class EnrollmentMailerTest < ActionMailer::TestCase
       code: "JKLMNOPQ", token_id: "bb" * 16, created_by_admin: @admin
     )
 
-    # ActionMailer may wrap nil returns, so check deliveries instead
-    EnrollmentMailer.invitation(enrollment)
+    # ActionMailer messages are lazy: deliver_now must run so this test actually
+    # covers the no-op (the guard returns nil before mail(), so nothing is
+    # delivered and nothing raises even if the guard were removed).
+    EnrollmentMailer.invitation(enrollment).deliver_now
     assert_empty ActionMailer::Base.deliveries
   end
 

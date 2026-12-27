@@ -167,9 +167,15 @@ final class EnrollmentViewModel: ObservableObject {
     func reset() {
         state = .idle
         daemonEnrollWarning = nil
-        // B-2/B-3 FIX: clear the re-enroll consent flag so the sheet can be
-        // reused for a fresh (non-replacement) enrollment without leaking
-        // the previous Re-enroll choice.
+        // Greptile P1 fix: do NOT clear isExplicitReEnroll here — this is
+        // called for "Try Again" and token-review "Cancel" which keep the
+        // sheet open.  The flag is now cleared by the view when the sheet
+        // actually closes (see EnrollmentView.onDisappear / close button).
+    }
+
+    /// Clear the re-enroll consent flag.  Called when the enrollment sheet
+    /// closes so the next open starts fresh.
+    func clearReEnrollConsent() {
         isExplicitReEnroll = false
     }
 

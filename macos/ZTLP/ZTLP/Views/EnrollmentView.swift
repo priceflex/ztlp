@@ -34,6 +34,7 @@ struct EnrollmentView: View {
             // Close button (top-right X)
             Button {
                 viewModel.reset()
+                viewModel.clearReEnrollConsent()
                 dismiss()
             } label: {
                 Image(systemName: "xmark.circle.fill")
@@ -44,6 +45,9 @@ struct EnrollmentView: View {
             .buttonStyle(.borderless)
             .padding(12)
             .help("Close")
+        }
+        .onDisappear {
+            viewModel.clearReEnrollConsent()
         }
     }
 
@@ -228,6 +232,7 @@ struct EnrollmentView: View {
 
             Button("Done") {
                 viewModel.reset()
+                viewModel.clearReEnrollConsent()
                 manualEntryText = ""
                 dismiss()
             }
@@ -258,6 +263,7 @@ struct EnrollmentView: View {
             HStack(spacing: 12) {
                 Button("Close") {
                     viewModel.reset()
+                    viewModel.clearReEnrollConsent()
                     dismiss()
                 }
                 .buttonStyle(.bordered)

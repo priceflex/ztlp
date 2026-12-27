@@ -20,7 +20,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 
 /// Unique identifier for a session (zone + identity combination).
@@ -67,6 +67,8 @@ pub struct SupervisorConfig {
     pub backoff_base: Duration,
     /// Maximum concurrent sessions.
     pub max_sessions: usize,
+    /// Maximum backoff delay cap (prevents unbounded growth).
+    pub max_backoff: Duration,
 }
 
 impl Default for SupervisorConfig {
@@ -76,6 +78,7 @@ impl Default for SupervisorConfig {
             restart_window: Duration::from_secs(60),
             backoff_base: Duration::from_millis(100),
             max_sessions: 10,
+            max_backoff: Duration::from_secs(60),
         }
     }
 }
@@ -104,6 +107,10 @@ struct SessionHandleInner {
     join_handle: RwLock<Option<JoinHandle<()>>>,
     restart_count: AtomicUsize,
     cancelled: AtomicBool,
+    /// Per-session circuit breaker: tracks restart times for this session only.
+    restart_times: RwLock<Vec<Instant>>,
+    /// Per-session circuit breaker open flag.
+    circuit_breaker_open: AtomicBool,
 }
 
 impl SessionHandle {
@@ -114,6 +121,8 @@ impl SessionHandle {
                 join_handle: RwLock::new(None),
                 restart_count: AtomicUsize::new(0),
                 cancelled: AtomicBool::new(false),
+                restart_times: RwLock::new(Vec::new()),
+                circuit_breaker_open: AtomicBool::new(false),
             }),
         }
     }
@@ -123,6 +132,8 @@ impl SessionHandle {
         let mut guard = self.handle.join_handle.write().await;
         if let Some(handle) = guard.take() {
             handle.abort();
+            // Note: abort() stops the outer task but spawn_blocking workers may still run.
+            // The worker loop checks `cancelled` flag between iterations and exits.
         }
     }
 }
@@ -131,26 +142,19 @@ impl SessionHandle {
 pub struct SessionSupervisor {
     config: SupervisorConfig,
     sessions: RwLock<HashMap<SessionKey, SessionHandle>>,
-    circuit_breaker_open: AtomicBool,
-    restart_times: RwLock<Vec<Instant>>,
     total_restarts: AtomicUsize,
-    shutdown_tx: Option<mpsc::Sender<()>>,
-    shutdown_rx: Option<mpsc::Receiver<()>>,
+    /// Shutdown signal: workers check this flag and exit.
+    shutdown_flag: AtomicBool,
 }
 
 impl SessionSupervisor {
     /// Create a new session supervisor.
     pub async fn new(config: SupervisorConfig) -> Result<Self, SupervisorError> {
-        let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
-
         Ok(Self {
             config,
             sessions: RwLock::new(HashMap::new()),
-            circuit_breaker_open: AtomicBool::new(false),
-            restart_times: RwLock::new(Vec::new()),
             total_restarts: AtomicUsize::new(0),
-            shutdown_tx: Some(shutdown_tx),
-            shutdown_rx: Some(shutdown_rx),
+            shutdown_flag: AtomicBool::new(false),
         })
     }
 
@@ -163,6 +167,11 @@ impl SessionSupervisor {
     ///
     /// The worker function should be a closure that performs the session's work.
     /// If it panics, the supervisor will restart it (subject to circuit breaker).
+    ///
+    /// # Concurrency Safety
+    ///
+    /// Session reservation and registration happen atomically under a single write lock
+    /// to prevent races with concurrent callers (Greptile #1).
     pub async fn spawn_session<F>(
         self: Arc<Self>,
         key: SessionKey,
@@ -171,40 +180,43 @@ impl SessionSupervisor {
     where
         F: Fn() + Send + Sync + 'static + Clone,
     {
-        // Check if we've hit the session limit
+        // Check global shutdown first (fast path)
+        if self.shutdown_flag.load(Ordering::SeqCst) {
+            return Err(SupervisorError::Internal(
+                "Supervisor is shutting down".to_string(),
+            ));
+        }
+
+        // Atomic reservation: check limits AND insert placeholder under ONE write lock
+        // This prevents races where concurrent callers both pass checks before either inserts.
+        let session_handle = SessionHandle::new(key.clone());
         {
-            let sessions = self.sessions.read().await;
+            let mut sessions = self.sessions.write().await;
+
+            // Re-check limit under write lock
             if sessions.len() >= self.config.max_sessions {
                 return Err(SupervisorError::MaxSessionsExceeded);
             }
 
-            // Check if session already exists
+            // Re-check duplicate under write lock
             if sessions.contains_key(&key) {
                 return Err(SupervisorError::SessionAlreadyExists);
             }
+
+            // Insert placeholder immediately to reserve the slot
+            sessions.insert(key.clone(), session_handle.clone());
         }
 
-        // Check circuit breaker
-        if self.circuit_breaker_open.load(Ordering::SeqCst) {
-            return Err(SupervisorError::CircuitBreakerOpen);
-        }
-
-        let session_handle = SessionHandle::new(key.clone());
-
-        // Create worker closure that can be called multiple times
-        let worker_clone = worker.clone();
+        // Now spawn the worker (safe to do outside lock since we've reserved the slot)
         let join_handle = self
             .clone()
-            .spawn_worker(key.clone(), session_handle.clone(), worker_clone)
+            .spawn_worker(key.clone(), session_handle.clone(), worker)
             .await;
 
+        // Store the join handle
         {
-            let mut sessions = self.sessions.write().await;
-            {
-                let mut handle_guard = session_handle.handle.join_handle.write().await;
-                *handle_guard = Some(join_handle);
-            }
-            sessions.insert(key, session_handle);
+            let mut handle_guard = session_handle.handle.join_handle.write().await;
+            *handle_guard = Some(join_handle);
         }
 
         Ok(())
@@ -228,8 +240,19 @@ impl SessionSupervisor {
             let mut current_worker = worker_for_loop;
 
             loop {
-                // Check if cancelled
-                if session_handle.handle.cancelled.load(Ordering::SeqCst) {
+                // Check if cancelled OR supervisor shutting down
+                if session_handle.handle.cancelled.load(Ordering::SeqCst)
+                    || supervisor_arc.shutdown_flag.load(Ordering::SeqCst)
+                {
+                    break;
+                }
+
+                // Check per-session circuit breaker
+                if session_handle
+                    .handle
+                    .circuit_breaker_open
+                    .load(Ordering::SeqCst)
+                {
                     break;
                 }
 
@@ -257,23 +280,29 @@ impl SessionSupervisor {
                             .fetch_add(1, Ordering::SeqCst)
                             + 1;
 
-                        // Record restart for circuit breaker
-                        supervisor_arc.record_restart().await;
+                        // Record restart for PER-SESSION circuit breaker
+                        supervisor_arc.record_restart(&session_handle).await;
 
-                        // Check if circuit breaker should open
-                        if supervisor_arc.should_open_circuit_breaker().await {
-                            supervisor_arc
+                        // Check if per-session circuit breaker should open
+                        if supervisor_arc
+                            .should_open_session_circuit_breaker(&session_handle)
+                            .await
+                        {
+                            session_handle
+                                .handle
                                 .circuit_breaker_open
                                 .store(true, Ordering::SeqCst);
                             break;
                         }
 
-                        // Calculate backoff duration
+                        // Calculate backoff duration (capped)
                         let backoff = supervisor_arc.calculate_backoff(restart_count);
                         tokio::time::sleep(backoff).await;
 
                         // Check if cancelled before restarting
-                        if session_handle.handle.cancelled.load(Ordering::SeqCst) {
+                        if session_handle.handle.cancelled.load(Ordering::SeqCst)
+                            || supervisor_arc.shutdown_flag.load(Ordering::SeqCst)
+                        {
                             break;
                         }
 
@@ -296,11 +325,11 @@ impl SessionSupervisor {
         })
     }
 
-    /// Record a restart for circuit breaker tracking.
-    async fn record_restart(&self) {
+    /// Record a restart for per-session circuit breaker tracking.
+    async fn record_restart(&self, session_handle: &SessionHandle) {
         self.total_restarts.fetch_add(1, Ordering::SeqCst);
 
-        let mut times = self.restart_times.write().await;
+        let mut times = session_handle.handle.restart_times.write().await;
         times.push(Instant::now());
 
         // Remove old entries outside the window
@@ -310,16 +339,25 @@ impl SessionSupervisor {
         times.retain(|&t| t >= cutoff);
     }
 
-    /// Check if the circuit breaker should open.
-    async fn should_open_circuit_breaker(&self) -> bool {
-        let times = self.restart_times.read().await;
+    /// Check if the per-session circuit breaker should open.
+    async fn should_open_session_circuit_breaker(&self, session_handle: &SessionHandle) -> bool {
+        let times = session_handle.handle.restart_times.read().await;
         times.len() >= self.config.max_restarts_in_window
     }
 
-    /// Calculate exponential backoff duration.
+    /// Calculate exponential backoff duration with caps (Greptile #5).
+    ///
+    /// Caps both the exponent (to prevent overflow) and the final delay
+    /// (to prevent unbounded growth).
     fn calculate_backoff(&self, restart_count: usize) -> Duration {
-        let multiplier = 2u32.pow(restart_count.saturating_sub(1) as u32);
-        self.config.backoff_base.saturating_mul(multiplier)
+        // Cap exponent to prevent overflow: 2^32 overflows u32
+        // Use saturating_sub and cap at 16 (2^16 = 65536, reasonable max multiplier)
+        let exp = restart_count.saturating_sub(1).min(16) as u32;
+        let multiplier = 2u32.saturating_pow(exp);
+
+        // Calculate delay with saturation, then cap at max_backoff
+        let delay = self.config.backoff_base.saturating_mul(multiplier);
+        delay.min(self.config.max_backoff)
     }
 
     /// Remove a session from the registry.
@@ -331,27 +369,40 @@ impl SessionSupervisor {
     /// Get current supervisor statistics.
     pub async fn get_stats(&self) -> SupervisorStats {
         let sessions = self.sessions.read().await;
-        let restart_times = self.restart_times.read().await;
 
-        let cutoff = Instant::now()
-            .checked_sub(self.config.restart_window)
-            .unwrap_or_else(Instant::now);
-        let restarts_in_window = restart_times.iter().filter(|&&t| t >= cutoff).count();
+        // Aggregate circuit breaker state: open if ANY session has it open
+        let mut any_circuit_open = false;
+        let mut restarts_in_window = 0;
+
+        for handle in sessions.values() {
+            if handle.handle.circuit_breaker_open.load(Ordering::SeqCst) {
+                any_circuit_open = true;
+            }
+
+            let times = handle.handle.restart_times.read().await;
+            let cutoff = Instant::now()
+                .checked_sub(self.config.restart_window)
+                .unwrap_or_else(Instant::now);
+            restarts_in_window += times.iter().filter(|&&t| t >= cutoff).count();
+        }
 
         SupervisorStats {
             active_sessions: sessions.len(),
-            circuit_breaker_open: self.circuit_breaker_open.load(Ordering::SeqCst),
+            circuit_breaker_open: any_circuit_open,
             total_restarts: self.total_restarts.load(Ordering::SeqCst),
             restarts_in_window,
         }
     }
 
     /// Shutdown the supervisor and cancel all sessions.
+    ///
+    /// # Idempotency
+    ///
+    /// Multiple calls are safe: the shutdown flag is atomic, and workers
+    /// check it between iterations. No channel blocking issues (Greptile #3).
     pub async fn shutdown(&self) -> Result<(), SupervisorError> {
-        // Signal shutdown
-        if let Some(tx) = &self.shutdown_tx {
-            let _ = tx.send(()).await;
-        }
+        // Set shutdown flag atomically (idempotent)
+        self.shutdown_flag.store(true, Ordering::SeqCst);
 
         // Cancel all sessions and remove them from the registry
         {
@@ -366,7 +417,8 @@ impl SessionSupervisor {
             sessions.clear();
         }
 
-        // Wait for tasks to fully abort
+        // Give workers time to observe the shutdown flag and exit
+        // Workers check the flag between loop iterations and during backoff sleeps
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         Ok(())

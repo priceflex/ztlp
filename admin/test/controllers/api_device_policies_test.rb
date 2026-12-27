@@ -56,8 +56,12 @@ class ApiDevicePoliciesTest < ActionDispatch::IntegrationTest
     policy = body["policy"]
     assert_equal 1, policy["version"]
     assert_equal @zone.name, policy["zone"]
-    assert_operator policy["issued_at"].to_i, :<=, Time.now.to_i
-    assert_operator policy["expires_at"].to_i, :>, policy["issued_at"].to_i
+    # expires_at must be an integer (u64) — the Rust consumer requires it;
+    # an ActiveSupport::Duration would serialize as a string and fail verify.
+    assert_kind_of Integer, policy["issued_at"]
+    assert_kind_of Integer, policy["expires_at"]
+    assert_operator policy["issued_at"], :<=, Time.now.to_i
+    assert_operator policy["expires_at"], :>, policy["issued_at"]
     assert_equal @zone.relay_addrs.sort, policy["tunnel"]["relays"].sort
     assert_equal false, policy["tunnel"]["prefer_relay"]
     assert_includes policy["dns"]["zones"], @zone.name
@@ -121,6 +125,43 @@ class ApiDevicePoliciesTest < ActionDispatch::IntegrationTest
     assert_includes allow[0]["allow"], "group:#{grp.ns_name}"
     assert_includes allow[0]["allow"], "*"
     refute_includes allow.map { |s| s["name"] }, disabled.name
+  end
+
+  # ── cross-language interoperability fixture ──────────────────────
+
+  test "the checked-in cross-language envelope fixture is consistent (Ruby side)" do
+    # The fixture at test/fixtures/policy_envelope_fixture.json was produced
+    # by the Ruby policy builder and signer (Ztlp::Ed25519.sign over
+    # canonical_json). proto/src/agent/policy_pull.rs verifies the SAME
+    # envelope unchanged, so a drift between the panel's JSON bytes / field
+    # types and what the Rust verifier expects fails both suites.
+    fixture_path = Rails.root.join("test/fixtures/policy_envelope_fixture.json")
+    envelope = JSON.parse(File.read(fixture_path))
+
+    # The signer is the deterministic test zone key (seed [0x11; 32])...
+    seed_hex = "11" * 32
+    assert_equal Ztlp::Ed25519.pubkey_hex(seed_hex: seed_hex), envelope["signer_pubkey_hex"]
+
+    # ...and the signature verifies over the canonical JSON bytes HERE, with
+    # OpenSSL — the same verification the Rust agent performs.
+    canonical = Ztlp::Ed25519.canonical_json(envelope["policy"])
+    assert Ztlp::Ed25519.verify(pubkey_hex: envelope["signer_pubkey_hex"],
+                                message: canonical,
+                                signature_hex: envelope["signature_hex"]),
+           "fixture signature must verify over the canonical JSON"
+
+    # The policy shape matches what build_policy emits: integer timestamps
+    # (u64 on the Rust side), the tunnel/dns nesting, pins and allow-list.
+    policy = envelope["policy"]
+    assert_equal 1, policy["version"]
+    assert_kind_of Integer, policy["issued_at"]
+    assert_kind_of Integer, policy["expires_at"]
+    assert_equal false, policy["tunnel"]["prefer_relay"].is_a?(String),
+                 "prefer_relay must serialize as a boolean, not a string"
+    assert_kind_of Array, policy["tunnel"]["relays"]
+    assert_kind_of Array, policy["dns"]["zones"]
+    assert_kind_of Array, policy["pinned_gateways"]
+    assert_kind_of Array, policy["service_allow_list"]
   end
 
   # ── authentication failures ──────────────────────────────────────
@@ -190,6 +231,8 @@ class ApiDevicePoliciesTest < ActionDispatch::IntegrationTest
   test "device owned by a revoked user still pulls policy (owner state is not device state)" do
     # Documented behavior: suspension of the OWNER does not block the pull;
     # the device row itself decides. (The NS drops it from rendered policy.)
+    revoked_user = @zone.users.create!(username: "revoked-owner", status: "revoked")
+    @device.update!(user: revoked_user)
     get_policy
     assert_response :success
   end

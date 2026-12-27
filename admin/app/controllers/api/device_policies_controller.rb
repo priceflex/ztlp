@@ -93,11 +93,12 @@ class Api::DevicePoliciesController < ActionController::Base
   # only — the canonical JSON is built by sorting keys, and the agent verifies
   # the exact bytes returned here.
   def build_policy(zone)
+    issued_at = Time.now.to_i
     {
       "version" => POLICY_VERSION,
       "zone" => zone.name,
-      "issued_at" => Time.now.to_i,
-      "expires_at" => Time.now.to_i + POLICY_TTL,
+      "issued_at" => issued_at,
+      "expires_at" => issued_at + POLICY_TTL.to_i,
       "tunnel" => {
         "relays" => Array(zone.relay_addrs),
         "prefer_relay" => false

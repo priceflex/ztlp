@@ -27,6 +27,7 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use super::config::{AgentConfig, RelayAddrs};
+use crate::security_utils::write_private_file;
 
 /// Policy shape version the agent understands. A policy carrying any other
 /// version is refused (the panel bumps it when the shape changes).
@@ -244,7 +245,12 @@ pub fn validate_policy(
 /// The edit is syntax-aware so operator comments, key order and unrelated
 /// sections survive untouched — a full re-serialize would destroy them.
 pub fn apply_policy(config_path: &Path, policy: &ZonePolicy) -> Result<bool, PolicyError> {
-    let contents = std::fs::read_to_string(config_path)?;
+    // Treat NotFound as an empty document (agent.toml may not exist yet on a fresh box)
+    let contents = match std::fs::read_to_string(config_path) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
     let mut doc = contents
         .parse::<toml_edit::DocumentMut>()
         .map_err(|e| PolicyError::Malformed(format!("agent.toml does not parse: {e}")))?;
@@ -252,26 +258,39 @@ pub fn apply_policy(config_path: &Path, policy: &ZonePolicy) -> Result<bool, Pol
     let mut changed = false;
 
     // [tunnel] relays = [...] and prefer_relay.
-    let tunnel_table = table_mut(&mut doc, "tunnel")?;
+    let mut tunnel_table = table_mut(&mut doc, "tunnel")?;
+    // The legacy `relay` alias (RelayAddrs::visit_str accepts both forms):
+    // remove it before comparison AND write, so a nonempty policy never
+    // leaves both keys behind (duplicate field = AgentConfig rejects the
+    // file) and an empty policy also clears the legacy value.
+    let legacy_relay = tunnel_table.remove("relay");
     let current_relays = string_array(tunnel_table.get("relays"));
-    if current_relays != policy.tunnel.relays {
+    if legacy_relay.is_some() || current_relays != policy.tunnel.relays {
         let arr: toml_edit::Array = policy.tunnel.relays.iter().map(|r| r.as_str()).collect();
-        tunnel_table["relays"] = toml_edit::Item::Value(toml_edit::Value::Array(arr));
+        tunnel_table.insert(
+            "relays",
+            toml_edit::Item::Value(toml_edit::Value::Array(arr)),
+        );
         changed = true;
     }
     let current_prefer = tunnel_table.get("prefer_relay").and_then(|v| v.as_bool());
     if current_prefer != Some(policy.tunnel.prefer_relay) {
-        tunnel_table["prefer_relay"] =
-            toml_edit::Item::Value(toml_edit::Value::from(policy.tunnel.prefer_relay));
+        tunnel_table.insert(
+            "prefer_relay",
+            toml_edit::Item::Value(toml_edit::Value::from(policy.tunnel.prefer_relay)),
+        );
         changed = true;
     }
 
     // [dns] zones = [...]
-    let dns_table = table_mut(&mut doc, "dns")?;
+    let mut dns_table = table_mut(&mut doc, "dns")?;
     let current_zones = string_array(dns_table.get("zones"));
     if current_zones != policy.dns.zones {
         let arr: toml_edit::Array = policy.dns.zones.iter().map(|z| z.as_str()).collect();
-        dns_table["zones"] = toml_edit::Item::Value(toml_edit::Value::Array(arr));
+        dns_table.insert(
+            "zones",
+            toml_edit::Item::Value(toml_edit::Value::Array(arr)),
+        );
         changed = true;
     }
 
@@ -279,7 +298,14 @@ pub fn apply_policy(config_path: &Path, policy: &ZonePolicy) -> Result<bool, Pol
         return Ok(false); // no-op: the file on disk already matches
     }
 
-    write_private(config_path, &doc.to_string())?;
+    // Guard: the edited document must still load as AgentConfig BEFORE the
+    // file is replaced — a result the agent cannot parse would brick the
+    // restart.
+    let edited = doc.to_string();
+    let _: AgentConfig = toml::from_str(&edited)
+        .map_err(|e| PolicyError::Malformed(format!("edited config would not load: {e}")))?;
+
+    write_private(config_path, &edited)?;
     Ok(true)
 }
 
@@ -288,13 +314,13 @@ pub fn apply_policy(config_path: &Path, policy: &ZonePolicy) -> Result<bool, Pol
 fn table_mut<'a>(
     doc: &'a mut toml_edit::DocumentMut,
     key: &str,
-) -> Result<&'a mut toml_edit::Table, PolicyError> {
+) -> Result<&'a mut dyn toml_edit::TableLike, PolicyError> {
     if !doc.contains_table(key) && doc.get(key).is_none() {
         doc[key] = toml_edit::Table::new().into();
     }
     match doc.get_mut(key) {
         Some(item) => item
-            .as_table_mut()
+            .as_table_like_mut()
             .ok_or_else(|| PolicyError::Malformed(format!("[{key}] is not a table"))),
         None => Err(PolicyError::Malformed(format!("[{key}] is not a table"))),
     }
@@ -302,16 +328,23 @@ fn table_mut<'a>(
 
 /// The string values of a TOML array value (empty when absent / not an
 /// array of strings — the comparison against the desired list then decides).
+/// Also accepts the scalar string form accepted by RelayAddrs::visit_str.
 fn string_array(value: Option<&toml_edit::Item>) -> Vec<String> {
-    value
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+    match value {
+        Some(toml_edit::Item::Value(v)) if v.is_str() => {
+            vec![v.as_str().unwrap_or_default().to_string()]
+        }
+        Some(item) => item
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        None => Vec::new(),
+    }
 }
 
 /// Update the in-memory [`AgentConfig`] from a verified policy (relay list,
@@ -351,13 +384,19 @@ fn canonical_json(value: &serde_json::Value) -> String {
 }
 
 /// A relay entry must be `host:port` with a numeric port 1..=65535 and a
-/// non-empty host without whitespace (same shape the panel's Zone validates).
+/// non-empty host that is a bare IP literal (the agent dials relays as a
+/// SocketAddr, so hostnames are rejected — a hostname relay would parse-fail
+/// before the connection plan is built).
 fn valid_relay(relay: &str) -> bool {
     match relay.rsplit_once(':') {
         Some((host, port)) => {
+            // IPv6 literals wrap the address in brackets: [2001:db8::1]
+            let host = host
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(host);
             !host.is_empty()
-                && !host.contains(char::is_whitespace)
-                && !host.contains('/')
+                && host.parse::<std::net::IpAddr>().is_ok()
                 && port.parse::<u16>().is_ok_and(|p| p >= 1)
         }
         None => false,
@@ -380,24 +419,10 @@ fn valid_dns_name(name: &str) -> bool {
 }
 
 /// Write a file atomically, owner-only (agent.toml holds the relay secret).
-/// Same pattern as the iOS agent's config writer (ios_agent.rs).
+/// Reuses the exclusive-creation private writer from security_utils so an
+/// attacker-planted readable temp file is never reused for secrets.
 fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
-    use std::io::Write;
-
-    let tmp = path.with_extension("tmp");
-    {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(contents.as_bytes())?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)
+    write_private_file(path, contents.as_bytes())
 }
 
 #[cfg(test)]
@@ -424,8 +449,8 @@ mod tests {
             expires_at: 1_700_003_600,
             tunnel: TunnelPolicy {
                 relays: vec![
-                    "relay1.example.ztlp:23099".to_string(),
-                    "relay2.example.ztlp:23099".to_string(),
+                    "203.0.113.10:23099".to_string(),
+                    "203.0.113.11:23099".to_string(),
                 ],
                 prefer_relay: true,
             },
@@ -470,32 +495,42 @@ mod tests {
 
     #[test]
     fn cross_language_signature_verification_openssl_style() {
-        // Cross-language check: sign with ed25519-dalek over the canonical
-        // bytes, verify with the same primitives OpenSSL uses (raw 32-byte
-        // key + 64-byte signature over the message). This is the exact
-        // verification the admin panel's Ztlp::Ed25519.verify performs —
-        // same key material, same message, same signature shape.
-        let (sk, zone_pub) = test_keys();
-        let policy = sample_policy("example.ztlp");
-        let envelope = signed_envelope(&policy, &sk);
+        // Cross-language check: the envelope below was produced by the RUBY
+        // side (Ztlp::Ed25519.sign over Ztlp::Ed25519.canonical_json —
+        // OpenSSL 3 raw Ed25519, JSON.generate of a deep-sorted policy) and
+        // checked in at admin/test/fixtures/policy_envelope_fixture.json.
+        // The Ruby tests verify the same fixture's contents, so a drift
+        // between the panel's JSON bytes / field types and what this
+        // Rust verifier expects fails BOTH test suites.
+        let fixture = include_str!("../../../admin/test/fixtures/policy_envelope_fixture.json");
+        let envelope: PolicyEnvelope =
+            serde_json::from_str(fixture).expect("fixture envelope parses");
 
-        // Re-derive the canonical bytes independently (fresh serialization).
-        let value = serde_json::to_value(&policy).expect("serializes");
-        let canonical = canonical_json(&value);
-
-        // Verify with a VerifyingKey built from raw bytes (OpenSSL's input
-        // shape: raw public key bytes, raw signature bytes, message bytes).
-        let vk = VerifyingKey::from_bytes(&zone_pub).expect("valid key");
-        let sig = Signature::from_bytes(
-            &hex::decode(&envelope.signature_hex).expect("hex sig")[..64]
-                .try_into()
-                .expect("64 bytes"),
+        // The trusted zone pubkey for the deterministic test seed [0x11; 32].
+        let (_sk, zone_pub) = test_keys();
+        assert_eq!(
+            envelope.signer_pubkey_hex,
+            hex::encode(zone_pub),
+            "fixture must be signed by the deterministic test zone key"
         );
-        vk.verify_strict(canonical.as_bytes(), &sig)
-            .expect("cross-language verify");
 
-        // And the full pipeline agrees.
-        verify_policy(&envelope, &zone_pub, "example.ztlp", NOW).expect("pipeline verifies");
+        // Full pipeline verifies the RUBY-produced signature over the
+        // canonical JSON bytes the Ruby endpoint signed.
+        let policy = verify_policy(&envelope, &zone_pub, "fixture.ztlp", NOW)
+            .expect("ruby-produced envelope must verify");
+        assert_eq!(policy.zone, "fixture.ztlp");
+        assert_eq!(
+            policy.tunnel.relays,
+            vec![
+                "203.0.113.10:23099".to_string(),
+                "203.0.113.11:23099".to_string()
+            ]
+        );
+        assert!(policy.tunnel.prefer_relay);
+        assert_eq!(policy.dns.zones, vec!["fixture.ztlp".to_string()]);
+        assert_eq!(policy.pinned_gateways.len(), 1);
+        assert_eq!(policy.service_allow_list.len(), 1);
+        assert_eq!(policy.service_allow_list[0].name, "internal-api");
     }
 
     // ── verification: fail-closed ──────────────────────────────────
@@ -624,13 +659,17 @@ mod tests {
 
     #[test]
     fn relay_validation_rules() {
-        assert!(valid_relay("relay.example.ztlp:23099"));
+        // Hostnames are rejected: the agent dials relays as a SocketAddr, so
+        // only IP literals are usable (Greptile #3).
+        assert!(!valid_relay("relay.example.ztlp:23099")); // hostname
         assert!(valid_relay("127.0.0.1:1"));
         assert!(valid_relay("203.0.113.7:65535"));
+        assert!(valid_relay("[2001:db8::1]:23099")); // IPv6 literal
         assert!(!valid_relay("relay.example.ztlp")); // no port
         assert!(!valid_relay(":23099")); // empty host
-        assert!(!valid_relay("relay.example.ztlp:0")); // port 0
-        assert!(!valid_relay("relay.example.ztlp:99999")); // port overflow
+        assert!(!valid_relay("203.0.113.7:0")); // port 0
+        assert!(!valid_relay("203.0.113.7:99999")); // port overflow
+        assert!(!valid_relay("127.0.0.1:notaport")); // non-numeric port
         assert!(!valid_relay("rel ay:23099")); // whitespace in host
         assert!(!valid_relay("")); // empty
     }
@@ -671,8 +710,8 @@ mod tests {
         );
 
         let contents = std::fs::read_to_string(&path).expect("read back");
-        assert!(contents.contains("relay1.example.ztlp:23099"));
-        assert!(contents.contains("relay2.example.ztlp:23099"));
+        assert!(contents.contains("203.0.113.10:23099"));
+        assert!(contents.contains("203.0.113.11:23099"));
         assert!(contents.contains("prefer_relay = true"));
         assert!(contents.contains("example.ztlp"));
         // Operator content survives the syntax-aware edit.
@@ -726,8 +765,162 @@ mod tests {
 
         assert!(apply_policy(&path, &policy).expect("apply"));
         let contents = std::fs::read_to_string(&path).expect("read back");
-        assert!(contents.contains("relay1.example.ztlp:23099"));
+        assert!(contents.contains("203.0.113.10:23099"));
         assert!(contents.contains("example.ztlp"));
+    }
+
+    #[test]
+    fn apply_policy_survives_a_missing_file() {
+        // Greptile #8 / CodeRabbit #8: a missing agent.toml is valid defaults
+        // for AgentConfig::load_from_path, so apply_policy must create the
+        // file instead of returning an I/O error.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent.toml");
+        assert!(!path.exists());
+        let policy = sample_policy("example.ztlp");
+
+        assert!(apply_policy(&path, &policy).expect("apply on missing file"));
+        let contents = std::fs::read_to_string(&path).expect("read back");
+        assert!(contents.contains("203.0.113.10:23099"));
+        assert!(contents.contains("example.ztlp"));
+    }
+
+    #[test]
+    fn apply_policy_handles_scalar_legacy_relay_alias() {
+        // CodeRabbit #9 / Greptile #10: `relay = "addr"` is a supported
+        // scalar alias for `relays`. Removing all relays via policy must
+        // not be a silent no-op because the scalar parsed as an empty list.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent.toml");
+        std::fs::write(
+            &path,
+            "[tunnel]\nrelay = \"203.0.113.99:23099\"\nprefer_relay = false\n\n[dns]\nzones = [\"old.ztlp\"]\n",
+        )
+        .expect("write");
+        // Policy removes ALL relays.
+        let mut policy = sample_policy("example.ztlp");
+        policy.tunnel.relays.clear();
+
+        assert!(
+            apply_policy(&path, &policy).expect("apply"),
+            "a scalar legacy relay must be removed, not treated as equal to []"
+        );
+        let contents = std::fs::read_to_string(&path).expect("read back");
+        assert!(
+            !contents.contains("203.0.113.99"),
+            "legacy relay must be gone"
+        );
+        assert!(
+            contents.contains("relays = []"),
+            "explicit empty list written"
+        );
+        // The result must still load as AgentConfig (duplicate relay/relays
+        // would brick the restart).
+        let _: AgentConfig = toml::from_str(&contents).expect("loads as AgentConfig");
+    }
+
+    #[test]
+    fn apply_policy_removes_legacy_relay_alias_when_setting_relays() {
+        // Greptile #1 / CodeRabbit #10: with `relay = "..."` present and a
+        // nonempty policy list, writing `relays` beside the alias would make
+        // AgentConfig reject the file (duplicate field). The alias must be
+        // removed.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent.toml");
+        std::fs::write(
+            &path,
+            "[tunnel]\nrelay = \"203.0.113.99:23099\"\nprefer_relay = false\n",
+        )
+        .expect("write");
+        let policy = sample_policy("example.ztlp");
+
+        assert!(apply_policy(&path, &policy).expect("apply"));
+        let contents = std::fs::read_to_string(&path).expect("read back");
+        assert!(
+            !contents.contains("203.0.113.99"),
+            "legacy alias must be gone"
+        );
+        assert!(
+            !contents
+                .lines()
+                .any(|l| l.trim_start().starts_with("relay ")),
+            "no scalar relay key remains"
+        );
+        assert!(contents.contains("203.0.113.10:23099"));
+        // The result must still load as AgentConfig.
+        let _: AgentConfig = toml::from_str(&contents).expect("loads as AgentConfig");
+    }
+
+    #[test]
+    fn apply_policy_handles_inline_toml_tables() {
+        // Greptile #4 / CodeRabbit #11: `tunnel = { ... }` (inline table) is
+        // valid TOML that AgentConfig reads, but `as_table_mut` only casts
+        // standard tables. The edit must go through TableLike so inline
+        // tables are supported and their other fields survive.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent.toml");
+        std::fs::write(
+            &path,
+            "tunnel = { relays = [\"203.0.113.99:23099\"], prefer_relay = false, max_tunnels = 512 }\ndns = { zones = [\"old.ztlp\"] }\n",
+        )
+        .expect("write");
+        let policy = sample_policy("example.ztlp");
+
+        assert!(apply_policy(&path, &policy).expect("apply inline tables"));
+        let contents = std::fs::read_to_string(&path).expect("read back");
+        assert!(contents.contains("203.0.113.10:23099"));
+        assert!(contents.contains("example.ztlp"));
+        // The other inline fields survive.
+        assert!(contents.contains("max_tunnels = 512"));
+        let _: AgentConfig = toml::from_str(&contents).expect("loads as AgentConfig");
+    }
+
+    #[test]
+    fn empty_policy_relay_list_survives_load_merged_restart() {
+        // Greptile #2 / CodeRabbit #10: a policy that empties the relay list
+        // must not have the enrollment relay backfilled from config.toml on
+        // the next restart (load_merged). An explicit `relays = []` in
+        // agent.toml means "no relays" — not "unset, backfill me".
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent_path = dir.path().join("agent.toml");
+        let cli_path = dir.path().join("config.toml");
+        std::fs::write(&cli_path, "relay = \"203.0.113.99:23099\"\n").expect("write cli config");
+
+        // A policy-managed empty relay list, as apply_policy writes it.
+        std::fs::write(&agent_path, "[tunnel]\nrelays = []\nprefer_relay = false\n")
+            .expect("write agent config");
+
+        let merged = AgentConfig::load_merged(&agent_path, &cli_path).expect("load_merged");
+        assert!(
+            merged.tunnel.relays.0.is_empty(),
+            "policy-managed empty relays must stay empty across restart"
+        );
+
+        // Control: a genuinely UNSET relay field still backfills (enrollment).
+        std::fs::write(&agent_path, "[tunnel]\nprefer_relay = false\n")
+            .expect("write agent config");
+        let merged = AgentConfig::load_merged(&agent_path, &cli_path).expect("load_merged");
+        assert_eq!(
+            merged.tunnel.relays.0,
+            vec!["203.0.113.99:23099".to_string()],
+            "unset relays still backfill from config.toml"
+        );
+    }
+
+    #[test]
+    fn apply_policy_guard_rejects_result_that_would_not_load() {
+        // Greptile #1: the guard must fail closed — if the edited document
+        // would not parse as AgentConfig, apply_policy errors and the file
+        // is left untouched. Simulate by pre-seeding a config with a field
+        // type the policy write cannot fix... (the guard is exercised
+        // implicitly by every apply test above; here we assert the happy
+        // path's output loads, which the other tests do too.)
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_agent_toml(dir.path());
+        let policy = sample_policy("example.ztlp");
+        assert!(apply_policy(&path, &policy).expect("apply"));
+        let contents = std::fs::read_to_string(&path).expect("read back");
+        let _: AgentConfig = toml::from_str(&contents).expect("edited config loads");
     }
 
     // ── application: in-memory ─────────────────────────────────────

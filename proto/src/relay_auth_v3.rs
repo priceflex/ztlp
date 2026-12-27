@@ -2,21 +2,25 @@
 //!
 //! Implements the V3 wire format from docs/plans/2026-09-19-relay-auth-v3-identity-signed.md:
 //!
-//! CLIENT_ROUTE_V3 (0x10):
+//! CLIENT_ROUTE_V3 (0x12):
 //!   [1 zone_len][zone][16 node_id][1 svc_len][svc][8 ts][32 pubkey][64 sig]
-//!   signed_data = <<0x10, zone_len, zone, node_id, svc_len, svc, ts>>
+//!   signed_data = <<0x12, zone_len, zone, node_id, svc_len, svc, ts>>
 //!
-//! GATEWAY_REGISTER_V3 (0x11):
+//! GATEWAY_REGISTER_V3 (0x13):
 //!   [1 zone_len][zone][16 node_id][16 svc][4 ttl][8 ts][32 pubkey][64 sig]
-//!   signed_data = <<0x11, zone_len, zone, node_id, svc, ttl, ts>>
+//!   signed_data = <<0x13, zone_len, zone, node_id, svc, ttl, ts>>
 //!
 //! Signatures are Ed25519 over the signed_data using the node's identity signing key.
 
 use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
 
 /// Frame type bytes for V3 identity-signed frames.
-pub const CLIENT_ROUTE_V3_TYPE: u8 = 0x10;
-pub const GATEWAY_REGISTER_V3_TYPE: u8 = 0x11;
+///
+/// V3 uses type bytes 0x12/0x13 (not 0x10/0x11) to avoid collision with
+/// V1 packet headers, which put 0x10 immediately after the magic bytes
+/// (version=1 in the top 4 bits of the 3rd byte). See review comment #1/#11.
+pub const CLIENT_ROUTE_V3_TYPE: u8 = 0x12;
+pub const GATEWAY_REGISTER_V3_TYPE: u8 = 0x13;
 
 /// Maximum zone ID length (1 byte prefix, RFC1035 DNS label limit).
 pub const MAX_ZONE_LEN: usize = 63;
@@ -58,7 +62,7 @@ pub fn build_client_route_v3(
     let zone_len = zone_bytes.len() as u8;
     let svc_len = svc_bytes.len() as u8;
 
-    // Build signed material: 0x10 || zone_len || zone || node_id || svc_len || svc || ts
+    // Build signed material: 0x12 || zone_len || zone || node_id || svc_len || svc || ts
     let mut signed_data =
         Vec::with_capacity(1 + 1 + zone_bytes.len() + 16 + 1 + svc_bytes.len() + 8);
     signed_data.push(CLIENT_ROUTE_V3_TYPE);
@@ -112,7 +116,7 @@ pub fn build_gateway_register_v3(
 
     let zone_len = zone_bytes.len() as u8;
 
-    // Build signed material: 0x11 || zone_len || zone || node_id || svc || ttl || ts
+    // Build signed material: 0x13 || zone_len || zone || node_id || svc || ttl || ts
     let mut signed_data = Vec::with_capacity(1 + 1 + zone_bytes.len() + 16 + 16 + 4 + 8);
     signed_data.push(GATEWAY_REGISTER_V3_TYPE);
     signed_data.push(zone_len);

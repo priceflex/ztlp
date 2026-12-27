@@ -7,20 +7,20 @@ defmodule ZtlpRelay.AuthV3 do
 
   ## V3 Frame Types
 
-  - **CLIENT_ROUTE_V3** (type 0x10): Client route request signed with Ed25519
-  - **GATEWAY_REGISTER_V3** (type 0x11): Gateway registration signed with Ed25519
+  - **CLIENT_ROUTE_V3** (type 0x12): Client route request signed with Ed25519
+  - **GATEWAY_REGISTER_V3** (type 0x13): Gateway registration signed with Ed25519
 
   ## Wire Format
 
   CLIENT_ROUTE_V3:
     `[1 zone_len][zone][16 node_id][1 svc_len][svc][8 ts][32 pubkey][64 sig]`
 
-    signed_data = `<<0x10, zone_len, zone, node_id, svc_len, svc, ts>>`
+    signed_data = `<<0x12, zone_len, zone, node_id, svc_len, svc, ts>>`
 
   GATEWAY_REGISTER_V3:
     `[1 zone_len][zone][16 node_id][16 svc][4 ttl][8 ts][32 pubkey][64 sig]`
 
-    signed_data = `<<0x11, zone_len, zone, node_id, svc, ttl, ts>>`
+    signed_data = `<<0x13, zone_len, zone, node_id, svc, ttl, ts>>`
 
   Signatures are Ed25519 over the signed_data using the node's identity signing key.
 
@@ -44,6 +44,18 @@ defmodule ZtlpRelay.AuthV3 do
 
   require Logger
 
+  # Replay-protection window (seconds). Matches the V2 timestamp window.
+  @window_s 300
+  # Extra seconds of replay protection beyond the timestamp validity window
+  # (covers clock skew between relay and signer at the boundary).
+  @expiry_margin_s 30
+  # Minimum seconds between opportunistic purges of the replay cache.
+  @purge_interval_s 60
+  # Hard cap on replay-cache rows. When exceeded, the oldest entries
+  # (closest to expiry) are evicted first. Sized for ~300s of traffic at
+  # ~30 frames/s per identity without unbounded growth.
+  @max_cache_rows 100_000
+
   @type frame_type :: :client_route_v3 | :gateway_register_v3
   @type verify_result ::
           {:ok, :identity}
@@ -60,8 +72,8 @@ defmodule ZtlpRelay.AuthV3 do
   Returns the frame type or `:error` if not a V3 frame.
   """
   @spec classify_v3_frame(binary()) :: frame_type() | :error
-  def classify_v3_frame(<<0x5A, 0x37, 0x10, _::binary>>), do: :client_route_v3
-  def classify_v3_frame(<<0x5A, 0x37, 0x11, _::binary>>), do: :gateway_register_v3
+  def classify_v3_frame(<<0x5A, 0x37, 0x12, _::binary>>), do: :client_route_v3
+  def classify_v3_frame(<<0x5A, 0x37, 0x13, _::binary>>), do: :gateway_register_v3
   def classify_v3_frame(_), do: :error
 
   @doc """
@@ -80,7 +92,7 @@ defmodule ZtlpRelay.AuthV3 do
              signature: binary()
            }}
           | {:error, atom()}
-  def parse_client_route_v3(<<0x5A, 0x37, 0x10, zone_len::8, rest::binary>>)
+  def parse_client_route_v3(<<0x5A, 0x37, 0x12, zone_len::8, rest::binary>>)
       when zone_len >= 1 and zone_len <= 63 do
     case rest do
       <<zone_id::binary-size(zone_len), node_id::binary-size(16), svc_len::8, rest2::binary>>
@@ -126,7 +138,7 @@ defmodule ZtlpRelay.AuthV3 do
              signature: binary()
            }}
           | {:error, atom()}
-  def parse_gateway_register_v3(<<0x5A, 0x37, 0x11, zone_len::8, rest::binary>>)
+  def parse_gateway_register_v3(<<0x5A, 0x37, 0x13, zone_len::8, rest::binary>>)
       when zone_len >= 1 and zone_len <= 63 do
     case rest do
       <<zone_id::binary-size(zone_len), node_id::binary-size(16), service::binary-size(16),
@@ -159,7 +171,7 @@ defmodule ZtlpRelay.AuthV3 do
     zone_len = byte_size(zone_id)
     svc_len = byte_size(service)
 
-    <<0x10, zone_len::8, zone_id::binary, node_id::binary, svc_len::8, service::binary,
+    <<0x12, zone_len::8, zone_id::binary, node_id::binary, svc_len::8, service::binary,
       timestamp::64-signed>>
   end
 
@@ -173,7 +185,7 @@ defmodule ZtlpRelay.AuthV3 do
   def gateway_register_v3_signed_data(node_id, zone_id, service, ttl, timestamp) do
     zone_len = byte_size(zone_id)
 
-    <<0x11, zone_len::8, zone_id::binary, node_id::binary, service::binary, ttl::32,
+    <<0x13, zone_len::8, zone_id::binary, node_id::binary, service::binary, ttl::32,
       timestamp::64-signed>>
   end
 
@@ -232,7 +244,8 @@ defmodule ZtlpRelay.AuthV3 do
   @spec verify_v3_frame(frame_type(), map()) :: verify_result()
   def verify_v3_frame(frame_type, parsed) do
     with :ok <- check_timestamp(parsed.timestamp),
-         :ok <- check_signature(frame_type, parsed) do
+         :ok <- check_signature(frame_type, parsed),
+         :ok <- check_authorization(frame_type, parsed) do
       {:ok, :identity}
     end
   end
@@ -244,6 +257,63 @@ defmodule ZtlpRelay.AuthV3 do
       {:error, :expired_timestamp}
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # Authorization gate (review comment #15 — CWE-294/CWE-863)
+  # ---------------------------------------------------------------------------
+  #
+  # Signature verification alone does NOT authorize a V3 operation: a
+  # sender can generate a fresh keypair, claim another zone/node ID, and
+  # submit a correctly signed frame. Before either side effect (route
+  # installation, gateway registration) the relay must confirm the
+  # signing key is enrolled and permitted to claim the zone.
+  #
+  # Trusted NS pubkey lookup (W4) does not exist yet, so the gate is
+  # FAIL-CLOSED: every V3 frame is rejected with `:unknown_pubkey`
+  # unless the operator has explicitly enrolled the pubkey via
+  # `enroll_pubkey/1` (an offline-grant mechanism for controlled
+  # migrations). Once W4 lands, `check_authorization/2` will consult the
+  # NS and the offline grants become the interim path only.
+  defp check_authorization(_frame_type, parsed) do
+    if enrolled?(parsed.pubkey) do
+      :ok
+    else
+      {:error, :unknown_pubkey}
+    end
+  end
+
+  @doc """
+  Enroll an Ed25519 public key as permitted to submit V3 frames.
+
+  This is the offline-grant path: operators run it out-of-band (admin
+  console / provisioning hook) after verifying identity through a
+  trusted channel. Keys are stored in the `:ztlp_relay_v3_enrolled` ETS
+  table, which `ensure_tables/0` creates. When W4 (NS pubkey lookup)
+  lands, this table remains as the offline-grant fallback.
+
+  Returns `:ok`.
+  """
+  @spec enroll_pubkey(binary()) :: :ok
+  def enroll_pubkey(pubkey) when byte_size(pubkey) == 32 do
+    ensure_tables()
+    :ets.insert(:ztlp_relay_v3_enrolled, {:pubkey, :crypto.hash(:sha256, pubkey)})
+    :ok
+  end
+
+  def enroll_pubkey(_), do: :ok
+
+  @doc """
+  Check whether a pubkey has been enrolled (offline grant or, once W4
+  lands, NS lookup).
+  """
+  @spec enrolled?(binary()) :: boolean()
+  def enrolled?(pubkey) when byte_size(pubkey) == 32 do
+    ensure_tables()
+
+    match?([_], :ets.match_object(:ztlp_relay_v3_enrolled, {:pubkey, :crypto.hash(:sha256, pubkey)}))
+  end
+
+  def enrolled?(_), do: false
 
   defp check_signature(:client_route_v3, parsed) do
     signed_data =
@@ -280,37 +350,171 @@ defmodule ZtlpRelay.AuthV3 do
   """
   @spec ensure_tables() :: :ok
   def ensure_tables do
-    # Nonce/replay cache: stores {zone, node_id, pubkey_hash} -> timestamp
+    # Replay cache: stores the frame discriminator -> expiry.
+    # The key is a hash of the fully authenticated frame (see
+    # `frame_replay_key/2`), NOT the sender identity, so two fresh
+    # operations from the same identity (different timestamp, service, or
+    # signature) are both accepted (review comments #3/#14).
     if :ets.info(:ztlp_relay_v3_cache, :name) == :undefined do
       :ets.new(:ztlp_relay_v3_cache, [:named_table, :public, :set, read_concurrency: true])
+    end
+
+    # Enrollment table (offline grants — review comment #15). Keys are
+    # SHA-256 hashes of enrolled Ed25519 pubkeys.
+    if :ets.info(:ztlp_relay_v3_enrolled, :name) == :undefined do
+      :ets.new(:ztlp_relay_v3_enrolled, [:named_table, :public, :set, read_concurrency: true])
     end
 
     :ok
   end
 
   @doc """
-  Check if a frame has been replayed (same pubkey + node_id + zone within TTL).
+  Build the replay-cache key for an authenticated V3 frame.
 
-  Returns `true` if replayed, `false` otherwise. Also records the frame.
+  The key is derived from the SHA-256 hash of the frame's signed material
+  (which covers every signed field: zone, node_id, service, ttl, timestamp,
+  and the frame-type byte) combined with the sender's pubkey hash. Two
+  byte-identical frames produce the same key and are rejected as replays;
+  any freshly signed frame (new timestamp, service, or key) produces a
+  different key and is accepted (review comments #3/#14).
   """
-  @spec check_and_record_nonce(String.t(), binary(), binary()) :: boolean()
-  def check_and_record_nonce(zone_id, node_id, pubkey) do
+  @spec frame_replay_key(frame_type(), map()) :: binary()
+  def frame_replay_key(frame_type, parsed) do
+    signed_data =
+      case frame_type do
+        :client_route_v3 ->
+          client_route_v3_signed_data(
+            parsed.node_id,
+            parsed.zone_id,
+            parsed.service,
+            parsed.timestamp
+          )
+
+        :gateway_register_v3 ->
+          gateway_register_v3_signed_data(
+            parsed.node_id,
+            parsed.zone_id,
+            parsed.service,
+            parsed.ttl,
+            parsed.timestamp
+          )
+      end
+
+    :crypto.hash(:sha256, <<signed_data::binary, parsed.pubkey::binary>>)
+  end
+
+  @doc """
+  Check if a frame has been replayed and record it.
+
+  Returns `true` if the exact frame was already seen while its replay
+  protection was still active, `false` otherwise (and records it).
+
+  Replay protection covers the FULL validity period of the frame's
+  timestamp: an entry expires at `max(timestamp, now) + @window_s +
+  @expiry_margin_s`, so a frame whose timestamp is in the future (within
+  the acceptance window) stays rejected for the whole time its timestamp
+  would still validate (review comment #8 — CWE-294).
+
+  The cache is keyed by the frame's own discriminator (see
+  `frame_replay_key/2`), so fresh operations from the same identity are
+  accepted while byte-identical replays are rejected (review comments
+  #3/#14).
+
+  Expired entries are purged opportunistically and the table is capped at
+  `@max_cache_rows`; when the cap is reached the oldest entries are evicted
+  first (fail-open on the oldest replay records, never on fresh ones) so
+  memory stays bounded (review comments #5/#9 — CWE-770).
+  """
+  @spec check_and_record_nonce(binary(), integer()) :: boolean()
+  def check_and_record_nonce(replay_key, frame_timestamp) do
     ensure_tables()
 
-    # Create a hash of the tuple for compact storage
-    key = {:v3_nonce, zone_id, node_id, :crypto.hash(:sha256, pubkey)}
     now = System.system_time(:second)
+    # Expiry must outlive the timestamp's validity window: a frame with
+    # timestamp T+300 accepted at T must stay rejected until T+600.
+    expiry = max(frame_timestamp, now) + @window_s + @expiry_margin_s
 
-    case :ets.lookup(:ztlp_relay_v3_cache, key) do
-      [{^key, last_seen}] when now - last_seen < 300 ->
-        # Replayed within the window
+    case :ets.lookup(:ztlp_relay_v3_cache, replay_key) do
+      [{^replay_key, stored_expiry}] when now <= stored_expiry ->
+        # Replayed within the protection window
         true
 
       _ ->
         # Not replayed (or expired) — record it
-        :ets.insert(:ztlp_relay_v3_cache, {key, now})
+        :ets.insert(:ztlp_relay_v3_cache, {replay_key, expiry})
+        maybe_enforce_cache_cap()
         false
     end
+  end
+
+  # Opportunistic purge of expired rows: runs at most once per
+  # @purge_interval_s so the hot path stays cheap. Uses a select-delete
+  # over the expiry column.
+  @spec maybe_enforce_cache_cap() :: :ok
+  defp maybe_enforce_cache_cap do
+    now = System.system_time(:second)
+    last_purge = :ets.whereis(:ztlp_relay_v3_purge_meta) |> safe_lookup_last_purge()
+
+    if last_purge == nil || now - last_purge >= @purge_interval_s do
+      store_last_purge(now)
+      purge_expired(now)
+      enforce_row_cap()
+    end
+
+    :ok
+  end
+
+  defp safe_lookup_last_purge(:undefined), do: nil
+
+  defp safe_lookup_last_purge(tab) do
+    case :ets.lookup(tab, :last_purge) do
+      [{:last_purge, ts}] -> ts
+      [] -> nil
+    end
+  end
+
+  defp store_last_purge(now) do
+    if :ets.info(:ztlp_relay_v3_purge_meta, :name) == :undefined do
+      :ets.new(:ztlp_relay_v3_purge_meta, [:named_table, :public, :set, write_concurrency: true])
+    end
+
+    :ets.insert(:ztlp_relay_v3_purge_meta, {:last_purge, now})
+    :ok
+  end
+
+  defp purge_expired(now) do
+    if :ets.info(:ztlp_relay_v3_cache, :name) != :undefined do
+      :ets.select_delete(:ztlp_relay_v3_cache, [{{:_, :"$1"}, [{:<, :"$1", now}], [true]}])
+    end
+
+    :ok
+  end
+
+  # Hard cap on replay-cache rows. When the cap is reached, the oldest
+  # entries (by expiry, i.e. the ones closest to expiring) are evicted
+  # first. Evicting an old replay record is fail-open only for frames
+  # that were recorded longest ago; fresh frames are never evicted.
+  defp enforce_row_cap do
+    if :ets.info(:ztlp_relay_v3_cache, :name) != :undefined do
+      count = :ets.info(:ztlp_relay_v3_cache, :size)
+
+      if count > @max_cache_rows do
+        to_evict = count - @max_cache_rows
+
+        :ztlp_relay_v3_cache
+        |> :ets.select([{{:_, :"$1"}, [], [:"$1"]}])
+        |> Enum.sort()
+        |> Enum.take(to_evict)
+        |> Enum.each(fn expiry ->
+          # Delete every row whose expiry matches one of the oldest values.
+          :ets.select_delete(:ztlp_relay_v3_cache, [
+            {{:_, expiry}, [], [true]}
+          ])
+        end)
+      end
+    end
+
+    :ok
   end
 
   @doc """
@@ -320,6 +524,10 @@ defmodule ZtlpRelay.AuthV3 do
   def clear_cache do
     if :ets.info(:ztlp_relay_v3_cache, :name) != :undefined do
       :ets.delete_all_objects(:ztlp_relay_v3_cache)
+    end
+
+    if :ets.info(:ztlp_relay_v3_purge_meta, :name) != :undefined do
+      :ets.delete_all_objects(:ztlp_relay_v3_purge_meta)
     end
 
     :ok

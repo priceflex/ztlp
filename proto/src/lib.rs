@@ -158,6 +158,8 @@ pub mod pqkem;
 pub mod r3_pool_consult;
 pub mod reject;
 pub mod rekey;
+/// Relay Authorization V3: identity-signed CLIENT_ROUTE and GATEWAY_REGISTER frames.
+pub mod relay_auth_v3;
 pub mod relay_pool;
 pub mod roaming;
 // Nebula-pivot R1: real module deleted; `session_health.rs` is a tiny stub shim for ffi.rs.

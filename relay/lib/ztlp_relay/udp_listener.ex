@@ -49,6 +49,29 @@ defmodule ZtlpRelay.UdpListener do
   @client_route_sweep_interval_ms 60_000
   @client_route_ttl_ms 300_000
 
+  # ---------------------------------------------------------------------------
+  # CLIENT_ROUTE Replay Protection (ADM-143 CodeRabbit Major Security Finding)
+  # ---------------------------------------------------------------------------
+  #
+  # Issue: A captured signed CLIENT_ROUTE (V1 or V2) can be replayed from a
+  # different UDP endpoint within the 300-second timestamp window. The signed
+  # material does NOT bind the sender's IP:port, so an attacker who captures a
+  # valid frame can resend it from their own endpoint. The relay accepts it
+  # (timestamp still valid) and installs the zone claim for the NEW sender.
+  # The attacker can then send HELLO and satisfy require_known_zone without
+  # possessing the signing secret.
+  #
+  # Fix: Track accepted CLIENT_ROUTE HMACs in a replay cache. Before installing
+  # a route, check if the HMAC has been seen before within the timestamp window.
+  # If seen, reject as replay. Entries expire after 300 seconds (the timestamp
+  # window) to prevent unbounded growth.
+  #
+  # Note: This is a server-side mitigation. A stronger fix would bind the sender
+  # IP:port into the signed material (requires wire format change + client update),
+  # but that is deferred to a future protocol version.
+  @client_route_replay_table :ztlp_relay_client_route_replays
+  @client_route_replay_ttl_ms 300_000  # 300 seconds = 5 minutes
+
   @type state :: %{
           socket: :gen_udp.socket() | nil,
           port: non_neg_integer(),
@@ -910,36 +933,47 @@ defmodule ZtlpRelay.UdpListener do
           )
         end
 
-        # Same 300-second window as GATEWAY_REGISTER. CLIENT_ROUTE is one-shot
-        # (per-connection), so a tighter window would be safer in production —
-        # leaving it consistent for now, revisit when CLIENT_ROUTE replay
-        # protection becomes a separate hardening pass.
-        now = System.system_time(:second)
+        # ADM-143 CodeRabbit Major: replay protection. Check if this HMAC has
+        # been accepted before within the timestamp window. If so, reject as replay.
+        case check_client_route_replay(hmac, timestamp) do
+          :ok ->
+            # Same 300-second window as GATEWAY_REGISTER. CLIENT_ROUTE is one-shot
+            # (per-connection), so a tighter window would be safer in production —
+            # leaving it consistent for now, revisit when CLIENT_ROUTE replay
+            # protection becomes a separate hardening pass.
+            now = System.system_time(:second)
 
-        if abs(now - timestamp) <= 300 do
-          # SEC-7 Finding #1 (CodeRabbit re-review): the V1 lookup order
-          # MUST stay exactly as it was — the raw service_name first, then
-          # the NodeID pin. The VERIFIED zone (primary/grace class from a
-          # per-zone key) is NOT a lookup key: it must never trigger the
-          # V2 zone-keyed `gw:<zone>` pick priority. It is carried ONLY as
-          # the `precheck_zone` for `ZonePrecheck.check/2`, so a V1 frame
-          # signed with zone-a's key still routes by service/NodeID and a
-          # cross-zone fallback (e.g. onto a `gw:<zone_b>` registration) is
-          # denied by the pre-check instead of being re-keyed. Legacy-key
-          # V1 requests carry nil (no zone claim to enforce).
-          verified_zone =
-            case class do
-              :primary -> zone_id
-              :grace -> zone_id
-              :legacy -> nil
+            if abs(now - timestamp) <= 300 do
+              # SEC-7 Finding #1 (CodeRabbit re-review): the V1 lookup order
+              # MUST stay exactly as it was — the raw service_name first, then
+              # the NodeID pin. The VERIFIED zone (primary/grace class from a
+              # per-zone key) is NOT a lookup key: it must never trigger the
+              # V2 zone-keyed `gw:<zone>` pick priority. It is carried ONLY as
+              # the `precheck_zone` for `ZonePrecheck.check/2`, so a V1 frame
+              # signed with zone-a's key still routes by service/NodeID and a
+              # cross-zone fallback (e.g. onto a `gw:<zone_b>` registration) is
+              # denied by the pre-check instead of being re-keyed. Legacy-key
+              # V1 requests carry nil (no zone claim to enforce).
+              verified_zone =
+                case class do
+                  :primary -> zone_id
+                  :grace -> zone_id
+                  :legacy -> nil
+                end
+
+              do_install_client_route(sender, node_id, service_name, :v1, verified_zone, verified_zone)
+            else
+              Logger.warning(
+                "[UdpListener] CLIENT_ROUTE from #{inspect(sender)} rejected: timestamp too old " <>
+                  "(delta=#{now - timestamp}s)"
+              )
             end
 
-          do_install_client_route(sender, node_id, service_name, :v1, verified_zone, verified_zone)
-        else
-          Logger.warning(
-            "[UdpListener] CLIENT_ROUTE from #{inspect(sender)} rejected: timestamp too old " <>
-              "(delta=#{now - timestamp}s)"
-          )
+          {:error, :replay} ->
+            Logger.warning(
+              "[UdpListener] CLIENT_ROUTE from #{inspect(sender)} rejected: " <>
+                "replay detected (HMAC already accepted within timestamp window)"
+            )
         end
 
       {:ok, :unverified_dev} ->
@@ -1412,15 +1446,26 @@ defmodule ZtlpRelay.UdpListener do
           )
         end
 
-        now = System.system_time(:second)
+        # ADM-143 CodeRabbit Major: replay protection. Check if this HMAC has
+        # been accepted before within the timestamp window. If so, reject as replay.
+        case check_client_route_replay(hmac, timestamp) do
+          :ok ->
+            now = System.system_time(:second)
 
-        if abs(now - timestamp) <= 300 do
-          do_install_client_route(sender, node_id, service_name, :v2, zone_id, zone_id)
-        else
-          Logger.warning(
-            "[UdpListener] CLIENT_ROUTE_V2 from #{inspect(sender)} rejected: " <>
-              "timestamp too old (delta=#{now - timestamp}s)"
-          )
+            if abs(now - timestamp) <= 300 do
+              do_install_client_route(sender, node_id, service_name, :v2, zone_id, zone_id)
+            else
+              Logger.warning(
+                "[UdpListener] CLIENT_ROUTE_V2 from #{inspect(sender)} rejected: " <>
+                  "timestamp too old (delta=#{now - timestamp}s)"
+              )
+            end
+
+          {:error, :replay} ->
+            Logger.warning(
+              "[UdpListener] CLIENT_ROUTE_V2 from #{inspect(sender)} rejected: " <>
+                "replay detected (HMAC already accepted within timestamp window, zone=#{escape_for_log(zone_id)})"
+            )
         end
 
       {:ok, :unverified_dev} ->
@@ -2630,4 +2675,43 @@ defmodule ZtlpRelay.UdpListener do
   end
 
   defp escape_char(char), do: <<char>>
+
+  # ---------------------------------------------------------------------------
+  # CLIENT_ROUTE Replay Protection Helpers (ADM-143 CodeRabbit Major Security)
+  # ---------------------------------------------------------------------------
+
+  defp ensure_replay_table do
+    case :ets.whereis(@client_route_replay_table) do
+      :undefined ->
+        :ets.new(@client_route_replay_table, [:set, :public, :named_table])
+
+      tid ->
+        tid
+    end
+  end
+
+  # Check if a CLIENT_ROUTE HMAC has been replayed. Returns :ok if fresh,
+  # {:error, :replay} if already seen within the TTL window.
+  #
+  # Key: {hmac, timestamp_bucket} where timestamp_bucket = floor(timestamp / 300)
+  # This ensures the same HMAC at different timestamps (outside the window) is
+  # treated as a new admission, but replay within the window is caught.
+  defp check_client_route_replay(hmac, timestamp) do
+    table = ensure_replay_table()
+    now = System.monotonic_time(:millisecond)
+
+    # Clean expired entries occasionally (1 in 20 calls to avoid overhead)
+    if :rand.uniform(20) == 1 do
+      cutoff = now - @client_route_replay_ttl_ms
+      :ets.select_delete(table, [{{:_, :"$1"}, [{:<, :"$1", cutoff}], [true]}])
+    end
+
+    timestamp_bucket = div(timestamp, 300)
+    key = {hmac, timestamp_bucket}
+
+    case :ets.insert_new(table, {key, now}) do
+      true -> :ok
+      false -> {:error, :replay}
+    end
+  end
 end

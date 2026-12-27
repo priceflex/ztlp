@@ -953,7 +953,10 @@ defmodule ZtlpRelay.HelloPrecheckTest do
       hello = fresh_hello()
       :gen_udp.send(route_sock, {127, 0, 0, 1}, UdpListener.get_port(), hello)
 
-      assert {:error, :timeout} = :gen_udp.recv(gw_a.sock, 0, 300),
+      # The route maps to unconfigured_gw (the gateway for the unconfigured zone),
+      # so check THAT socket — not gw_a. A regression that forwards the denied HELLO
+      # to the mapped gateway would pass a gw_a.sock assertion.
+      assert {:error, :timeout} = :gen_udp.recv(unconfigured_gw.sock, 0, 300),
              "HELLO after an unauthenticated V2 route must be denied (no zone claim)"
 
       assert Stats.get_stats().hello_precheck_rejected_total >= 1
@@ -986,7 +989,9 @@ defmodule ZtlpRelay.HelloPrecheckTest do
       hello = fresh_hello()
       :gen_udp.send(route_sock, {127, 0, 0, 1}, UdpListener.get_port(), hello)
 
-      assert {:error, :timeout} = :gen_udp.recv(gw_a.sock, 0, 300),
+      # The route maps to unconfigured_gw (the gateway for the unconfigured zone),
+      # so check THAT socket — not gw_a.
+      assert {:error, :timeout} = :gen_udp.recv(unconfigured_gw.sock, 0, 300),
              "HELLO after an unauthenticated V2 route must be denied (staging)"
 
       assert Stats.get_stats().hello_precheck_rejected_total >= 1
@@ -1175,7 +1180,10 @@ defmodule ZtlpRelay.HelloPrecheckTest do
       hello = fresh_hello()
       :gen_udp.send(client, {127, 0, 0, 1}, UdpListener.get_port(), hello)
 
-      assert {:error, :timeout} = :gen_udp.recv(gw_a.sock, 0, 300),
+      # The replacement route maps to plain_gw (the gateway for the plain service),
+      # so check THAT socket — not gw_a. A regression that forwards the denied HELLO
+      # to the mapped gateway would pass a gw_a.sock assertion.
+      assert {:error, :timeout} = :gen_udp.recv(plain_gw, 0, 300),
              "HELLO after an unscoped replacement must be rejected (:no_zone_claim)"
 
       assert Stats.get_stats().hello_precheck_rejected_total >= 1

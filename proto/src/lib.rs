@@ -99,6 +99,7 @@ pub mod admission;
 pub mod agent;
 pub mod android;
 pub mod anti_replay;
+pub mod audit_log;
 pub mod candidate_priority;
 pub mod client_profile;
 #[cfg(feature = "tokio-runtime")]

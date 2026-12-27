@@ -264,8 +264,9 @@ pub fn apply_policy(config_path: &Path, policy: &ZonePolicy) -> Result<bool, Pol
     // leaves both keys behind (duplicate field = AgentConfig rejects the
     // file) and an empty policy also clears the legacy value.
     let legacy_relay = tunnel_table.remove("relay");
-    let current_relays = string_array(tunnel_table.get("relays"));
-    if legacy_relay.is_some() || current_relays != policy.tunnel.relays {
+    let relays_item = tunnel_table.get("relays");
+    let current_relays = string_array(relays_item);
+    if legacy_relay.is_some() || relays_item.is_none() || current_relays != policy.tunnel.relays {
         let arr: toml_edit::Array = policy.tunnel.relays.iter().map(|r| r.as_str()).collect();
         tunnel_table.insert(
             "relays",
@@ -387,20 +388,12 @@ fn canonical_json(value: &serde_json::Value) -> String {
 /// non-empty host that is a bare IP literal (the agent dials relays as a
 /// SocketAddr, so hostnames are rejected — a hostname relay would parse-fail
 /// before the connection plan is built).
+/// A relay must parse as SocketAddr with port >= 1 (matches what the agent dials).
+/// Unbracketed IPv6 (e.g. 2001:db8::1:23099) and bracketed IPv4 (e.g. [203.0.113.7]:23099) fail.
 fn valid_relay(relay: &str) -> bool {
-    match relay.rsplit_once(':') {
-        Some((host, port)) => {
-            // IPv6 literals wrap the address in brackets: [2001:db8::1]
-            let host = host
-                .strip_prefix('[')
-                .and_then(|h| h.strip_suffix(']'))
-                .unwrap_or(host);
-            !host.is_empty()
-                && host.parse::<std::net::IpAddr>().is_ok()
-                && port.parse::<u16>().is_ok_and(|p| p >= 1)
-        }
-        None => false,
-    }
+    relay
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|addr| addr.port() >= 1)
 }
 
 /// A DNS zone name: lowercase labels of [a-z0-9-], not starting/ending with
@@ -616,6 +609,42 @@ mod tests {
     }
 
     #[test]
+    fn rejects_unbracketed_ipv6_relay() {
+        // SocketAddr rejects unbracketed IPv6 (2001:db8::1:23099 splits wrong)
+        let (sk, zone_pub) = test_keys();
+        let mut policy = sample_policy("example.ztlp");
+        policy.tunnel.relays.push("2001:db8::1:23099".to_string());
+        let envelope = signed_envelope(&policy, &sk);
+
+        let result = verify_policy(&envelope, &zone_pub, "example.ztlp", NOW);
+        assert!(matches!(result, Err(PolicyError::BadRelay(_))));
+    }
+
+    #[test]
+    fn rejects_bracketed_ipv4_relay() {
+        // SocketAddr rejects bracketed IPv4 ([203.0.113.7]:23099)
+        let (sk, zone_pub) = test_keys();
+        let mut policy = sample_policy("example.ztlp");
+        policy.tunnel.relays.push("[203.0.113.7]:23099".to_string());
+        let envelope = signed_envelope(&policy, &sk);
+
+        let result = verify_policy(&envelope, &zone_pub, "example.ztlp", NOW);
+        assert!(matches!(result, Err(PolicyError::BadRelay(_))));
+    }
+
+    #[test]
+    fn accepts_bracketed_ipv6_relay() {
+        // SocketAddr accepts properly bracketed IPv6 ([2001:db8::1]:23099)
+        let (sk, zone_pub) = test_keys();
+        let mut policy = sample_policy("example.ztlp");
+        policy.tunnel.relays.push("[2001:db8::1]:23099".to_string());
+        let envelope = signed_envelope(&policy, &sk);
+
+        let result = verify_policy(&envelope, &zone_pub, "example.ztlp", NOW);
+        assert!(result.is_ok(), "properly bracketed IPv6 should be accepted");
+    }
+
+    #[test]
     fn rejects_a_policy_with_an_invalid_dns_zone() {
         let (sk, zone_pub) = test_keys();
         let mut policy = sample_policy("example.ztlp");
@@ -722,8 +751,17 @@ mod tests {
         assert!(!contents.contains("old.example.ztlp"));
         assert!(!contents.contains("old.ztlp"));
 
-        // No temp file left behind.
-        assert!(!path.with_extension("tmp").exists());
+        // No temp file left behind — the directory should contain only agent.toml.
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "directory must contain only agent.toml, no temp files leaked"
+        );
+        assert_eq!(entries[0].file_name(), "agent.toml");
     }
 
     #[test]
@@ -909,18 +947,30 @@ mod tests {
 
     #[test]
     fn apply_policy_guard_rejects_result_that_would_not_load() {
-        // Greptile #1: the guard must fail closed — if the edited document
-        // would not parse as AgentConfig, apply_policy errors and the file
-        // is left untouched. Simulate by pre-seeding a config with a field
-        // type the policy write cannot fix... (the guard is exercised
-        // implicitly by every apply test above; here we assert the happy
-        // path's output loads, which the other tests do too.)
+        // Greptile #1 / CodeRabbit #5: the guard must fail closed — if the edited document
+        // would not parse as AgentConfig, apply_policy errors and the file is left untouched.
+        // Seed a config with a field that would break the policy write.
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = write_agent_toml(dir.path());
+        let path = dir.path().join("agent.toml");
+        // Pre-seed a config with max_tunnels as a string (AgentConfig expects an integer).
+        std::fs::write(&path, "[tunnel]\nmax_tunnels = \"abc\"\n").expect("write agent config");
+        let original_bytes = std::fs::read(&path).expect("read original");
+
         let policy = sample_policy("example.ztlp");
-        assert!(apply_policy(&path, &policy).expect("apply"));
-        let contents = std::fs::read_to_string(&path).expect("read back");
-        let _: AgentConfig = toml::from_str(&contents).expect("edited config loads");
+        let result = apply_policy(&path, &policy);
+
+        // The guard must catch that the edited result would not load as AgentConfig.
+        assert!(
+            matches!(result, Err(PolicyError::Malformed(_))),
+            "guard must reject result that would not load"
+        );
+
+        // The file bytes must remain unchanged.
+        let final_bytes = std::fs::read(&path).expect("read after failed apply");
+        assert_eq!(
+            original_bytes, final_bytes,
+            "file must be unchanged when guard fails"
+        );
     }
 
     // ── application: in-memory ─────────────────────────────────────
@@ -948,6 +998,46 @@ mod tests {
         assert_eq!(
             canonical_json(&value),
             r#"{"a":{"y":true,"z":[3,1,2]},"b":1}"#
+        );
+    }
+
+    #[test]
+    fn apply_policy_explicit_empty_relays_when_key_absent_and_policy_empty() {
+        // CodeRabbit #3: when agent.toml has NO relays key and policy has empty relays,
+        // apply_policy must write explicit `relays = []` so load_merged does NOT backfill
+        // from config.toml on the next restart.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent_path = dir.path().join("agent.toml");
+        let cli_path = dir.path().join("config.toml");
+
+        // Write a config.toml with a relay (enrollment relay).
+        std::fs::write(&cli_path, "relay = \"203.0.113.99:23099\"\n").expect("write cli config");
+
+        // Write an agent.toml with NO relays key (key absent, not empty).
+        std::fs::write(&agent_path, "[tunnel]\nprefer_relay = false\n")
+            .expect("write agent config");
+
+        // Apply a policy with EMPTY relays.
+        let mut policy = sample_policy("example.ztlp");
+        policy.tunnel.relays.clear();
+
+        assert!(
+            apply_policy(&agent_path, &policy).expect("apply"),
+            "must report change when adding explicit empty relays"
+        );
+
+        // The file must now contain explicit relays = [].
+        let contents = std::fs::read_to_string(&agent_path).expect("read back");
+        assert!(
+            contents.contains("relays = []"),
+            "must write explicit empty relays array"
+        );
+
+        // After restart, load_merged must NOT backfill the enrollment relay.
+        let merged = AgentConfig::load_merged(&agent_path, &cli_path).expect("load_merged");
+        assert!(
+            merged.tunnel.relays.0.is_empty(),
+            "explicit empty relays in agent.toml must suppress backfill from config.toml"
         );
     }
 }

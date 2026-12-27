@@ -19,7 +19,7 @@ class ApiDevicePoliciesTest < ActionDispatch::IntegrationTest
     @zone = Zone.create!(name: "policytest.ztlp",
                          ns_addr: "127.0.0.1:23096",
                          authority_seed_ct: @zone_seed,
-                         relay_addrs: [ "relay1.example.ztlp:23099", "relay2.example.ztlp:23099" ])
+                         relay_addrs: [ "203.0.113.10:23099", "203.0.113.11:23099" ])
 
     @device_seed, @device_pub = Ztlp::Ed25519.generate
     @node_id = "ab" * 16

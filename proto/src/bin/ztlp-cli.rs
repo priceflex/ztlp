@@ -7440,16 +7440,19 @@ async fn cmd_listen(
             // --admin-map fallback.
             let identity_bundle = if http_inject_headers_copy {
                 let pubkey = tunnel_peer_pubkey.clone().unwrap_or_default();
-                // [PR #223 review #9] Take the read lock for the duration of
-                // identity resolution so the whole resolution chain evaluates
-                // against one consistent policy snapshot (the watcher may
-                // swap the engine mid-resolution otherwise).
-                let policy_guard = policy_engine.read().await;
+                // [PR #223 review #2] Read the policy engine while holding the read lock,
+                // clone it, then release the lock BEFORE awaiting network operations.
+                // This prevents slow namespace lookups from blocking new connections that
+                // need to acquire the same lock for policy reloads.
+                let policy_snapshot = {
+                    let policy_guard = policy_engine.read().await;
+                    policy_guard.clone()
+                };
                 resolve_identity_bundle(
                     &pubkey,
                     &ns_server_owned,
                     &admin_map,
-                    &policy_guard,
+                    &policy_snapshot,
                     &audience,
                     ns_trust,
                 )

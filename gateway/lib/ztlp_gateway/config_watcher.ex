@@ -232,19 +232,21 @@ defmodule ZtlpGateway.ConfigWatcher do
                     # Config.get(:policies), which returns runtime-shaped entries —
                     # storing YAML-shaped maps there made a restarted engine raise
                     # FunctionClauseError on the saved value.
-                    persist_runtime_policies(validated_config)
-
-                    Logger.info("[ConfigWatcher] Config reloaded, #{length(changes)} change(s)")
-                    log_audit_event(changes)
-
-                    # [PR #223 review #16b] Apply policy hot-reload ONLY when
-                    # the raw config actually carries a "policies" key. An
-                    # omitted key must never trigger a reload (an edit to an
-                    # unrelated key would otherwise delete every rule); an
-                    # explicit `policies: []` is valid and clears all rules.
+                    #
+                    # [PR #223 review #1/#4] Only persist when the raw config carries
+                    # a "policies" key AND the policy application succeeds. An omitted
+                    # key must preserve both live rules and their restart snapshot.
+                    # Coordinate persistence with live application: persist only after
+                    # successful application to ensure snapshot consistency.
                     if Map.has_key?(parsed, "policies") do
                       case apply_policy_hot_reload(validated_config) do
                         :ok ->
+                          # Persist only after successful application
+                          persist_runtime_policies(validated_config)
+
+                          Logger.info("[ConfigWatcher] Config reloaded, #{length(changes)} change(s)")
+                          log_audit_event(changes)
+
                           new_state = %{state |
                             current_config: parsed,
                             last_hash: new_hash,
@@ -262,6 +264,9 @@ defmodule ZtlpGateway.ConfigWatcher do
                       end
                     else
                       # No "policies" key — commit config changes without touching rules
+                      Logger.info("[ConfigWatcher] Config reloaded, #{length(changes)} change(s)")
+                      log_audit_event(changes)
+
                       new_state = %{state |
                         current_config: parsed,
                         last_hash: new_hash,

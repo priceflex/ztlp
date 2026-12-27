@@ -258,10 +258,7 @@ defmodule ZtlpGateway.PolicyHotReload do
       throw({:malformed, "policies[#{index}]: zone must be a non-empty string, got: #{inspect(zone)}"})
     end
 
-    trimmed
-  end
-
-  defp convert_zone_to_allow(zone, index) do
-    throw({:malformed, "policies[#{index}]: zone must be a string, got: #{inspect(zone)}"})
+    # [PR #223 review #6] Check for wildcard AFTER trimming
+    if trimmed == "*", do: :all, else: trimmed
   end
 end

@@ -1,4 +1,5 @@
 defmodule ZtlpRelay.Config do
+
   @moduledoc """
   Runtime configuration helpers for the ZTLP Relay.
 
@@ -382,6 +383,132 @@ defmodule ZtlpRelay.Config do
   end
 
   # --- VIP configuration ---
+
+  # --- ADM-143: HELLO admission pre-check configuration ---
+
+  @doc """
+  ADM-143: Strict zone pre-check policy for HELLO admission.
+
+  When `true`, the relay enforces zone allowlist/blocklist policy before
+  forwarding HELLO handshake packets to gateways. Rejected packets are
+  dropped silently (no response to sender) and counted in the
+  `hello_precheck_rejected_total` metric.
+
+  When `false` (default), the relay uses the existing zone-crossing check
+  (SEC-7/M3) only; no additional allowlist/blocklist enforcement.
+
+  Set via `ZTLP_RELAY_STRICT_ZONE_PRECHECK=true` env var or
+  application config `:strict_zone_precheck`.
+  """
+  @spec strict_zone_precheck?() :: boolean()
+  def strict_zone_precheck? do
+    case System.get_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK") do
+      "true" -> true
+      "1" -> true
+      nil -> Application.get_env(:ztlp_relay, :strict_zone_precheck, false)
+      _ -> false
+    end
+  end
+
+  @doc """
+  ADM-143: Allowed zones for HELLO admission (allowlist).
+
+  When strict pre-check is enabled, only senders from these zones may
+  have their HELLO packets forwarded to gateways. Senders from zones
+  not in this list are dropped before forwarding.
+
+  Format: `ZTLP_RELAY_ALLOWED_ZONES=zone1,zone2,zone3` or
+  application config `:allowed_zones` (list of strings).
+
+  Default: `[]` (empty list means no allowlist enforcement, all zones allowed).
+  """
+  @spec allowed_zones() :: [String.t()]
+  def allowed_zones do
+    case System.get_env("ZTLP_RELAY_ALLOWED_ZONES") do
+      nil ->
+        Application.get_env(:ztlp_relay, :allowed_zones, [])
+
+      str ->
+        str
+        |> String.split(",", trim: true)
+        |> Enum.map(&String.trim/1)
+        |> Enum.reject(&(&1 == ""))
+    end
+  end
+
+  @doc """
+  ADM-143: Blocked zones for HELLO admission (blocklist).
+
+  When strict pre-check is enabled, senders from these zones have their
+  HELLO packets dropped before forwarding to gateways, even if they
+  appear in the allowlist.
+
+  Format: `ZTLP_RELAY_BLOCKED_ZONES=zone1,zone2` or application config
+  `:blocked_zones` (list of strings).
+
+  Default: `[]` (empty list means no blocklist enforcement).
+  """
+  @spec blocked_zones() :: [String.t()]
+  def blocked_zones do
+    case System.get_env("ZTLP_RELAY_BLOCKED_ZONES") do
+      nil ->
+        Application.get_env(:ztlp_relay, :blocked_zones, [])
+
+      str ->
+        str
+        |> String.split(",", trim: true)
+        |> Enum.map(&String.trim/1)
+        |> Enum.reject(&(&1 == ""))
+    end
+  end
+
+  @doc """
+  ADM-143: Blocked sender IP addresses for HELLO admission (blocklist).
+
+  When strict pre-check is enabled, HELLO packets whose sender IP is in
+  this list are dropped before forwarding, regardless of zone.
+
+  Format: `ZTLP_RELAY_BLOCKED_SENDERS=192.0.2.10,198.51.100.20` or
+  application config `:blocked_senders` (list of IP strings).
+
+  Default: `[]` (empty list means no sender blocklist enforcement).
+  """
+  @spec blocked_senders() :: [String.t()]
+  def blocked_senders do
+    case System.get_env("ZTLP_RELAY_BLOCKED_SENDERS") do
+      nil ->
+        Application.get_env(:ztlp_relay, :blocked_senders, [])
+
+      str ->
+        str
+        |> String.split(",", trim: true)
+        |> Enum.map(&String.trim/1)
+        |> Enum.reject(&(&1 == ""))
+    end
+  end
+
+  @doc """
+  ADM-143: Whether to require known zones for HELLO admission.
+
+  When `true` and strict pre-check is enabled, HELLO packets from
+  senders with no authenticated zone claim (unscoped legacy clients)
+  are rejected before forwarding. This enforces zone-scoped admission
+  for all HELLO traffic.
+
+  Set via `ZTLP_RELAY_REQUIRE_KNOWN_ZONE=true` env var or
+  application config `:require_known_zone`.
+
+  Default: `false` (unscoped legacy senders are allowed).
+  """
+  @spec require_known_zone?() :: boolean()
+  def require_known_zone? do
+    case System.get_env("ZTLP_RELAY_REQUIRE_KNOWN_ZONE") do
+      "true" -> true
+      "1" -> true
+      nil -> Application.get_env(:ztlp_relay, :require_known_zone, false)
+      _ -> false
+    end
+  end
 
   @doc """
   Whether VIP TCP termination mode is enabled. Default: false.

@@ -86,7 +86,10 @@ jobs:
         run: cargo audit -f proto/Cargo.lock
 
       - name: Audit desktop/src-tauri/Cargo.lock
-        run: cargo audit -f desktop/src-tauri/Cargo.lock
+        # RUSTSEC-2026-0724 (zbus 5.19.0, fixed in >=6.9.0) is pulled transitively by
+        # tauri-plugin-single-instance 2.5.5 (latest Tauri v2 release, pins zbus ^5).
+        # Remove --ignore once tauri-plugin-single-instance v2 adopts zbus >=6.9.0.
+        run: cargo audit -f desktop/src-tauri/Cargo.lock --ignore RUSTSEC-2026-0724
 
       - name: Audit service/Cargo.lock
         run: cargo audit -f service/Cargo.lock

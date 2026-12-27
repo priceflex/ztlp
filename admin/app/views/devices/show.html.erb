@@ -15,10 +15,26 @@
     <dl class="kv"><dt>Key source</dt><dd><%= @device.key_source %></dd></dl>
     <dl class="kv"><dt>Assurance</dt><dd><span class="badge <%= @device.assurance >= 3 ? "ok" : (@device.assurance == 2 ? "warn" : "") %>"><%= Ztlp::Assurance.label(@device.assurance) %></span>
       <% if @device.assurance == 4 %><span class="sub"> hardware attestation not yet verified</span><% end %></dd></dl>
-    <dl class="kv"><dt>Agent version</dt><dd><%= @device.agent_version.presence || "unknown" %></dd></dl>
+    <dl class="kv"><dt>Agent version</dt><dd><%= @device.agent_version.presence || "unknown" %>
+      <%# ADM-3A: version drift against the fleet target (?target_version=) %>
+      <% if @target_version.present? && @device.version_drifted?(@target_version) %>
+        <span class="badge warn" title="Agent <%= @device.agent_version %> differs from fleet target <%= @target_version %>">drift (target <%= @target_version %>)</span>
+      <% end %></dd></dl>
     <dl class="kv"><dt>Platform</dt><dd><%= @device.platform.presence || "unknown" %></dd></dl>
     <dl class="kv"><dt>Enrolled</dt><dd><%= @device.enrolled_at ? @device.enrolled_at.strftime("%Y-%m-%d %H:%M UTC") : "—" %></dd></dl>
     <dl class="kv"><dt>Last seen</dt><dd><%= @device.last_seen_at ? l(@device.last_seen_at, format: :short) : "never" %></dd></dl>
+    <dl class="kv"><dt>Last check-in</dt><dd><%= @device.last_checkin_received_at ? l(@device.last_checkin_received_at, format: :short) : "never" %>
+      <%# ADM-3A R2: badge measures the panel-received time (agent clock skew
+          must not shift the 15-minute window); last_checkin_at keeps the
+          signed timestamp for replay ordering only %>
+      <span class="badge <%= @device.fleet_online? ? "ok" : "bad" %>"><%= @device.fleet_online? ? "Online" : "Offline" %></span></dd></dl>
+    <% health = @device.health %>
+    <% if health.present? %>
+      <dl class="kv"><dt>Health</dt><dd class="mono">
+        <% health.sort.each do |k, v| %>
+          <span class="sub"><%= k %></span> <%= v %>&ensp;
+        <% end %></dd></dl>
+    <% end %>
   </div>
 
   <div class="panel">

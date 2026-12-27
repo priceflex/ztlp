@@ -154,6 +154,21 @@ Rails.application.routes.draw do
     get "devices/:node_id/policy", to: "device_policies#show", as: :device_policy
   end
 
+  # ADM-3A (Admin Panel Spec §11 Phase 3): the SIGNED fleet check-in endpoint.
+  # The agent POSTs {agent_version, platform, health} signed with its
+  # Ed25519 enrollment key; the controller verifies the signature over the
+  # canonical "POST\n<path>\n<timestamp>\n<sha256hex(body)>" message against
+  # the device's stored signing_pubkey_hex (±300 s replay window) and updates
+  # the fleet telemetry columns. Machine-to-machine: extends
+  # ActionController::Base directly; rate-limited by the same rack-attack
+  # `api/ip` throttle (10/min/IP) as the signed redeem path.
+  namespace :api do
+    namespace :v1 do
+      post "devices/:node_id/checkin", to: "device_checkins#checkin",
+           as: :device_checkin, defaults: { format: :json }
+    end
+  end
+
   # Slice 10b sub-slice 4: the LEGACY confirm endpoint (spec §7.4 "Legacy
   # clients"): older clients still call the token's legacy `callback_url`
   # shape — a form POST, unauthenticated, no signed identity. It may NOT

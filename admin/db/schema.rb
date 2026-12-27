@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[7.1].define(version: 2026_12_27_000001) do
+ActiveRecord::Schema[7.1].define(version: 2026_12_27_000002) do
   create_table "admins", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.string "username", null: false
     t.string "display_name", null: false
@@ -66,6 +66,9 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_27_000001) do
     t.string "revocation_reason"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.datetime "last_checkin_at"
+    t.datetime "last_checkin_received_at"
+    t.text "health_json"
     t.index ["node_id_hex"], name: "idx_devices_node_id", unique: true
     t.index ["ns_name"], name: "idx_devices_ns_name", unique: true
     t.index ["user_id"], name: "idx_devices_owner"

@@ -67,6 +67,10 @@ regexes = [
   # examples/gateway-auth-poc/verify_direct.py:12 — PoC script with a
   # hardcoded, intentionally-public demo SECRET constant.
   '''^995908ad45fb48ea7f30da7ef7f34a81c55a19612e0373f8f398b8c89cab4b6f$''',
+  # relay/test/fixtures/relay_auth_v3_vector.json:7,16 — Ed25519 PUBLIC key
+  # from the deterministic golden-vector test seed [0x42u8; 32]. This is a
+  # PUBLIC key (not a secret) used for cross-language wire-format verification.
+  '''^2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12$''',
   # gateway/test/fixtures/quic_handshake_vector.json:20,25 — committed QUIC
   # test vector with fixed key_hex values (deterministic test fixture).
   '''^068dae2f3391f85b2f08a0e00f3da8dee76441536ab6a492f22ed5b1432a2e17$''',

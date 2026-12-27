@@ -67,6 +67,10 @@ pub mod proxy;
 pub(crate) mod reconnect;
 pub mod renewal;
 pub mod session_lock;
+/// DESK-1: Session supervisor for crash-isolated multi-threaded session management.
+/// Implements per-session panic isolation, bounded exponential-backoff restart,
+/// and circuit-breaker protection. See docs/plans/wayfinder-desktop-client/issues/03-05.
+pub mod session_supervisor;
 pub mod splash;
 pub mod splash_gate;
 pub mod stream;

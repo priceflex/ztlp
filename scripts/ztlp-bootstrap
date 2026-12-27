@@ -109,8 +109,67 @@ yes_no() { # yes_no "question" y|n  -> 0 = yes
 hex64()   { openssl rand -hex 32; }
 alnum48() { local s; while :; do s="$(tr -dc A-Za-z0-9 </dev/urandom | head -c 48)"; [[ "$s" =~ [g-zG-Z] ]] && { echo "$s"; return; }; done; }
 envget()  { [[ -f "$1" ]] && grep -E "^$2=" "$1" | head -1 | cut -d= -f2- || true; }
-envset()  { local f="$1" k="$2" v="$3"; touch "$f"; chmod 600 "$f"; grep -qE "^$k=" "$f" || echo "$k=$v" >> "$f"; }
-zone_slug() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | sed -E 's/[^A-Z0-9]+/_/g'; }
+envset()  { local f="$1" k="$2" v="$3"; touch "$f"; chmod 600 "$f"; grep -qE "^$k=" "$f" || { [[ ! -s "$f" || -z "$(tail -c1 "$f")" ]] || echo >> "$f"; echo "$k=$v" >> "$f"; }; }
+# SEC-203 canonical zone slug — MUST stay byte-identical to
+# ZtlpRelay.HmacSecrets.slugify_zone/1 (relay/lib/ztlp_relay/hmac_secrets.ex):
+#   "." -> _DOT_   "_" -> _UNDER_   single "-" -> _DASH_
+#   N>1 consecutive dashes -> _DASH_X<hex N>_   other non-alnum runs -> _
+#   collapse _+ runs, trim _
+zone_slug() {
+  local s out="" i c dash_run=0
+  s="$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')"
+  s="${s//_/__US___}"  # protect literal underscores with a sentinel
+  for (( i=0; i<${#s}; i++ )); do
+    c="${s:$i:1}"
+    if [[ "$c" == "-" ]]; then (( dash_run++ )); continue; fi
+    if (( dash_run > 0 )); then
+      if (( dash_run == 1 )); then out+="_DASH_"; else out+="_DASH_X$(printf '%X' "$dash_run")_"; fi
+      dash_run=0
+    fi
+    case "$c" in
+      .) out+="_DOT_" ;;
+      [A-Z0-9]) out+="$c" ;;
+      *) out+="_" ;;  # sentinel char; restored to _UNDER_ below
+    esac
+  done
+  if (( dash_run > 0 )); then
+    if (( dash_run == 1 )); then out+="_DASH_"; else out+="_DASH_X$(printf '%X' "$dash_run")_"; fi
+  fi
+  out="${out//__US___/_UNDER_}"
+  out="$(printf '%s' "$out" | sed -E 's/_+/_/g; s/^_//; s/_$//')"
+  printf '%s' "$out"
+}
+# Pre-SEC-203 legacy slug: every non-alphanumeric run -> single underscore.
+zone_slug_legacy() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | sed -E 's/[^A-Z0-9]+/_/g; s/_+/_/g; s/^_//; s/_$//'; }
+# Greptile B-6 #4: preserve a saved zone secret when the slug changes (zone
+# renamed, or an install predates the SEC-203 _DOT_/_DASH_ encoding). Copies
+# ZTLP_HMAC_SECRET_<old> to ZTLP_HMAC_SECRET_<new>; never overwrites an
+# existing value, so fresh installs and already-migrated envs are untouched.
+migrate_hmac_secret() { # migrate_hmac_secret <env-file> <new-slug> <old-slug...>
+  local f="$1" new="$2" old v
+  shift 2
+  [[ -f "$f" ]] || return 0
+  # B-6 comment #4: an existing canonical entry decides the outcome.
+  # Nonempty canonical value wins (never overwrite); an EMPTY canonical
+  # entry would shadow later entries for envget (first match), so the
+  # migrated value must REPLACE it rather than append behind it.
+  if grep -qE "^ZTLP_HMAC_SECRET_${new}=" "$f"; then
+    [[ -n "$(envget "$f" "ZTLP_HMAC_SECRET_${new}")" ]] && return 0
+    sed -i "/^ZTLP_HMAC_SECRET_${new}=/d" "$f"
+  fi
+  for old in "$@"; do
+    [[ -n "$old" && "$old" != "$new" ]] || continue
+    v="$(envget "$f" "ZTLP_HMAC_SECRET_${old}")"
+    if [[ -n "$v" ]]; then
+      # Ensure the file ends with a newline before appending (avoids corrupting the last line)
+      [[ ! -s "$f" || -z "$(tail -c1 "$f")" ]] || echo >> "$f"
+      echo "ZTLP_HMAC_SECRET_${new}=$v" >> "$f"; chmod 600 "$f"
+      log "migrated saved zone secret: ZTLP_HMAC_SECRET_${old} -> ZTLP_HMAC_SECRET_${new}"
+      return 0
+    fi
+  done
+  return 0
+}
 save_state() {
   cat > "$STATE" <<EOF
 ZONE=$ZONE
@@ -193,9 +252,14 @@ gateway_compose() { # (re)write the admin gateway compose, including admin-devic
     echo "    volumes:"
     echo "      - ./data:/data"
     echo "    command:"
+    # Greptile B-6 #2: pass the generated env-var name explicitly so the
+    # gateway's resolve_v2_config reads exactly the var we export above
+    # instead of deriving the legacy pre-SEC-203 slug (empty secret =>
+    # prod relay rejects the registration).
     for a in listen --gateway --bind "0.0.0.0:${GW_PORT}" --key /data/identity.json \
              --forward "admin:127.0.0.1:${PANEL_PORT}" --ns-server "127.0.0.1:${NS_PORT}" --relay "${PUBLIC_IP}:${RELAY_PORT}" \
-             --service-name admin --zone "$ZONE" --ns-register-name "admin.${ZONE}" --max-sessions 100 \
+             --service-name admin --zone "$ZONE" --zone-hmac-secret-env "ZTLP_HMAC_SECRET_${slug}" \
+             --ns-register-name "admin.${ZONE}" --max-sessions 100 \
              --policy /data/policy.toml --no-punch --no-advertise-interface "$iface" \
              --http-inject-headers --header-hmac-secret '${GATEWAY_HEADER_SECRET}'; do
       echo "      - \"$a\""
@@ -383,12 +447,115 @@ backup_now() {
 }
 
 # ─── follow-up modes ─────────────────────────────────────────────────────────
+# Greptile B-6 #4: every mode that rewrites the gateway compose must first
+# migrate any saved pre-SEC-203 zone secret to the current var name, or the
+# gateway restarts with an empty signing secret.
+migrate_zone_secret() {
+  migrate_hmac_secret "$ENVF" "$(zone_slug "$ZONE")" "$(zone_slug_legacy "$ZONE")"
+  migrate_hmac_secret "$GDIR/.env" "$(zone_slug "$ZONE")" "$(zone_slug_legacy "$ZONE")"
+}
+
+# Greptile B-6 #6: migrate_zone_secret only rewrites the two .env files. The
+# running relay container still has the old compose environment, so the
+# gateway (now exporting the canonical var) gets rejected as ambiguous.
+# Ensure the relay compose carries the canonical var, then recreate the
+# RELAY service so the relay accepts the gateway before we restart it.
+relay_stack_secret() { # relay_stack_secret <slug>
+  local slug="$1" secret compose="$DIR/docker-compose.yml"
+  secret="$(envget "$ENVF" "ZTLP_HMAC_SECRET_${slug}")"
+  [[ -n "$secret" ]] || return 0
+  envset "$ENVF" "ZTLP_HMAC_SECRET_${slug}" "$secret"
+  [[ -f "$compose" ]] || return 0
+  if grep -q "ZTLP_HMAC_SECRET_${slug}:" "$compose"; then
+    # B-6 comment #5: the compose entry alone does not prove the RUNNING
+    # relay carries it — an earlier recreation can have failed and left the
+    # compose entry behind. Fall through; below we skip recreation only when
+    # the RUNNING container verifiably carries the canonical secret, so the
+    # ETS session routing table survives routine admin commands (Greptile
+    # B-6 #1) while a stopped/failed relay is still repaired.
+    log "relay compose: ZTLP_HMAC_SECRET_${slug} already present; checking running relay"
+  else
+    # B-6 comment #6: build the candidate compose first; only replace the
+    # working file when the edit is well-formed and the canonical var really
+    # landed in the relay's environment (an unsupported layout must fail
+    # clearly instead of silently corrupting or no-op'ing the file).
+    local tmp="$compose.migrating.$$"
+    cp "$compose" "$tmp"
+    local legacy
+    legacy="$(zone_slug_legacy "$ZONE")"
+    if grep -q "ZTLP_HMAC_SECRET_${legacy}:" "$tmp"; then
+      sed -i "s/ZTLP_HMAC_SECRET_${legacy}:/ZTLP_HMAC_SECRET_${slug}:/g" "$tmp"
+      sed -i "s/\\\${ZTLP_HMAC_SECRET_${legacy}}/\\\${ZTLP_HMAC_SECRET_${slug}}/g" "$tmp"
+      log "relay compose: migrated ZTLP_HMAC_SECRET_${legacy} -> ZTLP_HMAC_SECRET_${slug}"
+    else
+      # No legacy var present: insert the canonical var into the relay
+      # service's environment block (mapping style).
+      # Greptile #1 / CodeRabbit #4: the generated compose indents `relay:`
+      # under `services:`, so match the indented service line and stop the
+      # scan at the next sibling service at the same indent level.
+      awk -v slug="$slug" '
+        /^[[:space:]]+relay:/ { in_relay=1 }
+        {
+          if (match($0, /[^ ]/)) ind = RSTART - 1
+          else ind = 0
+          if (in_relay && ind == 2 && $0 ~ /:/ && $0 !~ /^[[:space:]]+relay:/) in_relay=0
+        }
+        in_relay && /^[[:space:]]+environment:/ { print; print "      ZTLP_HMAC_SECRET_" slug ": \"${ZTLP_HMAC_SECRET_" slug "}\""; in_relay=0; next }
+        { print }
+      ' "$tmp" > "$tmp.new" && mv "$tmp.new" "$tmp"
+      log "relay compose: added ZTLP_HMAC_SECRET_${slug}"
+    fi
+    # Validate the candidate before replacing the working file: the relay's
+    # environment must now carry the canonical var. Inspect the COMPLETE relay
+    # service block (not a fixed line window — a valid mapping block behind
+    # many comment lines must not false-fail, CodeRabbit #3). Unsupported
+    # layouts — list-style environment, no environment block — fail here; the
+    # working compose file is left untouched.
+    if ! awk -v slug="$slug" '
+      /^[[:space:]]+relay:/ { in_relay=1 }
+      {
+        if (match($0, /[^ ]/)) ind = RSTART - 1
+        else ind = 0
+        if (in_relay && ind == 2 && $0 ~ /:/ && $0 !~ /^[[:space:]]+relay:/) in_relay=0
+      }
+      in_relay && index($0, "ZTLP_HMAC_SECRET_" slug ":") > 0 { found = 1 }
+      END { exit !found }
+    ' "$tmp"; then
+      rm -f "$tmp"
+      die "cannot add ZTLP_HMAC_SECRET_${slug} to the relay environment in $compose: unsupported layout (relay service needs a mapping-style environment: block); fix the file by hand and re-run"
+    fi
+    mv "$tmp" "$compose"
+  fi
+  # Skip recreation only when the RUNNING relay verifiably carries the
+  # canonical secret (CodeRabbit #4): a stopped relay, a failed inspection,
+  # or a missing/different value must still trigger recreation, preserving
+  # retries after an earlier failed update — while an already-configured
+  # relay is not restarted needlessly (its in-memory ETS session routing
+  # table survives routine admin commands, Greptile #1).
+  # Greptile #2: compare the full variable VALUE, not just presence.
+  local running_env
+  running_env="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' ztlp-relay 2>/dev/null || true)"
+  if [[ "$(docker inspect --format '{{.State.Running}}' ztlp-relay 2>/dev/null)" == "true" ]] \
+     && grep -q "^ZTLP_HMAC_SECRET_${slug}=${secret}$" <<< "$running_env"; then
+    log "relay: running container already carries ZTLP_HMAC_SECRET_${slug}; leaving it alone"
+    return 0
+  fi
+  # Recreate ONLY the relay: the NS needs no configuration change, and
+  # recreating it clears enrollment_log, which would make --link-admin demand
+  # manual key confirmation (Greptile B-6 comment #1). Propagate failures
+  # (B-6 comment #5) instead of suppressing them.
+  ( cd "$DIR" && docker compose up -d --force-recreate relay ) >/dev/null \
+    || die "failed to recreate the relay with ZTLP_HMAC_SECRET_${slug}: see docker compose logs above"
+}
+
 case "$MODE" in
   mint)
     load_state; ask DEVICE_NAME "Device name for this token" "laptop"
     mint_token "$DEVICE_NAME"; exit 0;;
   admin-device)
     load_state; [[ "$ADMIN" == y ]] || die "the admin panel is not installed here"
+    migrate_zone_secret
+    relay_stack_secret "$(zone_slug "$ZONE")"
     [[ "$ADMIN_DEVICE" =~ ^[0-9a-fA-F]{64}=[a-z0-9][a-z0-9._-]*$ ]] || die "expected <64-hex static_public_key>=<panel username>"
     key="$(printf '%s' "${ADMIN_DEVICE%%=*}" | tr 'A-F' 'a-f')"; ADMIN_DEVICE="${key}=${ADMIN_DEVICE#*=}"
     map_device "$key" "${ADMIN_DEVICE#*=}"
@@ -405,6 +572,8 @@ case "$MODE" in
     preregister_gateway "$gname" "$gkey"; exit 0;;
   unlink)
     load_state; [[ "$ADMIN" == y ]] || die "the admin panel is not installed here"
+    migrate_zone_secret
+    relay_stack_secret "$(zone_slug "$ZONE")"
     key="$UNLINK"
     if [[ ! "$key" =~ ^[0-9a-f]{64}$ ]]; then
       d="${UNLINK%".${ZONE}"}"
@@ -423,6 +592,8 @@ case "$MODE" in
     exit 0;;
   link-admin)
     load_state; [[ "$ADMIN" == y ]] || die "the admin panel is not installed here"
+    migrate_zone_secret
+    relay_stack_secret "$(zone_slug "$ZONE")"
     ask DEVICE_NAME "Enrolled device name (as given to ztlp setup --name)" "${ADMIN_USER}-laptop"
     ask ADMIN_USER "Panel username" "${ADMIN_USER:-admin}"
     ask ADMIN_NAME "Full name (used only if the panel is not claimed yet)" "$ADMIN_USER"
@@ -447,6 +618,11 @@ if [[ "$ADMIN" == y ]]; then
   [[ "$DEVICE_NAME" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "computer name: lowercase letters, digits and - only"
 fi
 SLUG="$(zone_slug "$ZONE")"
+# Greptile B-6 #4: an install predating the SEC-203 _DOT_/_DASH_ encoding (or
+# with a since-renamed zone) has its saved secret under the old var name.
+# Copy it to the new name BEFORE the compose files are rewritten, so a rerun
+# never generates a fresh random secret and the gateway keeps its credential.
+migrate_hmac_secret "$ENVF" "$SLUG" "$(zone_slug_legacy "$ZONE")"
 log "zone=$ZONE  public=$PUBLIC_IP  admin panel=$ADMIN  install dir=$DIR"
 log "reminder: the box's cloud firewall must allow UDP ${RELAY_PORT}-${NS_PORT} from the internet"
 
@@ -677,6 +853,9 @@ R="$(panel_task "zone:import_authority[/data/za.json]" 2>&1 | tail -1)"; shred -
 
 step "6/7 Admin gateway (admin.$ZONE)"
 mkdir -p "$GDIR/data"; chmod 700 "$GDIR"
+# Greptile B-6 #4: migrate the gateway's own saved secret too (an older
+# install may have it under the pre-SEC-203 name in $GDIR/.env).
+migrate_hmac_secret "$GDIR/.env" "$SLUG" "$(zone_slug_legacy "$ZONE")"
 envset "$GDIR/.env" "ZTLP_HMAC_SECRET_${SLUG}" "$(envget "$ENVF" "ZTLP_HMAC_SECRET_${SLUG}")"
 envset "$GDIR/.env" GATEWAY_HEADER_SECRET "$(envget "$ADIR/.env" GATEWAY_HEADER_SECRET)"
 cat > "$GDIR/data/policy.toml" <<'EOF'

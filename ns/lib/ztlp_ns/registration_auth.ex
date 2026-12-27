@@ -385,20 +385,42 @@ defmodule ZtlpNs.RegistrationAuth do
   (`ZtlpNs.Enrollment`), so any value the registrant sent is dropped. A KEY
   re-registered for the SAME key (`public_key` unchanged: an enrolled
   device's check-in, a gateway refreshing its reservation) keeps the existing
-  record's `enrollment_ref`; the registrant never sends it, so without this a
-  refresh would erase it. A record rewritten for a different key gets none.
+  record's `enrollment_ref`, `assurance`, and `key_source`; the registrant never sends them, so without this a
+  refresh would erase them. A record rewritten for a different key gets none.
   """
   @spec scrub_enrollment_ref(String.t(), atom(), map()) :: map()
   def scrub_enrollment_ref(name, type, data) do
-    data = data |> Map.delete("enrollment_ref") |> Map.delete(:enrollment_ref)
+    data =
+      data
+      |> Map.delete("enrollment_ref")
+      |> Map.delete(:enrollment_ref)
 
-    with :key <- type,
-         {:ok, existing} <- Store.lookup(name, :key),
-         ref when is_binary(ref) <- Map.get(existing.data, "enrollment_ref"),
-         true <- same_field?(existing.data, data, "public_key") do
-      Map.put(data, "enrollment_ref", ref)
+    # Assurance and key_source scrubbing only applies to KEY records
+    if type == :key do
+      data =
+        data
+        |> Map.delete("assurance")
+        |> Map.delete(:assurance)
+        |> Map.delete("key_source")
+        |> Map.delete(:key_source)
+
+      with {:ok, existing} <- Store.lookup(name, :key),
+           true <- same_field?(existing.data, data, "public_key") do
+        data = maybe_preserve_field(data, existing.data, "enrollment_ref")
+        data = maybe_preserve_field(data, existing.data, "assurance")
+        maybe_preserve_field(data, existing.data, "key_source")
+      else
+        _ -> data
+      end
     else
-      _ -> data
+      data
+    end
+  end
+
+  defp maybe_preserve_field(data, existing_data, field_name) do
+    case Map.get(existing_data, field_name) do
+      nil -> data
+      value -> Map.put(data, field_name, value)
     end
   end
 

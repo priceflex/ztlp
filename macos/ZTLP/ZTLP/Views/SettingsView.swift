@@ -26,6 +26,10 @@ struct SettingsView: View {
     @State private var showRegenConfirm = false
     @State private var showResetConfirm = false
     @State private var showEnrollmentSheet = false
+    /// B-2/B-3 FIX: re-enroll consent is scoped to THIS Settings sheet, not
+    /// the shared EnrollmentViewModel (CodeRabbit PR #220): closing the
+    /// Home sheet must not clear the flag this sheet relies on.
+    @State private var enrollmentConsent = false
     @State private var copiedField: String?
 
     var body: some View {
@@ -40,7 +44,10 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .sheet(isPresented: $showEnrollmentSheet) {
-            EnrollmentView(viewModel: enrollmentViewModel)
+            EnrollmentView(
+                viewModel: enrollmentViewModel,
+                isExplicitReEnroll: enrollmentConsent
+            )
                 .frame(width: 500, height: 450)
         }
         .onAppear {
@@ -310,6 +317,10 @@ struct SettingsView: View {
             }
 
             Button {
+                // B-2/B-3 FIX: scope re-enroll consent to this sheet so the
+                // shared EnrollmentViewModel's flag cannot be cleared by a
+                // different sheet closing.
+                enrollmentConsent = configuration.isEnrolled
                 showEnrollmentSheet = true
             } label: {
                 Label(

@@ -24,6 +24,26 @@
 
   <div class="actions">
     <a class="btn" href="<%= enrollments_path %>">Back to enrollments</a>
+    <% if @enrollment.pending? && !@enrollment.expired? && @enrollment.user && @enrollment.user.email.present? && current_admin&.write_access? %>
+      <%# ADM-2B: email the invitation to the linked user. The token URI is only
+          included when the operator explicitly opts in (include_token), and only
+          while the one-time reveal has not yet happened (token_uri_ct present). %>
+      <% token_available = @enrollment.token_uri_ct.present? %>
+      <%= form_with url: invite_enrollment_path(@enrollment), method: :post, class: "actions" do |f| %>
+        <label class="hint">
+          <% if token_available %>
+            <%= f.check_box :include_token, {}, "1", nil %>
+          <% else %>
+            <input type="checkbox" name="include_token" value="1" disabled>
+          <% end %>
+          Include the enrollment token URI in the email
+          <% unless token_available %>
+            <span class="sub">(token URI unavailable: the one-time reveal already occurred; mint a new token to include it)</span>
+          <% end %>
+        </label>
+        <button type="submit" class="btn">Send invitation email</button>
+      <% end %>
+    <% end %>
     <% if @enrollment.pending? && current_admin&.write_access? && @enrollment.device_name.present? %>
       <%= form_with url: check_enrollment_path(@enrollment), method: :post, class: "actions" do %>
         <button type="submit" class="btn">Check now</button>

@@ -41,6 +41,14 @@ class EnrollmentsControllerTest < ActionDispatch::IntegrationTest
       expires_at: 23.hours.from_now, status: "pending",
       code: "MNOPQRST", token_id: "bb" * 16, created_by_admin: @admin
     )
+    # ADM-2B invite tests need a PENDING token linked to a user WITH an email.
+    @carol = @zone.users.create!(username: "carol", display_name: "Carol Chen",
+                                 email: "carol@example.com", status: "invited")
+    @token3 = @zone.enrollments.create!(
+      kind: "user_device", user: @carol, device_name: "carol-ipad",
+      expires_at: 23.hours.from_now, status: "pending",
+      code: "UVWXZ234", token_id: "cc" * 16, created_by_admin: @admin
+    )
   end
 
   # ----------------------------------------------------------------- index
@@ -74,6 +82,7 @@ class EnrollmentsControllerTest < ActionDispatch::IntegrationTest
   test "index shows an honest empty state when the zone has no tokens" do
     @token1.delete
     @token2.delete
+    @token3.delete
     get "/enrollments"
     assert_response :success
     assert_includes response.body, "No enrollment tokens"
@@ -506,5 +515,49 @@ class EnrollmentsControllerTest < ActionDispatch::IntegrationTest
            "callback URL stays out of the audit"
   ensure
     ENV.delete("ZTLP_PANEL_PUBLIC_URL")
+  end
+
+  # ------------------------------------------------------------------ invite
+  #
+  # ADM-2B: POST /enrollments/:id/invite emails the invitation to the linked
+  # user. The token URI is only included when the operator explicitly opts in
+  # (include_token); by default the email carries the code + instructions only.
+
+  test "invite action sends the invitation email and audits" do
+    ENV["SMTP_ADDRESS"] = "smtp.example.ztlp:587"
+    post "/enrollments/#{@token3.id}/invite"
+    assert_redirected_to enrollment_path(@token3)
+    follow_redirect!
+    assert_equal 1, ActionMailer::Base.deliveries.size
+    assert AuditLog.where(action: "enrollment.invite", status: "ok").any?
+  ensure
+    ENV.delete("SMTP_ADDRESS")
+  end
+
+  test "invite action with include_token=1 includes the token URI in the email" do
+    @token3.update_column(:token_uri_ct, "ztlp://secret-token-value")
+    ENV["SMTP_ADDRESS"] = "smtp.example.ztlp:587"
+    post "/enrollments/#{@token3.id}/invite", params: { include_token: "1" }
+    assert_redirected_to enrollment_path(@token3)
+    mail = ActionMailer::Base.deliveries.last
+    assert_includes mail.text_part.body.to_s, "ztlp://secret-token-value"
+  ensure
+    ENV.delete("SMTP_ADDRESS")
+  end
+
+  test "invite action without SMTP_ADDRESS flashes a warning and sends nothing" do
+    post "/enrollments/#{@token3.id}/invite"
+    assert_redirected_to enrollment_path(@token3)
+    follow_redirect!
+    assert_empty ActionMailer::Base.deliveries
+    assert_select "[data-toast]", /SMTP_ADDRESS is not configured/
+  end
+
+  test "read_only cannot invite" do
+    ro, ro_seed = make_admin(role: "read_only", username: "ro-invite")
+    delete logout_path
+    sign_in_as(ro, ro_seed)
+    post "/enrollments/#{@token3.id}/invite"
+    assert_response :forbidden
   end
 end

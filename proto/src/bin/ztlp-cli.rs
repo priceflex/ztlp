@@ -6507,8 +6507,31 @@ async fn cmd_listen(
     }
     // No --policy = allow all; a --policy file that does not load = deny all
     // (it used to fall back to allow-all, silently opening every service).
-    let policy_engine: std::sync::Arc<PolicyEngine> =
-        std::sync::Arc::new(PolicyEngine::load_or_deny(policy_path.as_deref()));
+    //
+    // [PR #223 review #9] When a --policy path is given, the live gateway
+    // wraps the engine in PolicyHotReload and spawns its watcher (poll +
+    // SIGHUP) so policy.toml edits take effect WITHOUT restarting the
+    // gateway. Previously the module existed but no production caller
+    // created it, so neither polling nor SIGHUP ever fired. The watcher's
+    // Arc<RwLock<PolicyEngine>> handle is shared by every per-connection
+    // task; a failed hot-reload keeps the last-known-good policy (fail-safe).
+    // Without --policy there is nothing to watch: keep the plain engine,
+    // still behind the same lock type so the admission path is uniform.
+    let hot_reload: Option<ztlp_proto::policy_hot_reload::PolicyHotReload> = policy_path
+        .as_ref()
+        .map(|p| ztlp_proto::policy_hot_reload::PolicyHotReload::new(p.clone()));
+    let policy_engine: std::sync::Arc<tokio::sync::RwLock<PolicyEngine>> = match hot_reload {
+        Some(hr) => {
+            let engine = hr.engine_handle();
+            // Spawn the watcher task. It owns the PolicyHotReload and
+            // polls the policy file (default 5s) plus SIGHUP (Unix).
+            tokio::spawn(async move {
+                hr.run_watcher(std::time::Duration::from_secs(5)).await;
+            });
+            engine
+        }
+        None => std::sync::Arc::new(tokio::sync::RwLock::new(PolicyEngine::load_or_deny(None))),
+    };
 
     let server_cfg = QuicEndpointConfig {
         bind: Some(bind.parse().unwrap()),
@@ -7255,6 +7278,11 @@ async fn cmd_listen(
         // accept loop one slow or hostile peer would delay every other tunnel.
         let ns_server_owned = ns_server_owned.clone();
         let ns_trust = ns_trust.clone();
+        // [PR #223 review #9] Shared handle to the hot-reloadable policy
+        // engine. Each per-connection task takes a READ lock per admission
+        // check, so it always evaluates against a consistent policy
+        // snapshot even while the watcher is swapping in a new policy.toml.
+        // (Without --policy this is just a plain Arc<PolicyEngine> clone.)
         let policy_engine = policy_engine.clone();
         // PQ-6: clone the resolved crypto suite into the per-connection task
         // so the responder runs the live 0x0002 (X25519+ML-KEM-768) wire
@@ -7356,15 +7384,21 @@ async fn cmd_listen(
                 let admission_resolver = ns_server_owned
                     .as_deref()
                     .map(|ns| UdpNsResolver::with_trust(ns, ns_trust.clone()));
-                let admitted = policy_engine
-                    .authorize_peer(
-                        &peer_identity,
-                        &audience,
-                        admission_resolver
-                            .as_ref()
-                            .map(|r| r as &dyn ztlp_proto::policy::NsResolver),
-                    )
-                    .await;
+                // [PR #223 review #9] Read through the shared hot-reloadable
+                // handle so admission always evaluates against the CURRENT
+                // policy (a watcher swap can land between connections).
+                let admitted = {
+                    let engine_guard = policy_engine.read().await;
+                    engine_guard
+                        .authorize_peer(
+                            &peer_identity,
+                            &audience,
+                            admission_resolver
+                                .as_ref()
+                                .map(|r| r as &dyn ztlp_proto::policy::NsResolver),
+                        )
+                        .await
+                };
                 (peer_identity, admitted)
             })
             .await;
@@ -7406,11 +7440,19 @@ async fn cmd_listen(
             // --admin-map fallback.
             let identity_bundle = if http_inject_headers_copy {
                 let pubkey = tunnel_peer_pubkey.clone().unwrap_or_default();
+                // [PR #223 review #2] Read the policy engine while holding the read lock,
+                // clone it, then release the lock BEFORE awaiting network operations.
+                // This prevents slow namespace lookups from blocking new connections that
+                // need to acquire the same lock for policy reloads.
+                let policy_snapshot = {
+                    let policy_guard = policy_engine.read().await;
+                    policy_guard.clone()
+                };
                 resolve_identity_bundle(
                     &pubkey,
                     &ns_server_owned,
                     &admin_map,
-                    &policy_engine,
+                    &policy_snapshot,
                     &audience,
                     ns_trust,
                 )
@@ -11695,6 +11737,8 @@ async fn gateway_enroll_exchange(
         name,
         "",
         Some(&signing_pubkey),
+        None,
+        None,
     );
     // SEC-226 (SEC-73 + SEC-89): with a pinned NS key (flag 0x10) the gateway
     // enrollment rides the authenticated encrypted channel (0x26) instead of
@@ -18182,6 +18226,8 @@ mod tests {
                 "whoami.trs.ztlp",
                 "",
                 Some(&id.signing_key().verifying_key().to_bytes()),
+                None,
+                None,
             );
             assert_eq!(enrolls[0], [&[0x07u8][..], &expected].concat());
         }
@@ -19987,7 +20033,7 @@ mod tests {
     fn build_enroll_packet_without_signing_key_is_the_legacy_wire_format() {
         let pk = [7u8; 32];
         let nid = [9u8; 16];
-        let pkt = build_enroll_packet(b"TOK", &pk, &nid, "a.trs.ztlp", "", None);
+        let pkt = build_enroll_packet(b"TOK", &pk, &nid, "a.trs.ztlp", "", None, None, None);
         let expected_len = 2 + 3 + 32 + 16 + 2 + "a.trs.ztlp".len() + 2;
         assert_eq!(pkt.len(), expected_len);
         assert_eq!(
@@ -20002,8 +20048,8 @@ mod tests {
         let pk = [7u8; 32];
         let nid = [9u8; 16];
         let sk = [0xABu8; 32];
-        let legacy = build_enroll_packet(b"TOK", &pk, &nid, "a.trs.ztlp", "", None);
-        let pkt = build_enroll_packet(b"TOK", &pk, &nid, "a.trs.ztlp", "", Some(&sk));
+        let legacy = build_enroll_packet(b"TOK", &pk, &nid, "a.trs.ztlp", "", None, None, None);
+        let pkt = build_enroll_packet(b"TOK", &pk, &nid, "a.trs.ztlp", "", Some(&sk), None, None);
         assert_eq!(&pkt[..legacy.len()], legacy.as_slice());
         assert_eq!(&pkt[legacy.len()..legacy.len() + 2], &[0x00, 0x20]);
         assert_eq!(&pkt[legacy.len() + 2..], &sk);

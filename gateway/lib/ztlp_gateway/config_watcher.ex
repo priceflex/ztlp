@@ -211,6 +211,12 @@ defmodule ZtlpGateway.ConfigWatcher do
         else
           case ZtlpGateway.YamlParser.parse(content) do
             {:ok, parsed} when is_map(parsed) ->
+              # [PR #223 review #16] Duplicate mapping keys are rejected by
+              # YamlParser.parse/1 itself (YAML 1.2 requires unique keys), so
+              # `parsed` here is guaranteed duplicate-free — a duplicated
+              # `policies` key can no longer sneak an empty list past
+              # validation and wipe every rule.
+              #
               # Validate through the same pipeline used at startup
               case ZtlpGateway.YamlConfig.validate(parsed) do
                 {:ok, validated_config} ->
@@ -219,17 +225,66 @@ defmodule ZtlpGateway.ConfigWatcher do
 
                   if changes != [] do
                     ZtlpGateway.YamlConfig.apply_to_app_env(validated_config)
-                    Logger.info("[ConfigWatcher] Config reloaded, #{length(changes)} change(s)")
-                    log_audit_event(changes)
+
+                    # [PR #223 review #8/#13] Persist the CONVERTED runtime rules
+                    # (runtime shape: %{service:, allow:}) under a dedicated key,
+                    # not the YAML-shaped :policies list. PolicyEngine.init/1 reads
+                    # Config.get(:policies), which returns runtime-shaped entries —
+                    # storing YAML-shaped maps there made a restarted engine raise
+                    # FunctionClauseError on the saved value.
+                    #
+                    # [PR #223 review #1/#4] Only persist when the raw config carries
+                    # a "policies" key AND the policy application succeeds. An omitted
+                    # key must preserve both live rules and their restart snapshot.
+                    # Coordinate persistence with live application: persist only after
+                    # successful application to ensure snapshot consistency.
+                    if Map.has_key?(parsed, "policies") do
+                      case apply_policy_hot_reload(validated_config) do
+                        :ok ->
+                          # Persist only after successful application
+                          persist_runtime_policies(validated_config)
+
+                          Logger.info("[ConfigWatcher] Config reloaded, #{length(changes)} change(s)")
+                          log_audit_event(changes)
+
+                          new_state = %{state |
+                            current_config: parsed,
+                            last_hash: new_hash,
+                            last_mtime: mtime
+                          }
+
+                          {:ok, new_state, changes}
+
+                        {:error, reason} ->
+                          # [PR #223 review #17] Propagate the policy error;
+                          # do NOT commit the new hash/config so a retry of
+                          # the same file re-attempts policy application.
+                          Logger.error("[ConfigWatcher] Policy hot-reload failed: #{reason}")
+                          {:error, {:policy_reload_failed, reason}}
+                      end
+                    else
+                      # No "policies" key — commit config changes without touching rules
+                      Logger.info("[ConfigWatcher] Config reloaded, #{length(changes)} change(s)")
+                      log_audit_event(changes)
+
+                      new_state = %{state |
+                        current_config: parsed,
+                        last_hash: new_hash,
+                        last_mtime: mtime
+                      }
+
+                      {:ok, new_state, changes}
+                    end
+                  else
+                    # No changes — commit state only
+                    new_state = %{state |
+                      current_config: parsed,
+                      last_hash: new_hash,
+                      last_mtime: mtime
+                    }
+
+                    {:ok, new_state, changes}
                   end
-
-                  new_state = %{state |
-                    current_config: parsed,
-                    last_hash: new_hash,
-                    last_mtime: mtime
-                  }
-
-                  {:ok, new_state, changes}
 
                 {:error, errors} ->
                   Logger.warning("[ConfigWatcher] Config validation failed: #{inspect(errors)}")
@@ -297,6 +352,61 @@ defmodule ZtlpGateway.ConfigWatcher do
     case File.stat(path) do
       {:ok, %File.Stat{mtime: mtime}} -> mtime
       _ -> nil
+    end
+  end
+
+  # Hook for PolicyHotReload integration.
+  # Takes the VALIDATED config (atom keys, e.g. %{policies: [%{zone: ..., action: :allow, backends: [...]}]})
+  # so policies are already in the shape PolicyHotReload expects.
+  # Returns :ok on success or {:error, reason} when the policy application
+  # failed — the caller propagates the failure instead of committing the new
+  # config hash, so a broken reload can be retried on the next poll.
+  defp apply_policy_hot_reload(validated_config) do
+    policies = Map.get(validated_config, :policies, [])
+
+    # Only apply when the config actually carries a policies list
+    if is_list(policies) do
+      case ZtlpGateway.PolicyHotReload.apply_policies(policies) do
+        {:ok, policy_changes} ->
+          if policy_changes != [] do
+            Logger.info(
+              "[ConfigWatcher] Policy hot-reload applied #{length(policy_changes)} change(s)"
+            )
+          end
+
+          :ok
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    else
+      :ok
+    end
+  end
+
+  # [PR #223 review #8/#13] Persist the CONVERTED runtime rules under a
+  # dedicated app-env key (`:runtime_policies`) in the shape
+  # PolicyEngine.init/1 can reload (%{service:, allow:}).
+  #
+  # The YAML-shaped `:policies` list stays in app env for Config.get/1's
+  # precedence logic, but Config.get(:policies) now prefers the runtime-shaped
+  # key when present, so a restarted PolicyEngine never sees YAML-shaped maps
+  # (which would raise FunctionClauseError in init/1).
+  defp persist_runtime_policies(validated_config) do
+    policies = Map.get(validated_config, :policies, [])
+
+    if is_list(policies) do
+      case ZtlpGateway.PolicyHotReload.convert_policies(policies) do
+        {:ok, runtime_rules} ->
+          Application.put_env(:ztlp_gateway, :runtime_policies, runtime_rules)
+
+        {:error, reason} ->
+          # Malformed list — do not persist anything; the live engine keeps
+          # the last-known-good rules and the caller rejects the reload.
+          Logger.warning(
+            "[ConfigWatcher] Not persisting runtime policies (malformed): #{reason}"
+          )
+      end
     end
   end
 end

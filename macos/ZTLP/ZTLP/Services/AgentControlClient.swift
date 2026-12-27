@@ -85,6 +85,21 @@ enum AgentControlClient {
         return nil
     }
 
+    /// B-5 FIX: the daemon's last NS check-in state (from control "status").
+    /// "not_registered" / "revoked" = the NS does not know this device, so an
+    /// explicit Re-enroll wants identity replacement (`--force`). Returns nil
+    /// when the daemon is unreachable or has no record.
+    static func lastCheckInState() async -> String? {
+        guard let st = try? await send(cmd: "status", timeout: 3), st.ok,
+              case .object(let o)? = st.data,
+              case .object(let ck)? = o["ns_checkin"],
+              let state = ck["state"]?.stringValue, !state.isEmpty
+        else {
+            return nil
+        }
+        return state
+    }
+
     /// Send one control command and return the raw decoded response.
     ///
     /// - Parameters:
@@ -92,6 +107,13 @@ enum AgentControlClient {
     ///   - name: optional `name` field (device name for enroll, target for connect).
     ///   - enrollmentURI: optional `enrollment_uri` field (enroll only).
     ///   - relaySecret: optional `relay_secret` field (enroll only, plan §4a).
+    ///   - replaceIdentity: B-5 FIX: optional `replace_identity` field (enroll
+    ///     only). Set by an EXPLICIT user-initiated Re-enroll so the daemon's
+    ///     `ztlp setup` child gets `--force` and replaces a stale/revoked
+    ///     identity instead of refusing "already enrolled". The daemon side
+    ///     (proto/src/agent/control.rs `enroll_replace_approved`) additionally
+    ///     requires an advisory check-in report (not_registered/revoked) —
+    ///     this flag alone never moves a healthy identity.
     ///   - timeout: socket read/write timeout in seconds.
     static func send(
         cmd: String,
@@ -99,6 +121,7 @@ enum AgentControlClient {
         enrollmentURI: String? = nil,
         relaySecret: String? = nil,
         relay: String? = nil,
+        replaceIdentity: Bool? = nil,
         timeout: TimeInterval = 30
     ) async throws -> AgentControlResponse {
         var payload: [String: Any] = ["cmd": cmd]
@@ -106,6 +129,7 @@ enum AgentControlClient {
         if let enrollmentURI { payload["enrollment_uri"] = enrollmentURI }
         if let relaySecret { payload["relay_secret"] = relaySecret }
         if let relay { payload["relay"] = relay }
+        if let replaceIdentity { payload["replace_identity"] = replaceIdentity }
         if let token = readDaemonToken() { payload["token"] = token }
 
         let requestData = try JSONSerialization.data(withJSONObject: payload)

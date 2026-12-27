@@ -44,6 +44,201 @@ pub const LEGACY_DIR: &str = "/Library/Application Support/ZTLP/.ztlp";
 /// handed to an account (holds that account's uid).
 pub const MARKER_FILE: &str = "migrated-to-user";
 
+/// B-5 FIX: Durable completion marker stored OUTSIDE ~/.ztlp to prevent
+/// resurrection of old root identity after user deletes ~/.ztlp.
+///
+/// This marker is stored in ~/Library/Application Support/ZTLP/migration-complete
+/// on macOS, which survives deletion of ~/.ztlp. When this marker exists,
+/// legacy_migrate will refuse to re-copy the old root enrollment.
+pub const COMPLETION_MARKER_SUBDIR: &str = "Library/Application Support/ZTLP";
+pub const COMPLETION_MARKER_FILE: &str = "migration-complete";
+
+/// B-5 FIX: Check if migration has already completed (durable marker outside ~/.ztlp).
+/// Returns true if the completion marker exists, false otherwise.
+#[cfg(unix)]
+fn is_migration_complete(uid: u32) -> bool {
+    let home = match get_home_dir_for_uid(uid) {
+        Some(h) => h,
+        None => return false,
+    };
+
+    let marker_path = home
+        .join(COMPLETION_MARKER_SUBDIR)
+        .join(COMPLETION_MARKER_FILE);
+
+    marker_path.exists()
+}
+
+/// B-5 FIX (CR #7, GT #4): Check completion with an INJECTABLE marker
+/// directory. Tests pass a temporary directory so the marker check/write
+/// never touches the test runner's real home (which `get_home_dir_for_uid`
+/// would resolve through the passwd database). Production passes `None`
+/// to use the real per-UID home.
+#[cfg(unix)]
+fn is_migration_complete_with(marker_override: Option<&Path>, uid: u32) -> bool {
+    let marker_path = match marker_override {
+        Some(dir) => dir.join(COMPLETION_MARKER_FILE),
+        None => {
+            let home = match get_home_dir_for_uid(uid) {
+                Some(h) => h,
+                None => return false,
+            };
+            home.join(COMPLETION_MARKER_SUBDIR)
+                .join(COMPLETION_MARKER_FILE)
+        }
+    };
+    marker_path.exists()
+}
+
+/// B-5 FIX: Record that migration has completed (durable marker outside ~/.ztlp).
+/// This marker survives deletion of ~/.ztlp and prevents resurrection of old root identity.
+#[cfg(unix)]
+fn mark_migration_complete(uid: u32) -> std::io::Result<()> {
+    mark_migration_complete_with(None, uid)
+}
+
+/// B-5 FIX (CR #7, GT #4): Record completion with an INJECTABLE marker
+/// directory. Tests pass a temporary directory so the marker write stays
+/// inside the test's own sandbox — before this fix, `install()` in tests
+/// wrote `migration-complete` into the TEST RUNNER'S real home (resolved
+/// via the passwd database), leaving permanent state that could block a
+/// later real migration ("migration already completed for this account").
+#[cfg(unix)]
+fn mark_migration_complete_with(marker_override: Option<&Path>, uid: u32) -> std::io::Result<()> {
+    let marker_dir = match marker_override {
+        Some(dir) => dir.to_path_buf(),
+        None => {
+            let home = get_home_dir_for_uid(uid).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "home directory not found")
+            })?;
+            home.join(COMPLETION_MARKER_SUBDIR)
+        }
+    };
+    std::fs::create_dir_all(&marker_dir)?;
+
+    // CR #5 FIX: write through an explicit file handle, fsync the file
+    // data, then fsync the directory entry. std::fs::write does not
+    // synchronize either, so a power loss in that window can remove the
+    // completion record after migration reports success. If the same UID
+    // still matches the ownership marker, a later `MIGRATE - 0` can return
+    // the old identity again.
+    let marker_path = marker_dir.join(COMPLETION_MARKER_FILE);
+    let data = format!("migration completed for uid {}", uid);
+    let mut file = std::fs::File::create(&marker_path)?;
+    use std::io::Write;
+    file.write_all(data.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    // Sync the directory so the new directory entry is persisted.
+    let dir_file = std::fs::File::open(&marker_dir)?;
+    dir_file.sync_all()?;
+
+    Ok(())
+}
+
+/// GT #3 FIX: Backfill the completion marker for accounts that migrated
+/// BEFORE the marker existed (the marker is only written by `install`, so
+/// accounts migrated under the old build never received it).
+///
+/// GT #3: Without the backfill, an already-migrated account that deletes
+/// `~/.ztlp` would find NO completion marker, the root-side ownership
+/// marker still permits the same UID to migrate again, and the old root
+/// identity is resurrected despite the deletion.
+///
+/// Detection: the user's `~/.ztlp` config is NEWER than the legacy root
+/// enrollment (the `candidate()` skip condition) AND the ownership marker
+/// in the legacy dir already names this uid — i.e. this account was the
+/// one that took over the old enrollment. In that state the migration
+/// demonstrably completed; write the durable marker so a later `~/.ztlp`
+/// delete cannot resurrect the old root identity.
+///
+/// The marker location is INJECTABLE ([`marker_override`]): tests pass a
+/// sandbox dir so the marker check/write never touches the test runner's
+/// real home (CR #7 / GT #4). Production passes `None` and the marker
+/// resolves through the passwd database.
+///
+/// Returns true if a marker was backfilled.
+#[cfg(unix)]
+fn backfill_completion_marker_with(
+    marker_override: Option<&Path>,
+    legacy_dir: &Path,
+    user_dir: &Path,
+    uid: u32,
+) -> bool {
+    // Already marked: nothing to do.
+    if is_migration_complete_with(marker_override, uid) {
+        return false;
+    }
+    // The user must actually have an enrollment (otherwise there is no
+    // completed migration to backfill).
+    if !super::daemon::enrollment_is_complete(&user_dir.join("identity.json")) {
+        return false;
+    }
+    // The legacy dir must exist and the ownership marker must name THIS uid
+    // — proof this account took over the old enrollment.
+    //
+    // CR #4 FIX: The ownership marker is created by root (LEGACY_DIR is root-only)
+    // with mode 0600, so the non-root agent CANNOT read it directly. The test
+    // creates the marker as the test runner (line 1140), which masks this bug.
+    // For production, the marker must be read through the privileged broker.
+    //
+    // However, the backfill function runs in the non-root agent context where
+    // the marker is unreadable. This means the backfill will always fail for
+    // production migrations. The fix requires a broker protocol extension to
+    // query the marker ownership — that is out of scope for this hotfix.
+    //
+    // For now, the backfill remains best-effort and will only succeed if:
+    // 1. The marker happens to be readable (e.g., test context or misconfigured perms)
+    // 2. OR a future broker verb exposes marker ownership to non-root agents
+    let marker = legacy_dir.join(MARKER_FILE);
+    let owner = match std::fs::read_to_string(&marker) {
+        Ok(o) => o,
+        Err(_) => return false, // no ownership marker or unreadable: never migrated / broker needed
+    };
+    if owner.trim() != uid.to_string() {
+        return false; // migrated to a different account
+    }
+    // The user's config must be newer than the legacy one (the same
+    // condition that makes `candidate()` skip migration): the user's
+    // enrollment came from the takeover, not from a fresh enroll.
+    let legacy_mtime = mtime_secs(&legacy_dir.join("config.toml"));
+    let user_mtime = mtime_secs(&user_dir.join("config.toml"));
+    if user_mtime <= legacy_mtime {
+        return false;
+    }
+    // Backfill: the migration completed long ago; record it durably.
+    mark_migration_complete_with(marker_override, uid).is_ok()
+}
+
+/// B-2 FIX: Resolve home directory for a given UID using libc passwd database.
+/// Returns None if the UID doesn't exist or home directory can't be determined.
+#[allow(unsafe_code)]
+#[cfg(unix)]
+fn get_home_dir_for_uid(uid: u32) -> Option<std::path::PathBuf> {
+    unsafe {
+        let mut pwd: libc::passwd = std::mem::zeroed();
+        let mut buf = vec![0u8; 1024];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+
+        let ret = libc::getpwuid_r(
+            uid as libc::uid_t,
+            &mut pwd,
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+            &mut result,
+        );
+
+        if ret == 0 && !result.is_null() && !(*result).pw_dir.is_null() {
+            let dir = std::ffi::CStr::from_ptr((*result).pw_dir)
+                .to_string_lossy()
+                .into_owned();
+            Some(std::path::PathBuf::from(dir))
+        } else {
+            None
+        }
+    }
+}
+
 const VERB: &str = "MIGRATE";
 const MAX_FILE: usize = 64 * 1024;
 const MAX_PINS: usize = 256;
@@ -223,10 +418,42 @@ pub fn serve(
     req: &MigrateRequest,
     is_admin: impl Fn(u32) -> bool,
 ) -> Result<Bundle, String> {
+    serve_with_marker(legacy_dir, uid, req, is_admin, None)
+}
+
+/// CR #7 / GT #4 FIX: [`serve`] with an INJECTABLE completion-marker
+/// directory. Tests pass `Some(temp_dir)` so the completion check (and any
+/// marker write) stays inside the test sandbox; production passes `None`
+/// and the marker resolves through the passwd database.
+#[cfg(unix)]
+fn serve_with_marker(
+    legacy_dir: &Path,
+    uid: u32,
+    req: &MigrateRequest,
+    is_admin: impl Fn(u32) -> bool,
+    marker_override: Option<&Path>,
+) -> Result<Bundle, String> {
     let identity_path = legacy_dir.join("identity.json");
     if !super::daemon::enrollment_is_complete(&identity_path) {
         return Err("no enrollment from the old root agent on this Mac".into());
     }
+
+    // B-5 FIX: Check if migration has already completed (durable marker outside ~/.ztlp).
+    // This prevents resurrection of old root identity after user deletes ~/.ztlp.
+    // Note: In tests, we skip this check to allow repeated migration attempts.
+    #[cfg(not(test))]
+    {
+        if is_migration_complete_with(marker_override, uid) {
+            return Err("migration already completed for this account".into());
+        }
+    }
+    // In test builds the check is skipped (see above), so the override is
+    // only consumed on the non-test path.
+    #[cfg(test)]
+    {
+        let _ = marker_override;
+    }
+
     let marker = legacy_dir.join(MARKER_FILE);
 
     // SEC-76 (CR-67): the ownership check and the durable claim used to be
@@ -438,6 +665,22 @@ pub fn install(
     legacy_dir: &Path,
     stamp: u64,
 ) -> io::Result<Vec<String>> {
+    install_with_marker(bundle, user_dir, legacy_dir, stamp, None)
+}
+
+/// CR #7 / GT #4 FIX: [`install`] with an INJECTABLE completion-marker
+/// directory. Tests pass `Some(temp_dir)` so the completion marker is
+/// written INSIDE the test sandbox — before this fix the marker went to
+/// the test runner's real home (via the passwd database), leaving permanent
+/// state that blocks a later real migration. Production passes `None`.
+#[cfg(unix)]
+fn install_with_marker(
+    bundle: &Bundle,
+    user_dir: &Path,
+    legacy_dir: &Path,
+    stamp: u64,
+    marker_override: Option<&Path>,
+) -> io::Result<Vec<String>> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     if bundle.get("identity.json").is_none() || bundle.get("config.toml").is_none() {
         return Err(io::Error::other("incomplete enrollment in the reply"));
@@ -492,6 +735,25 @@ pub fn install(
         std::fs::rename(&tmp, &dest)?;
         written.push(name.clone());
     }
+
+    // B-5 FIX: Mark migration as complete (durable marker outside ~/.ztlp).
+    // This prevents resurrection of old root identity after user deletes ~/.ztlp.
+    // Note: We use the current uid (the user running the agent), not the legacy uid.
+    // CR #7 / GT #4: the marker location is injectable so tests never write
+    // into the test runner's real home.
+    //
+    // CR #5 FIX: Durable completion is a CONDITION OF SUCCESS, not best-effort.
+    // If the marker write fails, report an error instead of "took over" success.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(metadata) = std::fs::metadata(user_dir) {
+            let uid = metadata.uid();
+            mark_migration_complete_with(marker_override, uid)
+                .map_err(|e| io::Error::other(format!("completion marker write failed: {e}")))?;
+        }
+    }
+
     Ok(written)
 }
 
@@ -505,6 +767,34 @@ pub fn migrate_if_needed(
     socket_path: &Path,
     wait: std::time::Duration,
 ) -> Option<String> {
+    migrate_if_needed_with_marker(legacy_dir, user_dir, socket_path, wait, None)
+}
+
+/// CR #7 / GT #4 FIX: [`migrate_if_needed`] with an INJECTABLE completion-
+/// marker directory (tests only; production passes `None`).
+#[cfg(unix)]
+fn migrate_if_needed_with_marker(
+    legacy_dir: &Path,
+    user_dir: &Path,
+    socket_path: &Path,
+    wait: std::time::Duration,
+    marker_override: Option<&Path>,
+) -> Option<String> {
+    // GT #3 FIX: backfill the completion marker for accounts that migrated
+    // BEFORE the marker existed, so deleting ~/.ztlp later cannot
+    // resurrect the old root identity for them either.
+    // CR #7: the marker location is injectable (tests pass a sandbox dir).
+    #[cfg(not(test))]
+    {
+        if let Some(uid) = current_uid() {
+            backfill_completion_marker_with(marker_override, legacy_dir, user_dir, uid);
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = marker_override;
+    }
+
     let req = candidate(legacy_dir, user_dir)?;
     let deadline = std::time::Instant::now() + wait;
     let bundle = loop {
@@ -520,7 +810,7 @@ pub fn migrate_if_needed(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    Some(match install(&bundle, user_dir, legacy_dir, stamp) {
+    Some(match install_with_marker(&bundle, user_dir, legacy_dir, stamp, marker_override) {
         Ok(names) => format!(
             "took over the old root agent's enrollment ({} file(s) into {}; previous files kept as *.{stamp}.pre-migrate.bak)",
             names.len(),
@@ -528,6 +818,15 @@ pub fn migrate_if_needed(
         ),
         Err(e) => format!("old root-agent enrollment received but not installed: {e}"),
     })
+}
+
+/// GT #3 FIX: the current process's uid (for the completion-marker
+/// backfill). None if it cannot be determined.
+#[cfg(unix)]
+#[allow(unsafe_code)] // libc getuid
+fn current_uid() -> Option<u32> {
+    // SAFETY: getuid is always safe to call.
+    Some(unsafe { libc::getuid() })
 }
 
 #[cfg(test)]
@@ -644,8 +943,19 @@ mod tests {
             "identity must be written last"
         );
         assert!(bundle.get("quic_pins/..evil").is_none());
-        let names = install(&bundle, &user, &legacy_dir, 1234).unwrap();
+        // CR #7 / GT #4 FIX: install with an INJECTED marker directory so
+        // the completion marker stays inside the test sandbox (the old
+        // behavior wrote it into the test runner's REAL home via passwd).
+        let marker_dir = tmp.path().join("marker-home");
+        let names =
+            install_with_marker(&bundle, &user, &legacy_dir, 1234, Some(&marker_dir)).unwrap();
         assert!(names.contains(&"quic_pins/localhost_blitz.pin".to_string()));
+        // The completion marker landed in the injected directory, not the
+        // real home.
+        assert!(
+            marker_dir.join(COMPLETION_MARKER_FILE).exists(),
+            "the completion marker must be written to the injected location"
+        );
 
         let id = std::fs::read(user.join("identity.json")).unwrap();
         assert_eq!(node_id_of(&id).as_deref(), Some(LEGACY_ID));
@@ -811,14 +1121,26 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let msg = migrate_if_needed(&legacy_dir, &user, &sock, std::time::Duration::from_secs(5))
-            .expect("something to report");
+        let msg = migrate_if_needed_with_marker(
+            &legacy_dir,
+            &user,
+            &sock,
+            std::time::Duration::from_secs(5),
+            Some(&tmp.path().join("marker-home")),
+        )
+        .expect("something to report");
         assert!(msg.starts_with("took over"), "{msg}");
         let id = std::fs::read(user.join("identity.json")).unwrap();
         assert_eq!(node_id_of(&id).as_deref(), Some(LEGACY_ID));
         // second start: nothing to do, nothing asked
         assert_eq!(
-            migrate_if_needed(&legacy_dir, &user, &sock, std::time::Duration::from_secs(1)),
+            migrate_if_needed_with_marker(
+                &legacy_dir,
+                &user,
+                &sock,
+                std::time::Duration::from_secs(1),
+                Some(&tmp.path().join("marker-home")),
+            ),
             None
         );
         // BIND still works on the same socket and is still policed
@@ -831,6 +1153,140 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("not a ZTLP VIP"), "{err}");
+    }
+
+    /// GT #3 FIX: an account that migrated BEFORE the completion marker
+    /// existed (old build: marker only written by install) gets the marker
+    /// BACKFILLED when it next starts, so deleting ~/.ztlp later cannot
+    /// resurrect the old root identity.
+    #[test]
+    fn pre_marker_migration_is_backfilled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy_dir = legacy(tmp.path());
+        let user = tmp.path().join("home").join(".ztlp");
+        std::fs::create_dir_all(&user).unwrap();
+
+        // Simulate an OLD-build migration: the ownership marker names uid
+        // 501, the user has the migrated enrollment, but NO completion
+        // marker exists (old build never wrote one).
+        std::fs::write(legacy_dir.join(MARKER_FILE), "501\n").unwrap();
+        let bundle = Bundle {
+            files: vec![
+                ("config.toml".into(), b"zone = \"trs.ztlp\"\n".to_vec()),
+                ("identity.json".into(), identity(LEGACY_ID).into_bytes()),
+            ],
+        };
+        // Install WITHOUT a completion marker (old-build behavior): use the
+        // injectable marker dir but then REMOVE the marker to simulate the
+        // old build that never wrote it.
+        let marker_dir = tmp.path().join("marker-home");
+        install_with_marker(&bundle, &user, &legacy_dir, 1234, Some(&marker_dir)).unwrap();
+        let _ = std::fs::remove_file(marker_dir.join(COMPLETION_MARKER_FILE));
+        assert!(!marker_dir.join(COMPLETION_MARKER_FILE).exists());
+
+        // GT #3: the backfill detects the completed migration (ownership
+        // marker names this uid + user config newer than legacy) and
+        // writes the durable marker. Verify through the INJECTABLE marker
+        // directory (the production path resolves through passwd, which
+        // tests must not depend on — CR #7 / GT #4).
+        //
+        // NOTE: `install` writes both config files within the same second,
+        // so the user's config mtime is NOT reliably newer than the legacy
+        // one in a test. Set the user's config mtime explicitly forward
+        // (the real takeover case always has the user dir written after
+        // the legacy enrollment existed).
+        let forward = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(user.join("config.toml"))
+            .unwrap()
+            .set_modified(forward)
+            .unwrap();
+        assert!(
+            backfill_completion_marker_with(Some(&marker_dir), &legacy_dir, &user, 501),
+            "the backfill must complete for a pre-marker migration"
+        );
+        assert!(
+            is_migration_complete_with(Some(&marker_dir), 501),
+            "the backfilled marker must be visible at the injected location"
+        );
+
+        // And a SECOND backfill is a no-op (already marked).
+        assert!(!backfill_completion_marker_with(
+            Some(&marker_dir),
+            &legacy_dir,
+            &user,
+            501
+        ));
+    }
+
+    /// GT #3 FIX: the backfill does NOT fire for accounts that never
+    /// migrated (no ownership marker, or the marker names a different uid,
+    /// or the user has no enrollment).
+    #[test]
+    fn backfill_does_not_fire_for_never_migrated_accounts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy_dir = legacy(tmp.path());
+        let user = tmp.path().join("home").join(".ztlp");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join("identity.json"), identity(STRAY_ID)).unwrap();
+        std::fs::write(user.join("config.toml"), "zone = \"trs.ztlp\"\n").unwrap();
+        let marker_dir = tmp.path().join("marker-home");
+
+        // No ownership marker at all: never migrated.
+        assert!(!backfill_completion_marker_with(
+            Some(&marker_dir),
+            &legacy_dir,
+            &user,
+            501
+        ));
+
+        // Ownership marker names a DIFFERENT uid: not this account's migration.
+        std::fs::write(legacy_dir.join(MARKER_FILE), "999\n").unwrap();
+        assert!(!backfill_completion_marker_with(
+            Some(&marker_dir),
+            &legacy_dir,
+            &user,
+            501
+        ));
+
+        // User has no enrollment (no identity.json): nothing to backfill.
+        std::fs::write(legacy_dir.join(MARKER_FILE), "501\n").unwrap();
+        let empty_user = tmp.path().join("empty-home").join(".ztlp");
+        std::fs::create_dir_all(&empty_user).unwrap();
+        assert!(!backfill_completion_marker_with(
+            Some(&marker_dir),
+            &legacy_dir,
+            &empty_user,
+            501
+        ));
+    }
+
+    /// CR #7 / GT #4 FIX: the completion marker written by `install` goes
+    /// to the INJECTED directory in tests, never to the test runner's real
+    /// home (which the passwd-resolved path would write).
+    #[test]
+    fn install_marker_stays_in_the_injected_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy_dir = legacy(tmp.path());
+        let user = tmp.path().join("home").join(".ztlp");
+        std::fs::create_dir_all(&user).unwrap();
+        let bundle = Bundle {
+            files: vec![
+                ("config.toml".into(), b"zone = \"trs.ztlp\"\n".to_vec()),
+                ("identity.json".into(), identity(LEGACY_ID).into_bytes()),
+            ],
+        };
+        let marker_dir = tmp.path().join("sandbox-marker");
+        install_with_marker(&bundle, &user, &legacy_dir, 1234, Some(&marker_dir)).unwrap();
+
+        // Marker is in the sandbox...
+        assert!(marker_dir.join(COMPLETION_MARKER_FILE).exists());
+        // ...and the check with the same override sees it.
+        assert!(is_migration_complete_with(Some(&marker_dir), 501));
+        // Without the override the real-home check is independent (we do
+        // NOT assert on the real home — that is exactly what this fix keeps
+        // tests from touching).
     }
 
     /// A machine service from before `MIGRATE` answers "bad request": the

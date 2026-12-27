@@ -8,6 +8,11 @@ import SwiftUI
 
 struct EnrollmentView: View {
     @ObservedObject var viewModel: EnrollmentViewModel
+    /// Whether this sheet was opened with explicit re-enroll consent (the
+    /// Settings "Re-enroll Device" button). CodeRabbit PR #220: scope the
+    /// consent to the sheet that requested it — closing one sheet must not
+    /// clear the flag another open sheet relies on.
+    var isExplicitReEnroll: Bool = false
     @Environment(\.dismiss) private var dismiss
 
     @State private var manualEntryText = ""
@@ -170,7 +175,7 @@ struct EnrollmentView: View {
                 .buttonStyle(.bordered)
 
                 Button {
-                    viewModel.enroll()
+                    viewModel.enroll(isExplicitReEnroll: isExplicitReEnroll)
                 } label: {
                     Label("Enroll Device", systemImage: "checkmark.circle")
                 }

@@ -538,8 +538,14 @@ defmodule ZtlpRelay.AuthV3 do
       count = :ets.info(:ztlp_relay_v3_cache, :size)
 
       if count > @max_cache_rows do
-        # One-pass purge of everything already expired; live rows remain.
-        purge_expired(System.system_time(:second))
+        # Best-effort one-pass purge of expired rows — but only if the
+        # throttled purge window allows it (greptile#1). A full-table
+        # scan on EVERY request at capacity would sit in the single
+        # UdpListener callback and delay unrelated tunnel traffic, so
+        # the cap check reuses the same @purge_interval_s throttle as
+        # the opportunistic purge. If no purge runs, we fall through to
+        # the fail-closed rejection below.
+        maybe_purge_expired()
 
         if :ets.info(:ztlp_relay_v3_cache, :size) > @max_cache_rows do
           {:error, :replay_cache_full}

@@ -409,10 +409,20 @@ defmodule ZtlpRelay.AuthV3Test do
       # let a captured, still-valid frame be accepted again as new. The
       # cache must instead fail closed with {:error, :replay_cache_full}
       # while every live row stays inside its replay window.
-      now = System.system_time(:second)
-
-      # Fill the cache to the cap with rows that are all still live.
       cap = 100_000
+
+      # A new frame now hits the cap: it must be REJECTED (fail closed),
+      # not silently evict a live record. Seed the purge throttle so the
+      # first cap hit does NOT run a full-table purge (greptile#1: the
+      # cap check must reuse the throttled purge, not scan on every
+      # request).
+      now = System.system_time(:second)
+      AuthV3.clear_cache()
+      AuthV3.ensure_tables()
+      if :ets.info(:ztlp_relay_v3_purge_meta, :name) == :undefined do
+        :ets.new(:ztlp_relay_v3_purge_meta, [:named_table, :public, :set])
+      end
+      :ets.insert(:ztlp_relay_v3_purge_meta, {:last_purge, now})
 
       for i <- 1..cap do
         key = <<i::64, "filler"::binary>>
@@ -420,8 +430,6 @@ defmodule ZtlpRelay.AuthV3Test do
         :ets.insert(:ztlp_relay_v3_cache, {key, now + 100_000})
       end
 
-      # A new frame now hits the cap: it must be REJECTED (fail closed),
-      # not silently evict a live record.
       new_key = :crypto.strong_rand_bytes(32)
       assert {:error, :replay_cache_full} = AuthV3.check_and_record_nonce(new_key, now)
 

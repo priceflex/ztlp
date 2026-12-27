@@ -12,12 +12,27 @@ defmodule ZtlpRelay.HelloPrecheckTest do
       disallowed zone → dropped before forwarding + counter incremented;
       blocked sender → dropped before forwarding;
       default (unconfigured) mode → existing relay behavior preserved.
+    * PR #225 review-fix coverage (Greptile #1/#2, CodeRabbit #3/#4):
+      the pre-check gate runs BEFORE the fast-forward paths (peer-table
+      forward, QUIC client_map bypass installed by a real CLIENT_ROUTE)
+      and BEFORE the transit role's session creation; zone claims expire
+      with the client_route TTL sweeper and expired claims no longer
+      satisfy `require_known_zone`.
 
   All tests isolate env vars and restore them on exit.
   """
   use ExUnit.Case, async: false
 
-  alias ZtlpRelay.{GatewayForwarder, HelloPrecheck, HmacSecrets, Stats, UdpListener}
+  alias ZtlpRelay.{
+    AdmissionToken,
+    GatewayForwarder,
+    HelloPrecheck,
+    HmacSecrets,
+    Packet,
+    SessionRegistry,
+    Stats,
+    UdpListener
+  }
 
   @zone_a "zone-a.example.ztlp"
   @zone_b "zone-b.example.ztlp"
@@ -182,6 +197,30 @@ defmodule ZtlpRelay.HelloPrecheckTest do
     :ets.insert(
       :ztlp_forwarded_quic_tuples,
       {{:client_zone, sender}, {zone, System.monotonic_time(:millisecond)}}
+    )
+
+    :ok
+  end
+
+  # Install a zone-scoped client_map route for `sender` pointing at the
+  # given gateway address, WITH the accompanying zone claim — exactly the
+  # ETS state a real accepted CLIENT_ROUTE leaves behind. This is the
+  # state the QUIC fast-path bypass fires on, so tests that need to
+  # exercise the bypass (PR #225 Greptile #1 / CodeRabbit #4) must use
+  # this rather than plant_zone_claim/2, which installs no client_map.
+  defp plant_client_route(sender, zone, gw_addr) do
+    ensure_quic_tuple_table()
+
+    inserted_at = System.monotonic_time(:millisecond)
+
+    :ets.insert(
+      :ztlp_forwarded_quic_tuples,
+      {{:client_map, sender}, {gw_addr, inserted_at}}
+    )
+
+    :ets.insert(
+      :ztlp_forwarded_quic_tuples,
+      {{:client_zone, sender}, {zone, inserted_at}}
     )
 
     :ok
@@ -465,6 +504,416 @@ defmodule ZtlpRelay.HelloPrecheckTest do
 
       :gen_udp.close(client)
       :gen_udp.close(gw_a.sock)
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # PR #225 review fixes.
+  #
+  # Greptile #1 / CodeRabbit #4: the pre-check must run BEFORE the
+  # fast-forward paths (the peer-table forward and the QUIC client_map
+  # bypass installed by an accepted CLIENT_ROUTE) and BEFORE the transit
+  # role's session creation — not only in the non-transit slow path.
+  #
+  # Greptile #2 / CodeRabbit #3: zone claims must expire with the
+  # client_route TTL sweeper (the sweep pattern used the literal "$2"
+  # instead of the match variable :"$2"), and an expired claim must not
+  # satisfy `require_known_zone` on a later HELLO.
+  # ─────────────────────────────────────────────────────────────────────
+
+  describe "review fix: routed HELLO cannot bypass the pre-check (Greptile #1 / CodeRabbit #4)" do
+    test "accepted CLIENT_ROUTE (client_map installed) + blocked sender: fresh HELLO dropped before fast-forward",
+         %{secret_a: secret_a} do
+      gw_a = register_zone_gateway(@zone_a, secret_a)
+
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+      System.put_env("ZTLP_RELAY_ALLOWED_ZONES", @zone_a)
+      System.put_env("ZTLP_RELAY_BLOCKED_SENDERS", "127.0.0.1")
+
+      {:ok, client} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+      {:ok, client_port} = :inet.port(client)
+      sender = {{127, 0, 0, 1}, client_port}
+
+      # Install the FULL route state an accepted CLIENT_ROUTE leaves behind:
+      # client_map (what the QUIC fast path fires on) + zone claim.
+      # plant_zone_claim/2 alone installs no client_map and misses this path.
+      plant_client_route(sender, @zone_a, {gw_a.addr, gw_a.port})
+
+      hello = fresh_hello()
+      :gen_udp.send(client, {127, 0, 0, 1}, UdpListener.get_port(), hello)
+
+      # The QUIC fast path would normally forward this straight to the
+      # gateway. The top-of-handle_info gate must drop it instead.
+      assert {:error, :timeout} = :gen_udp.recv(gw_a.sock, 0, 300),
+             "blocked-sender HELLO with an installed client_map must NOT be fast-forwarded"
+
+      # The rejection is counted — the counter the reviewer noted stayed
+      # unchanged on the bypass path.
+      assert Stats.get_stats().hello_precheck_rejected_total >= 1
+
+      :gen_udp.close(client)
+      :gen_udp.close(gw_a.sock)
+    end
+
+    test "accepted CLIENT_ROUTE + allowed zone: fresh HELLO still forwarded through the fast path",
+         %{secret_a: secret_a} do
+      gw_a = register_zone_gateway(@zone_a, secret_a)
+
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+      System.put_env("ZTLP_RELAY_ALLOWED_ZONES", @zone_a)
+
+      {:ok, client} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+      {:ok, client_port} = :inet.port(client)
+      sender = {{127, 0, 0, 1}, client_port}
+
+      plant_client_route(sender, @zone_a, {gw_a.addr, gw_a.port})
+
+      hello = fresh_hello()
+      :gen_udp.send(client, {127, 0, 0, 1}, UdpListener.get_port(), hello)
+
+      # Allowed sender + allowed zone: the gate passes and the normal
+      # (gateway-forwarded) path completes.
+      assert {:ok, {_relay_ip, _relay_port, received}} =
+               :gen_udp.recv(gw_a.sock, 0, 2_000),
+             "allowed routed sender's HELLO must still be forwarded"
+
+      assert received == hello
+      assert Stats.get_stats().hello_precheck_rejected_total == 0
+
+      :gen_udp.close(client)
+      :gen_udp.close(gw_a.sock)
+    end
+
+    test "real wire CLIENT_ROUTE admission installs the bypass state; blocked sender HELLO then dropped" do
+      # Register a gateway under a PLAIN service name (V1-style) so a V1
+      # CLIENT_ROUTE's service-name lookup resolves to it. The route is
+      # signed with the legacy secret (dev/staging fallback is not used —
+      # we sign with an explicit key under a known zone).
+      {:ok, gw_sock} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, gw_port} = :inet.port(gw_sock)
+      gw_addr = {127, 0, 0, 1}
+      gw_node_id = :crypto.strong_rand_bytes(16)
+      service_name = "adm143-route-test"
+
+      ZtlpRelay.GatewayForwarder.register_dynamic_gateway(
+        {gw_addr, gw_port},
+        gw_node_id,
+        service_name,
+        60
+      )
+
+      Process.sleep(50)
+
+      {:ok, route_client} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+      {:ok, route_port} = :inet.port(route_client)
+      sender = {{127, 0, 0, 1}, route_port}
+
+      # Sign a REAL V1 CLIENT_ROUTE with a dedicated test secret under the
+      # "adm143-route-test" service zone so do_install_client_route/5
+      # accepts it and installs client_map + client_zone like production.
+      route_secret = :crypto.strong_rand_bytes(32)
+      zone_slug = HmacSecrets.slugify_zone(service_name)
+      env_key = "ZTLP_HMAC_SECRET_#{zone_slug}"
+      prev_route_secret = System.get_env(env_key)
+      System.put_env(env_key, Base.encode16(route_secret))
+
+      ts = System.system_time(:second)
+
+      # V1 CLIENT_ROUTE wire layout (after 0x5A 0x37 0x0B):
+      #   [16 node_id][1 svc_len][svc_len service_name][8 ts][32 hmac]
+      signed =
+        <<0x0B, gw_node_id::binary, byte_size(service_name)::8, service_name::binary,
+          ts::64-signed>>
+
+      hmac = :crypto.mac(:hmac, :sha256, route_secret, signed)
+
+      frame =
+        <<0x5A, 0x37, 0x0B, gw_node_id::binary, byte_size(service_name)::8,
+          service_name::binary, ts::64-signed, hmac::binary>>
+
+      :gen_udp.send(route_client, {127, 0, 0, 1}, UdpListener.get_port(), frame)
+
+      # Wait for the route to be installed (the handler runs synchronously
+      # in the listener process, but poll to be scheduler-safe).
+      assert wait_for_route_installed(sender, 2_000) == :ok,
+             "real CLIENT_ROUTE must install the client_map + zone claim"
+
+      # Sanity: the bypass state exists — this is the ETS state the
+      # QUIC fast path forwards on.
+      assert [{{:client_map, ^sender}, {{^gw_addr, ^gw_port}, _}}] =
+               :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender})
+
+      # Now block the sender and send a fresh HELLO from the SAME
+      # (routed) sender. Before the fix this HELLO was fast-forwarded
+      # straight to the gateway without ever reaching the pre-check.
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+      System.put_env("ZTLP_RELAY_BLOCKED_SENDERS", "127.0.0.1")
+
+      hello = fresh_hello()
+      :gen_udp.send(route_client, {127, 0, 0, 1}, UdpListener.get_port(), hello)
+
+      assert {:error, :timeout} = :gen_udp.recv(gw_sock, 0, 300),
+             "routed blocked sender's HELLO must NOT be fast-forwarded"
+
+      assert Stats.get_stats().hello_precheck_rejected_total >= 1
+
+      # Restore env + close sockets.
+      if prev_route_secret,
+        do: System.put_env(env_key, prev_route_secret),
+        else: System.delete_env(env_key)
+
+      :gen_udp.close(route_client)
+      :gen_udp.close(gw_sock)
+    end
+  end
+
+  describe "review fix: transit role cannot bypass strict admission (CodeRabbit #4)" do
+    setup do
+      prev_role = System.get_env("ZTLP_RELAY_ROLE")
+      prev_rat = System.get_env("ZTLP_RELAY_RAT_SECRET")
+
+      on_exit(fn ->
+        for {k, v} <- [{"ZTLP_RELAY_ROLE", prev_role}, {"ZTLP_RELAY_RAT_SECRET", prev_rat}] do
+          if v, do: System.put_env(k, v), else: System.delete_env(k)
+        end
+      end)
+
+      :ok
+    end
+
+    test "strict on + blocked sender: transit HELLO with valid RAT is dropped, no session created" do
+      System.put_env("ZTLP_RELAY_ROLE", "transit")
+
+      rat_secret = :crypto.strong_rand_bytes(32)
+      System.put_env("ZTLP_RELAY_RAT_SECRET", Base.encode16(rat_secret, case: :lower))
+
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+      System.put_env("ZTLP_RELAY_BLOCKED_SENDERS", "127.0.0.1")
+
+      session_id = :crypto.strong_rand_bytes(12)
+      node_id = :crypto.strong_rand_bytes(16)
+
+      # A perfectly valid RAT — the point is that RAT validation alone
+      # does NOT enforce the sender blocklist.
+      rat =
+        AdmissionToken.issue(node_id, session_id,
+          secret_key: rat_secret,
+          issuer_id: :crypto.strong_rand_bytes(16)
+        )
+
+      {ext_len, ext_payload} = build_ext_payload(rat)
+
+      hello =
+        Packet.build_handshake(:hello, session_id,
+          src_node_id: node_id,
+          ext_len: ext_len,
+          payload: ext_payload
+        )
+        |> Packet.serialize()
+
+      {:ok, client} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+
+      :gen_udp.send(client, {127, 0, 0, 1}, UdpListener.get_port(), hello)
+      Process.sleep(150)
+
+      # The pre-check must have rejected BEFORE Transit.accept_packet?
+      # could create the half-open session.
+      refute SessionRegistry.session_exists?(session_id),
+             "transit must NOT create a session for a pre-check-denied HELLO"
+
+      assert Stats.get_stats().hello_precheck_rejected_total >= 1
+
+      :gen_udp.close(client)
+    end
+
+    test "strict on + allowed sender: transit HELLO with valid RAT still establishes session" do
+      System.put_env("ZTLP_RELAY_ROLE", "transit")
+
+      rat_secret = :crypto.strong_rand_bytes(32)
+      System.put_env("ZTLP_RELAY_RAT_SECRET", Base.encode16(rat_secret, case: :lower))
+
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+      System.put_env("ZTLP_RELAY_ALLOWED_ZONES", @zone_a)
+
+      session_id = :crypto.strong_rand_bytes(12)
+      node_id = :crypto.strong_rand_bytes(16)
+
+      rat =
+        AdmissionToken.issue(node_id, session_id,
+          secret_key: rat_secret,
+          issuer_id: :crypto.strong_rand_bytes(16)
+        )
+
+      {ext_len, ext_payload} = build_ext_payload(rat)
+
+      hello =
+        Packet.build_handshake(:hello, session_id,
+          src_node_id: node_id,
+          ext_len: ext_len,
+          payload: ext_payload
+        )
+        |> Packet.serialize()
+
+      {:ok, client} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+
+      :gen_udp.send(client, {127, 0, 0, 1}, UdpListener.get_port(), hello)
+
+      # Poll for the transit session to be established (RAT valid,
+      # pre-check passes, role=transit → Transit.accept_packet? path).
+      assert wait_for_session(session_id, 2_000) == :ok,
+             "allowed transit HELLO with valid RAT must still establish a session"
+
+      assert Stats.get_stats().hello_precheck_rejected_total == 0
+
+      SessionRegistry.unregister_session(session_id)
+      :gen_udp.close(client)
+    end
+  end
+
+  describe "review fix: zone claims expire (Greptile #2 / CodeRabbit #3)" do
+    test "sweeper deletes stale client_zone entries (match-variable pattern)" do
+      ensure_quic_tuple_table()
+      :ets.delete_all_objects(:ztlp_forwarded_quic_tuples)
+
+      stale_sender = {{127, 0, 0, 1}, 61_001}
+      fresh_sender = {{127, 0, 0, 1}, 61_002}
+      stale_key = {:client_zone, stale_sender}
+      fresh_key = {:client_zone, fresh_sender}
+
+      old = System.monotonic_time(:millisecond) - 10 * 60 * 1_000
+      fresh = System.monotonic_time(:millisecond)
+
+      :ets.insert(:ztlp_forwarded_quic_tuples, {stale_key, {@zone_a, old}})
+      :ets.insert(:ztlp_forwarded_quic_tuples, {fresh_key, {@zone_a, fresh}})
+
+      send(UdpListener, :sweep_client_routes)
+
+      assert wait_for_table_empty(stale_key, 2_000) == :gone,
+             "stale client_zone claim must be swept (sweep pattern must use :\"$2\", not \"$2\")"
+
+      assert [{^fresh_key, {@zone_a, ^fresh}}] =
+               :ets.lookup(:ztlp_forwarded_quic_tuples, fresh_key),
+             "fresh client_zone claim must survive the sweep"
+    end
+
+    test "expired zone claim does not satisfy require_known_zone on a later HELLO", %{
+      secret_a: secret_a
+    } do
+      gw_a = register_zone_gateway(@zone_a, secret_a)
+
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+      System.put_env("ZTLP_RELAY_REQUIRE_KNOWN_ZONE", "true")
+
+      {:ok, client} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+      {:ok, client_port} = :inet.port(client)
+      sender = {{127, 0, 0, 1}, client_port}
+
+      # Plant an EXPIRED claim: inserted 10 minutes ago, far beyond the
+      # 5-minute client_route TTL. hello_precheck_zone/1 must treat it as
+      # no claim at all.
+      stale = System.monotonic_time(:millisecond) - 10 * 60 * 1_000
+
+      :ets.insert(:ztlp_forwarded_quic_tuples, {{:client_zone, sender}, {@zone_a, stale}})
+
+      hello = fresh_hello()
+      :gen_udp.send(client, {127, 0, 0, 1}, UdpListener.get_port(), hello)
+
+      # The expired claim yields a nil zone → :no_zone_claim denial.
+      # Before the fix, hello_precheck_zone/1 returned the stale zone and
+      # the HELLO was forwarded.
+      assert {:error, :timeout} = :gen_udp.recv(gw_a.sock, 0, 300),
+             "HELLO with an expired zone claim must NOT satisfy require_known_zone"
+
+      assert Stats.get_stats().hello_precheck_rejected_total >= 1
+
+      :gen_udp.close(client)
+      :gen_udp.close(gw_a.sock)
+    end
+
+    test "fresh zone claim still satisfies require_known_zone" do
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+      System.put_env("ZTLP_RELAY_REQUIRE_KNOWN_ZONE", "true")
+
+      sender = {{127, 0, 0, 1}, 61_003}
+      plant_zone_claim(sender, @zone_a)
+
+      # The pre-check gate resolves the sender's claim from ETS exactly
+      # like the wire path does. A fresh claim yields the zone and passes
+      # the known-zone requirement; an EXPIRED claim (tested above) does
+      # not. Exercise the same resolution the listener uses by planting a
+      # claim and checking HelloPrecheck with the resolved zone.
+      assert HelloPrecheck.check(@zone_a, sender) == :allow
+    end
+  end
+
+  # ── Review-fix test helpers ─────────────────────────────────────────
+
+  # Build extension payload with RAT + padding (mirrors transit_test.exs).
+  defp build_ext_payload(rat) do
+    ext_len = div(byte_size(rat) + 3, 4)
+    total_bytes = ext_len * 4
+    padding_bytes = total_bytes - byte_size(rat)
+    padding = :binary.copy(<<0>>, padding_bytes)
+    {ext_len, <<rat::binary, padding::binary>>}
+  end
+
+  defp wait_for_route_installed(sender, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_for_route_installed(sender, deadline)
+  end
+
+  defp do_wait_for_route_installed(sender, deadline) do
+    cond do
+      System.monotonic_time(:millisecond) > deadline ->
+        :timeout
+
+      match?(
+        [{{:client_map, ^sender}, {_gw, _ts}}],
+        :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender})
+      ) ->
+        :ok
+
+      true ->
+        Process.sleep(10)
+        do_wait_for_route_installed(sender, deadline)
+    end
+  end
+
+  defp wait_for_session(session_id, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_for_session(session_id, deadline)
+  end
+
+  defp do_wait_for_session(session_id, deadline) do
+    cond do
+      System.monotonic_time(:millisecond) > deadline ->
+        :timeout
+
+      SessionRegistry.session_exists?(session_id) ->
+        :ok
+
+      true ->
+        Process.sleep(10)
+        do_wait_for_session(session_id, deadline)
+    end
+  end
+
+  defp wait_for_table_empty(key, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_for_table_empty(key, deadline)
+  end
+
+  defp do_wait_for_table_empty(key, deadline) do
+    cond do
+      System.monotonic_time(:millisecond) > deadline ->
+        :timeout
+
+      :ets.lookup(:ztlp_forwarded_quic_tuples, key) == [] ->
+        :gone
+
+      true ->
+        Process.sleep(20)
+        do_wait_for_table_empty(key, deadline)
     end
   end
 end

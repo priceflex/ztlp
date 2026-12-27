@@ -156,163 +156,189 @@ defmodule ZtlpRelay.UdpListener do
     # send its next heartbeat from the same 5-tuple.
     is_ztlp_control_frame = relay_control_frame?(data)
 
-    # First attempt to route known data flows dynamically
-    is_data_forwarded =
-      if is_ztlp_control_frame do
-        false
-      else
-        GatewayForwarder.lookup_by_peer(sender)
-        |> case do
-          {:ok, _session_id, other_peer} ->
-            :gen_udp.send(socket, elem(other_peer, 0), elem(other_peer, 1), data)
-            ZtlpRelay.Stats.increment(:forwarded)
-            true
+    # ------------------------------------------------------------------
+    # ADM-143 review fix (Greptile #1 / CodeRabbit #4): the fresh-HELLO
+    # pre-check MUST run BEFORE every fast-forward path, not only in the
+    # slow `handle_admitted_packet` branch. A sender with an accepted
+    # `CLIENT_ROUTE` has a `{:client_map, sender}` route installed, and
+    # the QUIC fast path / peer-table forward below would otherwise relay
+    # its HELLO straight to the gateway (or to a peer) without ever
+    # consulting `HelloPrecheck` — a blocked sender or zone could start a
+    # handshake and `hello_precheck_rejected_total` would stay at zero.
+    #
+    # The gate only fires for genuine HELLO wire frames (ZTLP magic +
+    # handshake hdr_len + msg_type 0x01) whose SessionID is NOT yet
+    # registered. HELLO retransmits on an existing session keep their
+    # previous behavior, and every other packet class (data, HELLO_ACK,
+    # control frames, Noise-transport bytes) is untouched, so opaque
+    # forwarding is fully preserved. Rejections are silent and counted by
+    # `HelloPrecheck.check_and_log/2` (the counter the reviewers noted
+    # stayed unchanged on the bypass paths).
+    # ------------------------------------------------------------------
+    if not is_ztlp_control_frame and ZtlpRelay.Packet.hello?(data) and
+         fresh_hello_blocked?(sender, data) do
+      # Denied by the strict pre-check: silent drop, no session, no
+      # forwarding, no reply. Already logged + counted by the gate.
+      {:noreply, state}
+    else
+      # First attempt to route known data flows dynamically
+      is_data_forwarded =
+        if is_ztlp_control_frame do
+          false
+        else
+          GatewayForwarder.lookup_by_peer(sender)
+          |> case do
+            {:ok, _session_id, other_peer} ->
+              :gen_udp.send(socket, elem(other_peer, 0), elem(other_peer, 1), data)
+              ZtlpRelay.Stats.increment(:forwarded)
+              true
 
-          :error ->
-            false
+            :error ->
+              false
+          end
         end
-      end
 
-    # ------------------------------------------------------------------
-    # QUIC fast 5-tuple bypass — STRICTLY gated.
-    #
-    # This path only fires when an explicit `{:client_map, sender}`
-    # mapping already exists in `:ztlp_forwarded_quic_tuples`. There is
-    # NO fallback "guess the gateway" branch and NO ALPN-byte regex
-    # parsing — those approaches were tried and rejected because they
-    # mangled legacy Noise-UDP traffic (commit 548fc64 regression).
-    #
-    # The mapping is installed by a future ZTLP control frame
-    # (FRAME_CLIENT_ROUTE) that the client sends BEFORE its first QUIC
-    # INITIAL packet. Until that frame is implemented, this block is
-    # effectively dormant for client→gateway flow but still handles
-    # gateway→client return traffic for any pre-existing mapping.
-    #
-    # Ordering: this runs BEFORE legacy L1 validation (handle_packet/3),
-    # so it MUST be conservative — any false positive here will
-    # silently drop legitimate Noise-UDP packets.
-    # ------------------------------------------------------------------
-    is_quic_forwarded =
-      if not is_data_forwarded and
-           :ets.info(:ztlp_forwarded_quic_tuples, :name) != :undefined do
-        case :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender}) do
-          [{{:client_map, ^sender}, {{gw_ip, gw_port}, _inserted_at}}] ->
-            # Forward client → mapped gateway. We deliberately do NOT inspect
-            # the payload here — the whole point of the QUIC bypass is that
-            # the relay forwards opaque QUIC bytes without parsing them.
-            #
-            # v0.29.3: refresh `inserted_at` on every forwarded packet so the
-            # periodic sweeper doesn't evict a long-lived active tunnel. ETS
-            # `:set` `:ets.update_element` is atomic and cheap; this is the
-            # idiomatic "touch" pattern.
-            now_ms = System.monotonic_time(:millisecond)
+      # ------------------------------------------------------------------
+      # QUIC fast 5-tuple bypass — STRICTLY gated.
+      #
+      # This path only fires when an explicit `{:client_map, sender}`
+      # mapping already exists in `:ztlp_forwarded_quic_tuples`. There is
+      # NO fallback "guess the gateway" branch and NO ALPN-byte regex
+      # parsing — those approaches were tried and rejected because they
+      # mangled legacy Noise-UDP traffic (commit 548fc64 regression).
+      #
+      # The mapping is installed by a future ZTLP control frame
+      # (FRAME_CLIENT_ROUTE) that the client sends BEFORE its first QUIC
+      # INITIAL packet. Until that frame is implemented, this block is
+      # effectively dormant for client→gateway flow but still handles
+      # gateway→client return traffic for any pre-existing mapping.
+      #
+      # Ordering: this runs BEFORE legacy L1 validation (handle_packet/3),
+      # so it MUST be conservative — any false positive here will
+      # silently drop legitimate Noise-UDP packets.
+      # ------------------------------------------------------------------
+      is_quic_forwarded =
+        if not is_data_forwarded and
+             :ets.info(:ztlp_forwarded_quic_tuples, :name) != :undefined do
+          case :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender}) do
+            [{{:client_map, ^sender}, {{gw_ip, gw_port}, _inserted_at}}] ->
+              # Forward client → mapped gateway. We deliberately do NOT inspect
+              # the payload here — the whole point of the QUIC bypass is that
+              # the relay forwards opaque QUIC bytes without parsing them.
+              #
+              # v0.29.3: refresh `inserted_at` on every forwarded packet so the
+              # periodic sweeper doesn't evict a long-lived active tunnel. ETS
+              # `:set` `:ets.update_element` is atomic and cheap; this is the
+              # idiomatic "touch" pattern.
+              now_ms = System.monotonic_time(:millisecond)
 
-            :ets.update_element(
-              :ztlp_forwarded_quic_tuples,
-              {:client_map, sender},
-              {2, {{gw_ip, gw_port}, now_ms}}
-            )
+              :ets.update_element(
+                :ztlp_forwarded_quic_tuples,
+                {:client_map, sender},
+                {2, {{gw_ip, gw_port}, now_ms}}
+              )
 
-            # 2026-10-20: remember which client owns this QUIC connection so
-            # the gateway's replies can be routed by connection ID (see
-            # quic_cid_route/2) instead of "most recent client".
-            learn_quic_cid(data, sender, {gw_ip, gw_port}, now_ms)
+              # 2026-10-20: remember which client owns this QUIC connection so
+              # the gateway's replies can be routed by connection ID (see
+              # quic_cid_route/2) instead of "most recent client".
+              learn_quic_cid(data, sender, {gw_ip, gw_port}, now_ms)
 
-            :gen_udp.send(socket, gw_ip, gw_port, data)
-            true
+              :gen_udp.send(socket, gw_ip, gw_port, data)
+              true
 
-          # v0.29.2 compat shim: in-flight entries written under the
-          # pre-v0.29.3 schema (`gw_addr` directly, without `inserted_at`)
-          # are still honoured for one TTL window after upgrade so we do
-          # not break live tunnels on relay restart. New inserts always
-          # use the tagged shape; the sweeper will GC the old ones.
-          [{{:client_map, ^sender}, {gw_ip, gw_port}}] when is_tuple({gw_ip, gw_port}) ->
-            :gen_udp.send(socket, gw_ip, gw_port, data)
-            true
+            # v0.29.2 compat shim: in-flight entries written under the
+            # pre-v0.29.3 schema (`gw_addr` directly, without `inserted_at`)
+            # are still honoured for one TTL window after upgrade so we do
+            # not break live tunnels on relay restart. New inserts always
+            # use the tagged shape; the sweeper will GC the old ones.
+            [{{:client_map, ^sender}, {gw_ip, gw_port}}] when is_tuple({gw_ip, gw_port}) ->
+              :gen_udp.send(socket, gw_ip, gw_port, data)
+              true
 
-          [] ->
-            # No client mapping. Check if `sender` is a registered gateway
-            # returning traffic to a known client. We look up the reverse
-            # mapping ({:client_map, _} -> sender) to find the client peer.
-            #
-            # CRITICAL: We must NEVER reverse-forward ZTLP control frames
-            # (GATEWAY_REGISTER 0x5A 0x37 0x06, CLIENT_ROUTE 0x5A 0x37 0x0B,
-            # etc.) because those packets are addressed TO the relay itself.
-            # If we naively forward them based on the gateway's 5-tuple
-            # matching some stale `{:client_map, _}` entry, the gateway's
-            # registration heartbeat gets stolen and the gateway tombstones
-            # out of the relay's state after one TTL. This was a v0.29.0
-            # regression — fixed in v0.29.1 by gating the reverse forward
-            # on the data NOT starting with a known control-frame magic.
-            #
-            # The bytes are filtered, not just the gw-class — any future
-            # frame type that uses the 0x5A 0x37 prefix is automatically
-            # protected.
-            is_ztlp_control_frame =
-              case data do
-                <<0x5A, 0x37, _type, _rest::binary>> -> true
-                _ -> false
-              end
-
-            cond do
-              is_ztlp_control_frame ->
-                # Fall through to legacy classifier so handle_gateway_register/
-                # handle_client_route can do their thing.
-                false
-
-              true ->
-                # 2026-10-20: route by QUIC connection ID first. Every reply
-                # from a gateway comes from the same gateway address, so the
-                # "most recent client" rule below can carry only one flow per
-                # gateway; the DCID names the exact client connection.
-                case quic_cid_route(data, sender) do
-                  {:ok, {c_ip, c_port}} ->
-                    :gen_udp.send(socket, c_ip, c_port, data)
-                    true
-
-                  :error ->
-                    reverse_forward_most_recent(socket, sender, data)
+            [] ->
+              # No client mapping. Check if `sender` is a registered gateway
+              # returning traffic to a known client. We look up the reverse
+              # mapping ({:client_map, _} -> sender) to find the client peer.
+              #
+              # CRITICAL: We must NEVER reverse-forward ZTLP control frames
+              # (GATEWAY_REGISTER 0x5A 0x37 0x06, CLIENT_ROUTE 0x5A 0x37 0x0B,
+              # etc.) because those packets are addressed TO the relay itself.
+              # If we naively forward them based on the gateway's 5-tuple
+              # matching some stale `{:client_map, _}` entry, the gateway's
+              # registration heartbeat gets stolen and the gateway tombstones
+              # out of the relay's state after one TTL. This was a v0.29.0
+              # regression — fixed in v0.29.1 by gating the reverse forward
+              # on the data NOT starting with a known control-frame magic.
+              #
+              # The bytes are filtered, not just the gw-class — any future
+              # frame type that uses the 0x5A 0x37 prefix is automatically
+              # protected.
+              is_ztlp_control_frame =
+                case data do
+                  <<0x5A, 0x37, _type, _rest::binary>> -> true
+                  _ -> false
                 end
-            end
+
+              cond do
+                is_ztlp_control_frame ->
+                  # Fall through to legacy classifier so handle_gateway_register/
+                  # handle_client_route can do their thing.
+                  false
+
+                true ->
+                  # 2026-10-20: route by QUIC connection ID first. Every reply
+                  # from a gateway comes from the same gateway address, so the
+                  # "most recent client" rule below can carry only one flow per
+                  # gateway; the DCID names the exact client connection.
+                  case quic_cid_route(data, sender) do
+                    {:ok, {c_ip, c_port}} ->
+                      :gen_udp.send(socket, c_ip, c_port, data)
+                      true
+
+                    :error ->
+                      reverse_forward_most_recent(socket, sender, data)
+                  end
+              end
+          end
+        else
+          false
         end
-      else
-        false
+
+      if not is_data_forwarded and not is_quic_forwarded do
+        # L1 validation
+        case data do
+          <<0x5A, 0x37, 0x0A, rest::binary>> ->
+            handle_gateway_register(rest, sender)
+
+          <<0x5A, 0x37, 0x0B, rest::binary>> ->
+            handle_client_route(rest, sender, state)
+
+          # V2 wire frames (Task #2 Phase 1.5) — carry an explicit zone_id
+          # field so per-zone HMAC verification doesn't rely on the V1
+          # `gw-<zone>` service-name convention. See
+          # `docs/per_zone_hmac_design.md` § "Wire format" for the byte
+          # layout. Operators running per-zone secrets should migrate
+          # senders to these frames; V1 frames remain accepted indefinitely
+          # via the legacy/service-name-derived zone path.
+          <<0x5A, 0x37, 0x0E, rest::binary>> ->
+            handle_gateway_register_v2(rest, sender)
+
+          <<0x5A, 0x37, 0x0F, rest::binary>> ->
+            handle_client_route_v2(rest, sender, state)
+
+          # GATEWAY_REGISTER_ADDR — gateway declares the address the relay
+          # should forward to (QUIC gateways can't send from the msquic-owned
+          # listening socket). See handle_gateway_register_addr/2.
+          <<0x5A, 0x37, 0x0D, rest::binary>> ->
+            handle_gateway_register_addr(rest, sender)
+
+          _ ->
+            handle_packet(data, sender, state)
+        end
       end
 
-    if not is_data_forwarded and not is_quic_forwarded do
-      # L1 validation
-      case data do
-        <<0x5A, 0x37, 0x0A, rest::binary>> ->
-          handle_gateway_register(rest, sender)
-
-        <<0x5A, 0x37, 0x0B, rest::binary>> ->
-          handle_client_route(rest, sender, state)
-
-        # V2 wire frames (Task #2 Phase 1.5) — carry an explicit zone_id
-        # field so per-zone HMAC verification doesn't rely on the V1
-        # `gw-<zone>` service-name convention. See
-        # `docs/per_zone_hmac_design.md` § "Wire format" for the byte
-        # layout. Operators running per-zone secrets should migrate
-        # senders to these frames; V1 frames remain accepted indefinitely
-        # via the legacy/service-name-derived zone path.
-        <<0x5A, 0x37, 0x0E, rest::binary>> ->
-          handle_gateway_register_v2(rest, sender)
-
-        <<0x5A, 0x37, 0x0F, rest::binary>> ->
-          handle_client_route_v2(rest, sender, state)
-
-        # GATEWAY_REGISTER_ADDR — gateway declares the address the relay
-        # should forward to (QUIC gateways can't send from the msquic-owned
-        # listening socket). See handle_gateway_register_addr/2.
-        <<0x5A, 0x37, 0x0D, rest::binary>> ->
-          handle_gateway_register_addr(rest, sender)
-
-        _ ->
-          handle_packet(data, sender, state)
-      end
+      {:noreply, state}
     end
-
-    {:noreply, state}
   end
 
   def handle_info(:sweep_client_routes, state) do
@@ -338,8 +364,12 @@ defmodule ZtlpRelay.UdpListener do
             # out with the same TTL as the client_map route they belong to.
             # The claim is refreshed on every accepted CLIENT_ROUTE for the
             # same sender, so a live client's claim survives the sweep.
+            # NOTE: the value pattern must use match variables (:"$2", :"$3"),
+            # NOT literal strings ("$2") — a literal only matches a zone
+            # literally named "$2", so ordinary claims never expired and
+            # accumulated forever.
             {
-              {{:client_zone, :"$1"}, {"$2", :"$3"}},
+              {{:client_zone, :"$1"}, {:"$2", :"$3"}},
               [{:<, :"$3", cutoff}],
               [true]
             },
@@ -1834,6 +1864,40 @@ defmodule ZtlpRelay.UdpListener do
     end
   end
 
+  # ADM-143 review fix (Greptile #1 / CodeRabbit #4): top-of-`handle_info`
+  # gate for fresh HELLOs. Returns true when the packet is a HELLO for a
+  # SessionID the relay has NOT seen before AND the strict pre-check
+  # denied it — i.e. the datagram must be silently dropped before ANY
+  # fast-forward path (peer-table forward, QUIC client_map bypass,
+  # reverse forward) or the transit/slow admission paths can act on it.
+  #
+  # "Fresh" means the SessionID is not in the SessionRegistry. A HELLO
+  # retransmit on an already-registered session keeps its prior behavior
+  # (it is a known-peer or second-peer handshake continuation, not a new
+  # admission attempt), and the slow-path gate in
+  # `handle_admitted_packet/4` remains the second line of defense for
+  # anything that reaches it.
+  #
+  # When strict mode is off (the default) `HelloPrecheck.check_and_log/2`
+  # is a passthrough, so this gate is inert and behavior is
+  # byte-for-byte identical to before.
+  defp fresh_hello_blocked?(sender, data) do
+    case ZtlpRelay.Packet.parse(data) do
+      {:ok, %{type: :handshake, msg_type: :hello, session_id: session_id}} ->
+        case SessionRegistry.lookup_session(session_id) do
+          {:ok, _} ->
+            # Existing session — not a fresh admission attempt.
+            false
+
+          :error ->
+            not admit_fresh_hello?(sender)
+        end
+
+      _ ->
+        false
+    end
+  end
+
   # ADM-143: resolve the sender's zone claim for the HELLO pre-check.
   #
   # A fresh HELLO has no signed zone field. The only zone binding the
@@ -1842,11 +1906,27 @@ defmodule ZtlpRelay.UdpListener do
   # as `{:client_zone, sender} -> {zone, inserted_at}` by
   # `do_install_client_route/5`. A sender with such a route presents
   # that zone as its claim; a sender without one is unscoped (nil).
+  #
+  # A claim older than @client_route_ttl_ms is treated as EXPIRED and
+  # yields nil: the sweeper deletes stale claims on the same TTL, but
+  # until the next sweep tick fires a HELLO could otherwise satisfy
+  # `require_known_zone` with a claim whose client_map route is already
+  # gone (CodeRabbit review #3).
   defp hello_precheck_zone(sender) do
     if :ets.info(:ztlp_forwarded_quic_tuples, :name) != :undefined do
       case :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_zone, sender}) do
-        [{{:client_zone, ^sender}, {zone, _inserted_at}}] when is_binary(zone) -> zone
-        _ -> nil
+        [{{:client_zone, ^sender}, {zone, inserted_at}}]
+            when is_binary(zone) and byte_size(zone) > 0 ->
+          now_ms = System.monotonic_time(:millisecond)
+
+          if is_integer(inserted_at) and now_ms - inserted_at <= @client_route_ttl_ms do
+            zone
+          else
+            nil
+          end
+
+        _ ->
+          nil
       end
     else
       nil
@@ -1922,58 +2002,68 @@ defmodule ZtlpRelay.UdpListener do
         # Admission Token (RAT). Without this check, a tokenless HELLO from an
         # attacker-controlled UDP endpoint could establish relay forwarding.
         #
+        # ADM-143 review fix (CodeRabbit #4): the strict sender/zone
+        # pre-check runs BEFORE either role branch can create a session or
+        # forward. RAT validation alone does NOT enforce the configured
+        # sender blocklist or known-zone requirement, so without this gate
+        # transit traffic could bypass strict admission entirely (and the
+        # `hello_precheck_rejected_total` counter would never move). The
+        # pre-check is a passthrough when strict mode is off (the default),
+        # so transit behavior is unchanged for unconfigured relays.
+        #
         # For other roles (:ingress, :service, :all), preserve existing
         # behavior: forward to gateway if enabled, else create half-open.
-        if Config.relay_role() == :transit do
-          case Transit.accept_packet?(parsed, sender) do
-            {:accept, :new_session, _rat} ->
-              # Transit.accept_packet? already registered the session; we just
-              # need to forward the HELLO so peers can complete the handshake.
-              maybe_forward_hello(session_id, data, sender, parsed, state)
+        if admit_fresh_hello?(sender) do
+          if Config.relay_role() == :transit do
+            case Transit.accept_packet?(parsed, sender) do
+              {:accept, :new_session, _rat} ->
+                # Transit.accept_packet? already registered the session; we just
+                # need to forward the HELLO so peers can complete the handshake.
+                maybe_forward_hello(session_id, data, sender, parsed, state)
 
-            {:accept, :existing_session} ->
-              :ok
+              {:accept, :existing_session} ->
+                :ok
 
-            {:accept, :peer_b_learned} ->
-              :ok
+              {:accept, :peer_b_learned} ->
+                :ok
 
-            :drop ->
-              Logger.debug(
-                "Transit role: dropped HELLO from #{inspect(sender)} — no session, no valid RAT"
-              )
+              :drop ->
+                Logger.debug(
+                  "Transit role: dropped HELLO from #{inspect(sender)} — no session, no valid RAT"
+                )
 
-              Stats.increment(:dropped_no_admission)
-          end
-        else
-          # ADM-143: sender/zone pre-check for fresh HELLO admission.
-          #
-          # A fresh HELLO carries no authenticated zone claim of its own
-          # (the zone binding is installed later, at CLIENT_ROUTE
-          # admission). When the operator enables strict pre-check
-          # (`ZTLP_RELAY_STRICT_ZONE_PRECHECK=true`), the relay consults
-          # the sender-IP blocklist and the zone allowlist/blocklist
-          # BEFORE spending any gateway-forwarding or session-creation
-          # work on this packet. A HELLO from a sender with an
-          # already-installed zone-scoped client_map route carries that
-          # route's zone as its claim; otherwise the claim is nil.
-          #
-          # Rejections are SILENT (no reply packet — the sender sees a
-          # timeout, same as every other relay refusal) and counted in
-          # `hello_precheck_rejected_total` so operators can observe
-          # flood drops. When strict mode is not configured (the
-          # default), `HelloPrecheck.check_and_log/2` is a passthrough
-          # and behavior is byte-for-byte identical to before.
-          if admit_fresh_hello?(sender) do
+                Stats.increment(:dropped_no_admission)
+            end
+          else
+            # ADM-143: sender/zone pre-check for fresh HELLO admission.
+            #
+            # A fresh HELLO carries no authenticated zone claim of its own
+            # (the zone binding is installed later, at CLIENT_ROUTE
+            # admission). When the operator enables strict pre-check
+            # (`ZTLP_RELAY_STRICT_ZONE_PRECHECK=true`), the relay consults
+            # the sender-IP blocklist and the zone allowlist/blocklist
+            # BEFORE spending any gateway-forwarding or session-creation
+            # work on this packet. A HELLO from a sender with an
+            # already-installed zone-scoped client_map route carries that
+            # route's zone as its claim; otherwise the claim is nil.
+            #
+            # Rejections are SILENT (no reply packet — the sender sees a
+            # timeout, same as every other relay refusal) and counted in
+            # `hello_precheck_rejected_total` so operators can observe
+            # flood drops. When strict mode is not configured (the
+            # default), `HelloPrecheck.check_and_log/2` is a passthrough
+            # and behavior is byte-for-byte identical to before.
             if GatewayForwarder.enabled?() do
               forward_hello_to_gateway(session_id, data, sender, parsed, state)
             else
               create_half_open_session(session_id, sender)
             end
-          else
-            # Already logged + counted by HelloPrecheck.check_and_log/2.
-            # Fail closed: no session, no forwarding, no reply.
-            :ok
           end
+        else
+          # Already logged + counted by HelloPrecheck.check_and_log/2
+          # (via admit_fresh_hello?/1 above). Fail closed: no session,
+          # no forwarding, no reply — for BOTH role branches.
+          :ok
         end
     end
   end

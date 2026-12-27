@@ -236,6 +236,17 @@ pub struct IdentityBundle {
     /// Short hex fingerprint of the tunnel's authenticated static pubkey,
     /// for backend audit logs (not a secret, just an identifier).
     pub pubkey_fingerprint: String,
+    /// Display-only crypto-suite label for `X-ZTLP-Crypto-Suite` injection.
+    ///
+    /// When `Some`, a display-only `X-ZTLP-Crypto-Suite` header is injected
+    /// AFTER `X-ZTLP-Signature`. The 8 signed fields and the HMAC signature
+    /// calculation are UNCHANGED — this header is NOT included in the signed
+    /// fields and is treated as display-only metadata by upstream apps
+    /// (see `examples/gateway-auth-poc/app.py`).
+    ///
+    /// Example values: `"hybrid-pq"`, `"classic"`. Must be sanitized to
+    /// reject CR/LF/NUL before injection.
+    pub crypto_suite: Option<String>,
 }
 
 /// HW-6: Map any assurance spelling a device record may carry onto the
@@ -334,6 +345,14 @@ pub fn inject_headers(
             InjectError::ParseError(msg) => msg,
             other => other.to_string(),
         })
+}
+
+/// Sanitize a header value by stripping CR, LF, and NUL bytes to prevent
+/// HTTP header injection attacks.
+fn sanitize_header_value(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c != '\r' && *c != '\n' && *c != '\0')
+        .collect()
 }
 
 fn inject_headers_internal(
@@ -442,6 +461,17 @@ fn inject_headers_internal(
     let signature_hex = hex::encode(result.into_bytes());
 
     kept_headers.push(("X-ZTLP-Signature".to_string(), signature_hex));
+
+    // Display-only crypto suite header (NOT signed, NOT part of HMAC).
+    // Injected AFTER X-ZTLP-Signature so upstream apps see it as a display
+    // annotation. Spoofed incoming X-ZTLP-Crypto-Suite headers from the
+    // client are already stripped by the x-ztlp-* prefix strip above.
+    if let Some(ref suite) = bundle.crypto_suite {
+        let sanitized = sanitize_header_value(suite);
+        if !sanitized.is_empty() {
+            kept_headers.push(("X-ZTLP-Crypto-Suite".to_string(), sanitized));
+        }
+    }
 
     // Reconstruct the request byte stream
     let mut output = Vec::new();
@@ -1560,7 +1590,114 @@ mod tests {
             group: "techs@demo.ztlp".to_string(),
             assurance: "hardware".to_string(),
             pubkey_fingerprint: "deadbeef01".to_string(),
+            crypto_suite: None,
         }
+    }
+
+    #[test]
+    fn test_inject_crypto_suite_when_set() {
+        let raw_req = b"GET /admin HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let mut bundle = test_bundle("admin@example.com");
+        bundle.crypto_suite = Some("hybrid-pq".to_string());
+        let audience = "web.demo.ztlp";
+        let timestamp = "2026-05-20T12:00:00Z";
+        let hmac_key = b"secret";
+
+        let modified = inject_headers(raw_req, &bundle, audience, timestamp, hmac_key).unwrap();
+        let s = String::from_utf8(modified).unwrap();
+
+        assert!(s.contains("X-ZTLP-Crypto-Suite: hybrid-pq"));
+        assert!(s.contains("X-ZTLP-Signature: "));
+    }
+
+    #[test]
+    fn test_inject_no_crypto_suite_when_none() {
+        let raw_req = b"GET /admin HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let bundle = test_bundle("admin@example.com");
+        let audience = "web.demo.ztlp";
+        let timestamp = "2026-05-20T12:00:00Z";
+        let hmac_key = b"secret";
+
+        let modified = inject_headers(raw_req, &bundle, audience, timestamp, hmac_key).unwrap();
+        let s = String::from_utf8(modified).unwrap();
+
+        assert!(!s.contains("X-ZTLP-Crypto-Suite"));
+        assert!(s.contains("X-ZTLP-Signature: "));
+    }
+
+    #[test]
+    fn test_crypto_suite_signature_matches_none() {
+        let raw_req = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let audience = "svc.ztlp";
+        let timestamp = "2026-05-20T12:00:00Z";
+        let hmac_key = b"secret";
+
+        // Bundle with crypto_suite = None
+        let bundle_none = test_bundle("test@example.com");
+        let out_none =
+            inject_headers(raw_req, &bundle_none, audience, timestamp, hmac_key).unwrap();
+        let s_none = String::from_utf8(out_none).unwrap();
+
+        // Bundle with crypto_suite = Some("hybrid-pq")
+        let mut bundle_pq = test_bundle("test@example.com");
+        bundle_pq.crypto_suite = Some("hybrid-pq".to_string());
+        let out_pq = inject_headers(raw_req, &bundle_pq, audience, timestamp, hmac_key).unwrap();
+        let s_pq = String::from_utf8(out_pq).unwrap();
+
+        // Signature must be identical (crypto_suite is NOT signed)
+        let sig_none = s_none
+            .lines()
+            .find(|l| l.starts_with("X-ZTLP-Signature:"))
+            .unwrap();
+        let sig_pq = s_pq
+            .lines()
+            .find(|l| l.starts_with("X-ZTLP-Signature:"))
+            .unwrap();
+        assert_eq!(sig_none, sig_pq);
+
+        // Crypto suite header present only in PQ variant
+        assert!(s_pq.contains("X-ZTLP-Crypto-Suite: hybrid-pq"));
+        assert!(!s_none.contains("X-ZTLP-Crypto-Suite"));
+    }
+
+    #[test]
+    fn test_crypto_suite_spoof_stripped_when_none() {
+        let raw_req = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-ZTLP-Crypto-Suite: fake\r\n\r\n";
+        let bundle = test_bundle("test@example.com");
+        let out = inject_headers(raw_req, &bundle, "svc.ztlp", "t", b"k").unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(!s.contains("fake"));
+        assert!(!s.contains("X-ZTLP-Crypto-Suite"));
+    }
+
+    #[test]
+    fn test_crypto_suite_spoof_replaced_when_some() {
+        let raw_req = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-ZTLP-Crypto-Suite: fake\r\n\r\n";
+        let mut bundle = test_bundle("test@example.com");
+        bundle.crypto_suite = Some("classic".to_string());
+        let out = inject_headers(raw_req, &bundle, "svc.ztlp", "t", b"k").unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(!s.contains("fake"));
+        assert!(s.contains("X-ZTLP-Crypto-Suite: classic"));
+    }
+
+    #[test]
+    fn test_crypto_suite_crlf_injection_stripped() {
+        let raw_req = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let mut bundle = test_bundle("test@example.com");
+        bundle.crypto_suite = Some("evil\r\nX-Injected: header".to_string());
+        let out = inject_headers(raw_req, &bundle, "svc.ztlp", "t", b"k").unwrap();
+        let s = String::from_utf8(out).unwrap();
+        // CRLF stripped, so only "evilX-Injected: header" remains (on one line)
+        assert!(s.contains("X-ZTLP-Crypto-Suite: evilX-Injected: header"));
+        // The injected header line should NOT create a second header line.
+        // Count header lines starting with "X-Injected:" — should be 0 (only the
+        // concatenated value inside X-ZTLP-Crypto-Suite).
+        let injected_count = s.lines().filter(|l| l.starts_with("X-Injected:")).count();
+        assert_eq!(
+            injected_count, 0,
+            "CRLF injection created a second header line"
+        );
     }
 
     #[test]
@@ -2679,6 +2816,7 @@ mod tests {
             group: "admins@test.ztlp".to_string(),
             assurance: "tpm".to_string(), // from KeyAssurance::Tpm.as_wire_str()
             pubkey_fingerprint: "abcdef01".to_string(),
+            crypto_suite: None,
         };
         let raw_req = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
         let audience = "svc.test.ztlp";
@@ -2704,6 +2842,7 @@ mod tests {
             group: "users@home.ztlp".to_string(),
             assurance: "software".to_string(),
             pubkey_fingerprint: "12345678".to_string(),
+            crypto_suite: None,
         };
         let raw_req = b"POST /api HTTP/1.1\r\nHost: api.home.ztlp\r\nContent-Length: 0\r\n\r\n";
         let out = inject_headers(
@@ -2729,6 +2868,7 @@ mod tests {
             group: "staff@prod.ztlp".to_string(),
             assurance: "secure_enclave".to_string(),
             pubkey_fingerprint: "deadbeef".to_string(),
+            crypto_suite: None,
         };
         // Client forges X-ZTLP-Assurance: tpm (or any value).
         let raw_req = b"GET /admin HTTP/1.1\r\n\
@@ -2765,6 +2905,7 @@ mod tests {
             group: "ops@corp.ztlp".to_string(),
             assurance: "yubikey".to_string(),
             pubkey_fingerprint: "cafe".to_string(),
+            crypto_suite: None,
         };
         let raw_req = b"GET / HTTP/1.1\r\n\
                         Host: svc.corp.ztlp\r\n\
@@ -2797,6 +2938,7 @@ mod tests {
             group: "legacy@legacy.ztlp".to_string(),
             assurance: "".to_string(),
             pubkey_fingerprint: "00".to_string(),
+            crypto_suite: None,
         };
         let raw_req = b"GET / HTTP/1.1\r\nHost: legacy.ztlp\r\n\r\n";
         let out = inject_headers(
@@ -2872,6 +3014,7 @@ mod tests {
             group: String::new(),
             assurance: "2".to_string(),
             pubkey_fingerprint: "ab".to_string(),
+            crypto_suite: None,
         };
         normalize_bundle_assurance(&mut bundle);
         assert_eq!(bundle.assurance, "tpm");
@@ -2892,6 +3035,7 @@ mod tests {
             group: "g@z.ztlp".to_string(),
             assurance: "secure-enclave".to_string(), // legacy alias
             pubkey_fingerprint: "cd".to_string(),
+            crypto_suite: None,
         };
         normalize_bundle_assurance(&mut bundle);
         assert_eq!(bundle.assurance, "secure_enclave");
@@ -2949,6 +3093,7 @@ mod tests {
             group: "testers@test.ztlp".to_string(),
             assurance: "fido2".to_string(),
             pubkey_fingerprint: "ff".to_string(),
+            crypto_suite: None,
         };
         let raw_req = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
         let audience = "h";

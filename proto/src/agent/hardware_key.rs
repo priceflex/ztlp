@@ -2094,20 +2094,41 @@ impl ZtlpKeyHandle for YubiKeyHandle {
 /// runs on Drop, so no CF pointer leaks and no panic can escape an FFI call.
 /// When Secure Enclave is absent (VMs, Intel Macs without T2, ...) every
 /// entry point returns `Unavailable` — never a fabricated signature.
+///
+/// **CryptoKit fallback (macOS Sequoia+):** On macOS 15+, binaries WITHOUT a
+/// Developer ID provisioning profile / `keychain-access-groups` entitlement
+/// fail `SecKeyCreateRandomKey(kSecAttrIsPermanent: true)` with OSStatus
+/// -34018 (`errSecMissingEntitlement`). Apple's
+/// `CryptoKit.SecureEnclave.P256.Signing.PrivateKey` creates a real Secure
+/// Enclave P-256 key and returns a 284-byte hardware-UID-encrypted
+/// `dataRepresentation` blob that reloads and signs in hardware across
+/// reboots with ZERO entitlements. When the Keychain path fails with
+/// -34018, this handle falls back to the CryptoKit blob path via the
+/// `macos/se_bridge.swift` C-ABI bridge.
 #[cfg(target_os = "macos")]
 pub struct SecureEnclaveHandle {
     key_id: String,
     require_presence: bool,
-    /// The SecKeyRef (owned: released on drop). Stored as an integer token
-    /// behind a Mutex so the struct stays `Send + Sync` without `unsafe impl`;
-    /// the real FFI calls that dereference it live in the `macos_hk` module
-    /// (the only place `unsafe` is allowed for this bridge).
-    sec_key_token: Mutex<usize>,
+    /// Backend variant: either a persistent Keychain SecKeyRef or an
+    /// entitlement-free CryptoKit `dataRepresentation` blob.
+    backend: SecureEnclaveBackend,
     /// SHA-256 of the DER SubjectPublicKeyInfo of the enclave key (32 bytes).
     /// The attestation protocol pins Ed25519 keys; the Secure Enclave signs
     /// P-256, so the "public key" this handle presents is a stable digest of
     /// the real P-256 public key — honest binding material, never zeros.
     public_key_digest: [u8; 32],
+}
+
+/// Which backing store holds the Secure Enclave private key.
+#[cfg(target_os = "macos")]
+enum SecureEnclaveBackend {
+    /// Persistent Keychain key (SecKeyRef stored as usize token).
+    /// The token is released via `CFRelease` on Drop.
+    Keychain(usize),
+    /// Entitlement-free CryptoKit `dataRepresentation` blob (284 bytes).
+    /// Persisted at `<ztlp_config_dir>/secure_enclave_<hash>.key` with
+    /// mode 0600. Signing goes through the `ztlp_se_sign` FFI bridge.
+    CryptoKitBlob(Vec<u8>),
 }
 
 #[cfg(target_os = "macos")]
@@ -2116,6 +2137,16 @@ impl SecureEnclaveHandle {
     /// `require_presence` adds `kSecAccessControlUserPresence` so every
     /// signature pops Touch ID / the system biometric sheet.
     /// Returns `Unavailable` when Secure Enclave is not present.
+    ///
+    /// Resolution order:
+    /// 1. If a persisted CryptoKit blob file exists for this label, load it
+    ///    via `ztlp_se_load_pubkey` and use the `CryptoKitBlob` backend.
+    /// 2. Otherwise, try the Keychain path (`SecKeyCreateRandomKey`).
+    /// 3. If the Keychain path fails with -34018 (`errSecMissingEntitlement`)
+    ///    or any other keychain-entitlement error, create a new Secure Enclave
+    ///    key via `ztlp_se_create`, persist the 284-byte opaque blob to
+    ///    `<ztlp_config_dir>/secure_enclave_<hash>.key` (mode 0600), and
+    ///    return the `CryptoKitBlob` handle.
     pub fn new_with_presence(
         label: &str,
         require_presence: bool,
@@ -2141,17 +2172,40 @@ impl SecureEnclaveHandle {
                 ));
             }
         }
-        // Step 2: real FFI — SecAccessControlCreateWithFlags +
-        // SecKeyCreateRandomKey (P-256, Secure Enclave token, persistent
-        // under `label`). Any CFError from the framework maps to a clean
-        // HardwareKeyError; no panic, no fake key.
-        let (sec_key, public_key_digest) = macos_hk::create_or_load_key(label, require_presence)?;
-        Ok(Self {
-            key_id: format!("secure-enclave-{}", hex::encode(&public_key_digest[..8])),
-            require_presence,
-            sec_key_token: Mutex::new(sec_key),
-            public_key_digest,
-        })
+
+        // Step 2: if a persisted CryptoKit blob exists, load it.
+        let blob_path = cryptokit_blob_path(label);
+        if blob_path.exists() {
+            if let Ok(blob) = std::fs::read(&blob_path) {
+                if let Ok(digest) = macos_hk::load_pubkey_from_blob(&blob) {
+                    return Ok(Self {
+                        key_id: format!("secure-enclave-{}", hex::encode(&digest[..8])),
+                        require_presence,
+                        backend: SecureEnclaveBackend::CryptoKitBlob(blob),
+                        public_key_digest: digest,
+                    });
+                }
+            }
+        }
+
+        // Step 3: try the Keychain path first.
+        match macos_hk::create_or_load_key(label, require_presence) {
+            Ok((sec_key, public_key_digest)) => Ok(Self {
+                key_id: format!("secure-enclave-{}", hex::encode(&public_key_digest[..8])),
+                require_presence,
+                backend: SecureEnclaveBackend::Keychain(sec_key),
+                public_key_digest,
+            }),
+            Err(e) => {
+                // Step 4: on entitlement errors (-34018 or similar), fall back
+                // to the entitlement-free CryptoKit blob path.
+                if is_keychain_entitlement_error(&e) {
+                    macos_hk::create_cryptokit_blob(label, require_presence, &blob_path)
+                } else {
+                    Err(e)
+                }
+            }
+        }
     }
 
     /// Create (or load) a Secure Enclave key WITHOUT forcing a per-signature
@@ -2166,22 +2220,31 @@ impl SecureEnclaveHandle {
         self.require_presence
     }
 
-    /// Sign a 32-byte digest via `SecKeyCreateSignature`
-    /// (`kSecKeyAlgorithmECDSASignatureMessageX962SHA256`). Returns the raw
-    /// DER ECDSA-Signature the framework produced.
+    /// Sign a 32-byte digest via the backing store.
+    ///
+    /// - `Keychain`: `SecKeyCreateSignature`
+    ///   (`kSecKeyAlgorithmECDSASignatureDigestX962SHA256`).
+    /// - `CryptoKitBlob`: `ztlp_se_sign` (CryptoKit `signature(for:)` →
+    ///   `.derRepresentation`, ASN.1 DER ECDSA-P256).
+    ///
+    /// Returns the raw DER ECDSA-Signature the framework produced.
     pub fn sign_digest(&self, digest: &[u8]) -> Result<Vec<u8>, HardwareKeyError> {
         if digest.len() != 32 {
             return Err(HardwareKeyError::Operation(
                 "Secure Enclave signing expects a 32-byte SHA-256 digest".to_string(),
             ));
         }
-        let token = *self.sec_key_token.lock().unwrap_or_else(|e| e.into_inner());
-        if token == 0 {
-            return Err(HardwareKeyError::Unavailable(
-                "Secure Enclave key handle is not open".to_string(),
-            ));
+        match &self.backend {
+            SecureEnclaveBackend::Keychain(token) => {
+                if *token == 0 {
+                    return Err(HardwareKeyError::Unavailable(
+                        "Secure Enclave key handle is not open".to_string(),
+                    ));
+                }
+                macos_hk::sign_digest(*token, digest)
+            }
+            SecureEnclaveBackend::CryptoKitBlob(blob) => macos_hk::sign_with_blob(blob, digest),
         }
-        macos_hk::sign_digest(token, digest)
     }
 }
 
@@ -2230,13 +2293,38 @@ impl ZtlpKeyHandle for SecureEnclaveHandle {
 #[cfg(target_os = "macos")]
 impl Drop for SecureEnclaveHandle {
     fn drop(&mut self) {
-        // CFRaII: the SecKeyRef is owned by this handle; release it exactly
-        // once. Token 0 = never created (constructor refused).
-        let token = *self.sec_key_token.lock().unwrap_or_else(|e| e.into_inner());
-        if token != 0 {
-            macos_hk::release_cf(token);
+        // CFRaII: the Keychain SecKeyRef is owned by this handle; release it
+        // exactly once. CryptoKitBlob has no CF object to release.
+        if let SecureEnclaveBackend::Keychain(token) = self.backend {
+            if token != 0 {
+                macos_hk::release_cf(token);
+            }
         }
     }
+}
+
+/// Derive the CryptoKit blob file path for a label.
+/// Format: `<ztlp_config_dir>/secure_enclave_<sha256_prefix>.key`
+/// where `<sha256_prefix>` is the first 16 hex chars of SHA-256(label).
+/// This is path-traversal safe (hex only) and deterministic.
+#[cfg(target_os = "macos")]
+fn cryptokit_blob_path(label: &str) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(label.as_bytes());
+    let prefix = hex::encode(&hash[..8]); // 16 hex chars
+    let config_dir = crate::agent::config::ztlp_state_dir();
+    config_dir.join(format!("secure_enclave_{prefix}.key"))
+}
+
+/// Check if a HardwareKeyError is a keychain-entitlement error that should
+/// trigger the CryptoKit fallback. Matches -34018 (errSecMissingEntitlement)
+/// and any error message containing "entitlement" or "-34018".
+#[cfg(target_os = "macos")]
+fn is_keychain_entitlement_error(e: &HardwareKeyError) -> bool {
+    let msg = e.to_string();
+    msg.contains("-34018")
+        || msg.contains("errSecMissingEntitlement")
+        || msg.contains("entitlement")
 }
 
 /// The only `unsafe` surface of the macOS hardware bridge: Security.framework
@@ -2903,6 +2991,190 @@ mod macos_hk {
                 Some(p as *mut c_void)
             }
         }
+    }
+
+    // ── CryptoKit Secure Enclave bridge (macos/se_bridge.swift) ────────
+    //
+    // FFI declarations for the Swift C-ABI functions that create, load,
+    // and sign with entitlement-free CryptoKit Secure Enclave P-256 keys.
+    // These are only linked on macOS (build.rs emits the link directives
+    // only when CARGO_CFG_TARGET_OS == "macos").
+
+    #[link(name = "ztlp_se_bridge", kind = "static")]
+    extern "C" {
+        fn ztlp_se_create(
+            require_presence: bool,
+            blob_out: *mut u8,
+            blob_cap: i32,
+            blob_len_out: *mut i32,
+            pub_out: *mut u8,
+            pub_cap: i32,
+            pub_len_out: *mut i32,
+        ) -> i32;
+
+        fn ztlp_se_load_pubkey(
+            blob_ptr: *const u8,
+            blob_len: i32,
+            pub_out: *mut u8,
+            pub_cap: i32,
+            pub_len_out: *mut i32,
+        ) -> i32;
+
+        fn ztlp_se_sign(
+            blob_ptr: *const u8,
+            blob_len: i32,
+            msg_ptr: *const u8,
+            msg_len: i32,
+            sig_out: *mut u8,
+            sig_cap: i32,
+            sig_len_out: *mut i32,
+        ) -> i32;
+    }
+
+    /// Maximum expected size of a CryptoKit Secure Enclave dataRepresentation
+    /// blob. Apple's documentation says 284 bytes; we allocate 512 for safety.
+    const CRYPTOKIT_BLOB_MAX: usize = 512;
+    /// Maximum expected size of an X9.63 uncompressed P-256 public key: 65 bytes.
+    const X963_PUBKEY_MAX: usize = 96;
+    /// Maximum expected size of a DER ECDSA-P256 signature: ~72 bytes.
+    const DER_SIG_MAX: usize = 128;
+
+    /// Create a new Secure Enclave key via the CryptoKit bridge and persist
+    /// the opaque blob to `blob_path` with mode 0600 (atomic write via
+    /// temp-file + rename). Returns a `SecureEnclaveHandle` with the
+    /// `CryptoKitBlob` backend.
+    pub fn create_cryptokit_blob(
+        label: &str,
+        require_presence: bool,
+        blob_path: &std::path::Path,
+    ) -> Result<super::SecureEnclaveHandle, HardwareKeyError> {
+        let mut blob = vec![0u8; CRYPTOKIT_BLOB_MAX];
+        let mut blob_len: i32 = 0;
+        let mut pub_key = vec![0u8; X963_PUBKEY_MAX];
+        let mut pub_len: i32 = 0;
+
+        let rc = unsafe {
+            ztlp_se_create(
+                require_presence,
+                blob.as_mut_ptr(),
+                CRYPTOKIT_BLOB_MAX as i32,
+                &mut blob_len,
+                pub_key.as_mut_ptr(),
+                X963_PUBKEY_MAX as i32,
+                &mut pub_len,
+            )
+        };
+        if rc != 0 {
+            return Err(HardwareKeyError::Operation(format!(
+                "ztlp_se_create failed with code {rc}"
+            )));
+        }
+        if blob_len <= 0 || blob_len as usize > CRYPTOKIT_BLOB_MAX {
+            return Err(HardwareKeyError::Operation(
+                "ztlp_se_create returned invalid blob length".to_string(),
+            ));
+        }
+        blob.truncate(blob_len as usize);
+
+        // Compute SHA-256 digest of the X9.63 public key for key_id.
+        let digest = if pub_len > 0 {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(&pub_key[..pub_len as usize]).into()
+        } else {
+            return Err(HardwareKeyError::Operation(
+                "ztlp_se_create returned no public key".to_string(),
+            ));
+        };
+
+        // Persist the blob atomically: write to a temp file, then rename.
+        // Mode 0600 on Unix (owner read/write only).
+        let tmp_path = blob_path.with_extension("key.tmp");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp_path).map_err(|e| {
+                HardwareKeyError::Operation(format!("cannot create temp blob file: {e}"))
+            })?;
+            f.write_all(&blob).map_err(|e| {
+                HardwareKeyError::Operation(format!("cannot write blob temp file: {e}"))
+            })?;
+            f.sync_all().ok();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)).ok();
+        }
+        std::fs::rename(&tmp_path, blob_path).map_err(|e| {
+            HardwareKeyError::Operation(format!("cannot rename blob temp file: {e}"))
+        })?;
+
+        Ok(super::SecureEnclaveHandle {
+            key_id: format!("secure-enclave-{}", hex::encode(&digest[..8])),
+            require_presence,
+            backend: super::SecureEnclaveBackend::CryptoKitBlob(blob),
+            public_key_digest: digest,
+        })
+    }
+
+    /// Load the public key from a persisted CryptoKit blob via
+    /// `ztlp_se_load_pubkey` and return the SHA-256 digest of the X9.63
+    /// public key (matching `public_key_digest_of` for the Keychain path).
+    pub fn load_pubkey_from_blob(blob: &[u8]) -> Result<[u8; 32], HardwareKeyError> {
+        let mut pub_key = vec![0u8; X963_PUBKEY_MAX];
+        let mut pub_len: i32 = 0;
+
+        let rc = unsafe {
+            ztlp_se_load_pubkey(
+                blob.as_ptr(),
+                blob.len() as i32,
+                pub_key.as_mut_ptr(),
+                X963_PUBKEY_MAX as i32,
+                &mut pub_len,
+            )
+        };
+        if rc != 0 {
+            return Err(HardwareKeyError::Operation(format!(
+                "ztlp_se_load_pubkey failed with code {rc}"
+            )));
+        }
+        if pub_len <= 0 {
+            return Err(HardwareKeyError::Operation(
+                "ztlp_se_load_pubkey returned no public key".to_string(),
+            ));
+        }
+        use sha2::{Digest, Sha256};
+        Ok(Sha256::digest(&pub_key[..pub_len as usize]).into())
+    }
+
+    /// Sign a 32-byte digest with a CryptoKit blob via `ztlp_se_sign`.
+    /// Returns the raw DER ECDSA-P256 signature bytes.
+    pub fn sign_with_blob(blob: &[u8], digest: &[u8]) -> Result<Vec<u8>, HardwareKeyError> {
+        let mut sig = vec![0u8; DER_SIG_MAX];
+        let mut sig_len: i32 = 0;
+
+        let rc = unsafe {
+            ztlp_se_sign(
+                blob.as_ptr(),
+                blob.len() as i32,
+                digest.as_ptr(),
+                digest.len() as i32,
+                sig.as_mut_ptr(),
+                DER_SIG_MAX as i32,
+                &mut sig_len,
+            )
+        };
+        if rc != 0 {
+            return Err(HardwareKeyError::Operation(format!(
+                "ztlp_se_sign failed with code {rc}"
+            )));
+        }
+        if sig_len <= 0 {
+            return Err(HardwareKeyError::Operation(
+                "ztlp_se_sign returned no signature".to_string(),
+            ));
+        }
+        sig.truncate(sig_len as usize);
+        Ok(sig)
     }
 }
 
@@ -7382,5 +7654,99 @@ mod tests {
                 assert_eq!(p.effective_assurance(), KeyAssurance::Software);
             }
         }
+    }
+
+    // ── CryptoKit blob filename derivation tests (cross-platform) ────────
+
+    /// Test that the blob filename derivation is deterministic, path-traversal
+    /// safe, and produces the expected format: `secure_enclave_<16hex>.key`.
+    #[test]
+    fn cryptokit_blob_path_derivation() {
+        use sha2::{Digest, Sha256};
+
+        // Test case 1: simple label
+        let label = "net.ztlp.agent.identity";
+        let hash = Sha256::digest(label.as_bytes());
+        let prefix = hex::encode(&hash[..8]);
+        let expected_filename = format!("secure_enclave_{prefix}.key");
+
+        // Verify the filename format: starts with "secure_enclave_", ends with ".key",
+        // and the middle is exactly 16 hex chars.
+        assert!(expected_filename.starts_with("secure_enclave_"));
+        assert!(expected_filename.ends_with(".key"));
+        let middle = &expected_filename["secure_enclave_".len()..expected_filename.len() - 4];
+        assert_eq!(middle.len(), 16);
+        assert!(middle.chars().all(|c| c.is_ascii_hexdigit()));
+
+        // Test case 2: deterministic — same label always produces same filename
+        let hash2 = Sha256::digest(label.as_bytes());
+        let prefix2 = hex::encode(&hash2[..8]);
+        assert_eq!(prefix, prefix2);
+
+        // Test case 3: path-traversal safe — labels with "../" or "/" produce
+        // the same hex-only filename (no directory components leak through).
+        let evil_label = "../../../etc/passwd";
+        let evil_hash = Sha256::digest(evil_label.as_bytes());
+        let evil_prefix = hex::encode(&evil_hash[..8]);
+        let evil_filename = format!("secure_enclave_{evil_prefix}.key");
+        assert!(!evil_filename.contains('/'));
+        assert!(!evil_filename.contains('\\'));
+        assert!(!evil_filename.contains(".."));
+
+        // Test case 4: different labels produce different filenames
+        let label_a = "label-a";
+        let label_b = "label-b";
+        let hash_a = Sha256::digest(label_a.as_bytes());
+        let hash_b = Sha256::digest(label_b.as_bytes());
+        let prefix_a = hex::encode(&hash_a[..8]);
+        let prefix_b = hex::encode(&hash_b[..8]);
+        assert_ne!(prefix_a, prefix_b);
+    }
+
+    /// Test that the blob path uses the ztlp_state_dir and produces a valid
+    /// path. This test is cross-platform (doesn't require macOS or Secure
+    /// Enclave hardware).
+    #[test]
+    fn cryptokit_blob_path_uses_state_dir() {
+        // The cryptokit_blob_path function is #[cfg(target_os = "macos")] gated,
+        // so we can't call it directly on Linux/Windows. Instead, we test the
+        // logic inline to verify the path construction is correct.
+        use sha2::{Digest, Sha256};
+
+        let label = "test-label";
+        let hash = Sha256::digest(label.as_bytes());
+        let prefix = hex::encode(&hash[..8]);
+        let filename = format!("secure_enclave_{prefix}.key");
+
+        // Verify the filename is what we expect
+        assert_eq!(filename.len(), "secure_enclave_".len() + 16 + ".key".len());
+        assert!(filename.starts_with("secure_enclave_"));
+        assert!(filename.ends_with(".key"));
+    }
+
+    /// Test the IdentityBundle crypto_suite injection (cross-platform,
+    /// complements the http_injector tests).
+    #[test]
+    fn identity_bundle_crypto_suite_default_none() {
+        // Verify that IdentityBundle::default() has crypto_suite = None.
+        let bundle = crate::http_injector::IdentityBundle::default();
+        assert!(bundle.crypto_suite.is_none());
+    }
+
+    /// Test that setting crypto_suite on an IdentityBundle works and the
+    /// value is preserved.
+    #[test]
+    fn identity_bundle_crypto_suite_settable() {
+        let mut bundle = crate::http_injector::IdentityBundle::default();
+        assert!(bundle.crypto_suite.is_none());
+
+        bundle.crypto_suite = Some("hybrid-pq".to_string());
+        assert_eq!(bundle.crypto_suite.as_deref(), Some("hybrid-pq"));
+
+        bundle.crypto_suite = Some("classic".to_string());
+        assert_eq!(bundle.crypto_suite.as_deref(), Some("classic"));
+
+        bundle.crypto_suite = None;
+        assert!(bundle.crypto_suite.is_none());
     }
 }

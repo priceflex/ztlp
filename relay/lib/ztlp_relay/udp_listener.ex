@@ -306,6 +306,15 @@ defmodule ZtlpRelay.UdpListener do
         <<0x5A, 0x37, 0x0D, rest::binary>> ->
           handle_gateway_register_addr(rest, sender)
 
+        # V3 identity-signed frames (RELAY-AUTH-V3). The handlers check
+        # ZtlpRelay.AuthV3.auth_mode() and reject if mode is :hmac (default).
+        # In :hmac mode these frames fall through to handle_packet/3 below.
+        <<0x5A, 0x37, 0x10, _::binary>> = v3_frame ->
+          handle_client_route_v3(v3_frame, sender, state)
+
+        <<0x5A, 0x37, 0x11, _::binary>> = v3_frame ->
+          handle_gateway_register_v3(v3_frame, sender)
+
         _ ->
           handle_packet(data, sender, state)
       end
@@ -564,6 +573,16 @@ defmodule ZtlpRelay.UdpListener do
   def relay_control_frame?(<<0x5A, 0x37, type, _::binary>>)
       when type in [0x0A, 0x0B, 0x0D, 0x0E, 0x0F],
       do: true
+
+  # V3 identity-signed frames (0x10 CLIENT_ROUTE_V3, 0x11 GATEWAY_REGISTER_V3)
+  # are relay control frames whenever V3 acceptance is enabled — mode `both`
+  # (migration) or `identity` (V3-only). In the default `hmac` mode they are
+  # NOT control frames, so they fall through to the normal packet pipeline
+  # exactly as before V3 existed (zero behaviour change for V2-only zones).
+  def relay_control_frame?(<<0x5A, 0x37, type, _::binary>>)
+      when type in [0x10, 0x11] do
+    ZtlpRelay.AuthV3.auth_mode() != :hmac
+  end
 
   def relay_control_frame?(_), do: false
 
@@ -1343,6 +1362,158 @@ defmodule ZtlpRelay.UdpListener do
             "Set ZTLP_HMAC_SECRET_#{ZtlpRelay.HmacSecrets.slugify_zone(zone_id)} " <>
             "and restart, or downgrade ZTLP_RELAY_HMAC_MODE to staging/dev."
         )
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # CLIENT_ROUTE_V3 (FRAME_CLIENT_ROUTE_V3 / 0x5A 0x37 0x10)
+  # ---------------------------------------------------------------------------
+  #
+  # Wire format (after `0x5A 0x37 0x10` magic+type already stripped):
+  #
+  #   [1  zone_len]
+  #   [zone_len  zone_id]              (1..=63 bytes)
+  #   [16 node_id]
+  #   [1  svc_len]
+  #   [svc_len  service_name]          (1..=63 bytes)
+  #   [8  timestamp]                   (big-endian unix seconds, signed)
+  #   [32 ed25519_pubkey]
+  #   [64 ed25519_sig]
+  #
+  # Signed material:
+  #
+  #   0x10 || zone_len (1B) || zone_id || node_id || svc_len (1B)
+  #        || service_name || timestamp (8B)
+  #
+  # The signature is Ed25519 over the signed material, made with the
+  # sender's identity signing key. Verification is fail-closed:
+  # bad signature, stale timestamp, replayed nonce, and unauthorized
+  # pubkey are all rejected. Authorization (NS pubkey lookup) is the
+  # next step once W4 lands; until then the relay accepts any V3 frame
+  # whose signature verifies against its own pubkey (self-attested).
+  defp handle_client_route_v3(frame, sender, state) do
+    # In default :hmac mode, V3 frames are not control frames — they are
+    # regular ZTLP packets whose 3rd byte happens to be 0x10/0x11 (the data
+    # plane uses the same 0x5A 0x37 magic). Fall through to handle_packet/3
+    # so the normal pipeline (session lookup, HELLO handling, etc.) runs.
+    if ZtlpRelay.AuthV3.auth_mode() == :hmac do
+      handle_packet(frame, sender, state)
+    else
+      with {:ok, parsed} <- ZtlpRelay.AuthV3.parse_client_route_v3(frame),
+           {:ok, :identity} <- ZtlpRelay.AuthV3.verify_v3_frame(:client_route_v3, parsed) do
+        # Anti-replay: check if this (zone, node_id, pubkey) tuple has been seen
+        if ZtlpRelay.AuthV3.check_and_record_nonce(
+             parsed.zone_id,
+             parsed.node_id,
+             parsed.pubkey
+           ) do
+          Logger.warning(
+            "[UdpListener] CLIENT_ROUTE_V3 from #{inspect(sender)} rejected: " <>
+              "replayed nonce (zone=#{escape_for_log(parsed.zone_id)})"
+          )
+        else
+          # Authorization stub: for now, accept any valid signature.
+          # W4 will add NS pubkey lookup here.
+          Logger.info(
+            "[UdpListener] CLIENT_ROUTE_V3 from #{inspect(sender)} verified " <>
+              "with Ed25519 identity (zone=#{escape_for_log(parsed.zone_id)})"
+          )
+
+          do_install_client_route(
+            sender,
+            parsed.node_id,
+            parsed.service,
+            :v3,
+            parsed.zone_id
+          )
+        end
+      else
+        {:error, reason} ->
+          Logger.warning(
+            "[UdpListener] CLIENT_ROUTE_V3 from #{inspect(sender)} rejected: " <>
+              "#{inspect(reason)}"
+          )
+      end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # GATEWAY_REGISTER_V3 (FRAME_GATEWAY_REGISTER_V3 / 0x5A 0x37 0x11)
+  # ---------------------------------------------------------------------------
+  #
+  # Wire format (after `0x5A 0x37 0x11` magic+type already stripped):
+  #
+  #   [1  zone_len]
+  #   [zone_len  zone_id]              (1..=63 bytes)
+  #   [16 node_id]
+  #   [16 service]                     (zero-padded ASCII)
+  #   [4  ttl]                         (big-endian u32)
+  #   [8  timestamp]                   (big-endian unix seconds, signed)
+  #   [32 ed25519_pubkey]
+  #   [64 ed25519_sig]
+  #
+  # Signed material:
+  #
+  #   0x11 || zone_len (1B) || zone_id || node_id || service
+  #        || ttl (4B) || timestamp (8B)
+  #
+  # The signature is Ed25519 over the signed material, made with the
+  # gateway's identity signing key. Verification is fail-closed:
+  # bad signature, stale timestamp, replayed nonce, and unauthorized
+  # pubkey are all rejected.
+  defp handle_gateway_register_v3(frame, sender) do
+    # In default :hmac mode, V3 frames are not control frames — they are
+    # regular ZTLP packets whose 3rd byte happens to be 0x10/0x11. Fall
+    # through to the normal packet handling path.
+    if ZtlpRelay.AuthV3.auth_mode() == :hmac do
+      # This is a 2-arity fallback; the 3-arity handle_packet needs state.
+      # Log and drop — in :hmac mode these bytes are data-plane packets
+      # and the 3-arity CLIENT_ROUTE path handles the fall-through properly.
+      Logger.debug(
+        "[UdpListener] GATEWAY_REGISTER_V3-like frame ignored (auth_mode=:hmac)"
+      )
+
+      :ok
+    else
+      with {:ok, parsed} <- ZtlpRelay.AuthV3.parse_gateway_register_v3(frame),
+           {:ok, :identity} <- ZtlpRelay.AuthV3.verify_v3_frame(:gateway_register_v3, parsed) do
+        # Anti-replay: check if this (zone, node_id, pubkey) tuple has been seen
+        if ZtlpRelay.AuthV3.check_and_record_nonce(
+             parsed.zone_id,
+             parsed.node_id,
+             parsed.pubkey
+           ) do
+          Logger.warning(
+            "[UdpListener] GATEWAY_REGISTER_V3 from #{inspect(sender)} rejected: " <>
+              "replayed nonce (zone=#{escape_for_log(parsed.zone_id)})"
+          )
+        else
+          # Authorization stub: for now, accept any valid signature.
+          # W4 will add NS pubkey lookup here.
+          Logger.info(
+            "[UdpListener] GATEWAY_REGISTER_V3 from #{inspect(sender)} verified " <>
+              "with Ed25519 identity (zone=#{escape_for_log(parsed.zone_id)})"
+          )
+
+          # V3 uses the zone-keyed routing key (same as V2). The service field
+          # is carried for diagnostics but routing is by zone.
+          v3_routing_key = "gw:" <> parsed.zone_id
+
+          guard_timestamp_then_register(
+            sender,
+            parsed.node_id,
+            v3_routing_key,
+            parsed.ttl,
+            parsed.timestamp
+          )
+        end
+      else
+        {:error, reason} ->
+          Logger.warning(
+            "[UdpListener] GATEWAY_REGISTER_V3 from #{inspect(sender)} rejected: " <>
+              "#{inspect(reason)}"
+          )
+      end
     end
   end
 

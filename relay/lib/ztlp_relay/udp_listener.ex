@@ -2025,6 +2025,26 @@ defmodule ZtlpRelay.UdpListener do
     end
   end
 
+  # ADM-143 CodeRabbit security review: second-peer admission gate.
+  #
+  # When strict mode is ON, a sender that is NOT a known peer of an
+  # existing half-open session must pass the same `HelloPrecheck`
+  # policy as a fresh-HELLO admission BEFORE it may become `peer_b`.
+  # Without this gate an attacker who learns an active half-open
+  # SessionID could complete the handshake (HELLO, HELLO_ACK, or a
+  # bare DATA packet via `forward_classic/6`) and have the relay record
+  # them as peer_b and forward traffic to peer_a, bypassing the strict
+  # IP/zone policy entirely.
+  #
+  # Known peers (peer_a retransmits, peer_b retransmits, gateway
+  # migration updates) are never gated here — legitimate retransmits
+  # keep working byte-for-byte. When strict mode is off (the default),
+  # `admit_fresh_hello?/1` is a passthrough and every caller below is
+  # a no-op check.
+  defp admit_second_peer?(sender) do
+    admit_fresh_hello?(sender)
+  end
+
   # ADM-143 review fix (Greptile #1 / CodeRabbit #4): top-of-`handle_info`
   # gate for fresh HELLOs. Returns true when the packet is a HELLO for a
   # SessionID the relay has NOT seen before AND the strict pre-check
@@ -2140,23 +2160,35 @@ defmodule ZtlpRelay.UdpListener do
             Logger.debug("Received HELLO from known peer #{inspect(sender)}")
             :ok
 
-          # Half-open session, this is the second peer
+          # Half-open session, this is the second peer.
+          # ADM-143 CodeRabbit security fix: run the strict admission
+          # pre-check BEFORE recording the sender as peer_b. An attacker
+          # who learns an active half-open SessionID must not be able to
+          # complete the handshake (and have their packets forwarded to
+          # peer_a) without passing the configured IP/zone policy.
           peer_b == nil and is_pid(pid) ->
-            case Session.set_peer_b(pid, sender) do
-              :ok ->
-                Logger.debug(
-                  "HELLO from second peer #{inspect(sender)} — session #{Base.encode16(session_id)} now ESTABLISHED"
-                )
+            if admit_second_peer?(sender) do
+              case Session.set_peer_b(pid, sender) do
+                :ok ->
+                  Logger.debug(
+                    "HELLO from second peer #{inspect(sender)} — session #{Base.encode16(session_id)} now ESTABLISHED"
+                  )
 
-                # Forward this HELLO to peer_a
-                {dest_ip, dest_port} = peer_a
-                :gen_udp.send(state.socket, dest_ip, dest_port, data)
-                Stats.increment(:forwarded)
+                  # Forward this HELLO to peer_a
+                  {dest_ip, dest_port} = peer_a
+                  :gen_udp.send(state.socket, dest_ip, dest_port, data)
+                  Stats.increment(:forwarded)
 
-              {:error, _} ->
-                Logger.debug(
-                  "Received HELLO from #{inspect(sender)} but session already established"
-                )
+                {:error, _} ->
+                  Logger.debug(
+                    "Received HELLO from #{inspect(sender)} but session already established"
+                  )
+              end
+            else
+              # Rejected by the strict pre-check (already logged +
+              # counted by HelloPrecheck.check_and_log/2): drop before
+              # ANY session mutation or forwarding.
+              :ok
             end
 
           true ->
@@ -2270,23 +2302,30 @@ defmodule ZtlpRelay.UdpListener do
 
             if is_pid(pid), do: Session.forward(pid)
 
-          # Half-open session, this is the second peer
+          # Half-open session, this is the second peer.
+          # ADM-143 CodeRabbit security fix: strict admission pre-check
+          # BEFORE recording the sender as peer_b — see the HELLO branch
+          # above for the full rationale.
           peer_b == nil and is_pid(pid) ->
-            case Session.set_peer_b(pid, sender) do
-              :ok ->
-                Logger.debug(
-                  "HELLO_ACK from second peer #{inspect(sender)} — session #{Base.encode16(session_id)} now ESTABLISHED"
-                )
+            if admit_second_peer?(sender) do
+              case Session.set_peer_b(pid, sender) do
+                :ok ->
+                  Logger.debug(
+                    "HELLO_ACK from second peer #{inspect(sender)} — session #{Base.encode16(session_id)} now ESTABLISHED"
+                  )
 
-                # Forward HELLO_ACK to peer_a
-                {dest_ip, dest_port} = peer_a
-                :gen_udp.send(state.socket, dest_ip, dest_port, data)
-                Stats.increment(:forwarded)
+                  # Forward HELLO_ACK to peer_a
+                  {dest_ip, dest_port} = peer_a
+                  :gen_udp.send(state.socket, dest_ip, dest_port, data)
+                  Stats.increment(:forwarded)
 
-              {:error, _} ->
-                Logger.debug(
-                  "Received HELLO_ACK from #{inspect(sender)} but session not half-open"
-                )
+                {:error, _} ->
+                  Logger.debug(
+                    "Received HELLO_ACK from #{inspect(sender)} but session not half-open"
+                  )
+              end
+            else
+              :ok
             end
 
           true ->
@@ -2442,20 +2481,31 @@ defmodule ZtlpRelay.UdpListener do
         Logger.debug("Dropped data packet from unknown peer: #{inspect(sender)}")
         :ok
 
-      # Half-open session, new sender is peer_b
+      # Half-open session, new sender is peer_b.
+      # ADM-143 CodeRabbit security fix: the strict admission pre-check
+      # runs BEFORE `Session.set_peer_b/2` here as well — a non-HELLO
+      # packet (bare DATA after out-of-band setup) from an unknown sender
+      # must not be able to become peer_b and have the relay forward it
+      # to peer_a without passing the configured IP/zone policy. The
+      # known-peer branches above are untouched so legitimate retransmits
+      # keep working byte-for-byte.
       peer_b == nil and sender != peer_a and is_pid(pid) ->
-        case Session.set_peer_b(pid, sender) do
-          :ok ->
-            Logger.debug(
-              "Learned peer_b #{inspect(sender)} from data packet — session now ESTABLISHED"
-            )
+        if admit_second_peer?(sender) do
+          case Session.set_peer_b(pid, sender) do
+            :ok ->
+              Logger.debug(
+                "Learned peer_b #{inspect(sender)} from data packet — session now ESTABLISHED"
+              )
 
-            {dest_ip, dest_port} = peer_a
-            :gen_udp.send(state.socket, dest_ip, dest_port, data)
-            Stats.increment(:forwarded)
+              {dest_ip, dest_port} = peer_a
+              :gen_udp.send(state.socket, dest_ip, dest_port, data)
+              Stats.increment(:forwarded)
 
-          {:error, _} ->
-            :ok
+            {:error, _} ->
+              :ok
+          end
+        else
+          :ok
         end
 
       # peer_a sent but peer_b not yet known

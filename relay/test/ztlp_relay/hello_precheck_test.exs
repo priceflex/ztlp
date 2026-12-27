@@ -29,6 +29,7 @@ defmodule ZtlpRelay.HelloPrecheckTest do
     HelloPrecheck,
     HmacSecrets,
     Packet,
+    Session,
     SessionRegistry,
     Stats,
     UdpListener
@@ -1438,6 +1439,267 @@ defmodule ZtlpRelay.HelloPrecheckTest do
       if :ets.info(:ztlp_forwarded_quic_tuples, :name) != :undefined do
         :ets.delete_all_objects(:ztlp_forwarded_quic_tuples)
       end
+    end
+  end
+
+  # ─────────────────────────────────────────────────────────────────────
+  # CodeRabbit security review (#r26): second-peer admission on a
+  # half-open session.
+  #
+  # A registered SessionID previously skipped the strict gate entirely
+  # when the session had no peer_b: an unknown sender that learned an
+  # active half-open SessionID could reach the HELLO/HELLO_ACK
+  # second-peer branch (or `forward_classic/6` via a bare DATA packet)
+  # and be recorded as peer_b WITHOUT the strict IP/zone policy running
+  # — the relay would then forward their packets to peer_a.
+  #
+  # The fix runs `admit_fresh_hello?/1` before `Session.set_peer_b/2`
+  # in ALL three second-peer join branches (HELLO, HELLO_ACK, and the
+  # non-HELLO data path in `forward_classic/6`), dropping rejected
+  # packets before any mutation or forwarding. Known-peer branches are
+  # untouched so legitimate retransmits keep working.
+  # ─────────────────────────────────────────────────────────────────────
+
+  describe "review fix: second-peer join on half-open session passes strict admission (CodeRabbit r26)" do
+    setup do
+      prev_role = System.get_env("ZTLP_RELAY_ROLE")
+
+      on_exit(fn ->
+        if prev_role,
+          do: System.put_env("ZTLP_RELAY_ROLE", prev_role),
+          else: System.delete_env("ZTLP_RELAY_ROLE")
+      end)
+
+      :ok
+    end
+
+    # Build a serialized DATA packet (same wire helpers the forwarding
+    # tests use).
+    defp data_packet(session_id, seq) do
+      Packet.build_data(session_id, seq, payload: <<0xBE, 0xEF>>)
+      |> Packet.serialize_data()
+    end
+
+    test "strict on + blocked sender: HELLO second-peer join is dropped, session stays half-open" do
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+      System.put_env("ZTLP_RELAY_BLOCKED_SENDERS", "127.0.0.1")
+
+      session_id = :crypto.strong_rand_bytes(12)
+      peer_a = {{127, 0, 0, 1}, 41_001}
+
+      # Register a half-open session directly (peer_a, no peer_b, live
+      # Session process) — the exact state the reviewer describes.
+      {:ok, pid} =
+        Session.start_link(
+          session_id: session_id,
+          peer_a: peer_a,
+          peer_b: nil,
+          timeout_ms: 30_000,
+          half_open_timeout_ms: 30_000
+        )
+
+      SessionRegistry.register_session(session_id, peer_a, nil, pid)
+
+      # Attacker socket sends a HELLO on the known SessionID.
+      {:ok, attacker} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+
+      hello =
+        Packet.build_handshake(:hello, session_id, dst_svc_id: <<0::128>>)
+        |> Packet.serialize()
+
+      :gen_udp.send(attacker, {127, 0, 0, 1}, UdpListener.get_port(), hello)
+      Process.sleep(150)
+
+      # The session must STILL be half-open with peer_b == nil — the
+      # denied sender was dropped before `Session.set_peer_b/2`.
+      assert {:ok, {^peer_a, nil, ^pid}} = SessionRegistry.lookup_session(session_id)
+      assert Session.get_state(pid).status == :half_open
+
+      assert Stats.get_stats().hello_precheck_rejected_total >= 1
+
+      Session.close(pid)
+      SessionRegistry.unregister_session(session_id)
+      :gen_udp.close(attacker)
+    end
+
+    test "strict on + blocked sender: HELLO_ACK second-peer join is dropped, session stays half-open" do
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+      System.put_env("ZTLP_RELAY_BLOCKED_SENDERS", "127.0.0.1")
+
+      session_id = :crypto.strong_rand_bytes(12)
+      peer_a = {{127, 0, 0, 1}, 41_002}
+
+      {:ok, pid} =
+        Session.start_link(
+          session_id: session_id,
+          peer_a: peer_a,
+          peer_b: nil,
+          timeout_ms: 30_000,
+          half_open_timeout_ms: 30_000
+        )
+
+      SessionRegistry.register_session(session_id, peer_a, nil, pid)
+
+      {:ok, attacker} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+
+      hello_ack =
+        Packet.build_handshake(:hello_ack, session_id)
+        |> Packet.serialize()
+
+      :gen_udp.send(attacker, {127, 0, 0, 1}, UdpListener.get_port(), hello_ack)
+      Process.sleep(150)
+
+      assert {:ok, {^peer_a, nil, ^pid}} = SessionRegistry.lookup_session(session_id)
+      assert Session.get_state(pid).status == :half_open
+
+      assert Stats.get_stats().hello_precheck_rejected_total >= 1
+
+      Session.close(pid)
+      SessionRegistry.unregister_session(session_id)
+      :gen_udp.close(attacker)
+    end
+
+    test "strict on + blocked sender: bare DATA second-peer join (forward_classic) is dropped" do
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+      System.put_env("ZTLP_RELAY_BLOCKED_SENDERS", "127.0.0.1")
+
+      session_id = :crypto.strong_rand_bytes(12)
+      peer_a = {{127, 0, 0, 1}, 41_003}
+
+      {:ok, pid} =
+        Session.start_link(
+          session_id: session_id,
+          peer_a: peer_a,
+          peer_b: nil,
+          timeout_ms: 30_000,
+          half_open_timeout_ms: 30_000
+        )
+
+      SessionRegistry.register_session(session_id, peer_a, nil, pid)
+
+      {:ok, attacker} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+
+      :gen_udp.send(
+        attacker,
+        {127, 0, 0, 1},
+        UdpListener.get_port(),
+        data_packet(session_id, 1)
+      )
+
+      Process.sleep(150)
+
+      # The non-HELLO second-peer path must be gated too: no peer_b
+      # recorded, session still half-open, nothing forwarded to peer_a.
+      assert {:ok, {^peer_a, nil, ^pid}} = SessionRegistry.lookup_session(session_id)
+      assert Session.get_state(pid).status == :half_open
+
+      assert Stats.get_stats().hello_precheck_rejected_total >= 1
+
+      Session.close(pid)
+      SessionRegistry.unregister_session(session_id)
+      :gen_udp.close(attacker)
+    end
+
+    test "strict on + allowed sender: HELLO second-peer join still establishes the session" do
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+
+      session_id = :crypto.strong_rand_bytes(12)
+      peer_a = {{127, 0, 0, 1}, 41_004}
+
+      {:ok, pid} =
+        Session.start_link(
+          session_id: session_id,
+          peer_a: peer_a,
+          peer_b: nil,
+          timeout_ms: 30_000,
+          half_open_timeout_ms: 30_000
+        )
+
+      SessionRegistry.register_session(session_id, peer_a, nil, pid)
+
+      {:ok, peer_b_sock} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+      {:ok, peer_b_port} = :inet.port(peer_b_sock)
+      peer_b = {{127, 0, 0, 1}, peer_b_port}
+
+      hello =
+        Packet.build_handshake(:hello, session_id, dst_svc_id: <<0::128>>)
+        |> Packet.serialize()
+
+      :gen_udp.send(peer_b_sock, {127, 0, 0, 1}, UdpListener.get_port(), hello)
+
+      # Allowed sender: the gate passes, peer_b is recorded, session is
+      # ESTABLISHED.
+      assert wait_for_established(session_id, peer_b, 2_000) == :ok,
+             "allowed second-peer HELLO must still establish the session"
+
+      assert Stats.get_stats().hello_precheck_rejected_total == 0
+
+      Session.close(pid)
+      SessionRegistry.unregister_session(session_id)
+      :gen_udp.close(peer_b_sock)
+    end
+
+    test "strict on + transit role: blocked sender cannot learn peer_b via Transit.accept_packet?" do
+      # The transit branch of handle_admitted_packet calls
+      # Transit.accept_packet?/2, whose own second-peer path also runs
+      # `Session.set_peer_b/2`. With strict mode ON the top-of-handle_info
+      # gate must never let a denied sender reach it: for an UNREGISTERED
+      # session the gate runs the pre-check first (covered by the CodeRabbit
+      # #4 tests above). This test pins the residual contract: a denied
+      # sender on an EXISTING half-open session never becomes peer_b,
+      # even when the relay role is :transit.
+      System.put_env("ZTLP_RELAY_ROLE", "transit")
+      System.put_env("ZTLP_RELAY_STRICT_ZONE_PRECHECK", "true")
+      System.put_env("ZTLP_RELAY_BLOCKED_SENDERS", "127.0.0.1")
+
+      session_id = :crypto.strong_rand_bytes(12)
+      peer_a = {{127, 0, 0, 1}, 41_005}
+
+      {:ok, pid} =
+        Session.start_link(
+          session_id: session_id,
+          peer_a: peer_a,
+          peer_b: nil,
+          timeout_ms: 30_000,
+          half_open_timeout_ms: 30_000
+        )
+
+      SessionRegistry.register_session(session_id, peer_a, nil, pid)
+
+      {:ok, attacker} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+
+      hello =
+        Packet.build_handshake(:hello, session_id, dst_svc_id: <<0::128>>)
+        |> Packet.serialize()
+
+      :gen_udp.send(attacker, {127, 0, 0, 1}, UdpListener.get_port(), hello)
+      Process.sleep(150)
+
+      assert {:ok, {^peer_a, nil, ^pid}} = SessionRegistry.lookup_session(session_id)
+      assert Session.get_state(pid).status == :half_open
+
+      Session.close(pid)
+      SessionRegistry.unregister_session(session_id)
+      :gen_udp.close(attacker)
+    end
+  end
+
+  defp wait_for_established(session_id, expected_peer_b, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_for_established(session_id, expected_peer_b, deadline)
+  end
+
+  defp do_wait_for_established(session_id, expected_peer_b, deadline) do
+    cond do
+      System.monotonic_time(:millisecond) > deadline ->
+        :timeout
+
+      match?({:ok, {_, ^expected_peer_b, _}}, SessionRegistry.lookup_session(session_id)) ->
+        :ok
+
+      true ->
+        Process.sleep(10)
+        do_wait_for_established(session_id, expected_peer_b, deadline)
     end
   end
 

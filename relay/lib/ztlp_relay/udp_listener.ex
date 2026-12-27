@@ -976,7 +976,7 @@ defmodule ZtlpRelay.UdpListener do
         # been accepted before within its full timestamp window (see
         # check_client_route_replay/2). If so, reject as replay.
         case check_client_route_replay(hmac, timestamp) do
-          :ok ->
+          {:ok, now} ->
             # Same 300-second skew window as GATEWAY_REGISTER. CLIENT_ROUTE is
             # one-shot (per-connection), so a tighter window would be safer in
             # production — leaving it consistent for now, revisit when
@@ -984,9 +984,8 @@ defmodule ZtlpRelay.UdpListener do
             # pass. The replay cache retains this frame until
             # timestamp + @client_route_max_skew_s so a clock-ahead client's
             # frame cannot become reusable while still acceptable (Greptile
-            # PR #225).
-            now = System.system_time(:second)
-
+            # PR #225). The skew check uses the clock sample from the replay
+            # check so both run against the same value (CodeRabbit PR #225).
             if abs(now - timestamp) <= 300 do
               # SEC-7 Finding #1 (CodeRabbit re-review): the V1 lookup order
               # MUST stay exactly as it was — the raw service_name first, then
@@ -1017,6 +1016,12 @@ defmodule ZtlpRelay.UdpListener do
             Logger.warning(
               "[UdpListener] CLIENT_ROUTE from #{inspect(sender)} rejected: " <>
                 "replay detected (HMAC already accepted within timestamp window)"
+            )
+
+          {:error, :out_of_window, now} ->
+            Logger.warning(
+              "[UdpListener] CLIENT_ROUTE from #{inspect(sender)} rejected: timestamp too old " <>
+                "(delta=#{now - timestamp}s)"
             )
         end
 
@@ -1494,9 +1499,7 @@ defmodule ZtlpRelay.UdpListener do
         # been accepted before within its full timestamp window (see
         # check_client_route_replay/2). If so, reject as replay.
         case check_client_route_replay(hmac, timestamp) do
-          :ok ->
-            now = System.system_time(:second)
-
+          {:ok, now} ->
             if abs(now - timestamp) <= 300 do
               do_install_client_route(sender, node_id, service_name, :v2, zone_id, zone_id)
             else
@@ -1510,6 +1513,12 @@ defmodule ZtlpRelay.UdpListener do
             Logger.warning(
               "[UdpListener] CLIENT_ROUTE_V2 from #{inspect(sender)} rejected: " <>
                 "replay detected (HMAC already accepted within timestamp window, zone=#{escape_for_log(zone_id)})"
+            )
+
+          {:error, :out_of_window, now} ->
+            Logger.warning(
+              "[UdpListener] CLIENT_ROUTE_V2 from #{inspect(sender)} rejected: " <>
+                "timestamp too old (delta=#{now - timestamp}s)"
             )
         end
 
@@ -2735,9 +2744,11 @@ defmodule ZtlpRelay.UdpListener do
     end
   end
 
-  # Check if a CLIENT_ROUTE HMAC has been replayed. Returns :ok if fresh,
-  # {:error, :replay} if the frame's FULL acceptance window already saw
-  # this HMAC.
+  # Check if a CLIENT_ROUTE HMAC has been replayed. Returns {:ok, now_s} if
+  # fresh (with the single clock sample the caller must reuse for its skew
+  # check), {:error, :replay} if the frame's FULL acceptance window already
+  # saw this HMAC, or {:error, :out_of_window, now_s} if the frame is outside
+  # the acceptance window.
   #
   # Key: the HMAC itself. A bucketed key ({hmac, div(timestamp, 300)}) was
   # rejected (Greptile PR #225) because it makes replay detection
@@ -2759,12 +2770,10 @@ defmodule ZtlpRelay.UdpListener do
     table = ensure_replay_table()
     now_s = System.system_time(:second)
 
-    # Only frames inside the acceptance window can ever be replayed, and
-    # only those should occupy cache space: an out-of-window frame is
-    # rejected by the handlers' own skew check anyway, so caching it would
-    # just grow the table with dead entries. The check runs BEFORE the
-    # handlers' `abs(now - timestamp) <= 300` gate so a captured frame
-    # cannot slip through on a clock-skew boundary.
+    # ADM-143 CodeRabbit Major: return a single sampled clock value so both the
+    # replay insertion and the caller's skew check use the exact same timestamp.
+    # This prevents a clock-boundary bypass where a frame timestamped T+301 could
+    # be accepted if the two checks read the clock on different sides of T+300.
     if abs(now_s - timestamp) <= @client_route_max_skew_s do
       # Sweep entries whose full acceptance window has ended. Lazy: 1 in 20
       # checks, so the amortized cost per admission is one :ets.select_delete
@@ -2778,13 +2787,13 @@ defmodule ZtlpRelay.UdpListener do
       end
 
       case :ets.insert_new(table, {hmac, timestamp}) do
-        true -> :ok
+        true -> {:ok, now_s}
         false -> {:error, :replay}
       end
     else
-      # Out-of-window frame: the handlers reject it via their own skew
-      # check; do not consume cache space.
-      :ok
+      # Out-of-window frame: rejected via the shared clock sample. Return the
+      # rejection explicitly so the handlers can surface it.
+      {:error, :out_of_window, now_s}
     end
   end
 end

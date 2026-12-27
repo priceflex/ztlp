@@ -30,6 +30,52 @@ class Device < ApplicationRecord
   def enrolled? = status == "enrolled"
   def disabled? = status == "disabled"
 
+  # ------------------------------------------------- ADM-3A: fleet check-in
+
+  # Online = the agent checked in (or was last seen) within the last 15
+  # minutes. Devices that never POSTed a signed check-in fall back to
+  # last_seen_at (written by enrollment redeem / reconcile) so a freshly
+  # enrolled device is not shown as offline before its first check-in.
+  ONLINE_WINDOW = 15.minutes
+
+  def checkin_reference_at
+    last_checkin_at || last_seen_at
+  end
+
+  def online?(now = Time.current)
+    ref = checkin_reference_at
+    ref.present? && (now - ref) <= ONLINE_WINDOW
+  end
+
+  # Version drift: the device's agent_version differs from the fleet target.
+  # Unknown versions (never reported) and a missing target are NOT drift —
+  # the panel does not guess.
+  def version_drifted?(target_version)
+    target = target_version.to_s.strip
+    current = agent_version.to_s.strip
+    return false if target.empty? || current.empty?
+
+    current != target
+  end
+
+  # Badge state for the Devices UI: only an enrolled device that checked in
+  # recently counts as online (disabled/revoked/pending are not "online"
+  # however fresh their telemetry).
+  def fleet_online?
+    enrolled? && online?
+  end
+
+  # Parsed health_json (bounded telemetry the agent reports). {} when absent
+  # or unparseable — the column is advisory, never load-bearing.
+  def health
+    return {} if health_json.blank?
+
+    parsed = JSON.parse(health_json)
+    parsed.is_a?(Hash) ? parsed : {}
+  rescue JSON::ParserError
+    {}
+  end
+
   # Disabled/revoked, or owned by a disabled/revoked user: the zone stops vouching for it
   # (no owner in its DEVICE record, dropped from rendered policy). Pending devices are not suspended.
   def suspended? = disabled? || revoked? || (user.present? && (user.disabled? || user.revoked?))

@@ -56,6 +56,8 @@ pub mod name_route;
 pub mod ns_checkin;
 pub mod ns_trust;
 pub mod nsset;
+// ADM-3A: fleet check-in request builder (signed POST to the admin panel).
+pub mod fleet_checkin;
 #[cfg(unix)]
 pub mod port_broker;
 // Per-user (unelevated) agent support: freeze/thaw, health probe, machine CA.

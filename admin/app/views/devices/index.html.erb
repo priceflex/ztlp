@@ -15,7 +15,7 @@
 
 <div class="table-wrap">
   <table>
-    <thead><tr><th>Name</th><th>Platform</th><th>Owner</th><th>Key source &middot; Assurance</th><th>Agent</th><th>Last seen</th><th>Status</th></tr></thead>
+    <thead><tr><th>Name</th><th>Platform</th><th>Owner</th><th>Key source &middot; Assurance</th><th>Agent</th><th>Fleet</th><th>Last seen</th><th>Status</th></tr></thead>
     <tbody>
       <% @devices.each do |d| %>
         <tr data-act="open" data-drawer="<%= device_path(d) %>" tabindex="0">
@@ -34,11 +34,18 @@
             <span class="badge <%= d.assurance >= 3 ? "ok" : (d.assurance == 2 ? "warn" : "") %>"><%= Ztlp::Assurance.label(d.assurance) %></span>
           </td>
           <td class="nowrap"><%= d.agent_version.presence || "—" %></td>
+          <td class="nowrap">
+            <%# ADM-3A: online/offline badge + version-drift indicator %>
+            <span class="badge <%= d.fleet_online? ? "ok" : "bad" %>"><%= d.fleet_online? ? "Online" : "Offline" %></span>
+            <% if @target_version.present? && d.version_drifted?(@target_version) %>
+              <span class="badge warn" title="Agent <%= d.agent_version %> differs from fleet target <%= @target_version %>">drift</span>
+            <% end %>
+          </td>
           <td class="nowrap"><%= d.last_seen_at ? l(d.last_seen_at, format: :short) : "never" %></td>
           <td class="nowrap"><%= status_badge(d.status) %></td>
         </tr>
       <% end %>
-      <% if @devices.empty? %><tr class="empty"><td colspan="7">No devices. Enroll one from the Enrollments page.</td></tr><% end %>
+      <% if @devices.empty? %><tr class="empty"><td colspan="8">No devices. Enroll one from the Enrollments page.</td></tr><% end %>
     </tbody>
   </table>
 </div>

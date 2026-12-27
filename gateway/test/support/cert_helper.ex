@@ -1062,6 +1062,72 @@ defmodule ZtlpGateway.AttestationTest.CertHelper do
   end
 
   @doc """
+  Generate a chain whose LEAF carries an RSA-2048 key (root and intermediate are ECDSA).
+  Exercises the RSA SPKI DER decoding path in plain_spki_key_material/1.
+  Returns %{root_der, intermediate_der, leaf_der}.
+  """
+  def generate_chain_with_rsa_leaf do
+    tmp_dir = Path.join(System.tmp_dir!(), "cert_helper_#{:erlang.unique_integer([:positive])}")
+    File.mkdir_p!(tmp_dir)
+
+    try do
+      root_key = Path.join(tmp_dir, "root.key")
+      intermediate_key = Path.join(tmp_dir, "intermediate.key")
+      leaf_key = Path.join(tmp_dir, "leaf.key")
+
+      # ECDSA root and intermediate
+      generate_ec_key(root_key)
+      generate_ec_key(intermediate_key)
+      # RSA-2048 leaf
+      {_out, 0} = System.cmd("openssl", ["genrsa", "-out", leaf_key, "2048"])
+
+      root_csr = Path.join(tmp_dir, "root.csr")
+      intermediate_csr = Path.join(tmp_dir, "intermediate.csr")
+      leaf_csr = Path.join(tmp_dir, "leaf.csr")
+      root_cert = Path.join(tmp_dir, "root.crt")
+      intermediate_cert = Path.join(tmp_dir, "intermediate.crt")
+      leaf_cert = Path.join(tmp_dir, "leaf.crt")
+
+      valid_from = DateTime.add(DateTime.utc_now(), -86400, :second)
+      valid_to = DateTime.add(DateTime.utc_now(), 86400 * 365, :second)
+
+      create_csr(root_key, root_csr, "RSA Leaf Root CA")
+      create_self_signed_cert(root_key, root_csr, root_cert, valid_from, valid_to, serial: "1")
+
+      create_csr(intermediate_key, intermediate_csr, "RSA Leaf Intermediate CA")
+      create_ca_cert(
+        intermediate_key,
+        intermediate_csr,
+        root_cert,
+        root_key,
+        intermediate_cert,
+        valid_from,
+        valid_to
+      )
+
+      create_csr(leaf_key, leaf_csr, "RSA Leaf")
+      create_leaf_cert_with_piv_extensions(
+        leaf_key,
+        leaf_csr,
+        intermediate_cert,
+        intermediate_key,
+        leaf_cert,
+        valid_from,
+        valid_to,
+        serial: "4"
+      )
+
+      %{
+        root_der: pem_to_der(File.read!(root_cert)),
+        intermediate_der: pem_to_der(File.read!(intermediate_cert)),
+        leaf_der: pem_to_der(File.read!(leaf_cert))
+      }
+    after
+      File.rm_rf!(tmp_dir)
+    end
+  end
+
+  @doc """
   Generate a chain whose INTERMEDIATE lacks the BasicConstraints extension.
   Before the CodeRabbit R7 fix #3, a non-self-issued intermediate without
   BasicConstraints fell through to the KeyUsage check and passed when

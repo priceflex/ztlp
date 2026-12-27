@@ -580,6 +580,22 @@ defmodule ZtlpGateway.Attestation do
     {:ok, <<(byte_size(n_bin))::32, n_bin::binary, (byte_size(e_bin))::32, e_bin::binary>>}
   end
 
+  # Handle RSA SPKI when the inner key is raw DER bytes (OTP may leave it undecoded).
+  defp plain_spki_key_material({:SubjectPublicKeyInfo, {:AlgorithmIdentifier, {1, 2, 840, 113549, 1, 1, 1}, _}, key})
+       when is_binary(key) do
+    case :public_key.der_decode(:RSAPublicKey, key) do
+      {:RSAPublicKey, n, e} when is_integer(n) and is_integer(e) ->
+        n_bin = encode_bigint(n)
+        e_bin = encode_bigint(e)
+        {:ok, <<(byte_size(n_bin))::32, n_bin::binary, (byte_size(e_bin))::32, e_bin::binary>>}
+
+      _ ->
+        :error
+    end
+  rescue
+    _ -> :error
+  end
+
   # Encode a positive integer as a minimal big-endian binary (no leading zeros).
   defp encode_bigint(0), do: <<0>>
   defp encode_bigint(n) when is_integer(n) and n > 0 do

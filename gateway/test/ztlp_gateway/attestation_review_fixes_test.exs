@@ -91,4 +91,24 @@ defmodule ZtlpGateway.AttestationReviewFixesTest do
     assert result.trust_level == :hardware
     assert result.details.serial == "12345678"
   end
+
+  # Greptile review fix #2 (R11): plain_spki_key_material/1 for RSA expected
+  # {:RSAPublicKey, n, e} but :public_key.der_decode(:SubjectPublicKeyInfo, der)
+  # leaves the inner RSA key as raw DER bytes. A matching RSA SPKI claim would
+  # raise inside der_spki_match?/2 and return :public_key_mismatch.
+  test "accepts a DER SubjectPublicKeyInfo claimed public key (RSA leaf) (Greptile R11)" do
+    chain = CertHelper.generate_chain_with_rsa_leaf()
+    challenge = Attestation.generate_challenge()
+
+    # Supply the leaf's SPKI in DER form; the verifier must decode the inner
+    # RSA key bytes and the binding must verify.
+    spki_der = CertHelper.extract_spki_der(chain.leaf_der)
+    pem_bundle = CertHelper.generate_pem_bundle(chain)
+
+    assert {:ok, _result} =
+             Attestation.verify(:yubikey, pem_bundle, challenge,
+               trusted_roots: [chain.root_der],
+               claimed_public_key: spki_der
+             )
+  end
 end

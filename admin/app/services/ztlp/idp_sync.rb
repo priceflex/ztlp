@@ -4,18 +4,47 @@ require "net/http"
 require "uri"
 require "json"
 
+# jwt is only needed by GoogleWorkspaceProvider; require lazily so the service
+# loads even when the gem is not yet installed (e.g. test environments using
+# FakeProvider doubles).
+begin
+  require "jwt"
+rescue LoadError
+  # jwt will be required on first use by GoogleWorkspaceProvider#access_token
+end
+
 module Ztlp
   # Provider-pluggable directory synchronization for one zone. Providers return
   # normalized user/group hashes; this service owns idempotent upserts, group
   # membership reconciliation, deprovisioning, audit and the safety cap.
   class IdpSync
     MAX_DEPROVISION_RATIO = 0.5
+    MAX_PAGINATION_PAGES = 200
 
     class Error < StandardError; end
     class UnsafeDeprovision < Error; end
     class ProviderError < Error; end
 
     attr_reader :zone, :provider
+
+    # Greptile #10: the job carries a provider IDENTIFIER, not a live object.
+    # Build the provider here from Rails credentials so nothing sensitive is
+    # ever placed in the job payload.
+    def self.build_provider(provider_id)
+      config = Rails.application.credentials.dig(:idp, provider_id.to_s)
+      raise ProviderError, "no IdP credentials configured for #{provider_id}" if config.blank?
+
+      case provider_id.to_s
+      when "entra_id"
+        EntraIdProvider.new(tenant_id: config[:tenant_id], client_id: config[:client_id],
+                            client_secret: config[:client_secret])
+      when "google_workspace"
+        GoogleWorkspaceProvider.new(subject: config[:subject], scope: config[:scope],
+                                    private_key: config[:private_key])
+      else
+        raise ProviderError, "unknown IdP provider #{provider_id}"
+      end
+    end
 
     def initialize(zone:, provider:, now: Time.current)
       @zone = zone
@@ -37,13 +66,18 @@ module Ztlp
         return summary(changes)
       end
 
+      republish = false
       ActiveRecord::Base.transaction do
         apply_group_changes(changes)
         apply_user_changes(changes)
         apply_deprovisioning(changes)
+        republish = true
       end
       audit(admin, "completed", changes)
-      RepublishNsJob.perform_later(zone_id: zone.id) if changes[:disabled].any?
+      # Greptile #11/#12: publish after ALL access-bearing changes (users, groups,
+      # memberships, deprovisioning), not only when accounts were disabled. Disabled
+      # users get an explicit restrictive publish too (Republisher skips them).
+      publish_sync_result(changes) if republish
       summary(changes)
     end
 
@@ -94,9 +128,14 @@ module Ztlp
       end.uniq { |group| group[:name] }
     end
 
+    # Greptile #13: produce names the strict DNS-label validations on User/Group
+    # accept: dots and underscores are not valid DNS label characters, so they
+    # become hyphens and the result is trimmed to a single label.
     def username_for(value)
-        value.to_s.split("@").first.to_s.downcase.gsub(/[^a-z0-9._-]+/, "-")
-              .gsub(/-{2,}/, "-").gsub(/\A-+|-+\z/, "").slice(0, 63).to_s
+      value.to_s.split("@").first.to_s.downcase
+           .gsub(/[^a-z0-9]+/, "-")
+           .gsub(/-{2,}/, "-").gsub(/\A-+|-+\z/, "")
+           .slice(0, 63).to_s
     end
 
     def normalized_group_names(row)
@@ -116,6 +155,15 @@ module Ztlp
 
     def plan_changes(users, groups)
       existing_users = zone.users.index_by(&:username)
+      # Greptile #3: index by provider + external ID so a renamed account (same
+      # external ID, new email/username) updates its existing row instead of
+      # creating a duplicate while the original stays active.
+      existing_by_external = zone.users.each_with_object({}) do |user, memo|
+        external_id = idp_external_id(user)
+        next if external_id.blank? || !managed_by_this_provider?(user)
+
+        memo[external_id] = user
+      end
       existing_groups = zone.groups.index_by(&:name)
       active_ids = users.select { |user| user[:active] }.map { |user| user[:external_id] }
       disabled_ids = users.reject { |user| user[:active] }.map { |user| user[:external_id] }
@@ -123,11 +171,13 @@ module Ztlp
       # Users in the panel with an IdP external_id that is NOT in the current response
       # have been removed from the IdP and should be disabled.
       # Users explicitly marked inactive in the response should also be disabled.
+      # Greptile #4: incoming inactive accounts (including new ones without prior
+      # metadata) join the disable plan so first syncs deprovision correctly.
       all_inactive_ids = disabled_ids + (known_external_ids - active_ids - disabled_ids)
 
       {
         users: users.map do |user|
-          existing = existing_users[user[:username]]
+          existing = existing_by_external[user[:external_id]] || existing_users[user[:username]]
           { user: user, existing: existing, action: user_action(existing, user) }
         end,
         groups: groups.map do |group|
@@ -142,7 +192,9 @@ module Ztlp
 
     def user_action(existing, user)
       return :created unless existing
+      return :unchanged if existing.revoked?
       return :reactivated if existing.disabled? && user[:active]
+
       existing.active? ? :updated : :unchanged
     end
 
@@ -153,6 +205,21 @@ module Ztlp
       parsed.is_a?(Hash) ? parsed.dig("idp", "external_id") : nil
     rescue JSON::ParserError
       nil
+    end
+
+    def idp_provider_name(user)
+      return nil if user.attrs_json.blank?
+
+      parsed = JSON.parse(user.attrs_json)
+      parsed.is_a?(Hash) ? parsed.dig("idp", "provider") : nil
+    rescue JSON::ParserError
+      nil
+    end
+
+    # Greptile #3: only treat a stored external ID as authoritative for THIS
+    # provider; IDs from a different IdP must not match incoming rows.
+    def managed_by_this_provider?(user)
+      idp_provider_name(user) == provider.class.name.demodulize.underscore
     end
 
     def assert_deprovision_safety!(changes, force:)
@@ -168,11 +235,15 @@ module Ztlp
 
     def apply_group_changes(changes)
       @groups_by_name = {}
+      # Greptile #6: memberships carry group object IDs; resolve them through
+      # each group's external ID instead of treating IDs as display names.
+      @groups_by_external_id = {}
       changes[:groups].each do |change|
         group = change[:existing] || zone.groups.new(name: change[:group][:name])
         group.description = "Synchronized from IdP" unless group.persisted?
         group.save!
         @groups_by_name[group.name] = group
+        @groups_by_external_id[change[:group][:external_id]] = group
       end
     end
 
@@ -181,16 +252,34 @@ module Ztlp
       changes[:users].each do |change|
         user = change[:existing] || zone.users.new(username: change[:user][:username])
         user.assign_attributes(user_attributes(change[:user], user))
-        user.status = "active" if user.status == "invited" && change[:user][:active]
+        # Greptile #5: a disabled user returning as active must actually become
+        # active (only the NS-revoked guard blocks it), not just invited users.
+        if change[:user][:active] && user.status != "active" && !user.ns_revoked?
+          user.status = "active"
+        end
         user.save!
         @users_by_username[user.username] = user
       end
 
+      # Only reconcile memberships when the directory actually returned groups.
+      # An empty groups list means "no group data in this response", not "remove all".
+      return if changes[:groups].empty?
+
       changes[:users].select { |change| change[:user][:active] }.each do |change|
         user = @users_by_username[change[:user][:username]]
-        desired = change[:user][:group_names].filter_map { |name| @groups_by_name[name] }
-        user.group_memberships.where.not(group_id: desired.map(&:id)).destroy_all if desired.any?
+        desired = desired_groups_for(change[:user])
+        # Greptile #1: reconcile memberships even when the desired list is empty
+        # so access removed at the provider is dropped locally.
+        user.group_memberships.where.not(group_id: desired.map(&:id)).destroy_all
         desired.each { |group| GroupMembership.find_or_create_by!(group: group, user: user) }
+      end
+    end
+
+    # Greptile #6: resolve a directory membership value through the group's
+    # external ID first, then fall back to the normalized name.
+    def desired_groups_for(user)
+      user[:group_names].filter_map do |value|
+        @groups_by_external_id[value] || @groups_by_name[value]
       end
     end
 
@@ -224,6 +313,39 @@ module Ztlp
                    "external_id" => user[:external_id], "synced_at" => @now.iso8601 } }.to_json
     end
 
+    # Greptile #11/#12: one publish pass after the transaction covering every
+    # access-bearing change. Disabled users are published explicitly because
+    # Republisher only rewrites ACTIVE users and would leave their stale role
+    # records live on the name server.
+    def publish_sync_result(changes)
+      changed_group_ids = changes[:groups].map { |change| change[:existing]&.id }.compact
+      republished_users = []
+      changes[:users].each do |change|
+        user = @users_by_username[change[:user][:username]]
+        next unless user
+
+        publish_or_warn { Ztlp::Publisher.publish_user!(user) }
+        republished_users << user
+      end
+      changes[:disabled].each do |user|
+        publish_or_warn { Ztlp::Publisher.publish_user!(user.reload) }
+      end
+      # Publish groups that were created/updated in this sync, plus any group
+      # whose membership changed (users were added/removed).
+      affected_group_ids = changed_group_ids + GroupMembership.where(user: republished_users).distinct.pluck(:group_id)
+      affected_group_ids.uniq.each do |gid|
+        group = Group.find_by(id: gid)
+        publish_or_warn { Ztlp::Publisher.publish_group!(group) } if group
+      end
+      RepublishNsJob.perform_later(zone_id: zone.id)
+    end
+
+    def publish_or_warn
+      yield
+    rescue Ztlp::NsClient::NsError => e
+      Rails.logger.warn("idp sync: NS publish failed (0x#{format('%02X', e.code)}); recurring republish will retry")
+    end
+
     def summary(changes)
       {
         zone_id: zone.id,
@@ -252,6 +374,7 @@ module Ztlp
   # stay here so IdpSync can be tested with any normalized provider double.
   class EntraIdProvider
     BASE_URL = "https://graph.microsoft.com/v1.0"
+    PAGE_SIZE = 999
 
     def initialize(tenant_id:, client_id:, client_secret:, scope: nil)
       @tenant_id = tenant_id
@@ -262,8 +385,11 @@ module Ztlp
 
     def fetch_directory
       token = access_token
-      users = get_json("/users?$top=999&$select=id,displayName,givenName,surname,userPrincipalName,mail,accountEnabled", token)
-      groups = get_json("/groups?$top=999&$select=id,displayName", token)
+      # Greptile #2: follow pagination for users, groups and group members so
+      # later pages are not silently treated as removed from the directory.
+      users = get_all_json("/users?$top=#{PAGE_SIZE}" \
+                           "&$select=id,displayName,givenName,surname,userPrincipalName,mail,accountEnabled", token)
+      groups = get_all_json("/groups?$top=#{PAGE_SIZE}&$select=id,displayName", token)
       memberships = group_memberships(groups, token)
       {
         users: users.map { |user| entra_user(user, memberships) },
@@ -291,12 +417,26 @@ module Ztlp
       json_response(request(Net::HTTP::Get.new(uri), uri, token), "Entra request failed").fetch("value", [])
     end
 
+    # Greptile #2: walk @odata.nextLink until exhausted (capped for safety).
+    def get_all_json(path, token)
+      rows = []
+      url = "#{BASE_URL}#{path}"
+      IdpSync::MAX_PAGINATION_PAGES.times do
+        uri = URI(url)
+        body = json_response(request(Net::HTTP::Get.new(uri), uri, token), "Entra request failed")
+        rows.concat(Array(body["value"]))
+        next_link = body["@odata.nextLink"]
+        break if next_link.blank?
+
+        url = next_link
+      end
+      rows
+    end
+
     def group_memberships(groups, token)
       groups.flat_map do |group|
-        path = "/groups/#{group.fetch("id")}/members?$select=id"
-        uri = URI("#{BASE_URL}#{path}")
-        members = json_response(request(Net::HTTP::Get.new(uri), uri, token), "Entra group members request failed")
-        Array(members["value"]).map { |member| member.merge("group_id" => group["id"]) }
+        rows = get_all_json("/groups/#{group.fetch("id")}/members?$top=#{PAGE_SIZE}&$select=id", token)
+        rows.map { |member| member.merge("group_id" => group["id"]) }
       end
     end
 
@@ -321,7 +461,10 @@ module Ztlp
         first_name: user["givenName"],
         last_name: user["surname"],
         active: user.fetch("accountEnabled", true),
+        # Greptile #7: only this user's own memberships, never the whole
+        # directory's membership rows.
         group_ids: memberships.select { |member| member["@odata.type"] == "#microsoft.graph.user" }
+                              .select { |member| member["id"] == user["id"] }
                               .map { |member| member["group_id"] }
       }
     end
@@ -339,10 +482,14 @@ module Ztlp
 
     def fetch_directory
       token = access_token
+      users = list_json("#{BASE_URL}/users", token, "users").map { |user| google_user(user) }
+      groups = list_json("#{BASE_URL}/groups", token, "groups")
+      # Greptile #8: Google user rows do not carry group memberships, so fetch
+      # each group's members and attach the matching group IDs to the user.
+      attach_group_memberships(users, groups, token)
       {
-        users: list_json("#{BASE_URL}/users", token, "users").map { |user| google_user(user) },
-        groups: list_json("#{BASE_URL}/groups", token, "groups")
-                .map { |group| { external_id: group["id"], name: group["name"] } }
+        users: users,
+        groups: groups.map { |group| { external_id: group["id"], name: group["name"] } }
       }
     end
 
@@ -383,7 +530,9 @@ module Ztlp
       JSON.parse(response.body)
     end
 
-    def google_user(user)
+    # Greptile #8: Google user rows do not carry group memberships, so fetch
+    # each group's members and attach the matching group IDs to the user.
+    def google_user(user, token)
       name = user["name"].is_a?(Hash) ? user["name"] : {}
       {
         external_id: user["id"],
@@ -392,8 +541,22 @@ module Ztlp
         first_name: name["givenName"],
         last_name: name["familyName"],
         active: user.fetch("suspended", false) == false,
-        groups: Array(user["groups"])
+        groups: []
       }
+    end
+
+    def attach_group_memberships(users, groups, token)
+      by_email = users.index_by { |user| user[:email].to_s.downcase }
+      groups.each do |group|
+        members = list_json("#{BASE_URL}/groups/#{group["id"]}/members", token, "members")
+        members.each do |member|
+          email = member["email"].to_s.downcase
+          user = by_email[email]
+          next unless user
+
+          user[:groups] |= [ group["id"] ]
+        end
+      end
     end
   end
 end

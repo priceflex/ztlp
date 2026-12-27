@@ -4,7 +4,7 @@ class CreateResourceAcls < ActiveRecord::Migration[7.1]
   def change
     create_table :resource_acls, charset: "utf8mb4", collation: "utf8mb4_unicode_ci" do |t|
       t.bigint :service_id, null: false
-      t.string :path_pattern, null: false
+      t.text :path_pattern, null: false
       t.text :http_methods
       t.string :principal_type, null: false
       t.string :principal_name, null: false

@@ -266,6 +266,15 @@ pub async fn enroll_with_token(
     // v0.35.19: send the identity's Ed25519 signing key too, so the NS can
     // authorize this device's hourly check-in (sliding one-year lifetime).
     let signing_pubkey = identity.signing_key().verifying_key().to_bytes();
+    // B-4: publish the device's assurance level and key source to the NS so
+    // the KEY record carries them (admin/whoami read them back from there).
+    // assurance = canonical KeyAssurance wire string ("software"/"tpm"/
+    // "secure_enclave"/"yubikey"/"fido2"); key_source = the KeySource string
+    // ("file"/"tpm"/"secure-enclave"/"yubikey"/"strongbox"/"unknown").
+    // Normalized to the canonical vocabulary at the wire boundary.
+    let assurance_wire =
+        crate::http_injector::normalize_assurance_wire(key_selection.assurance.as_wire_str());
+    let key_source_wire = key_source_for_backend(key_selection.backend).to_string();
     let enroll_body = build_enroll_packet(
         &token_bin,
         pubkey_bytes,
@@ -273,6 +282,8 @@ pub async fn enroll_with_token(
         &full_name,
         addr_str,
         Some(&signing_pubkey),
+        Some(&assurance_wire),
+        Some(&key_source_wire),
     );
 
     // SEC-226 (SEC-73 + SEC-89): when the token pins the NS registration key
@@ -315,12 +326,17 @@ pub async fn enroll_with_token(
         }
         if should_retry_enroll_without_signing_key(&buf[..*len]) {
             // Older NS: enroll with the legacy request (no automatic renewal).
+            // B-4: the retry drops the signing key AND the assurance/key_source
+            // fields — an NS that answers 0x08 0x06 to the signing-key
+            // extension cannot parse the v0.42 trailing fields either.
             let legacy_body = build_enroll_packet(
                 &token_bin,
                 pubkey_bytes,
                 node_id_bytes,
                 &full_name,
                 addr_str,
+                None,
+                None,
                 None,
             );
             let legacy = if encrypted {
@@ -934,6 +950,12 @@ pub fn extract_json_number_field(body: &str, field: &str) -> Option<u64> {
 /// `signing_public_key`, which is what authorizes the agent's hourly
 /// check-in and keeps the device registered for a sliding year. `None`
 /// produces the exact pre-v0.35.19 wire format.
+///
+/// B-4: `assurance` and `key_source` (v0.42+) append the device's hardware
+/// assurance level and key source to the enrollment packet so the NS can
+/// store them in the KEY record. This allows admin/whoami to read them
+/// consistently and enables hardware-backed assurance gates. `None` produces
+/// the pre-v0.42 wire format (no assurance/key_source fields).
 pub fn build_enroll_packet(
     token: &[u8],
     pubkey: &[u8],
@@ -941,6 +963,8 @@ pub fn build_enroll_packet(
     name: &str,
     addr: &str,
     signing_pubkey: Option<&[u8; 32]>,
+    assurance: Option<&str>,
+    key_source: Option<&str>,
 ) -> Vec<u8> {
     let mut buf = Vec::with_capacity(256);
 
@@ -973,7 +997,39 @@ pub fn build_enroll_packet(
         buf.extend_from_slice(sk);
     }
 
+    // B-4: Optional assurance level (v0.42+) — canonical KeyAssurance wire string
+    if let Some(ass) = assurance {
+        let ass_bytes = ass.as_bytes();
+        buf.extend_from_slice(&(ass_bytes.len() as u16).to_be_bytes());
+        buf.extend_from_slice(ass_bytes);
+    }
+
+    // B-4: Optional key source (v0.42+) — KeySource string
+    if let Some(ks) = key_source {
+        let ks_bytes = ks.as_bytes();
+        buf.extend_from_slice(&(ks_bytes.len() as u16).to_be_bytes());
+        buf.extend_from_slice(ks_bytes);
+    }
+
     buf
+}
+
+/// B-4: Map an enrollment key backend to its canonical KeySource wire string.
+///
+/// The KeySource vocabulary (admin/app/services/ztlp/assurance.rb KEY_SOURCES)
+/// is: "yubikey", "tpm", "secure-enclave", "strongbox", "file", "unknown".
+/// Note the hyphen in "secure-enclave" (KeySource) vs underscore in
+/// "secure_enclave" (KeyAssurance) — both are canonical in their domain.
+fn key_source_for_backend(
+    backend: crate::agent::hardware_key::EnrollmentKeyBackend,
+) -> &'static str {
+    use crate::agent::hardware_key::EnrollmentKeyBackend;
+    match backend {
+        EnrollmentKeyBackend::SecureEnclave => "secure-enclave",
+        EnrollmentKeyBackend::Tpm => "tpm",
+        EnrollmentKeyBackend::YubiKeyPiv => "yubikey",
+        EnrollmentKeyBackend::Software => "file",
+    }
 }
 
 /// An NS older than v0.35.19 does not know the signing-key extension and
@@ -1710,7 +1766,7 @@ pub async fn ns_query_raw(
 
 #[cfg(test)]
 mod tests {
-    use super::validate_zone;
+    use super::{build_enroll_packet, validate_zone};
 
     // ─── validate_zone: PR #206 review #4 ─────────────────────────────────
     //
@@ -1760,5 +1816,119 @@ mod tests {
         assert!(validate_zone("example.ztlp").is_ok());
         assert!(validate_zone("office.acme.ztlp").is_ok());
         assert!(validate_zone("a.ztlp").is_ok());
+    }
+
+    // ─── B-4: assurance/key_source in enrollment packet ───────────────────
+    //
+    // B-4: ztlp setup does not publish assurance/key_source to NS ZTLP_KEY;
+    // admin vs whoami wire-string mismatch. The enrollment packet now carries
+    // assurance (canonical KeyAssurance wire string) and key_source (KeySource
+    // string) so the NS can store them in the KEY record and admin/whoami can
+    // read them consistently.
+
+    #[test]
+    fn test_build_enroll_packet_with_assurance_and_key_source() {
+        let token = vec![0x01; 100];
+        let pubkey = [0x42u8; 32];
+        let node_id = [0x5au8; 16];
+        let name = "test-device.example.ztlp";
+        let addr = "192.168.1.100:12345";
+        let signing_pubkey = [0x66u8; 32];
+
+        let packet = build_enroll_packet(
+            &token,
+            &pubkey,
+            &node_id,
+            name,
+            addr,
+            Some(&signing_pubkey),
+            Some("secure_enclave"), // assurance (canonical KeyAssurance wire string)
+            Some("secure-enclave"), // key_source (KeySource string)
+        );
+
+        // Verify the packet is longer than without assurance/key_source
+        let packet_without = build_enroll_packet(
+            &token,
+            &pubkey,
+            &node_id,
+            name,
+            addr,
+            Some(&signing_pubkey),
+            None,
+            None,
+        );
+
+        assert!(
+            packet.len() > packet_without.len(),
+            "packet with assurance/key_source must be longer"
+        );
+
+        // Verify the packet contains the assurance and key_source strings
+        let packet_str = String::from_utf8_lossy(&packet);
+        assert!(
+            packet_str.contains("secure_enclave"),
+            "enroll packet must include assurance field"
+        );
+        assert!(
+            packet_str.contains("secure-enclave"),
+            "enroll packet must include key_source field"
+        );
+    }
+
+    #[test]
+    fn test_build_enroll_packet_without_assurance_and_key_source() {
+        let token = vec![0x01; 100];
+        let pubkey = [0x42u8; 32];
+        let node_id = [0x5au8; 16];
+        let name = "test-device.example.ztlp";
+        let addr = "192.168.1.100:12345";
+        let signing_pubkey = [0x66u8; 32];
+
+        let packet = build_enroll_packet(
+            &token,
+            &pubkey,
+            &node_id,
+            name,
+            addr,
+            Some(&signing_pubkey),
+            None, // no assurance
+            None, // no key_source
+        );
+
+        // Verify the packet does NOT contain assurance/key_source strings
+        let packet_str = String::from_utf8_lossy(&packet);
+        assert!(
+            !packet_str.contains("secure_enclave"),
+            "enroll packet without assurance must not include it"
+        );
+    }
+
+    #[test]
+    fn test_assurance_wire_string_normalization() {
+        use crate::http_injector::normalize_assurance_wire;
+
+        // Canonical values pass through
+        assert_eq!(normalize_assurance_wire("software"), "software");
+        assert_eq!(normalize_assurance_wire("tpm"), "tpm");
+        assert_eq!(normalize_assurance_wire("secure_enclave"), "secure_enclave");
+        assert_eq!(normalize_assurance_wire("yubikey"), "yubikey");
+        assert_eq!(normalize_assurance_wire("fido2"), "fido2");
+
+        // Legacy aliases map correctly
+        assert_eq!(normalize_assurance_wire("secure-enclave"), "secure_enclave");
+
+        // Numeric levels map correctly
+        assert_eq!(normalize_assurance_wire("1"), "software");
+        assert_eq!(normalize_assurance_wire("2"), "tpm");
+        assert_eq!(normalize_assurance_wire("3"), "tpm");
+        assert_eq!(normalize_assurance_wire("4"), "yubikey");
+
+        // Coarse legacy values pass through
+        assert_eq!(normalize_assurance_wire("hardware"), "hardware");
+        assert_eq!(normalize_assurance_wire("unknown"), "unknown");
+
+        // Garbage maps to unknown
+        assert_eq!(normalize_assurance_wire("garbage"), "unknown");
+        assert_eq!(normalize_assurance_wire(""), "unknown");
     }
 }

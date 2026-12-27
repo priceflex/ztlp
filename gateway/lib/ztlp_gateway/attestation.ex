@@ -274,7 +274,9 @@ defmodule ZtlpGateway.Attestation do
          {:ok, piv_info} <- extract_yubikey_piv_info(verified.leaf),
          :ok <- verify_public_key_binding(verified.leaf, opts),
          :ok <- verify_challenge_binding(verified.leaf, challenge, opts) do
-      key_id = :crypto.hash(:sha256, verified.leaf.tbs_subject_pk)
+      # Derive key_id from the leaf's public key material (raw EC point or RSA key).
+      # This is stable and unique per key, avoiding SPKI re-encoding issues.
+      key_id = :crypto.hash(:sha256, public_key_material(verified.leaf.subject_public_key_info))
 
       Logger.info(
         "[Attestation] YubiKey attestation verified, serial=#{piv_info.serial}, " <>
@@ -504,6 +506,10 @@ defmodule ZtlpGateway.Attestation do
           {nil, nil, nil, nil, nil, nil, []}
       end
 
+    # Normalize extensions: OTP represents absent optional fields as :asn1_NOVALUE.
+    # Convert that to an empty list so validate_leaf_shape/1 does not raise.
+    extensions = normalize_extensions(extensions)
+
     %{
       der: der,
       otp_cert: cert,
@@ -516,10 +522,39 @@ defmodule ZtlpGateway.Attestation do
       subject_rdn_dn: rdn_to_string(subject),
       issuer_rdn_dn: rdn_to_string(issuer),
       subject_public_key_info: spki,
-      extensions: extensions || [],
-      tbs_subject_pk: spki_binary(spki)
+      extensions: extensions
     }
   end
+
+  # Extract the leaf's public key material for key_id derivation.
+  # Returns the raw EC point or a canonical binary encoding of the RSA key.
+  # This is stable and unique per key.
+  defp public_key_material({:OTPSubjectPublicKeyInfo, _alg, {:ECPoint, point}}) when is_binary(point) do
+    point
+  end
+
+  defp public_key_material({:OTPSubjectPublicKeyInfo, _alg, {:RSAPublicKey, n, e}}) when is_integer(n) and is_integer(e) do
+    # Canonical encoding: length-prefixed big-endian n and e.
+    n_bin = encode_bigint(n)
+    e_bin = encode_bigint(e)
+    <<(byte_size(n_bin))::32, n_bin::binary, (byte_size(e_bin))::32, e_bin::binary>>
+  end
+
+  defp public_key_material(_), do: <<0>>
+
+  # Encode a positive integer as a minimal big-endian binary (no leading zeros).
+  defp encode_bigint(0), do: <<0>>
+  defp encode_bigint(n) when is_integer(n) and n > 0 do
+    :binary.encode_unsigned(n)
+  end
+
+  # Normalize the extensions field from an OTP-decoded certificate.
+  # OTP may return :asn1_NOVALUE for absent optional fields, or a list of
+  # {:Extension, oid, criticality, value} tuples. Convert :asn1_NOVALUE to [].
+  defp normalize_extensions(:asn1_NOVALUE), do: []
+  defp normalize_extensions(nil), do: []
+  defp normalize_extensions(exts) when is_list(exts), do: exts
+  defp normalize_extensions(_), do: []
 
   # The signature algorithm recorded in the Certificate outer SEQUENCE.
   # OTP 26+ uses {:SignatureAlgorithm, oid, params}
@@ -533,25 +568,23 @@ defmodule ZtlpGateway.Attestation do
   #   leaf -> intermediates (any order among themselves is fine, we match
   #   by issuer/subject) -> trusted root.
   defp verify_x509_chain(%{leaf: leaf, intermediates: intermediates}, opts) do
-    trusted_roots =
-      case Keyword.get(opts, :trusted_roots) do
-        nil ->
-          [@yubico_piv_root_ca_der]
-
-        roots when is_list(roots) and roots != [] ->
-          roots
-
-        _ ->
-          [@yubico_piv_root_ca_der]
-      end
-
-    with {:ok, root_certs} <- decode_trusted_roots(trusted_roots),
+    with {:ok, trusted_roots} <- select_trusted_roots(Keyword.get(opts, :trusted_roots)),
+         {:ok, root_certs} <- decode_trusted_roots(trusted_roots),
          :ok <- validate_leaf_shape(leaf),
+         :ok <- validate_critical_extensions(leaf),
          :ok <- validate_validity(leaf, "leaf"),
          :ok <- verify_chain_to_root(leaf, intermediates, root_certs) do
       {:ok, %{leaf: leaf, chain: [leaf | intermediates]}}
     end
   end
+
+  # Select trusted roots: nil uses the bundled Yubico root; an explicit
+  # non-empty list is used as-is; an explicit [] or non-list is a config
+  # error (do not silently fall back to the bundled root).
+  defp select_trusted_roots(nil), do: {:ok, [@yubico_piv_root_ca_der]}
+  defp select_trusted_roots(roots) when is_list(roots) and roots != [], do: {:ok, roots}
+  defp select_trusted_roots([]), do: {:error, {:invalid_trusted_roots, :empty_list}}
+  defp select_trusted_roots(other), do: {:error, {:invalid_trusted_roots, {:not_a_list, other}}}
 
   defp decode_trusted_roots(roots) do
     Enum.reduce_while(roots, {:ok, []}, fn root, {:ok, acc} ->
@@ -583,6 +616,36 @@ defmodule ZtlpGateway.Attestation do
     case basic_constraints(leaf) do
       {:ok, %{ca?: true}} -> {:error, :leaf_is_ca_certificate}
       _ -> :ok
+    end
+  end
+
+  # Reject certificates carrying critical extensions this validator does not
+  # understand. RFC 5280: a certificate with an unsupported critical
+  # extension MUST be rejected. We whitelist the extensions we explicitly
+  # handle (BasicConstraints, KeyUsage, SubjectKeyIdentifier,
+  # AuthorityKeyIdentifier, and the Yubico PIV OIDs) and reject any other
+  # critical extension.
+  @supported_critical_oids [
+    @oid_basic_constraints,
+    @oid_key_usage,
+    {2, 5, 29, 14},  # subjectKeyIdentifier
+    {2, 5, 29, 35},  # authorityKeyIdentifier
+    @oid_firmware_version,
+    @oid_pin_touch_policy,
+    @oid_form_factor,
+    @oid_serial_number
+  ]
+
+  defp validate_critical_extensions(cert) do
+    unsupported =
+      Enum.find(cert.extensions, fn
+        {:Extension, oid, true, _value} -> oid not in @supported_critical_oids
+        _ -> false
+      end)
+
+    case unsupported do
+      nil -> :ok
+      {:Extension, oid, true, _} -> {:error, {:unsupported_critical_extension, oid}}
     end
   end
 
@@ -707,61 +770,98 @@ defmodule ZtlpGateway.Attestation do
   # Intermediates may be supplied in any order: we always follow the selected
   # issuer and keep the remaining certificates available for later links.
   # Certificates are de-duplicated by DER fingerprint (not serial, which is
-  # only unique per issuer), and `depth` tracks how many intermediate CA
-  # certificates sit between the leaf and the certificate being validated so
-  # pathLenConstraint can be enforced.
+  # only unique per issuer).
+  #
+  # The walk first resolves the ordered chain (leaf -> ... -> root) with
+  # signature verification at every link. CA constraints (BasicConstraints,
+  # KeyUsage, pathLenConstraint) are then validated from the top down, so
+  # each issuer is checked against the exact number of subordinate CA
+  # certificates that sit below it — the leaf and the issuer itself are not
+  # counted against its own path length limit.
   defp verify_chain_to_root(leaf, intermediates, root_certs) do
-    do_verify_chain([leaf | intermediates], root_certs, MapSet.new(), 0)
-  end
-
-  defp do_verify_chain([cert | rest], root_certs, seen, depth) do
-    fp = cert_der_fingerprint(cert)
-
-    if MapSet.member?(seen, fp) do
-      {:error, :certificate_chain_loop}
-    else
-      seen = MapSet.put(seen, fp)
-
-      cond do
-        # Certificate is (byte-identical to) a trusted root — chain done.
-        Enum.any?(root_certs, fn root -> same_der?(cert, root) end) ->
-          if rest == [] do
-            :ok
-          else
-            # Trailing certificates after the root are not part of the chain.
-            {:error, :unexpected_certificates_after_root}
-          end
-
-        true ->
-          # Find an issuer among the remaining bundle certs and trusted roots.
-          case find_valid_issuer(cert, rest ++ root_certs, root_certs) do
-            {:ok, issuer} ->
-              # `depth + 1` intermediates will sit between the leaf and this
-              # issuer's issuer; the issuer itself is validated at its depth.
-              issuer_depth = depth + 1
-
-              with :ok <- validate_issuer_constraints(issuer, issuer_depth),
-                   :ok <- validate_validity(issuer, "issuer") do
-                # If the issuer is a trusted root, the chain is complete.
-                if Enum.any?(root_certs, fn root -> same_der?(issuer, root) end) do
-                  :ok
-                else
-                  # Issuer is an intermediate in the bundle. Walk it next: put
-                  # it at the head of the work list so its own issuer is
-                  # resolved, keeping the other certificates available.
-                  do_verify_chain([issuer | rest], root_certs, seen, issuer_depth)
-                end
-              end
-
-            :error ->
-              {:error, {:chain_verification_failed, cert_der_fingerprint(cert)}}
-          end
-      end
+    with {:ok, ca_chain} <- resolve_chain_to_root([leaf | intermediates], root_certs, MapSet.new(), []) do
+      # ca_chain is [intermediate, ..., root] (no leaf). Prepend the leaf.
+      chain = [leaf | ca_chain]
+      validate_chain_cas(chain)
     end
   end
 
-  defp do_verify_chain([], _root_certs, _seen, _depth),
+  # Resolve the ordered certificate chain. Returns
+  # {:ok, [leaf_cert, intermediate_cert, ..., issuer_cert]} where the last
+  # element is byte-identical to a trusted root. The head of the list is the
+  # leaf; every subsequent element signs its predecessor.
+  defp resolve_chain_to_root([cert | rest], root_certs, seen, acc) do
+    fp = cert_der_fingerprint(cert)
+
+    cond do
+      MapSet.member?(seen, fp) ->
+        {:error, :certificate_chain_loop}
+
+      # Certificate is (byte-identical to) a trusted root — chain complete.
+      Enum.any?(root_certs, fn root -> same_der?(cert, root) end) ->
+        if rest == [] do
+          {:ok, Enum.reverse(acc)}
+        else
+          # Trailing certificates after the root are not part of the chain.
+          {:error, :unexpected_certificates_after_root}
+        end
+
+      true ->
+        # Find an issuer among the remaining bundle certs and trusted roots.
+        case find_valid_issuer(cert, rest ++ root_certs, root_certs) do
+          {:ok, issuer} ->
+            # If the issuer is a trusted root, the chain is complete.
+            # Remove the issuer from the remaining list (it may appear there
+            # as a bundle "intermediate" that is actually the root).
+            remaining = List.delete(rest, issuer)
+
+            if Enum.any?(root_certs, fn root -> same_der?(issuer, root) end) do
+              if remaining == [] do
+                {:ok, Enum.reverse([issuer | acc])}
+              else
+                {:error, :unexpected_certificates_after_root}
+              end
+            else
+              # Issuer is an intermediate in the bundle. Recurse.
+              resolve_chain_to_root([issuer | remaining], root_certs, MapSet.put(seen, fp),
+                [issuer | acc])
+            end
+
+          :error ->
+            {:error, {:chain_verification_failed, cert_der_fingerprint(cert)}}
+        end
+    end
+  end
+
+  defp resolve_chain_to_root([], _root_certs, _seen, _acc),
     do: {:error, :chain_does_not_reach_trusted_root}
+
+  # Validate CA constraints top-down. `chain` is ordered leaf-first with the
+  # trusted root last. Every CA in the chain (intermediates and the root) is
+  # validated against the number of CA certificates directly below it: an
+  # issuer with pathLenConstraint = N may have at most N subordinate CAs.
+  # The leaf and the issuer itself are never counted.
+  defp validate_chain_cas(chain) do
+    # All CAs in the chain except the leaf: intermediates + root.
+    cas = Enum.slice(chain, 1, length(chain) - 1)
+
+    # Top-down validation: each CA at position i (0-based from the top,
+    # i.e., closest to the root) has `length(cas) - 1 - i` subordinate CAs
+    # below it. The root has the most subordinates; the lowest intermediate
+    # (closest to the leaf) has 0. We iterate from the top down, starting
+    # with `length(cas) - 1` subordinates and decrementing.
+    do_validate_chain_cas(Enum.reverse(cas), length(cas) - 1)
+  end
+
+  defp do_validate_chain_cas([], _subordinates), do: :ok
+
+  defp do_validate_chain_cas([cert | rest], subordinates) do
+    with :ok <- validate_critical_extensions(cert),
+         :ok <- validate_issuer_constraints(cert, subordinates),
+         :ok <- validate_validity(cert, "issuer") do
+      do_validate_chain_cas(rest, subordinates - 1)
+    end
+  end
 
   # Fingerprint a certificate by the SHA-256 of its DER encoding, so distinct
   # certificates are told apart even when they share a serial number.
@@ -817,7 +917,8 @@ defmodule ZtlpGateway.Attestation do
           :crypto.verify(:ecdsa, digest, tbs_der, sig, [point, curve])
 
         {:OTPSubjectPublicKeyInfo, {:PublicKeyAlgorithm, _alg_oid, _params}, {:RSAPublicKey, _n, _e} = rsa_key} ->
-          :public_key.verify(tbs_der, signature_algorithm_of(cert), sig, rsa_key)
+          # Pass the digest atom (not the OID) to :public_key.verify for RSA.
+          :public_key.verify(tbs_der, digest, sig, rsa_key)
 
         _ ->
           false
@@ -965,16 +1066,17 @@ defmodule ZtlpGateway.Attestation do
   # exceed any pathLenConstraint. We fail closed when a self-issued root is
   # missing BasicConstraints.
   #
-  # `depth` is the number of intermediate CA certificates between the leaf and
-  # this issuer (leaf = 0). An issuer with pathLenConstraint = N may issue at
-  # most N intermediate CA certificates below itself in the chain.
-  defp validate_issuer_constraints(issuer, depth) do
+  # `subordinates` is the number of CA certificates directly below this issuer
+  # in the validated chain (the leaf and the issuer itself are not counted).
+  # An issuer with pathLenConstraint = N may issue at most N CA certificates
+  # below itself, so N >= subordinates is required.
+  defp validate_issuer_constraints(issuer, subordinates) do
     case basic_constraints(issuer) do
       {:ok, %{ca?: false}} ->
         {:error, :issuer_not_ca}
 
       {:ok, %{ca?: true, path_len: path_len}} ->
-        with :ok <- validate_path_len(path_len, depth),
+        with :ok <- validate_path_len(path_len, subordinates),
              :ok <- validate_key_usage_allows_cert_sign(issuer) do
           :ok
         end
@@ -991,18 +1093,18 @@ defmodule ZtlpGateway.Attestation do
     end
   end
 
-  # pathLenConstraint counts non-self-issued CA certificates that may follow.
-  # An issuer at `depth` may have issued at most `path_len` intermediates
-  # below it; if this issuer is itself already at `depth` intermediates deep,
-  # it must allow depth to reach it without exceeding its limit.
-  defp validate_path_len(:unlimited, _depth), do: :ok
-  defp validate_path_len(path_len, depth) when is_integer(path_len) do
-    # path_len is the max number of intermediate CA certs below the issuer.
-    # depth is how many CA certs sit between the leaf and this issuer.
-    if depth <= path_len do
+  # pathLenConstraint is the maximum number of non-self-issued CA certificates
+  # that may appear below the issuer in a certification path (RFC 5280).
+  # `subordinates` counts the CA certificates actually present below the
+  # issuer in the validated chain; the check fails when that count exceeds the
+  # issuer's declared limit.
+  defp validate_path_len(:unlimited, _subordinates), do: :ok
+
+  defp validate_path_len(path_len, subordinates) when is_integer(path_len) do
+    if subordinates <= path_len do
       :ok
     else
-      {:error, {:path_length_constraint_exceeded, path_len, depth}}
+      {:error, {:path_length_constraint_exceeded, path_len, subordinates}}
     end
   end
 
@@ -1089,41 +1191,66 @@ defmodule ZtlpGateway.Attestation do
 
   # Yubico PIV extension value decoding per
   # https://developers.yubico.com/PKI/ (PIV attestation extensions).
+  #
+  # Native Yubico payloads:
+  #   - serial (OID 1.3.6.1.4.1.41482.3.7): 4-byte big-endian integer,
+  #     rendered as a decimal string
+  #   - firmware (OID 1.3.6.1.4.1.41482.3.3): three version bytes
+  #     (major.minor.patch), rendered as a dotted string
+  # String wrappers (PrintableString / IA5String) are kept as an explicit
+  # compatibility path: only DER-tagged values or plain binaries/lists that
+  # look preformatted are accepted, not arbitrary binaries.
   defp decode_piv_value(value, :serial) do
-    # Serial number: PrintableString / IA5String
-    # Value may be raw DER (tag + length + data) or already decoded
     case value do
-      # Raw DER: <<19, length, data...>> for PrintableString
-      <<19, len, data::binary-size(len)>> -> 
+      # Native: DER INTEGER (tag 2) wrapping a 4-byte big-endian value.
+      <<2, len, rest::binary>> when byte_size(rest) == len ->
+        decode_native_serial_der(rest)
+
+      # Native: bare 4-byte big-endian integer (no DER wrapper).
+      <<n::big-32>> when byte_size(<<n::big-32>>) == 4 ->
+        {:ok, Integer.to_string(n)}
+
+      # Compatibility: DER PrintableString / IA5String wrapper.
+      <<19, len, data::binary-size(len)>> ->
         {:ok, data}
-      
-      # Raw DER with different tag (IA5String = 22)
-      <<22, len, data::binary-size(len)>> -> 
+
+      <<22, len, data::binary-size(len)>> ->
         {:ok, data}
-      
-      # Already decoded string
-      s when is_binary(s) -> {:ok, s}
-      cs when is_list(cs) -> {:ok, List.to_string(cs)}
-      _ -> :error
+
+      # Compatibility: already-decoded string.
+      s when is_binary(s) ->
+        {:ok, s}
+
+      cs when is_list(cs) ->
+        {:ok, List.to_string(cs)}
+
+      _ ->
+        :error
     end
   end
 
   defp decode_piv_value(value, :firmware) do
-    # Firmware version: PrintableString "major.minor.patch"
-    # Value may be raw DER (tag + length + data) or already decoded
     case value do
-      # Raw DER: <<19, length, data...>> for PrintableString
-      <<19, len, data::binary-size(len)>> -> 
+      # Native: three version bytes (major.minor.patch), no DER wrapper.
+      <<major, minor, patch>> ->
+        {:ok, "#{major}.#{minor}.#{patch}"}
+
+      # Compatibility: DER PrintableString / IA5String wrapper ("5.4.3").
+      <<19, len, data::binary-size(len)>> ->
         {:ok, data}
-      
-      # Raw DER with different tag (IA5String = 22)
-      <<22, len, data::binary-size(len)>> -> 
+
+      <<22, len, data::binary-size(len)>> ->
         {:ok, data}
-      
-      # Already decoded string
-      s when is_binary(s) -> {:ok, s}
-      cs when is_list(cs) -> {:ok, List.to_string(cs)}
-      _ -> :error
+
+      # Compatibility: already-decoded string.
+      s when is_binary(s) ->
+        {:ok, s}
+
+      cs when is_list(cs) ->
+        {:ok, List.to_string(cs)}
+
+      _ ->
+        :error
     end
   end
 
@@ -1156,16 +1283,46 @@ defmodule ZtlpGateway.Attestation do
     end
   end
 
-  defp decode_pin_touch_der(<<pin, touch>>) when pin in 0..255 and touch in 0..255 do
+  # Decode a native (unwrapped) serial payload: big-endian integer -> decimal
+  # string. Empty payloads are rejected.
+  defp decode_native_serial_der(<<>>), do: :error
+
+  defp decode_native_serial_der(<<n::big-32>>), do: {:ok, Integer.to_string(n)}
+
+  defp decode_native_serial_der(<<n::big-64>>), do: {:ok, Integer.to_string(n)}
+
+  defp decode_native_serial_der(<<n::big-16>>), do: {:ok, Integer.to_string(n)}
+
+  defp decode_native_serial_der(bin) when is_binary(bin) do
+    # Fallback: treat the whole binary as a big-endian integer of its byte width.
+    try do
+      size = byte_size(bin) * 8
+      <<n::big-size(size)>> = bin
+      {:ok, Integer.to_string(n)}
+    rescue
+      _ -> :error
+    end
+  end
+
+  # Decode pin/touch policy from DER: expects two DER INTEGER values.
+  # Each INTEGER is encoded as: tag=2, length, value (usually 1 byte for small values).
+  defp decode_pin_touch_der(<<2, 1, pin, 2, 1, touch>>) do
     {:ok, %{pin: pin, touch: touch}}
   end
 
   defp decode_pin_touch_der(bin) when byte_size(bin) >= 2 do
+    # Fallback: treat first two bytes as pin and touch (legacy compatibility).
     <<pin, touch, _::binary>> = bin
     {:ok, %{pin: pin, touch: touch}}
   end
 
   defp decode_pin_touch_der(_), do: :error
+
+  # Decode form factor from DER: expects a single DER INTEGER.
+  # INTEGER is encoded as: tag=2, length, value.
+  defp decode_form_factor_der(<<2, 1, i>>) do
+    {:ok, i}
+  end
 
   defp decode_form_factor_der(<<i>>), do: {:ok, i}
   defp decode_form_factor_der(_), do: :error
@@ -1179,22 +1336,29 @@ defmodule ZtlpGateway.Attestation do
   # ---- Public key binding ----------------------------------------------
 
   # When opts[:claimed_public_key] is provided, the leaf certificate's
-  # SubjectPublicKeyInfo must match it (either as DER SPKI or as a raw
-  # public key in the format :crypto gives us).
+  # public key must match it (either as a raw EC point or RSA key material,
+  # or as DER SPKI). We compare against the raw key material extracted from
+  # the certificate's SPKI.
   defp verify_public_key_binding(leaf, opts) do
     case Keyword.get(opts, :claimed_public_key) do
       nil ->
         :ok
 
+      <<>> ->
+        # Empty claim: reject explicitly rather than allowing it to match
+        # an empty extraction result.
+        {:error, {:invalid_claimed_public_key, :empty}}
+
       claimed when is_binary(claimed) ->
-        leaf_spki = spki_binary(leaf.subject_public_key_info)
+        # Compare against the raw public key material (EC point or RSA key bytes).
+        leaf_key_material = public_key_material(leaf.subject_public_key_info)
 
         cond do
-          leaf_spki == claimed ->
+          # Direct match against raw key material.
+          leaf_key_material == claimed ->
             :ok
 
-          # Claimed key may be the raw key bits (e.g. :crypto.generate_key
-          # output); compare against the SPKI-embedded key bytes.
+          # Also check against the SPKI-embedded key bytes (legacy compatibility).
           spki_key_bytes(leaf.subject_public_key_info) == claimed ->
             :ok
 
@@ -1233,18 +1397,7 @@ defmodule ZtlpGateway.Attestation do
   end
 
   defp spki_key_bytes(bin) when is_binary(bin), do: bin
-  defp spki_key_bytes(_), do: <<>>
-
-  defp spki_binary(nil), do: <<>>
-  defp spki_binary(spki) when is_binary(spki), do: spki
-
-  defp spki_binary(spki) do
-    try do
-      :public_key.pkix_encode(:SubjectPublicKeyInfo, spki, :otp)
-    rescue
-      _ -> <<>>
-    end
-  end
+  defp spki_key_bytes(_), do: :unsupported
 
   # ---- Challenge binding ------------------------------------------------
 
@@ -1352,13 +1505,35 @@ defmodule ZtlpGateway.Attestation do
 
   defp rdn_set_to_string(_), do: ""
 
-  defp attribute_to_string({:AttributeTypeAndValue, {_oid, _type}, value}) when is_list(value),
-    do: List.to_string(value)
-
-  defp attribute_to_string({:AttributeTypeAndValue, {_oid, _type}, value}) when is_binary(value),
-    do: value
+  # Render an attribute value. OTP wraps DirectoryString choices in tagged
+  # tuples like {:utf8String, "..."} / {:printableString, "..."} /
+  # {:teletexString, "..."} / {:ia5String, "..."}; unwrap before converting,
+  # and never call to_string/1 directly on a tuple (it would raise or
+  # produce garbage).
+  defp attribute_to_string({:AttributeTypeAndValue, _oid, value}) do
+    directory_string_to_string(value)
+  end
 
   defp attribute_to_string(_), do: ""
+
+  # Unwrap an OTP DirectoryString choice and render it as a string.
+  defp directory_string_to_string({:utf8String, s}) when is_list(s), do: List.to_string(s)
+  defp directory_string_to_string({:utf8String, s}) when is_binary(s), do: s
+  defp directory_string_to_string({:printableString, s}) when is_list(s), do: List.to_string(s)
+  defp directory_string_to_string({:printableString, s}) when is_binary(s), do: s
+  defp directory_string_to_string({:teletexString, s}) when is_list(s), do: List.to_string(s)
+  defp directory_string_to_string({:teletexString, s}) when is_binary(s), do: s
+  defp directory_string_to_string({:ia5String, s}) when is_list(s), do: List.to_string(s)
+  defp directory_string_to_string({:ia5String, s}) when is_binary(s), do: s
+  defp directory_string_to_string({:numericString, s}) when is_list(s), do: List.to_string(s)
+  defp directory_string_to_string({:numericString, s}) when is_binary(s), do: s
+  defp directory_string_to_string({:bmpString, s}) when is_list(s), do: List.to_string(s)
+  defp directory_string_to_string({:bmpString, s}) when is_binary(s), do: s
+  defp directory_string_to_string({:universalString, s}) when is_list(s), do: List.to_string(s)
+  defp directory_string_to_string({:universalString, s}) when is_binary(s), do: s
+  defp directory_string_to_string(s) when is_list(s), do: List.to_string(s)
+  defp directory_string_to_string(s) when is_binary(s), do: s
+  defp directory_string_to_string(_), do: ""
 
   defp rdn_equal?(a, b), do: normalize_rdn(a) == normalize_rdn(b)
 
@@ -1390,7 +1565,7 @@ defmodule ZtlpGateway.Attestation do
 
   defp normalize_rdn_set(attrs) when is_list(attrs) do
     Enum.flat_map(attrs, fn
-      {:AttributeTypeAndValue, {oid, _type}, value} -> [{oid, to_string(value)}]
+      {:AttributeTypeAndValue, oid, value} -> [{oid, directory_string_to_string(value)}]
       _ -> []
     end)
   end

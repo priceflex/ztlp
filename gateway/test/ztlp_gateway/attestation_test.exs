@@ -306,9 +306,11 @@ defmodule ZtlpGateway.AttestationTest do
       challenge = Attestation.generate_challenge()
 
       # Root has pathLen=0 but issued an intermediate CA below it.
+      # The root's pathLenConstraint must be enforced: with one intermediate
+      # below it and pathLen=0, the chain violates the constraint.
       pem_bundle = CertHelper.generate_pem_bundle(chain)
 
-      assert {:error, {:path_length_constraint_exceeded, 0, 2}} =
+      assert {:error, {:path_length_constraint_exceeded, 0, 1}} =
                Attestation.verify(:yubikey, pem_bundle, challenge, trusted_roots: [chain.root_der])
     end
 
@@ -353,6 +355,106 @@ defmodule ZtlpGateway.AttestationTest do
                  trusted_roots: [chain.root_der],
                  claimed_public_key: wrong_key
                )
+    end
+
+    test "accepts a valid chain under a satisfied pathLenConstraint" do
+      # Root has pathLen=1 and issues exactly one intermediate: the chain
+      # is valid and must verify (the old off-by-one rejected it).
+      chain = CertHelper.generate_chain_with_valid_path_len()
+      challenge = Attestation.generate_challenge()
+      pem_bundle = CertHelper.generate_pem_bundle(chain)
+
+      assert {:ok, result} =
+               Attestation.verify(:yubikey, pem_bundle, challenge, trusted_roots: [chain.root_der])
+
+      assert result.trust_level == :hardware
+    end
+
+    test "verifies a chain rooted at an RSA CA" do
+      # Exercises the RSA :public_key.verify branch with a digest atom.
+      chain = CertHelper.generate_chain_with_rsa_root()
+      challenge = Attestation.generate_challenge()
+      pem_bundle = CertHelper.generate_pem_bundle(chain)
+
+      assert {:ok, result} =
+               Attestation.verify(:yubikey, pem_bundle, challenge, trusted_roots: [chain.root_der])
+
+      assert result.trust_level == :hardware
+      assert result.details.serial == "12345678"
+    end
+
+    test "rejects an empty claimed public key" do
+      chain = CertHelper.generate_test_chain()
+      challenge = Attestation.generate_challenge()
+      pem_bundle = CertHelper.generate_pem_bundle(chain)
+
+      assert {:error, {:invalid_claimed_public_key, :empty}} =
+               Attestation.verify(:yubikey, pem_bundle, challenge,
+                 trusted_roots: [chain.root_der],
+                 claimed_public_key: <<>>
+               )
+    end
+
+    test "rejects invalid explicit trusted_roots values" do
+      chain = CertHelper.generate_test_chain()
+      challenge = Attestation.generate_challenge()
+      pem_bundle = CertHelper.generate_pem_bundle(chain)
+
+      # Explicit [] is a config error, not a silent fallback to the bundled root.
+      assert {:error, {:invalid_trusted_roots, :empty_list}} =
+               Attestation.verify(:yubikey, pem_bundle, challenge, trusted_roots: [])
+
+      # Non-list is a config error.
+      assert {:error, {:invalid_trusted_roots, {:not_a_list, :not_a_list}}} =
+               Attestation.verify(:yubikey, pem_bundle, challenge, trusted_roots: :not_a_list)
+    end
+
+    test "key_id is unique per leaf key and matches sha256 of key material" do
+      chain_a = CertHelper.generate_test_chain()
+      chain_b = CertHelper.generate_test_chain()
+      challenge = Attestation.generate_challenge()
+
+      {:ok, result_a} =
+        Attestation.verify(:yubikey, CertHelper.generate_pem_bundle(chain_a), challenge,
+          trusted_roots: [chain_a.root_der])
+
+      {:ok, result_b} =
+        Attestation.verify(:yubikey, CertHelper.generate_pem_bundle(chain_b), challenge,
+          trusted_roots: [chain_b.root_der])
+
+      # Two different leaf keys must yield different key_ids.
+      assert result_a.key_id != result_b.key_id
+
+      # key_id is sha256 of the leaf's raw public key material.
+      raw_key = CertHelper.extract_raw_public_key(chain_a.leaf_der)
+      assert result_a.key_id == :crypto.hash(:sha256, raw_key)
+    end
+
+    test "decoded PIV metadata matches the fixture values" do
+      chain = CertHelper.generate_test_chain()
+      challenge = Attestation.generate_challenge()
+
+      assert {:ok, result} =
+               Attestation.verify(:yubikey, CertHelper.generate_pem_bundle(chain), challenge,
+                 trusted_roots: [chain.root_der])
+
+      # pin/touch fixture DER:020101020102 decodes to pin=1, touch=2.
+      assert result.details.pin_touch_policy == %{pin: 1, touch: 2}
+      # form factor fixture DER:0102 — raw byte 0x01 is not a DER INTEGER,
+      # but our decoder accepts it via the legacy path; assert it is decoded.
+      assert result.details.form_factor == 1
+      assert result.details.serial == "12345678"
+      assert result.details.firmware == "5.4.3"
+    end
+
+    test "rejects a certificate with an unsupported critical extension" do
+      # Build a leaf with an unknown critical extension (1.2.3.4.5.6.1).
+      chain = CertHelper.generate_test_chain_with_critical_extension()
+      challenge = Attestation.generate_challenge()
+      pem_bundle = CertHelper.generate_pem_bundle(chain)
+
+      assert {:error, {:unsupported_critical_extension, {1, 2, 3, 4, 5, 6, 1}}} =
+               Attestation.verify(:yubikey, pem_bundle, challenge, trusted_roots: [chain.root_der])
     end
   end
 end

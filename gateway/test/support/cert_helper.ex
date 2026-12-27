@@ -240,6 +240,145 @@ defmodule ZtlpGateway.AttestationTest.CertHelper do
   end
 
   @doc """
+  Generate a chain whose ROOT CA carries a pathLenConstraint of 1, so it MAY
+  issue exactly one intermediate CA. The chain (root -> intermediate -> leaf)
+  is valid and must verify. Used to prove constrained chains are accepted
+  when the constraint is satisfied.
+  Returns %{root_der, intermediate_der, leaf_der}.
+  """
+  def generate_chain_with_valid_path_len do
+    tmp_dir = Path.join(System.tmp_dir!(), "cert_helper_#{:erlang.unique_integer([:positive])}")
+    File.mkdir_p!(tmp_dir)
+
+    try do
+      root_key = Path.join(tmp_dir, "root.key")
+      intermediate_key = Path.join(tmp_dir, "intermediate.key")
+      leaf_key = Path.join(tmp_dir, "leaf.key")
+      generate_ec_key(root_key)
+      generate_ec_key(intermediate_key)
+      generate_ec_key(leaf_key)
+
+      root_csr = Path.join(tmp_dir, "root.csr")
+      intermediate_csr = Path.join(tmp_dir, "intermediate.csr")
+      leaf_csr = Path.join(tmp_dir, "leaf.csr")
+      root_cert = Path.join(tmp_dir, "root.crt")
+      intermediate_cert = Path.join(tmp_dir, "intermediate.crt")
+      leaf_cert = Path.join(tmp_dir, "leaf.crt")
+
+      valid_from = DateTime.add(DateTime.utc_now(), -86400, :second)
+      valid_to = DateTime.add(DateTime.utc_now(), 86400 * 365, :second)
+
+      create_csr(root_key, root_csr, "PathLen1 Root CA")
+      # Root with pathLenConstraint=1: it may issue exactly one CA below it.
+      create_self_signed_cert_with_path_len(
+        root_key,
+        root_csr,
+        root_cert,
+        valid_from,
+        valid_to,
+        path_len: 1
+      )
+
+      create_csr(intermediate_key, intermediate_csr, "PathLen1 Intermediate CA")
+      create_ca_cert(
+        intermediate_key,
+        intermediate_csr,
+        root_cert,
+        root_key,
+        intermediate_cert,
+        valid_from,
+        valid_to
+      )
+
+      create_csr(leaf_key, leaf_csr, "PathLen1 Leaf")
+      create_leaf_cert_with_piv_extensions(
+        leaf_key,
+        leaf_csr,
+        intermediate_cert,
+        intermediate_key,
+        leaf_cert,
+        valid_from,
+        valid_to,
+        serial: "3"
+      )
+
+      %{
+        root_der: pem_to_der(File.read!(root_cert)),
+        intermediate_der: pem_to_der(File.read!(intermediate_cert)),
+        leaf_der: pem_to_der(File.read!(leaf_cert))
+      }
+    after
+      File.rm_rf!(tmp_dir)
+    end
+  end
+
+  @doc """
+  Generate a chain whose ROOT CA is an RSA-2048 key (like the bundled Yubico
+  PIV Root CA), signing an ECDSA intermediate and leaf. Exercises the RSA
+  signature-verification branch, which ECDSA-only fixtures never hit.
+  Returns %{root_der, intermediate_der, leaf_der}.
+  """
+  def generate_chain_with_rsa_root do
+    tmp_dir = Path.join(System.tmp_dir!(), "cert_helper_#{:erlang.unique_integer([:positive])}")
+    File.mkdir_p!(tmp_dir)
+
+    try do
+      root_key = Path.join(tmp_dir, "root.key")
+      intermediate_key = Path.join(tmp_dir, "intermediate.key")
+      leaf_key = Path.join(tmp_dir, "leaf.key")
+
+      # RSA-2048 root key
+      {_out, 0} = System.cmd("openssl", ["genrsa", "-out", root_key, "2048"])
+      generate_ec_key(intermediate_key)
+      generate_ec_key(leaf_key)
+
+      root_csr = Path.join(tmp_dir, "root.csr")
+      intermediate_csr = Path.join(tmp_dir, "intermediate.csr")
+      leaf_csr = Path.join(tmp_dir, "leaf.csr")
+      root_cert = Path.join(tmp_dir, "root.crt")
+      intermediate_cert = Path.join(tmp_dir, "intermediate.crt")
+      leaf_cert = Path.join(tmp_dir, "leaf.crt")
+
+      valid_from = DateTime.add(DateTime.utc_now(), -86400, :second)
+      valid_to = DateTime.add(DateTime.utc_now(), 86400 * 365, :second)
+
+      create_csr(root_key, root_csr, "RSA Root CA")
+      create_self_signed_cert(root_key, root_csr, root_cert, valid_from, valid_to, serial: "1")
+
+      create_csr(intermediate_key, intermediate_csr, "RSA Intermediate CA")
+      create_ca_cert(
+        intermediate_key,
+        intermediate_csr,
+        root_cert,
+        root_key,
+        intermediate_cert,
+        valid_from,
+        valid_to
+      )
+
+      create_csr(leaf_key, leaf_csr, "RSA Leaf")
+      create_leaf_cert_with_piv_extensions(
+        leaf_key,
+        leaf_csr,
+        intermediate_cert,
+        intermediate_key,
+        leaf_cert,
+        valid_from,
+        valid_to,
+        serial: "3"
+      )
+
+      %{
+        root_der: pem_to_der(File.read!(root_cert)),
+        intermediate_der: pem_to_der(File.read!(intermediate_cert)),
+        leaf_der: pem_to_der(File.read!(leaf_cert))
+      }
+    after
+      File.rm_rf!(tmp_dir)
+    end
+  end
+
+  @doc """
   Generate a chain whose ROOT CA carries a pathLenConstraint of 0, so it may
   not issue any further CA certificates. The chain places an intermediate CA
   below it, which violates the constraint and must be rejected.
@@ -387,6 +526,112 @@ defmodule ZtlpGateway.AttestationTest.CertHelper do
     {:OTPTBSCertificate, _v, _sn, _sa, _iss, _val, _subj, spki, _iuid, _suid, _ext} = tbs
     {:OTPSubjectPublicKeyInfo, _alg, {:ECPoint, point}} = spki
     point
+  end
+
+  @doc """
+  Generate a chain whose LEAF carries an unknown CRITICAL extension
+  (OID 1.2.3.4.5.6.1), which the attestation validator must reject.
+  Returns %{root_der, intermediate_der, leaf_der}.
+  """
+  def generate_test_chain_with_critical_extension do
+    tmp_dir = Path.join(System.tmp_dir!(), "cert_helper_#{:erlang.unique_integer([:positive])}")
+    File.mkdir_p!(tmp_dir)
+
+    try do
+      root_key = Path.join(tmp_dir, "root.key")
+      intermediate_key = Path.join(tmp_dir, "intermediate.key")
+      leaf_key = Path.join(tmp_dir, "leaf.key")
+      generate_ec_key(root_key)
+      generate_ec_key(intermediate_key)
+      generate_ec_key(leaf_key)
+
+      root_csr = Path.join(tmp_dir, "root.csr")
+      intermediate_csr = Path.join(tmp_dir, "intermediate.csr")
+      leaf_csr = Path.join(tmp_dir, "leaf.csr")
+      root_cert = Path.join(tmp_dir, "root.crt")
+      intermediate_cert = Path.join(tmp_dir, "intermediate.crt")
+      leaf_cert = Path.join(tmp_dir, "leaf.crt")
+
+      valid_from = DateTime.add(DateTime.utc_now(), -86400, :second)
+      valid_to = DateTime.add(DateTime.utc_now(), 86400 * 365, :second)
+
+      create_csr(root_key, root_csr, "CritExt Root CA")
+      create_self_signed_cert(root_key, root_csr, root_cert, valid_from, valid_to, serial: "1")
+
+      create_csr(intermediate_key, intermediate_csr, "CritExt Intermediate CA")
+      create_ca_cert(
+        intermediate_key,
+        intermediate_csr,
+        root_cert,
+        root_key,
+        intermediate_cert,
+        valid_from,
+        valid_to
+      )
+
+      create_csr(leaf_key, leaf_csr, "CritExt Leaf")
+      create_leaf_cert_with_critical_extension(
+        leaf_key,
+        leaf_csr,
+        intermediate_cert,
+        intermediate_key,
+        leaf_cert,
+        valid_from,
+        valid_to
+      )
+
+      %{
+        root_der: pem_to_der(File.read!(root_cert)),
+        intermediate_der: pem_to_der(File.read!(intermediate_cert)),
+        leaf_der: pem_to_der(File.read!(leaf_cert))
+      }
+    after
+      File.rm_rf!(tmp_dir)
+    end
+  end
+
+  # Create a leaf certificate with an unknown CRITICAL extension.
+  defp create_leaf_cert_with_critical_extension(
+         _key_path,
+         csr_path,
+         parent_cert_path,
+         parent_key_path,
+         cert_path,
+         valid_from,
+         valid_to
+       ) do
+    days = abs(days_between(valid_from, valid_to))
+
+    ext_path = Path.join(Path.dirname(csr_path), "leaf_crit.cnf")
+
+    # Unknown critical extension: OID 1.2.3.4.5.6.1 with a DER NULL value.
+    File.write!(ext_path, """
+    basicConstraints=critical,CA:FALSE
+    1.2.3.4.5.6.1=critical,DER:0500
+    """)
+
+    {_output, 0} =
+      System.cmd("openssl", [
+        "x509",
+        "-req",
+        "-in",
+        csr_path,
+        "-CA",
+        parent_cert_path,
+        "-CAkey",
+        parent_key_path,
+        "-out",
+        cert_path,
+        "-days",
+        "#{days}",
+        "-set_serial",
+        "9",
+        "-extfile",
+        ext_path
+      ])
+
+    File.rm(ext_path)
+    :ok
   end
 
   # Create a self-signed Root CA with an explicit pathLenConstraint.
@@ -622,7 +867,7 @@ defmodule ZtlpGateway.AttestationTest.CertHelper do
     1.3.6.1.4.1.41482.3.3=ASN1:PRINTABLESTRING:5.4.3
     1.3.6.1.4.1.41482.3.7=ASN1:PRINTABLESTRING:12345678
     1.3.6.1.4.1.41482.3.8=DER:020101020102
-    1.3.6.1.4.1.41482.3.9=ASN1:INTEGER:1
+    1.3.6.1.4.1.41482.3.9=DER:01
     """)
 
     {_output, 0} =

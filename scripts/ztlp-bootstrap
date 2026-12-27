@@ -445,6 +445,46 @@ migrate_zone_secret() {
   migrate_hmac_secret "$ENVF" "$(zone_slug "$ZONE")" "$(zone_slug_legacy "$ZONE")"
   migrate_hmac_secret "$GDIR/.env" "$(zone_slug "$ZONE")" "$(zone_slug_legacy "$ZONE")"
 }
+
+# Greptile B-6 #6: migrate_zone_secret only rewrites the two .env files. The
+# running relay container still has the old compose environment, so the
+# gateway (now exporting the canonical var) gets rejected as ambiguous.
+# Ensure the relay compose carries the canonical var, then recreate the
+# NS/relay stack so the relay accepts the gateway before we restart it.
+relay_stack_secret() { # relay_stack_secret <slug>
+  local slug="$1" secret
+  secret="$(envget "$ENVF" "ZTLP_HMAC_SECRET_${slug}")"
+  [[ -n "$secret" ]] || return 0
+  envset "$ENVF" "ZTLP_HMAC_SECRET_${slug}" "$secret"
+  # Ensure the relay compose still points at the canonical var (idempotent).
+  # If an old install left the legacy var, replace it; otherwise add the canonical one.
+  local compose="$DIR/docker-compose.yml"
+  [[ -f "$compose" ]] || return 0
+  if grep -q "ZTLP_HMAC_SECRET_${slug}:" "$compose"; then
+    # Already present; nothing to do.
+    return 0
+  fi
+  # Replace the legacy var line with the canonical one (if present).
+  local legacy
+  legacy="$(zone_slug_legacy "$ZONE")"
+  if grep -q "ZTLP_HMAC_SECRET_${legacy}:" "$compose"; then
+    sed -i "s/ZTLP_HMAC_SECRET_${legacy}:/ZTLP_HMAC_SECRET_${slug}:/" "$compose"
+    sed -i "s/\\\${ZTLP_HMAC_SECRET_${legacy}}/\\\${ZTLP_HMAC_SECRET_${slug}}/g" "$compose"
+    log "relay compose: migrated ZTLP_HMAC_SECRET_${legacy} -> ZTLP_HMAC_SECRET_${slug}"
+  else
+    # Append the var to the relay environment block. (Simple; assumes one relay service.)
+    # Find the relay service's environment: line and insert after it.
+    awk -v slug="$slug" '
+      /^[[:space:]]+relay:/ { in_relay=1 }
+      in_relay && /^[[:space:]]+environment:/ { print; print "      ZTLP_HMAC_SECRET_" slug ": \"${ZTLP_HMAC_SECRET_" slug "}\""; in_relay=0; next }
+      { print }
+    ' "$compose" > "$compose.tmp" && mv "$compose.tmp" "$compose"
+    log "relay compose: added ZTLP_HMAC_SECRET_${slug}"
+  fi
+  # Recreate the NS/relay stack so the running relay picks up the new env.
+  ( cd "$DIR" && docker compose up -d --force-recreate ) >/dev/null 2>&1 || true
+}
+
 case "$MODE" in
   mint)
     load_state; ask DEVICE_NAME "Device name for this token" "laptop"
@@ -452,6 +492,7 @@ case "$MODE" in
   admin-device)
     load_state; [[ "$ADMIN" == y ]] || die "the admin panel is not installed here"
     migrate_zone_secret
+    relay_stack_secret "$(zone_slug "$ZONE")"
     [[ "$ADMIN_DEVICE" =~ ^[0-9a-fA-F]{64}=[a-z0-9][a-z0-9._-]*$ ]] || die "expected <64-hex static_public_key>=<panel username>"
     key="$(printf '%s' "${ADMIN_DEVICE%%=*}" | tr 'A-F' 'a-f')"; ADMIN_DEVICE="${key}=${ADMIN_DEVICE#*=}"
     map_device "$key" "${ADMIN_DEVICE#*=}"
@@ -469,6 +510,7 @@ case "$MODE" in
   unlink)
     load_state; [[ "$ADMIN" == y ]] || die "the admin panel is not installed here"
     migrate_zone_secret
+    relay_stack_secret "$(zone_slug "$ZONE")"
     key="$UNLINK"
     if [[ ! "$key" =~ ^[0-9a-f]{64}$ ]]; then
       d="${UNLINK%".${ZONE}"}"
@@ -488,6 +530,7 @@ case "$MODE" in
   link-admin)
     load_state; [[ "$ADMIN" == y ]] || die "the admin panel is not installed here"
     migrate_zone_secret
+    relay_stack_secret "$(zone_slug "$ZONE")"
     ask DEVICE_NAME "Enrolled device name (as given to ztlp setup --name)" "${ADMIN_USER}-laptop"
     ask ADMIN_USER "Panel username" "${ADMIN_USER:-admin}"
     ask ADMIN_NAME "Full name (used only if the panel is not claimed yet)" "$ADMIN_USER"

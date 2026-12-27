@@ -70,10 +70,7 @@ defmodule ZtlpRelay.RelayRegistry do
       relay_info[:status] || :active
     }
 
-    if :ets.whereis(@table_name) != :undefined do
-      :ets.insert(@table_name, entry)
-    end
-
+    :ets.insert(@table_name, entry)
     :ok
   end
 
@@ -82,10 +79,7 @@ defmodule ZtlpRelay.RelayRegistry do
   """
   @spec unregister(binary()) :: :ok
   def unregister(node_id) do
-    if :ets.whereis(@table_name) != :undefined do
-      :ets.delete(@table_name, node_id)
-    end
-
+    :ets.delete(@table_name, node_id)
     :ok
   end
 

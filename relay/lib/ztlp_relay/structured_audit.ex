@@ -67,10 +67,26 @@ defmodule ZtlpRelay.StructuredAudit do
   def audit(event_type, severity, opts \\ []) do
     event = build_event(event_type, severity, opts)
 
-    with :ok <- validate_event(event),
-         :ok <- emit_to_file(event),
-         :ok <- emit_to_logger(event) do
-      :ok
+    # Comment #4: Attempt both destinations independently and return any errors afterward.
+    # File errors should not skip Logger, and Logger errors should not skip file.
+    # Validate first - if invalid, return error before attempting sinks.
+    with :ok <- validate_event(event) do
+      file_result = emit_to_file(event)
+      logger_result = emit_to_logger(event)
+
+      case {file_result, logger_result} do
+        {:ok, :ok} ->
+          :ok
+
+        {{:error, file_err}, :ok} ->
+          {:error, file_err}
+
+        {:ok, {:error, logger_err}} ->
+          {:error, logger_err}
+
+        {{:error, file_err}, {:error, logger_err}} ->
+          {:error, "file: #{file_err}; logger: #{logger_err}"}
+      end
     end
   end
 
@@ -175,11 +191,13 @@ defmodule ZtlpRelay.StructuredAudit do
     |> IO.iodata_to_binary()
   end
 
+  # Comment #1/#5: Check Unicode codepoints rather than matching graphemes as single bytes.
+  # Use String.to_charlist/1 and reject c < 0x20 or c in 0x7F..0x9F (DEL + C1 control chars).
   defp has_control_chars?(nil), do: false
 
   defp has_control_chars?(str) when is_binary(str) do
-    String.contains?(str, ["\n", "\r", "\t", <<0>>]) ||
-      Enum.any?(String.graphemes(str), fn <<c>> -> c < 32 and c not in [9, 10, 13] end)
+    String.to_charlist(str)
+    |> Enum.any?(fn c -> c < 0x20 or (c >= 0x7F and c <= 0x9F) end)
   end
 
   defp has_control_chars?(_), do: false
@@ -202,7 +220,7 @@ defmodule ZtlpRelay.StructuredAudit do
   end
 
   @doc false
-  # Minimal JSON encoder — matches ZtlpGateway.AuditCollector.json_encode
+  # Minimal JSON encoder — matches ZtlpRelay.AuditCollector.json_encode
   def encode_json(nil), do: "null"
   def encode_json(true), do: "true"
   def encode_json(false), do: "false"
@@ -210,6 +228,7 @@ defmodule ZtlpRelay.StructuredAudit do
   def encode_json(n) when is_float(n), do: Float.to_string(n)
   def encode_json(a) when is_atom(a), do: encode_json(Atom.to_string(a))
 
+  # Comment #2/#6: Escape all JSON control characters (U+0000–U+001F), including nested values and keys.
   def encode_json(s) when is_binary(s) do
     escaped =
       s
@@ -218,11 +237,15 @@ defmodule ZtlpRelay.StructuredAudit do
       |> String.replace("\n", "\\n")
       |> String.replace("\r", "\\r")
       |> String.replace("\t", "\\t")
+      |> escape_control_chars()
 
     "\"" <> escaped <> "\""
   end
 
-  def encode_json(map) when is_map(map) do
+  # Comment #7: Exclude structs from the generic map encoder.
+  # A struct without an Enumerable implementation matches this map clause, then raises in Enum.map.
+  # Guard with `not is_struct(map)` so structs reach the existing encode_json(other) fallback.
+  def encode_json(map) when is_map(map) and not is_struct(map) do
     pairs =
       map
       |> Enum.map(fn {k, v} ->
@@ -240,4 +263,22 @@ defmodule ZtlpRelay.StructuredAudit do
   end
 
   def encode_json(other), do: encode_json(inspect(other))
+
+  # Helper: escape all U+0000–U+001F control characters that aren't already handled
+  defp escape_control_chars(str) do
+    # Split into codepoints and escape any that are < 0x20 (except those already handled above)
+    str
+    |> String.to_charlist()
+    |> Enum.map(fn c ->
+      cond do
+        c < 0x20 and c != ?\n and c != ?\r and c != ?\t ->
+          # Escape as \uXXXX for other control chars
+          :io_lib.format("\\u~4.16.0B", [c]) |> IO.iodata_to_binary()
+
+        true ->
+          <<c>>
+      end
+    end)
+    |> IO.iodata_to_binary()
+  end
 end

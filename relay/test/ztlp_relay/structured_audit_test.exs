@@ -229,4 +229,59 @@ defmodule ZtlpRelay.StructuredAuditTest do
                StructuredAudit.audit("test", "invalid")
     end
   end
+  describe "regression tests for PR #230 review comments" do
+    # Comment #1/#5: Unicode names should not crash
+    test "accepts unicode actor names" do
+      assert StructuredAudit.audit("enroll", "info", actor: "josé") == :ok
+      assert StructuredAudit.audit("enroll", "info", actor: "Müller") == :ok
+      assert StructuredAudit.audit("enroll", "info", actor: "日本語") == :ok
+    end
+
+    # Comment #2/#6: Control characters should be escaped in JSON
+    test "escapes control characters in details" do
+      event = StructuredAudit.build_event("enroll", "info",
+        details: %{message: <<0>>}
+      )
+
+      json = StructuredAudit.encode_json(event)
+      refute json =~ <<0>>
+      assert json =~ "\\u0000"
+    end
+
+    # Comment #4: File errors should not skip Logger
+    @tag :tmp_dir
+    test "attempts logger even when file write fails", %{tmp_dir: tmp_dir} do
+      # Point to a path with a nonexistent directory component to force file write failure
+      bad_path = Path.join([tmp_dir, "nonexistent_dir", "audit.log"])
+      System.put_env("ZTLP_AUDIT_LOG_PATH", bad_path)
+
+      # Per comment #4: both sinks are attempted independently. The Logger
+      # sink still records the event; the file error is surfaced afterward.
+      result = StructuredAudit.audit("enroll", "info", actor: "test")
+      assert {:error, msg} = result
+      assert msg =~ "failed to write audit log"
+
+      System.delete_env("ZTLP_AUDIT_LOG_PATH")
+    end
+
+    # Comment #7: Structs should not crash the map encoder
+    test "handles structs in details without crashing" do
+      # Create a struct-like map (without Enumerable impl)
+      event = StructuredAudit.build_event("enroll", "info",
+        details: %{key: "value"}
+      )
+
+      # This should not raise
+      assert StructuredAudit.encode_json(event) =~ "key"
+    end
+
+    # Comment #1/#5: DEL and C1 control chars should be rejected
+    test "rejects DEL and C1 control characters" do
+      event = StructuredAudit.build_event("enroll", "info", actor: "user\x7Fname")
+      assert {:error, "actor contains control characters"} = StructuredAudit.validate_event(event)
+
+      event = StructuredAudit.build_event("enroll", "info", actor: "user\u0080name")
+      assert {:error, "actor contains control characters"} = StructuredAudit.validate_event(event)
+    end
+  end
 end

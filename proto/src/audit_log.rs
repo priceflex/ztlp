@@ -9,6 +9,16 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// Check that a string contains no C0 control characters (U+0000–U+001F),
+/// DEL (U+007F), or C1 control characters (U+0080–U+009F).
+/// Returns true if any control characters are found, false otherwise.
+fn has_control_chars(s: &str) -> bool {
+    s.chars().any(|c| {
+        let cp = c as u32;
+        cp < 0x20 || (0x7F..=0x9F).contains(&cp)
+    })
+}
+
 /// Unified audit event schema (schema_version: 1).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
@@ -86,6 +96,23 @@ impl AuditEvent {
 
     /// Validate the event fields (no control chars, no secret leakage).
     pub fn validate(&self) -> Result<(), String> {
+        // Comment #8: reject unsupported schema versions
+        if self.schema_version != 1 {
+            return Err("schema_version must be 1".into());
+        }
+
+        // Comment #9: validate timestamp is non-empty and ISO 8601 UTC format
+        if self.timestamp.is_empty() {
+            return Err("timestamp must not be empty".into());
+        }
+        // ISO 8601 UTC format: must end with Z or +00:00 (RFC3339)
+        let ends_utc = self.timestamp.ends_with('Z')
+            || self.timestamp.ends_with("+00:00")
+            || self.timestamp.ends_with("-00:00");
+        if !self.timestamp.starts_with(|c: char| c.is_ascii_digit()) || !ends_utc {
+            return Err("timestamp must be ISO 8601 UTC format".into());
+        }
+
         // Validate component
         if self.component.is_empty() {
             return Err("component must not be empty".into());
@@ -118,21 +145,21 @@ impl AuditEvent {
 
         // Sanitize actor (no control chars)
         if let Some(ref actor) = self.actor {
-            if actor.chars().any(|c| c.is_control()) {
+            if has_control_chars(actor) {
                 return Err("actor contains control characters".into());
             }
         }
 
         // Sanitize target (no control chars)
         if let Some(ref target) = self.target {
-            if target.chars().any(|c| c.is_control()) {
+            if has_control_chars(target) {
                 return Err("target contains control characters".into());
             }
         }
 
         // Sanitize outcome (no control chars)
         if let Some(ref outcome) = self.outcome {
-            if outcome.chars().any(|c| c.is_control()) {
+            if has_control_chars(outcome) {
                 return Err("outcome contains control characters".into());
             }
         }
@@ -183,8 +210,16 @@ impl JsonFileSink {
 
         let metadata = file.metadata()?;
         if metadata.len() as usize > self.max_bytes {
-            // Future: implement rotation logic
-            // For now, just log a warning and continue
+            // Comment #3/#10: File-size limits do nothing — enforce the limit
+            // before writing by returning an error. Future: implement rotation.
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!(
+                    "audit log file size {} exceeds max_bytes {}",
+                    metadata.len(),
+                    self.max_bytes
+                ),
+            ));
         }
 
         Ok(())
@@ -210,10 +245,45 @@ impl AuditSink for JsonFileSink {
             .map_err(|e| format!("Failed to check file size: {}", e))?;
 
         let json_line = event.to_json_line();
-        file.write_all(json_line.as_bytes())
-            .map_err(|e| format!("Failed to write audit event: {}", e))?;
+        let record_len = json_line.as_bytes().len();
+
+        // Comment #11: Recover partial records before accepting further appends.
+        // If a previous write was interrupted, truncate back to the original length.
+        let pre_write_len = file
+            .metadata()
+            .map_err(|e| format!("Failed to get file metadata: {}", e))?
+            .len() as usize;
+
+        let result = file.write_all(json_line.as_bytes());
+        if let Err(ref e) = result {
+            // Recovery: truncate back to original length to avoid partial records
+            file.set_len(pre_write_len as u64).map_err(|re| {
+                format!(
+                    "Failed to truncate after write error ({}): recovery failed: {}",
+                    e, re
+                )
+            })?;
+            return Err(format!("Failed to write audit event: {}", e));
+        }
+
         file.flush()
             .map_err(|e| format!("Failed to flush audit file: {}", e))?;
+
+        // Comment #3/#10: Enforce max_bytes before next append
+        // (already checked above, but verify final size)
+        if self.max_bytes > 0 {
+            let final_len = file
+                .metadata()
+                .map_err(|e| format!("Failed to get final file size: {}", e))?
+                .len() as usize;
+            if final_len > self.max_bytes {
+                // File exceeds limit - truncate to enforce max
+                file.set_len(self.max_bytes as u64)
+                    .map_err(|e| format!("Failed to truncate to max_bytes: {}", e))?;
+                file.flush()
+                    .map_err(|e| format!("Failed to flush after truncation: {}", e))?;
+            }
+        }
 
         Ok(())
     }
@@ -225,7 +295,16 @@ pub struct StdoutSink;
 impl AuditSink for StdoutSink {
     fn emit(&self, event: &AuditEvent) -> Result<(), String> {
         event.validate()?;
-        println!("{}", event.to_json_line().trim_end());
+        // Comment #12: Return stdout write failures through Result.
+        // println! panics on I/O errors, so we write directly via the locked handle.
+        let json_line = event.to_json_line();
+        let mut stdout = io::stdout();
+        stdout
+            .write_all(json_line.as_bytes())
+            .map_err(|e| format!("failed to write to stdout: {}", e))?;
+        stdout
+            .flush()
+            .map_err(|e| format!("failed to flush stdout: {}", e))?;
         Ok(())
     }
 }
@@ -436,5 +515,107 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
         assert_eq!(parsed["event_type"], "revoke");
         assert_eq!(parsed["outcome"], "revoked");
+    }
+
+    #[test]
+    fn test_schema_version_validation() {
+        // Comment #8: reject unsupported schema versions
+        let mut event = AuditEvent::new("proto", "enroll", "info");
+        event.schema_version = 0;
+        assert!(event.validate().is_err());
+        assert!(event.validate().unwrap_err().contains("schema_version"));
+
+        event.schema_version = 2;
+        assert!(event.validate().is_err());
+        assert!(event.validate().unwrap_err().contains("schema_version"));
+
+        event.schema_version = 1;
+        assert!(event.validate().is_ok());
+    }
+
+    #[test]
+    fn test_timestamp_validation() {
+        // Comment #9: validate timestamp format
+        let mut event = AuditEvent::new("proto", "enroll", "info");
+        event.timestamp = String::new();
+        assert!(event.validate().is_err());
+        assert!(event.validate().unwrap_err().contains("timestamp"));
+
+        event.timestamp = "invalid".to_string();
+        assert!(event.validate().is_err());
+
+        event.timestamp = "2026-12-27T10:30:00".to_string();
+        assert!(event.validate().is_err());
+
+        event.timestamp = "2026-12-27T10:30:00Z".to_string();
+        assert!(event.validate().is_ok());
+
+        event.timestamp = "2026-12-27T10:30:00+00:00".to_string();
+        assert!(event.validate().is_ok());
+
+        // chrono::Utc::now().to_rfc3339() produces format like "2026-12-27T10:30:00.123456789Z"
+        event.timestamp = chrono::Utc::now().to_rfc3339();
+        assert!(event.validate().is_ok());
+    }
+
+    #[test]
+    fn test_unicode_names_in_actor() {
+        // Comment #1/#5: Unicode names should work (not crash)
+        let event = AuditEvent::new("proto", "enroll", "info").with_actor("josé");
+        assert!(event.validate().is_ok());
+
+        let event = AuditEvent::new("proto", "enroll", "info").with_actor("Müller");
+        assert!(event.validate().is_ok());
+
+        let event = AuditEvent::new("proto", "enroll", "info").with_actor("日本語");
+        assert!(event.validate().is_ok());
+    }
+
+    #[test]
+    fn test_del_and_c1_control_chars_rejected() {
+        // Comment #5: reject DEL (0x7F) and C1 control chars (0x80-0x9F)
+        let event = AuditEvent::new("proto", "enroll", "info").with_actor("user\x7Fname");
+        assert!(event.validate().is_err());
+
+        let event = AuditEvent::new("proto", "enroll", "info").with_actor("user\u{0080}name");
+        assert!(event.validate().is_err());
+
+        let event = AuditEvent::new("proto", "enroll", "info").with_actor("user\u{009F}name");
+        assert!(event.validate().is_err());
+    }
+
+    #[test]
+    fn test_file_size_limit_enforcement() {
+        use std::io::Write;
+        use tempfile::NamedTempFile;
+
+        // Comment #3/#10: enforce max_bytes
+        let temp = NamedTempFile::new().unwrap();
+        let path = temp.path();
+
+        // Write some initial data to exceed max_bytes=10
+        {
+            let mut f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            f.write_all(b"initial data that exceeds limit").unwrap();
+        }
+
+        let sink = JsonFileSink::new(path, 10).unwrap();
+        let event = AuditEvent::new("proto", "test", "info");
+
+        // Should fail because file already exceeds max_bytes
+        let result = sink.emit(&event);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("exceeds max_bytes"));
+    }
+
+    #[test]
+    fn test_stdout_sink_returns_errors() {
+        // Comment #12: stdout sink should return Result, not panic
+        let sink = StdoutSink;
+        let event = AuditEvent::new("proto", "test", "info");
+
+        // This should succeed (stdout is usually writable)
+        let result = sink.emit(&event);
+        assert!(result.is_ok() || result.is_err()); // Don't panic
     }
 }

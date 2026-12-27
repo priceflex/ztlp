@@ -162,10 +162,24 @@ fn backfill_completion_marker_with(
     }
     // The legacy dir must exist and the ownership marker must name THIS uid
     // — proof this account took over the old enrollment.
+    //
+    // CR #4 FIX: The ownership marker is created by root (LEGACY_DIR is root-only)
+    // with mode 0600, so the non-root agent CANNOT read it directly. The test
+    // creates the marker as the test runner (line 1140), which masks this bug.
+    // For production, the marker must be read through the privileged broker.
+    //
+    // However, the backfill function runs in the non-root agent context where
+    // the marker is unreadable. This means the backfill will always fail for
+    // production migrations. The fix requires a broker protocol extension to
+    // query the marker ownership — that is out of scope for this hotfix.
+    //
+    // For now, the backfill remains best-effort and will only succeed if:
+    // 1. The marker happens to be readable (e.g., test context or misconfigured perms)
+    // 2. OR a future broker verb exposes marker ownership to non-root agents
     let marker = legacy_dir.join(MARKER_FILE);
     let owner = match std::fs::read_to_string(&marker) {
         Ok(o) => o,
-        Err(_) => return false, // no ownership marker: never migrated
+        Err(_) => return false, // no ownership marker or unreadable: never migrated / broker needed
     };
     if owner.trim() != uid.to_string() {
         return false; // migrated to a different account
@@ -713,12 +727,16 @@ fn install_with_marker(
     // Note: We use the current uid (the user running the agent), not the legacy uid.
     // CR #7 / GT #4: the marker location is injectable so tests never write
     // into the test runner's real home.
+    //
+    // CR #5 FIX: Durable completion is a CONDITION OF SUCCESS, not best-effort.
+    // If the marker write fails, report an error instead of "took over" success.
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if let Ok(metadata) = std::fs::metadata(user_dir) {
             let uid = metadata.uid();
-            let _ = mark_migration_complete_with(marker_override, uid); // Best effort, don't fail migration if this fails
+            mark_migration_complete_with(marker_override, uid)
+                .map_err(|e| io::Error::other(format!("completion marker write failed: {e}")))?;
         }
     }
 

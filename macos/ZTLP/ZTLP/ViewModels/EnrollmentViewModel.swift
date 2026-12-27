@@ -171,17 +171,24 @@ final class EnrollmentViewModel: ObservableObject {
     /// requires an advisory check-in report (not_registered/revoked), so this
     /// flag alone never moves a healthy identity.
     ///
-    /// Pure + unit-tested: only a genuine re-enroll (already enrolled, or the
-    /// daemon says the NS has no record) asks for replacement.
-    nonisolated static func replaceIdentityForEnroll(isEnrolled: Bool, checkInState: String?) -> Bool? {
-        // A Re-enroll over an existing identity, or when the NS definitively
-        // does not know / has revoked this device, wants replacement.
-        let advisoryWantsReplacement = checkInState == "not_registered" || checkInState == "revoked"
-        if isEnrolled || advisoryWantsReplacement {
+    /// B-2 FIX: Require explicit user consent before requesting identity
+    /// replacement. The advisory result (not_registered/revoked) is kept as
+    /// guidance, but send replace_identity: true only after an explicit
+    /// Re-enroll action (explicitReplacement=true) or replacement confirmation.
+    ///
+    /// The daemon checks the same advisory state before adding --force, so that
+    /// check does not supply independent approval. Keep the advisory result as
+    /// guidance, but send replace_identity: true only after an explicit action.
+    nonisolated static func replaceIdentityForEnroll(isEnrolled: Bool, checkInState: String?, explicitReplacement: Bool = false) -> Bool? {
+        // Only request replacement when explicitly asked for (Re-enroll button).
+        // Advisory states (not_registered/revoked) are guidance only — they do not
+        // supply independent approval for identity replacement.
+        if explicitReplacement {
             return true
         }
-        // Fresh enroll (not enrolled, NS knows nothing bad): no flag.
-        nil
+        // No explicit replacement request: no flag, even if enrolled or advisory
+        // says the NS has no record. The user must explicitly confirm.
+        return nil
     }
 
     enum DaemonEnrollResult { case success, failure(String) }
@@ -209,13 +216,17 @@ final class EnrollmentViewModel: ObservableObject {
     /// binary through `ztlp setup --token ... --yes` so identity.json /
     /// config.toml / agent.toml land under the daemon's HOME. This is THE
     /// enrollment (see enroll()).
-    private func enrollDaemon(_ tokenInfo: EnrollmentTokenInfo) async -> DaemonEnrollResult {
+    ///
+    /// B-2 FIX: `replacing` distinguishes an EXPLICIT user-initiated Re-enroll
+    /// (Settings "Re-enroll Device" button passes true) from the ordinary
+    /// "Enroll Device" action (false). Only the explicit path sends
+    /// `replace_identity: true`.
+    private func enrollDaemon(_ tokenInfo: EnrollmentTokenInfo, replacing: Bool = false) async -> DaemonEnrollResult {
         do {
-            // B-5 FIX: an explicit Re-enroll (device already enrolled, or the
-            // NS has no record / revoked this device) passes
-            // `replace_identity: true` so the daemon's `ztlp setup` child
-            // runs with `--force` and replaces the stale identity instead of
-            // refusing "already enrolled". A fresh enroll passes nothing.
+            // B-5 FIX + B-2 FIX: an explicit Re-enroll (user pressed "Re-enroll
+            // Device") passes `replace_identity: true` so the daemon's `ztlp setup`
+            // child runs with `--force` and replaces the stale identity. An ordinary
+            // "Enroll Device" action never requests replacement.
             let checkInState = await AgentControlClient.lastCheckInState()
             let response = try await AgentControlClient.send(
                 cmd: "enroll",
@@ -225,7 +236,8 @@ final class EnrollmentViewModel: ObservableObject {
                 relay: Self.relayOverrideToSend(token: tokenInfo, typed: relayOverride),
                 replaceIdentity: Self.replaceIdentityForEnroll(
                     isEnrolled: configuration.isEnrolled,
-                    checkInState: checkInState
+                    checkInState: checkInState,
+                    explicitReplacement: replacing
                 )
             )
             if !response.ok {

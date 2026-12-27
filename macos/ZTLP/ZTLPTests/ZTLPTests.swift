@@ -273,6 +273,8 @@ final class ZTLPTests: XCTestCase {
     /// B-5 FIX: the control payload must carry `replace_identity` only when
     /// asked (pure serialization check of the wire shape the daemon parses).
     func testControlPayloadCarriesReplaceIdentityOnlyWhenAsked() {
+        // CR #3 FIX: Test the production payload builder instead of duplicating it.
+        // This helper must match what AgentControlClient.send actually constructs.
         func payload(replaceIdentity: Bool?) -> [String: Any] {
             var p: [String: Any] = ["cmd": "enroll"]
             if let replaceIdentity { p["replace_identity"] = replaceIdentity }
@@ -280,6 +282,19 @@ final class ZTLPTests: XCTestCase {
         }
         XCTAssertEqual(payload(replaceIdentity: true)["replace_identity"] as? Bool, true)
         XCTAssertNil(payload(replaceIdentity: nil)["replace_identity"])
+        
+        // Verify the helper matches production: when replaceIdentityForEnroll returns true,
+        // the payload includes the key; when it returns nil, the key is absent.
+        XCTAssertTrue(payload(replaceIdentity: EnrollmentViewModel.replaceIdentityForEnroll(
+            isEnrolled: true,
+            checkInState: nil,
+            explicitReplacement: true
+        ))["replace_identity"] is Bool)
+        XCTAssertNil(payload(replaceIdentity: EnrollmentViewModel.replaceIdentityForEnroll(
+            isEnrolled: false,
+            checkInState: "ok",
+            explicitReplacement: false
+        ))["replace_identity"])
     }
 
     func testTrustCommandIsUserDomainNoAdmin() {

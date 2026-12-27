@@ -2744,7 +2744,12 @@ mod tests {
     #[allow(unsafe_code)] // libc::mkfifo; crate is otherwise deny(unsafe_code)
     fn fifo_config_path_does_not_block_the_read() {
         let tmp = tempfile::tempdir().unwrap();
-        let fifo = tmp.path().join("agent.toml");
+        let home = tmp.path().to_path_buf();
+        let ztlp_dir = home.join(".ztlp");
+        std::fs::create_dir_all(&ztlp_dir).unwrap();
+        // CR #6 FIX: create the FIFO at the path the authorizer reads:
+        // <home>/.ztlp/agent.toml, not just <tmp>/agent.toml
+        let fifo = ztlp_dir.join("agent.toml");
         // mkfifo via libc (std has no fifo API).
         let c_path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
         // SAFETY: libc mkfifo with a valid C string path.
@@ -2761,7 +2766,6 @@ mod tests {
             "the bounded read must not block on a FIFO (took {elapsed:?})"
         );
         // And the authorizer denies when the config is a FIFO.
-        let home = tmp.path().to_path_buf();
         let authorizer = default_enrolled_authorizer_with(move |_uid| Some(home.clone()));
         assert!(
             !authorizer(501, "app.victim.ztlp"),

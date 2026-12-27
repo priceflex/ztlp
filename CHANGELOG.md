@@ -10,7 +10,7 @@
   - `ADM-2B`: CSV bulk user import and ActionMailer enrollment invitations.
   - `ADM-3A`: Agent fleet check-in (`POST /api/v1/devices/:node_id/checkin`) with monotonic replay protection, online/offline status, and version drift tracking.
   - `ADM-3B`: Signed device policy pull (`policy_pull.rs`, Ed25519 envelope verification, IPv6-aware async relay bind).
-  - `ADM-4`: IdP directory sync (Entra ID and Google Workspace) and per-resource ACL management UI/models (rendered as policy comments; gateway enforcement pending).
+  - `ADM-4`: IdP directory sync (Entra ID and Google Workspace) and per-resource ACL data model (rendered as policy comments; admin UI and gateway enforcement pending).
 - **Relay, Gateway & Hardware Security (PRs #223, #225, #226, #227, #230, #231, #233):**
   - `GW-RELOAD`: Live gateway policy hot-reload without restart.
   - `ADM-143`: Relay-side HELLO sender/zone pre-check and gateway/client-route replay caches that survive `UdpListener` restarts.

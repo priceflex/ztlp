@@ -3,6 +3,19 @@
 require "active_support/core_ext/integer/time"
 
 Rails.application.configure do
+  # ADM-2B: enrollment invitation emails. SMTP_ADDRESS configures the delivery
+  # seam; when it is unset EnrollmentMailer.configured? is false and the
+  # controller no-ops with a flash warning instead of raising.
+  config.action_mailer.delivery_method = :smtp
+  config.action_mailer.smtp_settings = {
+    address: ENV.fetch("SMTP_ADDRESS", nil).to_s.split(":").first,
+    port: Integer(ENV.fetch("SMTP_PORT", "587")),
+    user_name: ENV.fetch("SMTP_USER_NAME", nil),
+    password: ENV.fetch("SMTP_PASSWORD", nil),
+    authentication: :plain,
+    enable_starttls_auto: true
+  }.compact_blank
+  config.action_mailer.default_url_options = { host: ENV.fetch("ZTLP_PANEL_PUBLIC_HOST", "localhost") }
   # Settings specified here will take precedence over those in config/application.rb.
 
   # Code is not reloaded between requests.

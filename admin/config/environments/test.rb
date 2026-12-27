@@ -9,6 +9,11 @@ require "active_support/core_ext/integer/time"
 
 Rails.application.configure do
   config.hosts.clear
+
+  # ADM-2B: enrollment invitation emails. The test framework swaps the
+  # delivery method for :test (ActionMailer::Base.deliveries); this only
+  # pins the URL host used in invitation links.
+  config.action_mailer.default_url_options = { host: "test.host" }
   # Settings specified here will take precedence over those in config/application.rb.
 
   # While tests run files are not watched, reloading is not necessary.

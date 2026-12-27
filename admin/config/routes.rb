@@ -64,6 +64,11 @@ Rails.application.routes.draw do
       post :revoke
       post :adopt_device
     end
+    collection do
+      get "import", to: "imports#new", as: :import_users
+      post "import", to: "imports#preview"
+      post "import/commit", to: "imports#create", as: :commit_users_import
+    end
   end
 
   # Slice 8: Devices directory (read side 8a; revoke 8b; assign_owner 8c).

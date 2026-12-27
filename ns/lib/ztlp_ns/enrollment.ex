@@ -356,20 +356,43 @@ defmodule ZtlpNs.Enrollment do
   Returns the response binary (0x08 + status + optional config).
   """
   @spec process_enroll(binary()) :: binary()
+  # B-4 (v0.42+): full format with signing key + assurance + key_source
+  def process_enroll(
+        <<token_len::16, token_bin::binary-size(token_len), pubkey::binary-size(32),
+          node_id::binary-size(16), name_len::16, name::binary-size(name_len), addr_len::16,
+          addr::binary-size(addr_len), 32::16, signing_pubkey::binary-size(32),
+          ass_len::16, assurance::binary-size(ass_len),
+          ks_len::16, key_source::binary-size(ks_len)>>
+      ) do
+    do_process_enroll(token_bin, pubkey, node_id, name, addr, signing_pubkey, assurance, key_source)
+  end
+
+  # B-4: signing key + assurance only (no key_source)
+  def process_enroll(
+        <<token_len::16, token_bin::binary-size(token_len), pubkey::binary-size(32),
+          node_id::binary-size(16), name_len::16, name::binary-size(name_len), addr_len::16,
+          addr::binary-size(addr_len), 32::16, signing_pubkey::binary-size(32),
+          ass_len::16, assurance::binary-size(ass_len)>>
+      ) do
+    do_process_enroll(token_bin, pubkey, node_id, name, addr, signing_pubkey, assurance, nil)
+  end
+
+  # v0.35.19: signing key only (no assurance/key_source)
   def process_enroll(
         <<token_len::16, token_bin::binary-size(token_len), pubkey::binary-size(32),
           node_id::binary-size(16), name_len::16, name::binary-size(name_len), addr_len::16,
           addr::binary-size(addr_len), 32::16, signing_pubkey::binary-size(32)>>
       ) do
-    do_process_enroll(token_bin, pubkey, node_id, name, addr, signing_pubkey)
+    do_process_enroll(token_bin, pubkey, node_id, name, addr, signing_pubkey, nil, nil)
   end
 
+  # Pre-v0.35.19: no signing key, no assurance/key_source
   def process_enroll(
         <<token_len::16, token_bin::binary-size(token_len), pubkey::binary-size(32),
           node_id::binary-size(16), name_len::16, name::binary-size(name_len), addr_len::16,
           addr::binary-size(addr_len)>>
       ) do
-    do_process_enroll(token_bin, pubkey, node_id, name, addr, nil)
+    do_process_enroll(token_bin, pubkey, node_id, name, addr, nil, nil, nil)
   end
 
   # Catch-all for malformed requests (including a signing-key extension that
@@ -399,7 +422,7 @@ defmodule ZtlpNs.Enrollment do
     :persistent_term.get(@pause_key, false) == true or ZtlpNs.Cluster.has_pending_usage?()
   end
 
-  defp do_process_enroll(token_bin, pubkey, node_id, name, addr, signing_pubkey) do
+  defp do_process_enroll(token_bin, pubkey, node_id, name, addr, signing_pubkey, assurance, key_source) do
     if enrollments_paused?() do
       <<0x08, 0x07>>
     else
@@ -410,12 +433,12 @@ defmodule ZtlpNs.Enrollment do
           <<0x08, 0x06>>
 
         secret ->
-          do_process_enroll_with_secret(secret, token_bin, pubkey, node_id, name, addr, signing_pubkey)
+          do_process_enroll_with_secret(secret, token_bin, pubkey, node_id, name, addr, signing_pubkey, assurance, key_source)
       end
     end
   end
 
-  defp do_process_enroll_with_secret(secret, token_bin, pubkey, node_id, name, addr, signing_pubkey) do
+  defp do_process_enroll_with_secret(secret, token_bin, pubkey, node_id, name, addr, signing_pubkey, assurance, key_source) do
     case secret do
 
       secret ->
@@ -427,7 +450,10 @@ defmodule ZtlpNs.Enrollment do
 
           {:ok, token} ->
             addr_str = if byte_size(addr) > 0, do: addr, else: nil
-            register_device(token, pubkey, node_id, name, addr_str, signing_pubkey)
+            # B-4: normalize assurance/key_source to allowed vocabulary before storing
+            assurance_str = if assurance, do: normalize_assurance(assurance), else: nil
+            key_source_str = if key_source, do: normalize_key_source(key_source), else: nil
+            register_device(token, pubkey, node_id, name, addr_str, signing_pubkey, assurance_str, key_source_str)
 
           {:error, :expired} ->
             <<0x08, 0x01>>
@@ -930,7 +956,7 @@ defmodule ZtlpNs.Enrollment do
   # validation and the taken-name check happen before reserve_usage/1 under the
   # per-name lock, mirroring register_gateway/4 so refused attempts never burn
   # a token use and concurrent ENROLLs for the same name cannot race.
-  defp register_device(token, pubkey, node_id, name, addr_str, signing_pubkey) do
+  defp register_device(token, pubkey, node_id, name, addr_str, signing_pubkey, assurance, key_source) do
     cond do
       not String.valid?(name) or ZtlpNs.NameValidator.validate(name) != :ok ->
         <<0x08, 0x06>>
@@ -940,7 +966,7 @@ defmodule ZtlpNs.Enrollment do
 
       true ->
         with_reservation_lock(name, fn ->
-          reserve_device(token, pubkey, node_id, name, addr_str, signing_pubkey)
+          reserve_device(token, pubkey, node_id, name, addr_str, signing_pubkey, assurance, key_source)
         end)
     end
   end
@@ -951,7 +977,7 @@ defmodule ZtlpNs.Enrollment do
     String.ends_with?(canonical_name, ".#{canonical_zone}") or canonical_name == canonical_zone
   end
 
-  defp reserve_device(token, pubkey, node_id, name, addr_str, signing_pubkey) do
+  defp reserve_device(token, pubkey, node_id, name, addr_str, signing_pubkey, assurance, key_source) do
     # Check if name is already taken
     case Store.lookup(name, :key) do
       {:ok, existing_record} ->
@@ -974,7 +1000,7 @@ defmodule ZtlpNs.Enrollment do
       :not_found ->
         case reserve_usage(token) do
           :ok ->
-            do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, nil)
+            do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, nil, assurance, key_source)
 
           {:error, :expired} ->
             <<0x08, 0x01>>
@@ -987,7 +1013,7 @@ defmodule ZtlpNs.Enrollment do
         # Name was revoked — allow re-registration
         case reserve_usage(token) do
           :ok ->
-            do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, nil)
+            do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, nil, assurance, key_source)
 
           {:error, :expired} ->
             <<0x08, 0x01>>
@@ -1000,9 +1026,9 @@ defmodule ZtlpNs.Enrollment do
 
   # Fields only a fresh claim of the name sets; a re-enroll of an already
   # claimed name carries over the existing record's values (or their absence).
-  @owner_fields ["enrollment_ref", "signing_public_key"]
+  @owner_fields ["enrollment_ref", "signing_public_key", "assurance", "key_source"]
 
-  defp do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, existing) do
+  defp do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, existing, assurance, key_source) do
     pubkey_hex = Base.encode16(pubkey, case: :lower)
     node_id_hex = Base.encode16(node_id, case: :lower)
 
@@ -1020,6 +1046,18 @@ defmodule ZtlpNs.Enrollment do
     key_data =
       if signing_pubkey,
         do: Map.put(key_data, "signing_public_key", Base.encode16(signing_pubkey, case: :lower)),
+        else: key_data
+
+    # B-4 (v0.42+): store the device's assurance level and key source so
+    # admin/whoami can read them back and enforce hardware-backed gates.
+    key_data =
+      if assurance,
+        do: Map.put(key_data, "assurance", assurance),
+        else: key_data
+
+    key_data =
+      if key_source,
+        do: Map.put(key_data, "key_source", key_source),
         else: key_data
 
     # Which token this enrollment used, as a fingerprint of the token's nonce. The admin panel
@@ -1369,6 +1407,37 @@ defmodule ZtlpNs.Enrollment do
   @spec enrollment_ref(binary()) :: String.t()
   def enrollment_ref(nonce) when is_binary(nonce) do
     :crypto.hash(:sha256, nonce) |> binary_part(0, 16) |> Base.encode16(case: :lower)
+  end
+
+  # B-4: normalize assurance wire string to the canonical vocabulary.
+  # Canonical: "software", "tpm", "secure_enclave", "yubikey", "fido2"
+  # Legacy aliases: "secure-enclave" -> "secure_enclave"
+  # Numeric: "1" -> "software", "2"|"3" -> "tpm", "4" -> "yubikey"
+  # Coarse legacy: "hardware", "unknown" pass through
+  # Anything else: "unknown"
+  defp normalize_assurance(raw) when is_binary(raw) do
+    case String.trim(raw) do
+      v when v in ["software", "tpm", "secure_enclave", "yubikey", "fido2"] -> v
+      "secure-enclave" -> "secure_enclave"
+      "1" -> "software"
+      v when v in ["2", "3"] -> "tpm"
+      "4" -> "yubikey"
+      # B-4: "device-bound" is the admin Ztlp::Assurance wire string for level 3
+      # (published by Records.device_data); pass it through so hardware-enrolled
+      # devices don't collapse to "unknown" in gateway normalization.
+      v when v in ["hardware", "unknown", "device-bound"] -> v
+      _ -> "unknown"
+    end
+  end
+
+  # B-4: normalize key_source to the allowed vocabulary.
+  # Allowed: "yubikey", "tpm", "secure-enclave", "strongbox", "file", "unknown"
+  # Anything else: "unknown"
+  defp normalize_key_source(raw) when is_binary(raw) do
+    case String.trim(raw) do
+      v when v in ["yubikey", "tpm", "secure-enclave", "strongbox", "file", "unknown"] -> v
+      _ -> "unknown"
+    end
   end
 
   @doc """

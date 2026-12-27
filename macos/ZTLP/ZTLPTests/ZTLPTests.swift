@@ -244,20 +244,34 @@ final class ZTLPTests: XCTestCase {
     /// `replace_identity: true` (daemon side adds `--force` to `ztlp setup`),
     /// a fresh enroll must pass nothing.
     func testReEnrollPassesReplaceIdentityForce() {
-        // Already enrolled + user presses Re-enroll -> replacement requested.
+        // Explicit Re-enroll (user pressed "Re-enroll Device") -> replacement
+        // requested, regardless of enrollment/check-in state.
         XCTAssertEqual(
-            EnrollmentViewModel.replaceIdentityForEnroll(isEnrolled: true, checkInState: nil),
-            true
-        )
-        // NS definitively does not know / has revoked the device ->
-        // replacement requested even if local config looks enrolled.
-        XCTAssertEqual(
-            EnrollmentViewModel.replaceIdentityForEnroll(isEnrolled: false, checkInState: "not_registered"),
+            EnrollmentViewModel.replaceIdentityForEnroll(
+                isEnrolled: true, checkInState: nil, explicitReplacement: true),
             true
         )
         XCTAssertEqual(
-            EnrollmentViewModel.replaceIdentityForEnroll(isEnrolled: false, checkInState: "revoked"),
+            EnrollmentViewModel.replaceIdentityForEnroll(
+                isEnrolled: false, checkInState: "not_registered", explicitReplacement: true),
             true
+        )
+        XCTAssertEqual(
+            EnrollmentViewModel.replaceIdentityForEnroll(
+                isEnrolled: false, checkInState: "revoked", explicitReplacement: true),
+            true
+        )
+        // B-2 FIX: advisory-only states WITHOUT explicit consent -> nil.
+        // Being enrolled or having a bad check-in state alone must not
+        // request replacement; the user must explicitly confirm.
+        XCTAssertNil(
+            EnrollmentViewModel.replaceIdentityForEnroll(isEnrolled: true, checkInState: nil)
+        )
+        XCTAssertNil(
+            EnrollmentViewModel.replaceIdentityForEnroll(isEnrolled: false, checkInState: "not_registered")
+        )
+        XCTAssertNil(
+            EnrollmentViewModel.replaceIdentityForEnroll(isEnrolled: false, checkInState: "revoked")
         )
         // Healthy device (NS says ok) + fresh enroll -> NO flag: a healthy
         // identity is never silently replaced.

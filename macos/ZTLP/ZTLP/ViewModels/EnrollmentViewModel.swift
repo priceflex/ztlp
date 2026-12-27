@@ -74,6 +74,12 @@ final class EnrollmentViewModel: ObservableObject {
     /// daemon could not create its HTTPS certificate). `nil` = no warning.
     @Published private(set) var daemonEnrollWarning: String?
 
+    /// B-2/B-3 FIX: Set to `true` by SettingsView when the user presses the
+    /// explicit "Re-enroll Device" button. The enrollment sheet reads this
+    /// flag and passes it through to `enrollDaemon(replacing:)` so the daemon
+    /// runs `ztlp setup --force`. Ordinary "Enroll Device" keeps this `false`.
+    var isExplicitReEnroll = false
+
     // MARK: - Dependencies
 
     private let configuration: ZTLPConfiguration
@@ -137,7 +143,7 @@ final class EnrollmentViewModel: ObservableObject {
             // ever saw it. Only query-param URIs still need a token id (that
             // shape has no MAC; enforced in parseQueryParamEnrollment).
 
-            let result = await enrollDaemon(tokenInfo)
+            let result = await enrollDaemon(tokenInfo, replacing: isExplicitReEnroll)
             switch result {
             case .failure(let message):
                 state = .error(message)
@@ -161,6 +167,10 @@ final class EnrollmentViewModel: ObservableObject {
     func reset() {
         state = .idle
         daemonEnrollWarning = nil
+        // B-2/B-3 FIX: clear the re-enroll consent flag so the sheet can be
+        // reused for a fresh (non-replacement) enrollment without leaking
+        // the previous Re-enroll choice.
+        isExplicitReEnroll = false
     }
 
     /// B-5 FIX: an EXPLICIT user-initiated Re-enroll (the Settings "Re-enroll

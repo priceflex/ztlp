@@ -310,6 +310,9 @@ struct SettingsView: View {
             }
 
             Button {
+                // B-2/B-3 FIX: pass explicit Re-enroll consent so the sheet's
+                // enroll() call sends replace_identity: true.
+                enrollmentViewModel.isExplicitReEnroll = configuration.isEnrolled
                 showEnrollmentSheet = true
             } label: {
                 Label(

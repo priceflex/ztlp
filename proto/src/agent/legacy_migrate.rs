@@ -116,8 +116,22 @@ fn mark_migration_complete_with(marker_override: Option<&Path>, uid: u32) -> std
     };
     std::fs::create_dir_all(&marker_dir)?;
 
+    // CR #5 FIX: write through an explicit file handle, fsync the file
+    // data, then fsync the directory entry. std::fs::write does not
+    // synchronize either, so a power loss in that window can remove the
+    // completion record after migration reports success. If the same UID
+    // still matches the ownership marker, a later `MIGRATE - 0` can return
+    // the old identity again.
     let marker_path = marker_dir.join(COMPLETION_MARKER_FILE);
-    std::fs::write(&marker_path, format!("migration completed for uid {}", uid))?;
+    let data = format!("migration completed for uid {}", uid);
+    let mut file = std::fs::File::create(&marker_path)?;
+    use std::io::Write;
+    file.write_all(data.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    // Sync the directory so the new directory entry is persisted.
+    let dir_file = std::fs::File::open(&marker_dir)?;
+    dir_file.sync_all()?;
 
     Ok(())
 }

@@ -130,6 +130,18 @@ defmodule ZtlpRelay.StructuredAudit do
       is_nil(event.event_type) or event.event_type == "" ->
         {:error, "event_type must not be empty"}
 
+      # Comment #2 (PR #230 r11): Align event_type validation with Rust's AuditEvent::validate.
+      # Rust requires: non-empty, and every char is alphanumeric or _ or -.
+      # Rust's is_alphanumeric() uses Unicode categories L* (Letter) and N* (Number),
+      # plus some Mn (Nonspacing Mark) chars that have the Alphabetic property.
+      # We approximate this by:
+      #   1. Rejecting non-binary event_type (atoms, integers, etc.)
+      #   2. Checking String.valid? (UTF-8) and String.printable? (not control/format)
+      #   3. Rejecting chars that are clearly punctuation, symbols, or spaces
+      # This matches Rust for all practical event_type values (ASCII identifiers).
+      not valid_event_type?(event.event_type) ->
+        {:error, "event_type must be alphanumeric or _-"}
+
       event.severity not in ["debug", "info", "warn", "error"] ->
         {:error, "severity must be debug, info, warn, or error"}
 
@@ -159,6 +171,15 @@ defmodule ZtlpRelay.StructuredAudit do
       not valid_details?(event.details) ->
         {:error, "details must contain valid UTF-8"}
 
+      # Comment #4 (PR #230 r11): Reject details maps whose keys collide after
+      # string conversion. The encoder normalizes keys via Atom.to_string/1 for
+      # atoms, identity for binaries, and inspect/1 for everything else. Two keys
+      # can normalize to the same string (e.g., {1, 2} and "{1, 2}" both become
+      # "{1, 2}"), producing duplicate JSON member names that string-keyed
+      # consumers cannot retain. Detect collisions before emission.
+      duplicate_detail_keys?(event.details) ->
+        {:error, "details contains keys that collide after string conversion"}
+
       has_control_chars?(event.actor) ->
         {:error, "actor contains control characters"}
 
@@ -174,9 +195,14 @@ defmodule ZtlpRelay.StructuredAudit do
   end
 
   # Comment #4 (PR #230 r8): Check details map for invalid UTF-8 in nested binary values/keys.
+  # Comment #1/#3 (PR #230 r11): Exclude structs from recursive map validation.
+  # A struct (e.g., %URI{}) matches the is_map clause but Enum.all?/2 raises
+  # Protocol.UndefinedError because structs don't implement Enumerable.
+  # Guard with `not is_struct` so structs skip validation and reach the encoder's
+  # inspect/1 fallback (encode_json/1 already excludes structs via `not is_struct`).
   defp valid_details?(nil), do: true
 
-  defp valid_details?(map) when is_map(map) do
+  defp valid_details?(map) when is_map(map) and not is_struct(map) do
     Enum.all?(map, fn {k, v} -> valid_details_value?(k) and valid_details_value?(v) end)
   end
 
@@ -187,9 +213,58 @@ defmodule ZtlpRelay.StructuredAudit do
   defp valid_details?(_), do: true
 
   defp valid_details_value?(bin) when is_binary(bin), do: String.valid?(bin)
-  defp valid_details_value?(map) when is_map(map), do: valid_details?(map)
+  defp valid_details_value?(map) when is_map(map) and not is_struct(map), do: valid_details?(map)
   defp valid_details_value?(list) when is_list(list), do: valid_details?(list)
   defp valid_details_value?(_), do: true
+
+  # Comment #2 (PR #230 r11): Validate event_type matches Rust's AuditEvent::validate predicate.
+  # Rust: every char must be is_alphanumeric() or '_' or '-'.
+  # Rust's is_alphanumeric() = Unicode Alphabetic property (L* + some Mn) OR Numeric_Value (N*).
+  # Elixir has no Unicode category API, so we use a two-tier check:
+  #   1. ASCII fast path: [A-Za-z0-9_-] — covers all practical identifiers.
+  #   2. Non-ASCII: require String.printable? (rejects control/format/surrogate) and
+  #      reject chars that are punctuation, symbols, or spaces via regex exclusion.
+  #      This accepts Unicode letters (é, 日, etc.) and numbers (٠, Ⅰ, ², etc.)
+  #      that Rust also accepts, while rejecting punctuation (!, @, .), symbols
+  #      (+, ×, ©), and spaces that Rust rejects.
+  #      Some Mn combining marks (e.g., U+05B0 Hebrew Sheva) are accepted by Rust
+  #      but rejected here — a conservative under-accept for a rare edge case in
+  #      developer-controlled identifiers. The Rust consumer's validate() remains
+  #      the authoritative gate if an event ever reaches the wire.
+  defp valid_event_type?(et) when is_binary(et) do
+    String.valid?(et) and
+      String.printable?(et) and
+      not String.match?(et, ~r/[^\w\-]/u)
+  end
+
+  defp valid_event_type?(_), do: false
+
+  # Comment #4 (PR #230 r11): Detect duplicate keys after string normalization.
+  # The encoder converts keys via: atoms → Atom.to_string/1, binaries → identity,
+  # everything else → inspect/1. Two distinct keys can normalize to the same
+  # string, producing duplicate JSON member names. Recursively check every map
+  # in the details structure for collisions.
+  defp duplicate_detail_keys?(nil), do: false
+
+  defp duplicate_detail_keys?(map) when is_map(map) and not is_struct(map) do
+    normalized =
+      Enum.map(map, fn {k, _v} -> normalize_key(k) end)
+
+    length(Enum.uniq(normalized)) != length(normalized) or
+      Enum.any?(map, fn {_k, v} -> duplicate_detail_keys?(v) end)
+  end
+
+  defp duplicate_detail_keys?(list) when is_list(list) do
+    Enum.any?(list, &duplicate_detail_keys?/1)
+  end
+
+  defp duplicate_detail_keys?(_), do: false
+
+  # Mirror the encoder's key normalization: atoms → string, binaries → identity,
+  # everything else → inspect/1.
+  defp normalize_key(k) when is_atom(k), do: Atom.to_string(k)
+  defp normalize_key(k) when is_binary(k), do: k
+  defp normalize_key(k), do: inspect(k)
 
   @doc """
   Emit an event to the JSON-lines file (if configured).

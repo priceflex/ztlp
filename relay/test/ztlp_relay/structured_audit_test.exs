@@ -331,5 +331,112 @@ defmodule ZtlpRelay.StructuredAuditTest do
       event = StructuredAudit.build_event("enroll", "info", actor: "user\u0080name")
       assert {:error, "actor contains control characters"} = StructuredAudit.validate_event(event)
     end
+
+    # Comment #1/#3 (PR #230 r11): Struct details must not crash audit/3.
+    # The old test only called encode_json/1; validation runs before encoding,
+    # so the crash path is through audit/3 -> validate_event -> valid_details?.
+    test "audit/3 does not crash on structs in details" do
+      uri_struct = %URI{path: "/audit", scheme: "https"}
+
+      assert StructuredAudit.audit("enroll", "info", details: %{uri: uri_struct}) == :ok
+    end
+
+    test "validate_event accepts structs nested in details maps" do
+      event =
+        StructuredAudit.build_event("enroll", "info",
+          details: %{
+            uri: %URI{path: "/audit"},
+            nested: %{inner: %Date{year: 2026, month: 12, day: 27}}
+          }
+        )
+
+      assert StructuredAudit.validate_event(event) == :ok
+    end
+
+    # Comment #2 (PR #230 r11): event_type validation parity with Rust AuditEvent::validate.
+    test "rejects event_type with invalid punctuation" do
+      assert {:error, "event_type must be alphanumeric or _-"} =
+               StructuredAudit.audit("enroll!", "info")
+
+      assert {:error, "event_type must be alphanumeric or _-"} =
+               StructuredAudit.audit("auth fail", "info")
+
+      assert {:error, "event_type must be alphanumeric or _-"} =
+               StructuredAudit.audit("policy@deny", "info")
+    end
+
+    test "rejects non-string event_type values" do
+      assert {:error, "event_type must be alphanumeric or _-"} =
+               StructuredAudit.audit(:enroll, "info")
+
+      assert {:error, "event_type must be alphanumeric or _-"} =
+               StructuredAudit.audit(42, "info")
+
+      assert {:error, "event_type must be alphanumeric or _-"} =
+               StructuredAudit.audit(%{}, "info")
+    end
+
+    test "accepts unicode letters and numbers in event_type" do
+      # Unicode letters (Ll, Lo) and numbers (Nd, Nl, No) that Rust accepts
+      assert StructuredAudit.audit("enroll_é", "info") == :ok
+      assert StructuredAudit.audit("日本語", "info") == :ok
+      assert StructuredAudit.audit("test_٠", "info") == :ok
+      assert StructuredAudit.audit("test_Ⅰ", "info") == :ok
+      assert StructuredAudit.audit("test_²", "info") == :ok
+    end
+
+    test "accepts valid ASCII event_type values" do
+      assert StructuredAudit.audit("enroll", "info") == :ok
+      assert StructuredAudit.audit("auth_fail", "info") == :ok
+      assert StructuredAudit.audit("policy-deny", "info") == :ok
+      assert StructuredAudit.audit("test_123", "info") == :ok
+    end
+
+    # Comment #4 (PR #230 r11): Reject details keys that collide after string conversion.
+    test "rejects details keys that collide after string conversion" do
+      # {1, 2} and "{1, 2}" both normalize to "{1, 2}" via inspect/1
+      event =
+        StructuredAudit.build_event("enroll", "info",
+          details: %{{1, 2} => "tuple", "{1, 2}" => "text"}
+        )
+
+      assert {:error, "details contains keys that collide after string conversion"} =
+               StructuredAudit.validate_event(event)
+
+      assert {:error, "details contains keys that collide after string conversion"} =
+               StructuredAudit.audit("enroll", "info",
+                 details: %{{1, 2} => "tuple", "{1, 2}" => "text"}
+               )
+    end
+
+    test "rejects atom and binary key collisions in details" do
+      # :foo (atom) and "foo" (binary) both normalize to "foo"
+      event =
+        StructuredAudit.build_event("enroll", "info",
+          details: [{:foo, "atom"}, {"foo", "binary"}] |> Map.new()
+        )
+
+      assert {:error, "details contains keys that collide after string conversion"} =
+               StructuredAudit.validate_event(event)
+    end
+
+    test "accepts non-colliding heterogeneous keys" do
+      # Atom, binary, integer, and tuple keys that normalize to distinct strings
+      details = [{:foo, "atom"}, {"bar", "binary"}, {1, "int"}, {{1, 2}, "tuple"}] |> Map.new()
+      event = StructuredAudit.build_event("enroll", "info", details: details)
+
+      assert StructuredAudit.validate_event(event) == :ok
+      assert StructuredAudit.audit("enroll", "info", details: details) == :ok
+    end
+
+    test "detects key collisions in nested details" do
+      event =
+        StructuredAudit.build_event("enroll", "info",
+          details: %{outer: %{{1, 2} => "tuple", "{1, 2}" => "text"}}
+        )
+
+      assert {:error, "details contains keys that collide after string conversion"} =
+               StructuredAudit.validate_event(event)
+    end
   end
 end

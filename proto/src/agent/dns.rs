@@ -53,8 +53,17 @@ const FLAGS_RESPONSE_NXDOMAIN: u16 = 0x8583;
 /// QR=1, Opcode=0, AA=0, TC=0, RD=1, RA=1, RCODE=2 (SERVFAIL).
 const FLAGS_RESPONSE_SERVFAIL: u16 = 0x8582;
 
-/// Default TTL for ZTLP DNS responses (5 minutes).
-const DEFAULT_TTL: u32 = 300;
+/// B-3 FIX: Default TTL for ZTLP DNS responses (30 seconds).
+///
+/// This MUST be significantly shorter than the VIP idle timeout to prevent
+/// macOS mDNSResponder from caching stale mappings after the VIP is reaped.
+///
+/// INVARIANT: DNS_RESPONSE_TTL_SECS * 10 <= VIP_IDLE_TIMEOUT_SECS
+/// (DNS TTL should be at least 10x shorter than VIP idle timeout for safety margin)
+pub const DNS_RESPONSE_TTL_SECS: u32 = 30;
+
+/// Default TTL for ZTLP DNS responses (30 seconds, see DNS_RESPONSE_TTL_SECS).
+const DEFAULT_TTL: u32 = DNS_RESPONSE_TTL_SECS;
 
 /// Maximum DNS message size for UDP.
 const MAX_DNS_MSG: usize = 512;

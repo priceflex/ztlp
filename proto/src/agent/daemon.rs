@@ -1274,6 +1274,27 @@ fn host_addresses_cached() -> Vec<std::net::IpAddr> {
 /// GC interval for expired VIP allocations (60 seconds).
 const GC_INTERVAL: Duration = Duration::from_secs(60);
 
+/// B-3 FIX: VIP idle timeout for listener reaping (10 minutes).
+///
+/// This MUST be significantly longer than the DNS response TTL to prevent
+/// macOS mDNSResponder from caching stale mappings after the VIP is reaped.
+///
+/// INVARIANT: DNS_RESPONSE_TTL_SECS * 10 <= VIP_IDLE_TIMEOUT_SECS
+/// (DNS TTL should be at least 10x shorter than VIP idle timeout for safety margin)
+///
+/// Current values:
+/// - DNS_RESPONSE_TTL_SECS = 30 (in dns.rs)
+/// - VIP_IDLE_TIMEOUT_SECS = 600 (10 minutes, this constant)
+/// - 30 * 10 = 300 <= 600 ✓
+const VIP_IDLE_TIMEOUT_SECS: u64 = 600;
+
+/// Compile-time check: ensure DNS TTL is at least 10x shorter than VIP idle timeout.
+/// This will cause a compile error if the invariant is violated.
+const _: () = assert!(
+    super::dns::DNS_RESPONSE_TTL_SECS as u64 * 10 <= VIP_IDLE_TIMEOUT_SECS,
+    "INVARIANT VIOLATION: DNS TTL must be at least 10x shorter than VIP idle timeout"
+);
+
 /// Handshake timeout for on-demand tunnel establishment.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 

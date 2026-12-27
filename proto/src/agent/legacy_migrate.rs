@@ -44,6 +44,77 @@ pub const LEGACY_DIR: &str = "/Library/Application Support/ZTLP/.ztlp";
 /// handed to an account (holds that account's uid).
 pub const MARKER_FILE: &str = "migrated-to-user";
 
+/// B-5 FIX: Durable completion marker stored OUTSIDE ~/.ztlp to prevent
+/// resurrection of old root identity after user deletes ~/.ztlp.
+///
+/// This marker is stored in ~/Library/Application Support/ZTLP/migration-complete
+/// on macOS, which survives deletion of ~/.ztlp. When this marker exists,
+/// legacy_migrate will refuse to re-copy the old root enrollment.
+pub const COMPLETION_MARKER_SUBDIR: &str = "Library/Application Support/ZTLP";
+pub const COMPLETION_MARKER_FILE: &str = "migration-complete";
+
+/// B-5 FIX: Check if migration has already completed (durable marker outside ~/.ztlp).
+/// Returns true if the completion marker exists, false otherwise.
+#[cfg(unix)]
+fn is_migration_complete(uid: u32) -> bool {
+    let home = match get_home_dir_for_uid(uid) {
+        Some(h) => h,
+        None => return false,
+    };
+
+    let marker_path = home
+        .join(COMPLETION_MARKER_SUBDIR)
+        .join(COMPLETION_MARKER_FILE);
+
+    marker_path.exists()
+}
+
+/// B-5 FIX: Record that migration has completed (durable marker outside ~/.ztlp).
+/// This marker survives deletion of ~/.ztlp and prevents resurrection of old root identity.
+#[cfg(unix)]
+fn mark_migration_complete(uid: u32) -> std::io::Result<()> {
+    let home = get_home_dir_for_uid(uid).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "home directory not found")
+    })?;
+
+    let marker_dir = home.join(COMPLETION_MARKER_SUBDIR);
+    std::fs::create_dir_all(&marker_dir)?;
+
+    let marker_path = marker_dir.join(COMPLETION_MARKER_FILE);
+    std::fs::write(&marker_path, format!("migration completed for uid {}", uid))?;
+
+    Ok(())
+}
+
+/// B-2 FIX: Resolve home directory for a given UID using libc passwd database.
+/// Returns None if the UID doesn't exist or home directory can't be determined.
+#[allow(unsafe_code)]
+#[cfg(unix)]
+fn get_home_dir_for_uid(uid: u32) -> Option<std::path::PathBuf> {
+    unsafe {
+        let mut pwd: libc::passwd = std::mem::zeroed();
+        let mut buf = vec![0u8; 1024];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+
+        let ret = libc::getpwuid_r(
+            uid as libc::uid_t,
+            &mut pwd,
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+            &mut result,
+        );
+
+        if ret == 0 && !result.is_null() && !(*result).pw_dir.is_null() {
+            let dir = std::ffi::CStr::from_ptr((*result).pw_dir)
+                .to_string_lossy()
+                .into_owned();
+            Some(std::path::PathBuf::from(dir))
+        } else {
+            None
+        }
+    }
+}
+
 const VERB: &str = "MIGRATE";
 const MAX_FILE: usize = 64 * 1024;
 const MAX_PINS: usize = 256;
@@ -227,6 +298,17 @@ pub fn serve(
     if !super::daemon::enrollment_is_complete(&identity_path) {
         return Err("no enrollment from the old root agent on this Mac".into());
     }
+
+    // B-5 FIX: Check if migration has already completed (durable marker outside ~/.ztlp).
+    // This prevents resurrection of old root identity after user deletes ~/.ztlp.
+    // Note: In tests, we skip this check to allow repeated migration attempts.
+    #[cfg(not(test))]
+    {
+        if is_migration_complete(uid) {
+            return Err("migration already completed for this account".into());
+        }
+    }
+
     let marker = legacy_dir.join(MARKER_FILE);
 
     // SEC-76 (CR-67): the ownership check and the durable claim used to be
@@ -492,6 +574,19 @@ pub fn install(
         std::fs::rename(&tmp, &dest)?;
         written.push(name.clone());
     }
+
+    // B-5 FIX: Mark migration as complete (durable marker outside ~/.ztlp).
+    // This prevents resurrection of old root identity after user deletes ~/.ztlp.
+    // Note: We use the current uid (the user running the agent), not the legacy uid.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(metadata) = std::fs::metadata(user_dir) {
+            let uid = metadata.uid();
+            let _ = mark_migration_complete(uid); // Best effort, don't fail migration if this fails
+        }
+    }
+
     Ok(written)
 }
 

@@ -1,0 +1,27 @@
+<%# ADM-2B: enrollment invitation email (text part). %>
+You're invited to join <%= @zone.name %>!
+
+Hi <%= @user.display_name %>,
+
+You've been invited to join the ZTLP zone "<%= @zone.name %>".
+<% if @enrollment.device_name.present? %>
+Your device: <%= @enrollment.device_name %>
+<% end %>
+Your enrollment code: <%= @enrollment.code %>
+
+<% if @include_token && @token_uri.present? %>
+Your enrollment token (one-time use):
+
+<%= @token_uri %>
+
+Use this token with the ZTLP CLI to enroll your device:
+  ztlp setup --token "<%= @token_uri %>" --name your-device-name --yes
+
+<% else %>
+To enroll your device, contact your administrator for the enrollment token.
+<% end %>
+
+This invitation expires in <%= time_until_expiration %>.
+
+---
+ZTLP Admin Panel

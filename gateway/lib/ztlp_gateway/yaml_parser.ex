@@ -25,6 +25,11 @@ defmodule ZtlpGateway.YamlParser do
   Parse a YAML string into an Elixir term.
 
   Returns {:ok, map | list | scalar} or {:error, reason}.
+
+  [PR #223 review #16] Rejects duplicate mapping keys (YAML 1.2 requires
+  unique keys). A duplicate `policies` key would otherwise silently
+  overwrite the earlier value, causing the watcher to delete every rule
+  while reporting success.
   """
   @spec parse(String.t()) :: {:ok, term()} | {:error, String.t()}
   def parse(content) when is_binary(content) do
@@ -42,6 +47,9 @@ defmodule ZtlpGateway.YamlParser do
           {:ok, result}
         rescue
           e in RuntimeError -> {:error, e.message}
+        catch
+          {:duplicate_key, key} ->
+            {:error, "duplicate mapping key '#{key}' (YAML 1.2 requires unique keys)"}
         end
     end
   end
@@ -111,9 +119,22 @@ defmodule ZtlpGateway.YamlParser do
           {:key_only, key} ->
             # Value is on subsequent indented lines
             {value, remaining} = parse_node(rest, indent + 1)
+            # [PR #223 review #16] YAML 1.2 requires unique keys. A duplicate
+            # would silently overwrite the earlier value (Map.put), e.g. a
+            # valid `policies:` list followed by `policies: []` would parse
+            # as an empty list and the watcher would delete every rule while
+            # reporting success. Reject the duplicate before storing.
+            if Map.has_key?(acc, key) do
+              throw({:duplicate_key, key})
+            end
+
             parse_mapping_entries(remaining, base_indent, Map.put(acc, key, value))
 
           {:key_value, key, value} ->
+            if Map.has_key?(acc, key) do
+              throw({:duplicate_key, key})
+            end
+
             parse_mapping_entries(rest, base_indent, Map.put(acc, key, value))
 
           :not_a_mapping ->

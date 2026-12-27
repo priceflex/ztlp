@@ -94,9 +94,24 @@ defmodule ZtlpGateway.Config do
   end
 
   def get(:policies) do
+    # [PR #223 review #5] Environment override ZTLP_GATEWAY_POLICIES takes precedence
+    # over both runtime_policies and raw YAML policies. Check environment FIRST.
     case System.get_env("ZTLP_GATEWAY_POLICIES") do
       nil ->
-        Application.get_env(:ztlp_gateway, :policies, [])
+        # [PR #223 review #8/#13] When the config watcher has persisted converted
+        # runtime rules (%{service:, allow:} shape — the shape PolicyEngine.init/1
+        # accepts), prefer them over the raw YAML-shaped :policies list. Without
+        # this, a gateway that loaded YAML policies through the watcher and then
+        # restarted PolicyEngine would crash: init/1 pattern-matches
+        # %{service:, allow:} and the stored YAML-shaped maps raise
+        # FunctionClauseError.
+        case Application.fetch_env(:ztlp_gateway, :runtime_policies) do
+          {:ok, runtime_rules} when is_list(runtime_rules) ->
+            runtime_rules
+
+          _ ->
+            Application.get_env(:ztlp_gateway, :policies, [])
+        end
 
       env ->
         # Parse entries and group by service. Format is "identity:service",

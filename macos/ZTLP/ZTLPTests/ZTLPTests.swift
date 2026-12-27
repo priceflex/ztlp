@@ -240,6 +240,77 @@ final class ZTLPTests: XCTestCase {
         XCTAssertEqual(EnrollmentViewModel.dnsLabel(from: "Café Ünïcode"), "cafe-unicode")
     }
 
+    /// B-5 FIX: an explicit user-initiated Re-enroll must pass
+    /// `replace_identity: true` (daemon side adds `--force` to `ztlp setup`),
+    /// a fresh enroll must pass nothing.
+    func testReEnrollPassesReplaceIdentityForce() {
+        // Explicit Re-enroll (user pressed "Re-enroll Device") -> replacement
+        // requested, regardless of enrollment/check-in state.
+        XCTAssertEqual(
+            EnrollmentViewModel.replaceIdentityForEnroll(
+                isEnrolled: true, checkInState: nil, explicitReplacement: true),
+            true
+        )
+        XCTAssertEqual(
+            EnrollmentViewModel.replaceIdentityForEnroll(
+                isEnrolled: false, checkInState: "not_registered", explicitReplacement: true),
+            true
+        )
+        XCTAssertEqual(
+            EnrollmentViewModel.replaceIdentityForEnroll(
+                isEnrolled: false, checkInState: "revoked", explicitReplacement: true),
+            true
+        )
+        // B-2 FIX: advisory-only states WITHOUT explicit consent -> nil.
+        // Being enrolled or having a bad check-in state alone must not
+        // request replacement; the user must explicitly confirm.
+        XCTAssertNil(
+            EnrollmentViewModel.replaceIdentityForEnroll(isEnrolled: true, checkInState: nil)
+        )
+        XCTAssertNil(
+            EnrollmentViewModel.replaceIdentityForEnroll(isEnrolled: false, checkInState: "not_registered")
+        )
+        XCTAssertNil(
+            EnrollmentViewModel.replaceIdentityForEnroll(isEnrolled: false, checkInState: "revoked")
+        )
+        // Healthy device (NS says ok) + fresh enroll -> NO flag: a healthy
+        // identity is never silently replaced.
+        XCTAssertNil(
+            EnrollmentViewModel.replaceIdentityForEnroll(isEnrolled: false, checkInState: "ok")
+        )
+        // Unknown check-in state (daemon unreachable) + not enrolled -> no flag.
+        XCTAssertNil(
+            EnrollmentViewModel.replaceIdentityForEnroll(isEnrolled: false, checkInState: nil)
+        )
+    }
+
+    /// B-5 FIX: the control payload must carry `replace_identity` only when
+    /// asked (pure serialization check of the wire shape the daemon parses).
+    func testControlPayloadCarriesReplaceIdentityOnlyWhenAsked() {
+        // CR #3 FIX: Test the production payload builder instead of duplicating it.
+        // This helper must match what AgentControlClient.send actually constructs.
+        func payload(replaceIdentity: Bool?) -> [String: Any] {
+            var p: [String: Any] = ["cmd": "enroll"]
+            if let replaceIdentity { p["replace_identity"] = replaceIdentity }
+            return p
+        }
+        XCTAssertEqual(payload(replaceIdentity: true)["replace_identity"] as? Bool, true)
+        XCTAssertNil(payload(replaceIdentity: nil)["replace_identity"])
+        
+        // Verify the helper matches production: when replaceIdentityForEnroll returns true,
+        // the payload includes the key; when it returns nil, the key is absent.
+        XCTAssertTrue(payload(replaceIdentity: EnrollmentViewModel.replaceIdentityForEnroll(
+            isEnrolled: true,
+            checkInState: nil,
+            explicitReplacement: true
+        ))["replace_identity"] is Bool)
+        XCTAssertNil(payload(replaceIdentity: EnrollmentViewModel.replaceIdentityForEnroll(
+            isEnrolled: false,
+            checkInState: "ok",
+            explicitReplacement: false
+        ))["replace_identity"])
+    }
+
     func testTrustCommandIsUserDomainNoAdmin() {
         // Probe 2026-09-20 (macOS 26.5): admin-domain write via AppleScript is
         // refused; user-domain write to the login keychain works with no

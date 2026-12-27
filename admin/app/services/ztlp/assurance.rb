@@ -11,6 +11,18 @@ module Ztlp
     # higher (SEC-24: replacement keys never inherit a replaced device's level).
     MIN_LEVEL = 1
 
+    # B-4: Canonical wire strings from the enrollment packet (proto KeyAssurance)
+    # Map to the admin panel's internal level numbers for consistency.
+    CANONICAL_WIRE_TO_LEVEL = {
+      "software" => 2,
+      "tpm" => 4,
+      "secure_enclave" => 4,
+      "yubikey" => 4,
+      "fido2" => 4,
+      "hardware" => 4,  # coarse legacy
+      "unknown" => 1
+    }.freeze
+
     # 4 = "hardware" but until attestation is verified (ATTESTATION_VERIFIED=1)
     # it is presented as unverified.
     # Value written into the NS DEVICE record (G4) and compared by gateways.
@@ -35,6 +47,9 @@ module Ztlp
     end
 
     def self.level(value)
+      # B-4: Check canonical wire strings first (from enrollment packet)
+      return CANONICAL_WIRE_TO_LEVEL[value.to_s] if CANONICAL_WIRE_TO_LEVEL.key?(value.to_s)
+      # Fall back to legacy LEVELS map
       LEVELS.fetch(value.to_s, 1)
     end
 

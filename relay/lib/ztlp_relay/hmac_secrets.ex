@@ -325,12 +325,172 @@ defmodule ZtlpRelay.HmacSecrets do
     end
   end
 
+  @doc false
+  @spec reset_legacy_warning_memo!() :: :ok
+  def reset_legacy_warning_memo! do
+    # Bump the memo generation. :persistent_term has no iteration, so
+    # instead of erasing individual keys we key every memo entry by the
+    # current generation; a new generation makes all old entries dead.
+    :persistent_term.put(
+      {__MODULE__, :legacy_warn_generation},
+      System.unique_integer([:positive])
+    )
+
+    :ok
+  end
+
   # ── Internals ──────────────────────────────────────────────────
 
   # Env-var IO is isolated here so that swapping to an external secret
   # manager later only touches these two helpers and the slugify rule.
   defp read_zone_env(zone_id) do
-    System.get_env("ZTLP_HMAC_SECRET_" <> slugify_zone(zone_id))
+    # B-6: SEC-203 canonical form uses _DOT_ for dots, _DASH_ for dashes, etc.
+    # The canonical slug is the primary lookup. If not found, we fall back to
+    # the legacy underscore-only form (pre-SEC-203) for upgrade compatibility,
+    # but ONLY if unambiguous (no other zone maps to the same legacy name).
+    canonical_slug = slugify_zone(zone_id)
+    canonical_env = "ZTLP_HMAC_SECRET_" <> canonical_slug
+
+    case System.get_env(canonical_env) do
+      nil ->
+        # Canonical _DOT_/_DASH_ form not set; try legacy fallback
+        read_legacy_zone_env(zone_id, canonical_slug)
+
+      value ->
+        value
+    end
+  end
+
+  # B-6: Legacy fallback for zones upgraded from v0.37/v0.39 (pre-SEC-203).
+  # The legacy form replaced ALL non-alphanumeric runs with a single
+  # underscore, which is many-to-one: "acme.ztlp", "acme-ztlp" and
+  # "acme_ztlp" ALL collapse to "ACME_ZTLP". The relay cannot enumerate
+  # the operator's full zone universe (zone ids arrive from untrusted
+  # wire frames), so it cannot positively prove a legacy name is
+  # exclusive. It therefore accepts a legacy fallback only when the
+  # legacy name is *provably unambiguous*: every string that maps to it
+  # under the legacy rule is identical up to case and leading/trailing
+  # punctuation. That holds exactly when the legacy name contains NO
+  # internal underscores (e.g. "ACME" ← only "acme"). Any legacy name
+  # with internal underscores (e.g. "ACME_ZTLP" ← "acme.ztlp" /
+  # "acme-ztlp" / "acme_ztlp") is refused: wire-supplied distinct zones
+  # would otherwise share one credential slot, including in :prod.
+  #
+  # Operators upgrading with a punctuated zone must set the canonical
+  # SEC-203 var (ZTLP_HMAC_SECRET_ACME_DOT_ZTLP); bootstrap and the
+  # admin panel generate it automatically on re-run.
+  defp read_legacy_zone_env(zone_id, canonical_slug) do
+    # Compute the legacy slug: all non-alphanumeric runs → single underscore
+    legacy_slug = legacy_slug_of(zone_id)
+
+    # If canonical and legacy slugs are the same (no punctuation in zone),
+    # there's no fallback needed — we already checked the canonical var.
+    if legacy_slug == canonical_slug do
+      nil
+    else
+      legacy_env = "ZTLP_HMAC_SECRET_" <> legacy_slug
+      canonical_env = "ZTLP_HMAC_SECRET_" <> canonical_slug
+
+      case System.get_env(legacy_env) do
+        nil ->
+          nil
+
+        legacy_value ->
+          # Legacy var exists and canonical is absent. Decide whether the
+          # fallback is safe (Greptile B-6 review #1): punctuated legacy
+          # names are many-to-one and therefore refused.
+          #
+          # B-6 comment #2: also refuse when trimming changed the zone name
+          # (e.g. "acme-" canonical=ACME_DASH, legacy=ACME after trim). The
+          # legacy fallback must not apply when the canonical slug differs
+          # from the trimmed legacy slug, as that zone has its own slot.
+          if legacy_slug_ambiguous?(legacy_slug) or String.upcase(zone_id) != legacy_slug do
+            warn_once!(legacy_env, fn ->
+              Logger.warning(
+                "[HmacSecrets] REFUSED: zone #{inspect(zone_id)} asked for legacy env var " <>
+                  "#{legacy_env}, but that name is ambiguous — several distinct zones map to " <>
+                  "it under the pre-SEC-203 rule (dots, dashes and underscores all collapse " <>
+                  "to '_'), so using it would let distinct zones share one credential slot. " <>
+                  "Set the canonical SEC-203 var #{canonical_env} for this zone instead. " <>
+                  "This warning is emitted once per legacy variable name."
+              )
+            end)
+
+            nil
+          else
+            # Provably unambiguous legacy name (no internal underscores):
+            # safe to use during the migration window, but still deprecated.
+            warn_once!(legacy_env, fn ->
+              log_legacy_deprecation(zone_id, legacy_env, canonical_slug)
+            end)
+
+            legacy_value
+          end
+      end
+    end
+  end
+
+  # Compute the legacy (pre-SEC-203) slug for a zone: uppercase and replace
+  # all non-alphanumeric runs with a single underscore, then trim.
+  defp legacy_slug_of(zone_id) do
+    zone_id
+    |> String.upcase()
+    |> String.replace(~r/[^A-Z0-9]+/, "_")
+    |> String.replace(~r/_+/, "_")
+    |> String.trim("_")
+  end
+
+  # B-6 (Greptile review #1): a legacy slug is ambiguous when it contains
+  # an internal underscore — i.e. the legacy rule joined several
+  # alphanumeric segments, and each separator could have been a dot, a
+  # dash or an underscore. Those names are many-to-one and must never be
+  # used as a shared credential slot. Slugs with no internal underscore
+  # (possibly with leading/trailing punctuation trimmed off) are the
+  # image of exactly one alphanumeric run, so every zone mapping to them
+  # is the same zone up to case and edge punctuation.
+  defp legacy_slug_ambiguous?(legacy_slug) do
+    String.contains?(String.trim(legacy_slug, "_"), "_")
+  end
+
+  # B-6 (Greptile review #5): emit each distinct legacy-variable warning
+  # at most once per memo generation (see reset_legacy_warning_memo!/0).
+  # Gateway refreshes call the secret resolver on every registration
+  # tick, and a successful V1 registration reads the zone secrets twice
+  # — without this memo the same warning would flood the relay log.
+  # Keyed by legacy env var name AND the current generation so one noisy
+  # zone cannot silence a different zone's warning, and tests can force
+  # a re-warn by bumping the generation.
+  defp warn_once!(legacy_env, fun) do
+    generation = :persistent_term.get({__MODULE__, :legacy_warn_generation}, 0)
+    key = {__MODULE__, :legacy_warned, generation, legacy_env}
+
+    case :persistent_term.get(key, :not_warned) do
+      :not_warned ->
+        fun.()
+        :persistent_term.put(key, true)
+        :ok
+
+      _ ->
+        :ok
+    end
+  end
+
+  # B-6: Log a loud deprecation warning when a legacy ZTLP_HMAC_SECRET_*
+  # var is used without its _DOT_/_DASH_ canonical equivalent, so operators
+  # upgrading from v0.37/v0.39 → v0.41+ see exactly which vars to rename.
+  defp log_legacy_deprecation(zone_id, legacy_env, canonical_slug) do
+    canonical_env = "ZTLP_HMAC_SECRET_" <> canonical_slug
+
+    Logger.warning(
+      "[HmacSecrets] DEPRECATION: zone #{inspect(zone_id)} resolved via legacy env var " <>
+        "#{legacy_env} because the canonical var #{canonical_env} is not set. The " <>
+        "canonical SEC-203 form encodes punctuation (dots as _DOT_, dashes as _DASH_, " <>
+        "underscores as _UNDER_) so distinct zones can never share a credential slot. " <>
+        "The legacy form collapses all punctuation to '_', which CAN collide different " <>
+        "zones (e.g., 'acme.ztlp' and 'acme-ztlp' both map to 'ACME_ZTLP'). Rename " <>
+        "#{legacy_env} to #{canonical_env} before upgrading past v0.41; the legacy " <>
+        "fallback will be removed in a future release."
+    )
   end
 
   defp read_legacy_env do

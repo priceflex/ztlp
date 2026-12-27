@@ -44,6 +44,10 @@ use super::local_tls::{self, SniCertResolver};
 use super::proxy;
 use super::tunnel_pool::{TunnelPool, DEFAULT_IDLE_TIMEOUT, DEFAULT_KEEPALIVE_INTERVAL};
 use super::vip_pool::VipPool;
+use crate::agent::hardware_key::{
+    AssuranceAttestation, KeyAssurance, PresenceCache, PresenceChallenge, PresenceRetryHandler,
+    ZtlpKeyHandle,
+};
 
 // ── Relay CLIENT_ROUTE HMAC secret ───────────────────────────────────────
 //

@@ -6,6 +6,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "tokio-runtime")]
+use crate::agent::hardware_key::{verify_presence_attestation, AssuranceAttestation};
+
 // Create alias for HMAC-SHA256
 type HmacSha256 = Hmac<Sha256>;
 
@@ -236,6 +239,28 @@ pub struct IdentityBundle {
     /// Short hex fingerprint of the tunnel's authenticated static pubkey,
     /// for backend audit logs (not a secret, just an identifier).
     pub pubkey_fingerprint: String,
+    /// Display-only crypto-suite label for `X-ZTLP-Crypto-Suite` injection.
+    ///
+    /// When `Some`, a display-only `X-ZTLP-Crypto-Suite` header is injected
+    /// AFTER `X-ZTLP-Signature`. The 8 signed fields and the HMAC signature
+    /// calculation are UNCHANGED — this header is NOT included in the signed
+    /// fields and is treated as display-only metadata by upstream apps
+    /// (see `examples/gateway-auth-poc/app.py`).
+    ///
+    /// Example values: `"hybrid-pq"`, `"classic"`. Must be sanitized to
+    /// reject CR/LF/NUL before injection.
+    pub crypto_suite: Option<String>,
+    /// The raw 32-byte Noise_XX authenticated peer public key, when
+    /// available. Used for device-binding the presence attestation
+    /// (Greptile PR #237 fix: the injector must require that the
+    /// presence key belongs to the authenticated device, not just any
+    /// device with a valid same-service proof).
+    ///
+    /// `None` when the caller cannot provide the raw pubkey (e.g. tests
+    /// or legacy code paths). When `None`, the presence upgrade is
+    /// SKIPPED (fail-closed) — an attacker cannot replay another device's
+    /// presence attestation on a different tunnel.
+    pub peer_pubkey: Option<[u8; 32]>,
 }
 
 /// HW-6: Map any assurance spelling a device record may carry onto the
@@ -336,6 +361,14 @@ pub fn inject_headers(
         })
 }
 
+/// Sanitize a header value by stripping CR, LF, and NUL bytes to prevent
+/// HTTP header injection attacks.
+fn sanitize_header_value(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c != '\r' && *c != '\n' && *c != '\0')
+        .collect()
+}
+
 fn inject_headers_internal(
     raw_stream: &[u8],
     bundle: &IdentityBundle,
@@ -377,12 +410,20 @@ fn inject_headers_internal(
         _ => "1.1", // fallback
     };
 
-    // 2. Filter out any existing x-ztlp-* headers, keep everything else
+    // 2. Extract incoming X-ZTLP-Presence-Attestation before stripping x-ztlp-* headers
+    let mut incoming_presence_attestation: Option<String> = None;
     let mut kept_headers = Vec::new();
     let mut canonical_headers: Vec<(String, String)> = Vec::new();
 
     for h in req.headers {
         let name_lower = h.name.to_lowercase();
+
+        // Extract presence attestation before stripping
+        if name_lower == "x-ztlp-presence-attestation" {
+            incoming_presence_attestation = Some(String::from_utf8_lossy(h.value).to_string());
+            continue; // Don't keep it, we'll handle it separately
+        }
+
         // Drop any faked ZTLP headers injected by malicious client
         if name_lower.starts_with("x-ztlp-") {
             continue;
@@ -405,7 +446,70 @@ fn inject_headers_internal(
         kept_headers.push(("Connection".to_string(), "close".to_string()));
     }
 
-    // 3. Inject new ZTLP identity headers. Every field is NS-resolved
+    // 3. Check if we can upgrade to hardware-presence (Level 3)
+    // Requirements:
+    // - bundle.assurance is already hardware-backed (Level 2+)
+    // - incoming X-ZTLP-Presence-Attestation header exists and is valid
+    // - attestation is fresh, hardware-backed, and matches the audience service
+    #[cfg(feature = "tokio-runtime")]
+    let mut effective_assurance = bundle.assurance.clone();
+    #[cfg(not(feature = "tokio-runtime"))]
+    let effective_assurance = bundle.assurance.clone();
+
+    #[cfg(feature = "tokio-runtime")]
+    if let Some(att_wire) = incoming_presence_attestation {
+        // Only allow upgrade if bundle is already hardware-backed
+        let bundle_is_hardware = matches!(
+            bundle.assurance.as_str(),
+            "secure_enclave"
+                | "tpm"
+                | "yubikey"
+                | "fido2"
+                | "device-bound"
+                | "hardware"
+                | "hardware-attested"
+                | "hardware-presence"
+        );
+
+        if bundle_is_hardware {
+            // Device binding: require the bundle's authenticated peer pubkey
+            // so an attacker cannot replay another device's presence
+            // attestation on a different tunnel (Greptile PR #237 fix).
+            if let Some(expected_pubkey) = bundle.peer_pubkey {
+                // Parse and verify the attestation
+                if let Ok(attestation) = AssuranceAttestation::from_wire(&att_wire) {
+                    let now_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+
+                    // Verify signature, freshness, hardware backing, service
+                    // match, AND device binding (expected_pubkey).
+                    match verify_presence_attestation(
+                        &attestation,
+                        Some(&expected_pubkey),
+                        audience,
+                        now_unix,
+                        300,
+                    ) {
+                        Ok(()) => {
+                            // Valid hardware-presence attestation: upgrade to Level 3
+                            effective_assurance = "hardware-presence".to_string();
+                        }
+                        Err(_) => {
+                            // Invalid attestation: keep bundle.assurance unchanged
+                        }
+                    }
+                }
+            }
+            // When peer_pubkey is None, SKIP the upgrade (fail-closed) —
+            // an attacker cannot replay another device's presence attestation
+            // on a different tunnel.
+        }
+        // If bundle is software or unknown, NEVER upgrade to hardware-presence
+    }
+
+    // 4. Inject new ZTLP identity headers. Every field is NS-resolved
     // (see IdentityBundle doc comment) — none of it is agent-self-reported.
     let fields: [(&str, &str); 8] = [
         ("X-ZTLP-Authenticated", "1"),
@@ -413,7 +517,7 @@ fn inject_headers_internal(
         ("X-ZTLP-Device-Name", &bundle.device_name),
         ("X-ZTLP-Zone", &bundle.zone),
         ("X-ZTLP-Group", &bundle.group),
-        ("X-ZTLP-Assurance", &bundle.assurance),
+        ("X-ZTLP-Assurance", &effective_assurance),
         ("X-ZTLP-Audience", audience),
         ("X-ZTLP-Timestamp", timestamp),
     ];
@@ -442,6 +546,17 @@ fn inject_headers_internal(
     let signature_hex = hex::encode(result.into_bytes());
 
     kept_headers.push(("X-ZTLP-Signature".to_string(), signature_hex));
+
+    // Display-only crypto suite header (NOT signed, NOT part of HMAC).
+    // Injected AFTER X-ZTLP-Signature so upstream apps see it as a display
+    // annotation. Spoofed incoming X-ZTLP-Crypto-Suite headers from the
+    // client are already stripped by the x-ztlp-* prefix strip above.
+    if let Some(ref suite) = bundle.crypto_suite {
+        let sanitized = sanitize_header_value(suite);
+        if !sanitized.is_empty() {
+            kept_headers.push(("X-ZTLP-Crypto-Suite".to_string(), sanitized));
+        }
+    }
 
     // Reconstruct the request byte stream
     let mut output = Vec::new();
@@ -1513,6 +1628,7 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// `header_value` is the value for the `X-ZTLP-Presence-Required` header.
 ///
 /// Returns the complete HTTP response (status line + headers + body).
+#[cfg(feature = "tokio-runtime")]
 pub fn presence_required_response(challenge_json: &str, header_value: &str) -> Vec<u8> {
     let body = format!(
         "{{\"error\":\"presence_required\",\"challenge\":{}}}",
@@ -1540,6 +1656,7 @@ pub fn presence_required_response(challenge_json: &str, header_value: &str) -> V
 /// Returns the parsed [`crate::agent::hardware_key::AssuranceAttestation`]
 /// when the header is present and well-formed, or `None` when absent or
 /// malformed (the gateway then re-issues the challenge).
+#[cfg(feature = "tokio-runtime")]
 pub fn parse_presence_attestation_header(
     value: &str,
 ) -> Option<crate::agent::hardware_key::AssuranceAttestation> {
@@ -1560,7 +1677,115 @@ mod tests {
             group: "techs@demo.ztlp".to_string(),
             assurance: "hardware".to_string(),
             pubkey_fingerprint: "deadbeef01".to_string(),
+            crypto_suite: None,
+            peer_pubkey: None,
         }
+    }
+
+    #[test]
+    fn test_inject_crypto_suite_when_set() {
+        let raw_req = b"GET /admin HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let mut bundle = test_bundle("admin@example.com");
+        bundle.crypto_suite = Some("hybrid-pq".to_string());
+        let audience = "web.demo.ztlp";
+        let timestamp = "2026-05-20T12:00:00Z";
+        let hmac_key = b"secret";
+
+        let modified = inject_headers(raw_req, &bundle, audience, timestamp, hmac_key).unwrap();
+        let s = String::from_utf8(modified).unwrap();
+
+        assert!(s.contains("X-ZTLP-Crypto-Suite: hybrid-pq"));
+        assert!(s.contains("X-ZTLP-Signature: "));
+    }
+
+    #[test]
+    fn test_inject_no_crypto_suite_when_none() {
+        let raw_req = b"GET /admin HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let bundle = test_bundle("admin@example.com");
+        let audience = "web.demo.ztlp";
+        let timestamp = "2026-05-20T12:00:00Z";
+        let hmac_key = b"secret";
+
+        let modified = inject_headers(raw_req, &bundle, audience, timestamp, hmac_key).unwrap();
+        let s = String::from_utf8(modified).unwrap();
+
+        assert!(!s.contains("X-ZTLP-Crypto-Suite"));
+        assert!(s.contains("X-ZTLP-Signature: "));
+    }
+
+    #[test]
+    fn test_crypto_suite_signature_matches_none() {
+        let raw_req = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let audience = "svc.ztlp";
+        let timestamp = "2026-05-20T12:00:00Z";
+        let hmac_key = b"secret";
+
+        // Bundle with crypto_suite = None
+        let bundle_none = test_bundle("test@example.com");
+        let out_none =
+            inject_headers(raw_req, &bundle_none, audience, timestamp, hmac_key).unwrap();
+        let s_none = String::from_utf8(out_none).unwrap();
+
+        // Bundle with crypto_suite = Some("hybrid-pq")
+        let mut bundle_pq = test_bundle("test@example.com");
+        bundle_pq.crypto_suite = Some("hybrid-pq".to_string());
+        let out_pq = inject_headers(raw_req, &bundle_pq, audience, timestamp, hmac_key).unwrap();
+        let s_pq = String::from_utf8(out_pq).unwrap();
+
+        // Signature must be identical (crypto_suite is NOT signed)
+        let sig_none = s_none
+            .lines()
+            .find(|l| l.starts_with("X-ZTLP-Signature:"))
+            .unwrap();
+        let sig_pq = s_pq
+            .lines()
+            .find(|l| l.starts_with("X-ZTLP-Signature:"))
+            .unwrap();
+        assert_eq!(sig_none, sig_pq);
+
+        // Crypto suite header present only in PQ variant
+        assert!(s_pq.contains("X-ZTLP-Crypto-Suite: hybrid-pq"));
+        assert!(!s_none.contains("X-ZTLP-Crypto-Suite"));
+    }
+
+    #[test]
+    fn test_crypto_suite_spoof_stripped_when_none() {
+        let raw_req = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-ZTLP-Crypto-Suite: fake\r\n\r\n";
+        let bundle = test_bundle("test@example.com");
+        let out = inject_headers(raw_req, &bundle, "svc.ztlp", "t", b"k").unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(!s.contains("fake"));
+        assert!(!s.contains("X-ZTLP-Crypto-Suite"));
+    }
+
+    #[test]
+    fn test_crypto_suite_spoof_replaced_when_some() {
+        let raw_req = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-ZTLP-Crypto-Suite: fake\r\n\r\n";
+        let mut bundle = test_bundle("test@example.com");
+        bundle.crypto_suite = Some("classic".to_string());
+        let out = inject_headers(raw_req, &bundle, "svc.ztlp", "t", b"k").unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(!s.contains("fake"));
+        assert!(s.contains("X-ZTLP-Crypto-Suite: classic"));
+    }
+
+    #[test]
+    fn test_crypto_suite_crlf_injection_stripped() {
+        let raw_req = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let mut bundle = test_bundle("test@example.com");
+        bundle.crypto_suite = Some("evil\r\nX-Injected: header".to_string());
+        let out = inject_headers(raw_req, &bundle, "svc.ztlp", "t", b"k").unwrap();
+        let s = String::from_utf8(out).unwrap();
+        // CRLF stripped, so only "evilX-Injected: header" remains (on one line)
+        assert!(s.contains("X-ZTLP-Crypto-Suite: evilX-Injected: header"));
+        // The injected header line should NOT create a second header line.
+        // Count header lines starting with "X-Injected:" — should be 0 (only the
+        // concatenated value inside X-ZTLP-Crypto-Suite).
+        let injected_count = s.lines().filter(|l| l.starts_with("X-Injected:")).count();
+        assert_eq!(
+            injected_count, 0,
+            "CRLF injection created a second header line"
+        );
     }
 
     #[test]
@@ -2679,6 +2904,8 @@ mod tests {
             group: "admins@test.ztlp".to_string(),
             assurance: "tpm".to_string(), // from KeyAssurance::Tpm.as_wire_str()
             pubkey_fingerprint: "abcdef01".to_string(),
+            crypto_suite: None,
+            peer_pubkey: None,
         };
         let raw_req = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
         let audience = "svc.test.ztlp";
@@ -2704,6 +2931,8 @@ mod tests {
             group: "users@home.ztlp".to_string(),
             assurance: "software".to_string(),
             pubkey_fingerprint: "12345678".to_string(),
+            crypto_suite: None,
+            peer_pubkey: None,
         };
         let raw_req = b"POST /api HTTP/1.1\r\nHost: api.home.ztlp\r\nContent-Length: 0\r\n\r\n";
         let out = inject_headers(
@@ -2729,6 +2958,8 @@ mod tests {
             group: "staff@prod.ztlp".to_string(),
             assurance: "secure_enclave".to_string(),
             pubkey_fingerprint: "deadbeef".to_string(),
+            crypto_suite: None,
+            peer_pubkey: None,
         };
         // Client forges X-ZTLP-Assurance: tpm (or any value).
         let raw_req = b"GET /admin HTTP/1.1\r\n\
@@ -2765,6 +2996,8 @@ mod tests {
             group: "ops@corp.ztlp".to_string(),
             assurance: "yubikey".to_string(),
             pubkey_fingerprint: "cafe".to_string(),
+            crypto_suite: None,
+            peer_pubkey: None,
         };
         let raw_req = b"GET / HTTP/1.1\r\n\
                         Host: svc.corp.ztlp\r\n\
@@ -2797,6 +3030,8 @@ mod tests {
             group: "legacy@legacy.ztlp".to_string(),
             assurance: "".to_string(),
             pubkey_fingerprint: "00".to_string(),
+            crypto_suite: None,
+            peer_pubkey: None,
         };
         let raw_req = b"GET / HTTP/1.1\r\nHost: legacy.ztlp\r\n\r\n";
         let out = inject_headers(
@@ -2872,6 +3107,8 @@ mod tests {
             group: String::new(),
             assurance: "2".to_string(),
             pubkey_fingerprint: "ab".to_string(),
+            crypto_suite: None,
+            peer_pubkey: None,
         };
         normalize_bundle_assurance(&mut bundle);
         assert_eq!(bundle.assurance, "tpm");
@@ -2892,6 +3129,8 @@ mod tests {
             group: "g@z.ztlp".to_string(),
             assurance: "secure-enclave".to_string(), // legacy alias
             pubkey_fingerprint: "cd".to_string(),
+            crypto_suite: None,
+            peer_pubkey: None,
         };
         normalize_bundle_assurance(&mut bundle);
         assert_eq!(bundle.assurance, "secure_enclave");
@@ -2949,6 +3188,8 @@ mod tests {
             group: "testers@test.ztlp".to_string(),
             assurance: "fido2".to_string(),
             pubkey_fingerprint: "ff".to_string(),
+            crypto_suite: None,
+            peer_pubkey: None,
         };
         let raw_req = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
         let audience = "h";
@@ -3123,6 +3364,164 @@ mod tests {
         assert_eq!(
             res_bad,
             Err(crate::agent::hardware_key::PresenceChallengeError::NonceMismatch)
+        );
+    }
+
+    #[test]
+    fn test_presence_attestation_upgrades_level2_to_level3() {
+        use crate::agent::hardware_key::{
+            AssuranceAttestation, KeyAssurance, MockHardwareKeyHandle, ZtlpKeyHandle,
+        };
+
+        // Mint a hardware-backed attestation with user_presence=true
+        let handle = MockHardwareKeyHandle::new(1, KeyAssurance::SecureEnclave, true);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let att = AssuranceAttestation::mint_for_service(
+            &handle,
+            now as i64,
+            vec![1, 2, 3, 4],
+            "whoami.example.ztlp",
+        )
+        .unwrap();
+
+        // Build a request with the attestation header
+        let att_wire = att.to_wire();
+        let raw_req = format!(
+            "GET /admin HTTP/1.1\r\nHost: example.com\r\nX-ZTLP-Presence-Attestation: {}\r\n\r\n",
+            att_wire
+        );
+
+        // Bundle has Level 2 (secure_enclave), audience is "whoami"
+        let mut bundle = test_bundle("admin@example.com");
+        bundle.assurance = "secure_enclave".to_string();
+        // Device binding: set peer_pubkey to the handle's public key so the
+        // presence attestation's device_pubkey matches (Greptile PR #237 fix).
+        bundle.peer_pubkey = Some(handle.public_key());
+
+        let audience = "whoami";
+        let timestamp = "2026-05-20T12:00:00Z";
+        let hmac_key = b"secret";
+
+        let modified = inject_headers(raw_req.as_bytes(), &bundle, audience, timestamp, hmac_key)
+            .expect("inject_headers must succeed");
+        let s = String::from_utf8(modified).unwrap();
+
+        // Must upgrade to hardware-presence (Level 3)
+        assert!(
+            s.contains("X-ZTLP-Assurance: hardware-presence\r\n"),
+            "must upgrade to hardware-presence: {s}"
+        );
+        // Must NOT contain the raw presence attestation header
+        assert!(
+            !s.contains("X-ZTLP-Presence-Attestation"),
+            "must strip attestation header: {s}"
+        );
+        // Signature must be valid over the upgraded value
+        assert!(s.contains("X-ZTLP-Signature: "), "must have signature: {s}");
+    }
+
+    #[test]
+    fn test_presence_attestation_blocked_for_software_device() {
+        use crate::agent::hardware_key::{
+            AssuranceAttestation, KeyAssurance, MockHardwareKeyHandle, ZtlpKeyHandle,
+        };
+
+        // Mint a hardware-backed attestation (even though bundle is software)
+        let handle = MockHardwareKeyHandle::new(1, KeyAssurance::SecureEnclave, true);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let att = AssuranceAttestation::mint_for_service(
+            &handle,
+            now as i64,
+            vec![1, 2, 3, 4],
+            "whoami.example.ztlp",
+        )
+        .unwrap();
+
+        // Build a request with the attestation header
+        let att_wire = att.to_wire();
+        let raw_req = format!(
+            "GET /admin HTTP/1.1\r\nHost: example.com\r\nX-ZTLP-Presence-Attestation: {}\r\n\r\n",
+            att_wire
+        );
+
+        // Bundle has Level 1 (software), audience is "whoami"
+        let mut bundle = test_bundle("admin@example.com");
+        bundle.assurance = "software".to_string();
+
+        let audience = "whoami";
+        let timestamp = "2026-05-20T12:00:00Z";
+        let hmac_key = b"secret";
+
+        let modified = inject_headers(raw_req.as_bytes(), &bundle, audience, timestamp, hmac_key)
+            .expect("inject_headers must succeed");
+        let s = String::from_utf8(modified).unwrap();
+
+        // Must NOT upgrade — stays at software (Level 1)
+        assert!(
+            s.contains("X-ZTLP-Assurance: software\r\n"),
+            "must stay at software: {s}"
+        );
+        // Must NOT contain the raw presence attestation header
+        assert!(
+            !s.contains("X-ZTLP-Presence-Attestation"),
+            "must strip attestation header: {s}"
+        );
+    }
+
+    #[test]
+    fn test_presence_attestation_rejected_for_wrong_service() {
+        use crate::agent::hardware_key::{
+            AssuranceAttestation, KeyAssurance, MockHardwareKeyHandle, ZtlpKeyHandle,
+        };
+
+        // Mint an attestation for the wrong service
+        let handle = MockHardwareKeyHandle::new(1, KeyAssurance::SecureEnclave, true);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let att = AssuranceAttestation::mint_for_service(
+            &handle,
+            now as i64,
+            vec![1, 2, 3, 4],
+            "other.example.ztlp", // WRONG service!
+        )
+        .unwrap();
+
+        // Build a request with the attestation header
+        let att_wire = att.to_wire();
+        let raw_req = format!(
+            "GET /admin HTTP/1.1\r\nHost: example.com\r\nX-ZTLP-Presence-Attestation: {}\r\n\r\n",
+            att_wire
+        );
+
+        // Bundle has Level 2 (secure_enclave), audience is "whoami"
+        let mut bundle = test_bundle("admin@example.com");
+        bundle.assurance = "secure_enclave".to_string();
+
+        let audience = "whoami"; // Target audience does NOT match attestation service
+        let timestamp = "2026-05-20T12:00:00Z";
+        let hmac_key = b"secret";
+
+        let modified = inject_headers(raw_req.as_bytes(), &bundle, audience, timestamp, hmac_key)
+            .expect("inject_headers must succeed");
+        let s = String::from_utf8(modified).unwrap();
+
+        // Must NOT upgrade — stays at secure_enclave (Level 2)
+        assert!(
+            s.contains("X-ZTLP-Assurance: secure_enclave\r\n"),
+            "must stay at secure_enclave: {s}"
+        );
+        // Must NOT contain the raw presence attestation header
+        assert!(
+            !s.contains("X-ZTLP-Presence-Attestation"),
+            "must strip attestation header: {s}"
         );
     }
 }

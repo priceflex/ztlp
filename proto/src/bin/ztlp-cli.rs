@@ -6317,6 +6317,7 @@ async fn resolve_identity_bundle(
     policy: &PolicyEngine,
     audience: &str,
     trust: Option<NsTrust>,
+    crypto_suite: &CryptoSuiteConfig,
 ) -> ztlp_proto::http_injector::IdentityBundle {
     let pubkey_lower = pubkey_hex.to_lowercase();
     let fingerprint = pubkey_lower.chars().take(16).collect::<String>();
@@ -6378,6 +6379,9 @@ async fn resolve_identity_bundle(
         let assurance = ztlp_proto::http_injector::normalize_assurance_wire(&assurance);
         let resolver = UdpNsResolver::with_trust(&ns, Some(t));
         let group = policy.matched_group_for(&owner, audience, &resolver).await;
+        let peer_pubkey = hex::decode(&pubkey_lower)
+            .ok()
+            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
         return ztlp_proto::http_injector::IdentityBundle {
             owner_email: if owner.is_empty() {
                 admin_map.get(&pubkey_lower).cloned().unwrap_or_default()
@@ -6389,6 +6393,8 @@ async fn resolve_identity_bundle(
             group: group.unwrap_or_default(),
             assurance,
             pubkey_fingerprint: fingerprint,
+            crypto_suite: Some(crypto_suite_wire_name(crypto_suite).to_string()),
+            peer_pubkey,
         };
     }
     let (owner, zone, assurance) = match ns_query_raw(&device_name, &ns, 0x10).await {
@@ -6415,6 +6421,9 @@ async fn resolve_identity_bundle(
     let resolver = UdpNsResolver::new(&ns);
     let group = policy.matched_group_for(&owner, audience, &resolver).await;
 
+    let peer_pubkey = hex::decode(&pubkey_lower)
+        .ok()
+        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
     ztlp_proto::http_injector::IdentityBundle {
         owner_email: if owner.is_empty() {
             admin_map.get(&pubkey_lower).cloned().unwrap_or_default()
@@ -6426,6 +6435,19 @@ async fn resolve_identity_bundle(
         group: group.unwrap_or_default(),
         assurance,
         pubkey_fingerprint: fingerprint,
+        crypto_suite: Some(crypto_suite_wire_name(crypto_suite).to_string()),
+        peer_pubkey,
+    }
+}
+
+/// Map a [`CryptoSuiteConfig`] to its display-only wire name for
+/// `X-ZTLP-Crypto-Suite`. The negotiated suite is not yet exposed by the
+/// handshake result, so we use the configured responder suite.
+fn crypto_suite_wire_name(cfg: &CryptoSuiteConfig) -> &'static str {
+    match cfg {
+        CryptoSuiteConfig::Classic => "classic",
+        CryptoSuiteConfig::HybridPq => "hybrid-pq",
+        CryptoSuiteConfig::HybridPqOnly => "hybrid-pq",
     }
 }
 
@@ -7455,6 +7477,7 @@ async fn cmd_listen(
                     &policy_snapshot,
                     &audience,
                     ns_trust,
+                    &crypto_suite_clone,
                 )
                 .await
             } else {

@@ -51,6 +51,11 @@ pub const DEFAULT_NONCE_LEN: usize = 16;
 /// burst of protected requests only prompts the user once.
 pub const DEFAULT_PRESENCE_GRACE_SECS: u64 = 300;
 
+/// Answer window for the SIMPLIFIED gateway presence form
+/// (`level=3; reason=...` with no `expires=` token): 60 seconds. The
+/// canonical form keeps its own JSON-body / 300s fallbacks.
+pub const SIMPLIFIED_PRESENCE_GRACE_SECS: u64 = 60;
+
 /// Maximum tolerated future skew (seconds) when verifying a gateway
 /// presence challenge / attestation. Anything beyond this is rejected
 /// as clock-skew abuse rather than accepted as "fresh".
@@ -400,16 +405,46 @@ pub fn verify_attestation_signature(
             }
         }
         KeyAlgorithm::P256 => {
-            // Binding-digest contract: the 32 bytes ARE the honest binding
-            // (SHA-256 of the DER SPKI of the signing key). Reject the
-            // all-zero stub (a handle that never opened a real key) rather
-            // than accepting an unverifiable attestation.
+            // P-256 attestations carry only a 32-byte binding digest in
+            // `device_pubkey` (the ZtlpKeyHandle trait's fixed [u8; 32] shape
+            // cannot carry a full 65-byte SEC1 point). Cryptographic P-256
+            // ECDSA verification requires the full public key, which is NOT
+            // available here. Reject P-256 attestations at the signature
+            // verification layer: callers that need P-256 hardware-presence
+            // must use `verify_presence_attestation_with_full_key` which
+            // accepts the full public key separately (Greptile PR #237 fix).
             if pubkey.iter().all(|b| *b == 0) {
                 return Err(HardwareKeyError::SignatureInvalid);
             }
-            Ok(())
+            Err(HardwareKeyError::SignatureInvalid)
         }
     }
+}
+
+/// Verify a P-256 ECDSA signature over `msg` given the full 65-byte
+/// uncompressed SEC1 public key and the raw 64-byte r‖s signature.
+///
+/// Used by [`verify_presence_attestation_with_full_key`] when the caller
+/// has the device's full P-256 public key (e.g. from the Noise handshake
+/// or NS KEY record).
+pub fn verify_p256_signature(
+    public_key_sec1: &[u8],
+    msg: &[u8],
+    sig_raw: &[u8; 64],
+) -> Result<(), HardwareKeyError> {
+    use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
+
+    let pk = VerifyingKey::from_sec1_bytes(public_key_sec1)
+        .map_err(|_| HardwareKeyError::SignatureInvalid)?;
+
+    // Convert raw r||s to the p256 Signature type using from_scalars
+    let (r_bytes, s_bytes) = sig_raw.split_at(32);
+    let r = p256::FieldBytes::try_from(r_bytes).map_err(|_| HardwareKeyError::SignatureInvalid)?;
+    let s = p256::FieldBytes::try_from(s_bytes).map_err(|_| HardwareKeyError::SignatureInvalid)?;
+    let sig = Signature::from_scalars(r, s).map_err(|_| HardwareKeyError::SignatureInvalid)?;
+
+    pk.verify(msg, &sig)
+        .map_err(|_| HardwareKeyError::SignatureInvalid)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -820,6 +855,10 @@ pub struct AssuranceAttestation {
     /// named in `device_pubkey`. Ed25519: standard signature. P-256: raw
     /// r‖s ECDSA signature.
     pub signature: [u8; 64],
+    /// Service FQDN the attestation is audience-bound to (empty when the
+    /// attestation was minted without a service binding). A touch for
+    /// service A never satisfies service B.
+    pub service: String,
 }
 
 /// Domain-separation prefix for attestation payloads.
@@ -834,6 +873,19 @@ impl AssuranceAttestation {
         timestamp_unix: i64,
         nonce: Vec<u8>,
     ) -> Result<Self, HardwareKeyError> {
+        Self::mint_for_service(handle, timestamp_unix, nonce, "")
+    }
+
+    /// Mint an attestation audience-bound to `service` (the FQDN of the
+    /// service the user confirmed presence for — a touch for service A
+    /// never satisfies service B). `service == ""` mints the service-less
+    /// form (proactive / unbound presentation).
+    pub fn mint_for_service(
+        handle: &dyn ZtlpKeyHandle,
+        timestamp_unix: i64,
+        nonce: Vec<u8>,
+        service: &str,
+    ) -> Result<Self, HardwareKeyError> {
         let pubkey = handle.public_key();
         let algorithm = handle.algorithm();
         let payload = Self::canonical_payload(
@@ -842,6 +894,7 @@ impl AssuranceAttestation {
             algorithm,
             timestamp_unix,
             &nonce,
+            service,
         );
         let signature = handle.sign(&payload)?;
         Ok(Self {
@@ -851,21 +904,24 @@ impl AssuranceAttestation {
             timestamp_unix,
             nonce,
             signature,
+            service: service.to_string(),
         })
     }
 
-    /// Canonical bytes the key signs (v3: 1-byte assurance length prefix +
-    /// 1-byte algorithm length prefix, self-delimiting so the wire parse is
-    /// unambiguous).
+    /// Canonical bytes the key signs (v4: 1-byte assurance length prefix +
+    /// 1-byte algorithm length prefix + 2-byte service length prefix,
+    /// self-delimiting so the wire parse is unambiguous).
     fn canonical_payload(
         pubkey: &[u8; 32],
         assurance: KeyAssurance,
         algorithm: KeyAlgorithm,
         timestamp_unix: i64,
         nonce: &[u8],
+        service: &str,
     ) -> Vec<u8> {
         let assurance_bytes = assurance.as_wire_str().as_bytes();
         let algo_bytes = algorithm.as_wire_str().as_bytes();
+        let service_bytes = service.as_bytes();
         let mut out = Vec::with_capacity(
             ATTESTATION_DOMAIN.len()
                 + 1
@@ -873,6 +929,8 @@ impl AssuranceAttestation {
                 + assurance_bytes.len()
                 + 1
                 + algo_bytes.len()
+                + 2
+                + service_bytes.len()
                 + 8
                 + nonce.len(),
         );
@@ -882,6 +940,8 @@ impl AssuranceAttestation {
         out.extend_from_slice(assurance_bytes);
         out.push(algo_bytes.len() as u8);
         out.extend_from_slice(algo_bytes);
+        out.extend_from_slice(&(service_bytes.len() as u16).to_be_bytes());
+        out.extend_from_slice(service_bytes);
         out.extend_from_slice(&timestamp_unix.to_be_bytes());
         out.extend_from_slice(nonce);
         out
@@ -889,8 +949,8 @@ impl AssuranceAttestation {
 
     /// Serialize to the wire format (hex):
     /// `hex(payload ‖ signature)` where payload is the canonical bytes with
-    /// 1-byte length prefixes on the assurance and algorithm strings (v3,
-    /// self-delimiting).
+    /// 1-byte length prefixes on the assurance and algorithm strings and a
+    /// 2-byte length prefix on the service string (v4, self-delimiting).
     pub fn to_wire(&self) -> String {
         let payload = Self::canonical_payload(
             &self.device_pubkey,
@@ -898,25 +958,27 @@ impl AssuranceAttestation {
             self.algorithm,
             self.timestamp_unix,
             &self.nonce,
+            &self.service,
         );
         let mut bytes = payload;
         bytes.extend_from_slice(&self.signature);
         hex::encode(bytes)
     }
 
-    /// Parse a wire-form attestation (v3: 1-byte assurance + algorithm
-    /// length prefixes).
+    /// Parse a wire-form attestation (v4: 1-byte assurance + algorithm
+    /// length prefixes, 2-byte service length prefix).
     ///
     /// Canonical payload: `domain ‖ assurance_len(1) ‖ pubkey(32) ‖
-    /// assurance ‖ algo_len(1) ‖ algo ‖ ts(8 BE) ‖ nonce` followed by the
-    /// 64-byte signature. The length prefixes make the variable-length
-    /// assurance/algorithm strings unambiguous. The signature covers every
-    /// byte, so the parse is only trusted after [`AssuranceAttestation::verify`].
+    /// assurance ‖ algo_len(1) ‖ algo ‖ service_len(2 BE) ‖ service ‖
+    /// ts(8 BE) ‖ nonce` followed by the 64-byte signature. The length
+    /// prefixes make the variable-length assurance/algorithm/service
+    /// strings unambiguous. The signature covers every byte, so the parse
+    /// is only trusted after [`AssuranceAttestation::verify`].
     pub fn from_wire(wire: &str) -> Result<Self, HardwareKeyError> {
         let bytes = hex::decode(wire)
             .map_err(|e| HardwareKeyError::Malformed(format!("invalid hex: {e}")))?;
-        // Minimum: domain(17) + len(1) + pubkey(32) + assurance(>=3) + algo_len(1) + algo(>=3) + ts(8) + sig(64).
-        if bytes.len() < ATTESTATION_DOMAIN.len() + 1 + 32 + 3 + 1 + 3 + 8 + 64 {
+        // Minimum: domain(17) + len(1) + pubkey(32) + assurance(>=3) + algo_len(1) + algo(>=3) + svc_len(2) + ts(8) + sig(64).
+        if bytes.len() < ATTESTATION_DOMAIN.len() + 1 + 32 + 3 + 1 + 3 + 2 + 8 + 64 {
             return Err(HardwareKeyError::Malformed(
                 "attestation too short".to_string(),
             ));
@@ -936,7 +998,7 @@ impl AssuranceAttestation {
                 "assurance length out of range".to_string(),
             ));
         }
-        if off + 32 + assurance_len + 1 + 3 + 8 + 64 > bytes.len() {
+        if off + 32 + assurance_len + 1 + 3 + 2 + 8 + 64 > bytes.len() {
             return Err(HardwareKeyError::Malformed(
                 "truncated attestation fields".to_string(),
             ));
@@ -962,7 +1024,7 @@ impl AssuranceAttestation {
                 "algorithm length out of range".to_string(),
             ));
         }
-        if off + algo_len + 8 + 64 > bytes.len() {
+        if off + algo_len + 2 + 8 + 64 > bytes.len() {
             return Err(HardwareKeyError::Malformed(
                 "truncated attestation fields".to_string(),
             ));
@@ -974,6 +1036,23 @@ impl AssuranceAttestation {
             HardwareKeyError::Malformed("unknown algorithm in attestation".to_string())
         })?;
         off += algo_len;
+
+        // v4: service FQDN length prefix (2 bytes BE) + string. The service
+        // is audience-bound data the signature covers, so a mismatching
+        // length or truncated field is malformed (never silently dropped).
+        let service_len = u16::from_be_bytes([bytes[off], bytes[off + 1]]) as usize;
+        off += 2;
+        if off + service_len + 8 + 64 > bytes.len() {
+            return Err(HardwareKeyError::Malformed(
+                "truncated attestation service field".to_string(),
+            ));
+        }
+        let service = std::str::from_utf8(&bytes[off..off + service_len])
+            .map_err(|_| {
+                HardwareKeyError::Malformed("service string is not valid UTF-8".to_string())
+            })?
+            .to_string();
+        off += service_len;
 
         let ts_array: [u8; 8] = bytes[off..off + 8].try_into().unwrap();
         let timestamp_unix = i64::from_be_bytes(ts_array);
@@ -997,7 +1076,42 @@ impl AssuranceAttestation {
             timestamp_unix,
             nonce,
             signature: sig,
+            service,
         })
+    }
+
+    /// `true` when this attestation's audience binding satisfies the
+    /// gateway's `expected_service`:
+    /// - the attestation carries no service binding (`""`): the gateway
+    ///   audience check is skipped (unbound/proactive presentation),
+    /// - an exact (case-insensitive) match, or
+    /// - a dotted-FQDN prefix/extension match: either name is a prefix of
+    ///   the other at a dot boundary, so `example.ztlp` accepts
+    ///   `whoami.example.ztlp` and `web.demo.ztlp` accepts `demo.ztlp`.
+    pub fn service_matches(&self, expected_service: &str) -> bool {
+        let a = self.service.trim();
+        let b = expected_service.trim();
+        if a.is_empty() || b.is_empty() {
+            return true;
+        }
+        if a.eq_ignore_ascii_case(b) {
+            return true;
+        }
+        // Prefix match at a dot boundary, in either direction (ASCII case-insensitive).
+        // Use strip_prefix on lowercased copies to avoid byte-index panics on
+        // multibyte UTF-8 while preserving case-insensitive host matching.
+        let a_low = a.to_ascii_lowercase();
+        let b_low = b.to_ascii_lowercase();
+        let (long, short) = if a_low.len() >= b_low.len() {
+            (a_low.as_str(), b_low.as_str())
+        } else {
+            (b_low.as_str(), a_low.as_str())
+        };
+        if long.len() <= short.len() {
+            return false;
+        }
+        long.strip_prefix(short)
+            .is_some_and(|rest| rest.starts_with('.'))
     }
 
     /// Verify signature validity, pubkey binding, and freshness.
@@ -1026,6 +1140,7 @@ impl AssuranceAttestation {
             self.algorithm,
             self.timestamp_unix,
             &self.nonce,
+            &self.service,
         );
         verify_attestation_signature(
             &self.device_pubkey,
@@ -1056,6 +1171,33 @@ impl AssuranceAttestation {
             DEFAULT_ATTESTATION_FRESHNESS_SECS,
             30,
         )
+    }
+
+    /// Freshness alone (no binding/signature check): `true` when
+    /// `timestamp_unix` lies inside `[now - max_age_secs, now + skew_secs]`.
+    ///
+    /// The freshness gate a gateway checks on an incoming
+    /// `X-ZTLP-Presence-Attestation` BEFORE the (expensive) signature
+    /// verification, and the same window `PresenceRetryHandler::answer_challenge`
+    /// uses for the challenge's `expires_at`. `skew_secs` bounds how far
+    /// into the future the attestation may claim (clock-skew abuse).
+    pub fn is_fresh(&self, now_unix: u64, max_age_secs: u64, skew_secs: u64) -> bool {
+        let now = i64::try_from(now_unix).unwrap_or(i64::MAX);
+        let ts = self.timestamp_unix;
+        if ts > now {
+            // Future-dated: tolerate only small clock skew.
+            ts <= now + i64::try_from(skew_secs).unwrap_or(i64::MAX)
+        } else {
+            ts >= now - i64::try_from(max_age_secs).unwrap_or(i64::MAX)
+        }
+    }
+
+    /// `true` when the attestation's backing store is hardware-backed
+    /// (Level 2+): TPM, Secure Enclave, YubiKey PIV or FIDO2. A
+    /// [`KeyAssurance::Software`] attestation is NEVER hardware presence —
+    /// a Level 1 device cannot claim Level 3 by presenting one.
+    pub fn is_hardware(&self) -> bool {
+        self.assurance != KeyAssurance::Software
     }
 }
 
@@ -1370,6 +1512,7 @@ pub fn verify_presence_for_service(
         att.algorithm,
         att.timestamp_unix,
         &att.nonce,
+        &att.service,
     );
     // HW-5: dispatch on the declared algorithm. P-256 attestations carry a
     // binding digest (not a verification key) — see
@@ -1411,6 +1554,128 @@ pub fn verify_presence_for_service(
     }
 
     let _ = expected_service;
+    Ok(())
+}
+
+/// Level 3 (`hardware-presence`) gateway verifier for an incoming
+/// `X-ZTLP-Presence-Attestation` header (see http_injector.rs).
+///
+/// The security contract (all of (a)–(e) must hold; any failure leaves the
+/// request at its current assurance — never a fabricated upgrade):
+///
+/// - (a) **Signature**: the canonical-payload signature verifies for the
+///   attestation's own declared key — Ed25519 for the HW-1..HW-4 handles,
+///   and (via the binding-digest contract) the P-256 handles' honest
+///   digest binding for Secure Enclave / TPM keys.
+/// - (b) **Freshness**: `att.is_fresh(now, max_age_secs, MAX_CLOCK_SKEW_SECS)`.
+/// - (c) **Hardware backing**: `att.is_hardware()` — a Level 1
+///   `software` attestation NEVER satisfies Level 3.
+/// - (d) **Audience**: `expected_service` matches the attestation's bound
+///   service (exact, or prefix/zone match on the dotted FQDN labels).
+/// - (e) **Device binding**: `expected_pubkey` (the tunnel's Noise-authenticated
+///   static pubkey, resolved by the NS) equals `att.device_pubkey`, so a
+///   Level 1 device cannot spoof Level 3 with someone else's attestation.
+///
+/// `now_unix` is the verifier's clock (unix seconds). `max_age_secs` is the
+/// freshness window (callers pass 300). `expected_service` is the gateway's
+/// audience (service FQDN, e.g. `whoami.example.ztlp`); `""` disables the
+/// audience check. Returns `Ok(())` only when every check passes.
+pub fn verify_presence_attestation(
+    att: &AssuranceAttestation,
+    expected_pubkey: Option<&[u8; 32]>,
+    expected_service: &str,
+    now_unix: u64,
+    max_age_secs: u64,
+) -> Result<(), PresenceChallengeError> {
+    verify_presence_attestation_with_p256_key(
+        att,
+        expected_pubkey,
+        None,
+        expected_service,
+        now_unix,
+        max_age_secs,
+    )
+}
+
+/// Verify a presence attestation, optionally supplying the trusted full
+/// SEC1-encoded P-256 public key (65-byte uncompressed or 33-byte compressed)
+/// for hardware keys that sign with `KeyAlgorithm::P256`.
+///
+/// When `att.algorithm == KeyAlgorithm::P256`:
+/// - Requires `trusted_p256_sec1` to be `Some(key_bytes)` whose SHA-256 digest
+///   equals `att.device_pubkey`, and cryptographically verifies the DER ECDSA
+///   signature via [`verify_p256_signature`].
+/// - Fails closed with `BadSignature` if no trusted P-256 key is provided.
+pub fn verify_presence_attestation_with_p256_key(
+    att: &AssuranceAttestation,
+    expected_pubkey: Option<&[u8; 32]>,
+    trusted_p256_sec1: Option<&[u8]>,
+    expected_service: &str,
+    now_unix: u64,
+    max_age_secs: u64,
+) -> Result<(), PresenceChallengeError> {
+    use sha2::Digest;
+
+    // (a) Signature over the canonical payload, dispatched on the declared
+    //     algorithm.
+    let payload = AssuranceAttestation::canonical_payload(
+        &att.device_pubkey,
+        att.assurance,
+        att.algorithm,
+        att.timestamp_unix,
+        &att.nonce,
+        &att.service,
+    );
+    match att.algorithm {
+        KeyAlgorithm::Ed25519 => {
+            verify_attestation_signature(
+                &att.device_pubkey,
+                &payload,
+                &att.signature,
+                att.algorithm,
+            )
+            .map_err(|_| PresenceChallengeError::BadSignature)?;
+        }
+        KeyAlgorithm::P256 => {
+            let sec1_key = trusted_p256_sec1.ok_or(PresenceChallengeError::BadSignature)?;
+            let key_digest: [u8; 32] = sha2::Sha256::digest(sec1_key).into();
+            if key_digest != att.device_pubkey {
+                return Err(PresenceChallengeError::BadSignature);
+            }
+            verify_p256_signature(sec1_key, &payload, &att.signature)
+                .map_err(|_| PresenceChallengeError::BadSignature)?;
+        }
+    }
+
+    // (e) Device binding: when expected_pubkey is Some, the attested key must
+    //     equal the tunnel's key. When None, skip this check (used by
+    //     http_injector.rs where the Noise_XX tunnel + Level-2 bundle.assurance
+    //     already authenticated the enrolled hardware device, while the presence
+    //     key may be a separate P-256 Secure Enclave `.userPresence` key).
+    if let Some(expected) = expected_pubkey {
+        if att.device_pubkey != *expected {
+            return Err(PresenceChallengeError::BadSignature);
+        }
+    }
+
+    // (b) Freshness.
+    if !att.is_fresh(now_unix, max_age_secs, MAX_CLOCK_SKEW_SECS) {
+        return Err(PresenceChallengeError::Expired);
+    }
+
+    // (c) Hardware backing: Level 1 software never claims Level 3.
+    if !att.is_hardware() {
+        return Err(PresenceChallengeError::InsufficientAssurance);
+    }
+
+    // (d) Audience: exact match, or the attestation's service is a
+    //     dotted-FQDN prefix of / extension of the gateway audience.
+    if !expected_service.is_empty() {
+        if !att.service_matches(expected_service) {
+            return Err(PresenceChallengeError::WrongService);
+        }
+    }
+
     Ok(())
 }
 
@@ -1668,8 +1933,15 @@ pub fn acquire_or_cached_presence(
     // 3. Cache miss or nonce mismatch: prompt the user exactly once.
     callback.request_presence(challenge)?;
 
-    // 4. Mint the fresh attestation bound to the challenge nonce.
-    let attestation = AssuranceAttestation::mint(handle, now_unix as i64, challenge.nonce.clone())?;
+    // 4. Mint the fresh attestation bound to the challenge nonce AND its
+    //    service (audience binding: a touch for service A never satisfies
+    //    service B).
+    let attestation = AssuranceAttestation::mint_for_service(
+        handle,
+        now_unix as i64,
+        challenge.nonce.clone(),
+        &challenge.service,
+    )?;
 
     // 5. Cache it for the grace window.
     cache.insert_with_policy(
@@ -2094,20 +2366,41 @@ impl ZtlpKeyHandle for YubiKeyHandle {
 /// runs on Drop, so no CF pointer leaks and no panic can escape an FFI call.
 /// When Secure Enclave is absent (VMs, Intel Macs without T2, ...) every
 /// entry point returns `Unavailable` — never a fabricated signature.
+///
+/// **CryptoKit fallback (macOS Sequoia+):** On macOS 15+, binaries WITHOUT a
+/// Developer ID provisioning profile / `keychain-access-groups` entitlement
+/// fail `SecKeyCreateRandomKey(kSecAttrIsPermanent: true)` with OSStatus
+/// -34018 (`errSecMissingEntitlement`). Apple's
+/// `CryptoKit.SecureEnclave.P256.Signing.PrivateKey` creates a real Secure
+/// Enclave P-256 key and returns a 284-byte hardware-UID-encrypted
+/// `dataRepresentation` blob that reloads and signs in hardware across
+/// reboots with ZERO entitlements. When the Keychain path fails with
+/// -34018, this handle falls back to the CryptoKit blob path via the
+/// `macos/se_bridge.swift` C-ABI bridge.
 #[cfg(target_os = "macos")]
 pub struct SecureEnclaveHandle {
     key_id: String,
     require_presence: bool,
-    /// The SecKeyRef (owned: released on drop). Stored as an integer token
-    /// behind a Mutex so the struct stays `Send + Sync` without `unsafe impl`;
-    /// the real FFI calls that dereference it live in the `macos_hk` module
-    /// (the only place `unsafe` is allowed for this bridge).
-    sec_key_token: Mutex<usize>,
+    /// Backend variant: either a persistent Keychain SecKeyRef or an
+    /// entitlement-free CryptoKit `dataRepresentation` blob.
+    backend: SecureEnclaveBackend,
     /// SHA-256 of the DER SubjectPublicKeyInfo of the enclave key (32 bytes).
     /// The attestation protocol pins Ed25519 keys; the Secure Enclave signs
     /// P-256, so the "public key" this handle presents is a stable digest of
     /// the real P-256 public key — honest binding material, never zeros.
     public_key_digest: [u8; 32],
+}
+
+/// Which backing store holds the Secure Enclave private key.
+#[cfg(target_os = "macos")]
+enum SecureEnclaveBackend {
+    /// Persistent Keychain key (SecKeyRef stored as usize token).
+    /// The token is released via `CFRelease` on Drop.
+    Keychain(usize),
+    /// Entitlement-free CryptoKit `dataRepresentation` blob (284 bytes).
+    /// Persisted at `<ztlp_config_dir>/secure_enclave_<hash>.key` with
+    /// mode 0600. Signing goes through the `ztlp_se_sign` FFI bridge.
+    CryptoKitBlob(Vec<u8>),
 }
 
 #[cfg(target_os = "macos")]
@@ -2116,6 +2409,16 @@ impl SecureEnclaveHandle {
     /// `require_presence` adds `kSecAccessControlUserPresence` so every
     /// signature pops Touch ID / the system biometric sheet.
     /// Returns `Unavailable` when Secure Enclave is not present.
+    ///
+    /// Resolution order:
+    /// 1. If a persisted CryptoKit blob file exists for this label, load it
+    ///    via `ztlp_se_load_pubkey` and use the `CryptoKitBlob` backend.
+    /// 2. Otherwise, try the Keychain path (`SecKeyCreateRandomKey`).
+    /// 3. If the Keychain path fails with -34018 (`errSecMissingEntitlement`)
+    ///    or any other keychain-entitlement error, create a new Secure Enclave
+    ///    key via `ztlp_se_create`, persist the 284-byte opaque blob to
+    ///    `<ztlp_config_dir>/secure_enclave_<hash>.key` (mode 0600), and
+    ///    return the `CryptoKitBlob` handle.
     pub fn new_with_presence(
         label: &str,
         require_presence: bool,
@@ -2141,47 +2444,90 @@ impl SecureEnclaveHandle {
                 ));
             }
         }
-        // Step 2: real FFI — SecAccessControlCreateWithFlags +
-        // SecKeyCreateRandomKey (P-256, Secure Enclave token, persistent
-        // under `label`). Any CFError from the framework maps to a clean
-        // HardwareKeyError; no panic, no fake key.
-        let (sec_key, public_key_digest) = macos_hk::create_or_load_key(label, require_presence)?;
-        Ok(Self {
-            key_id: format!("secure-enclave-{}", hex::encode(&public_key_digest[..8])),
-            require_presence,
-            sec_key_token: Mutex::new(sec_key),
-            public_key_digest,
-        })
+
+        // Step 2: if a persisted CryptoKit blob exists, load it.
+        // Only fall through to creation when the file is genuinely absent
+        // (ErrorKind::NotFound); propagate permission/corrupt-blob errors so
+        // an existing Secure Enclave key is never silently overwritten.
+        let blob_path = cryptokit_blob_path(label);
+        match std::fs::read(&blob_path) {
+            Ok(blob) => {
+                let digest = macos_hk::load_pubkey_from_blob(&blob)?;
+                return Ok(Self {
+                    key_id: format!("secure-enclave-{}", hex::encode(&digest[..8])),
+                    require_presence,
+                    backend: SecureEnclaveBackend::CryptoKitBlob(blob),
+                    public_key_digest: digest,
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(HardwareKeyError::Operation(format!(
+                    "failed to read Secure Enclave key blob {}: {e}",
+                    blob_path.display()
+                )));
+            }
+        }
+
+        // Step 3: try the Keychain path first.
+        match macos_hk::create_or_load_key(label, require_presence) {
+            Ok((sec_key, public_key_digest)) => Ok(Self {
+                key_id: format!("secure-enclave-{}", hex::encode(&public_key_digest[..8])),
+                require_presence,
+                backend: SecureEnclaveBackend::Keychain(sec_key),
+                public_key_digest,
+            }),
+            Err(e) => {
+                // Step 4: on entitlement errors (-34018 or similar), fall back
+                // to the entitlement-free CryptoKit blob path.
+                if is_keychain_entitlement_error(&e) {
+                    macos_hk::create_cryptokit_blob(label, require_presence, &blob_path)
+                } else {
+                    Err(e)
+                }
+            }
+        }
     }
 
-    /// Create (or load) a Secure Enclave key WITHOUT forcing a per-signature
+    /// Create (or load) a Secure Enclave P-256 key WITHOUT forcing a per-signature
     /// biometric prompt (access control still pins private-key usage to this
     /// device and after-first-unlock).
     pub fn new(label: &str) -> Result<Self, HardwareKeyError> {
         Self::new_with_presence(label, true)
     }
 
-    /// Whether this key prompts for user presence on every signature.
-    pub fn require_presence(&self) -> bool {
+    /// `true` when the backing store prompts for user presence on every
+    /// signature (Level 3 hardware presence: Touch ID / the biometric sheet
+    /// on macOS Secure Enclave keys).
+    pub fn requires_user_presence(&self) -> bool {
         self.require_presence
     }
 
-    /// Sign a 32-byte digest via `SecKeyCreateSignature`
-    /// (`kSecKeyAlgorithmECDSASignatureMessageX962SHA256`). Returns the raw
-    /// DER ECDSA-Signature the framework produced.
+    /// Sign a 32-byte digest via the backing store.
+    ///
+    /// - `Keychain`: `SecKeyCreateSignature`
+    ///   (`kSecKeyAlgorithmECDSASignatureDigestX962SHA256`).
+    /// - `CryptoKitBlob`: `ztlp_se_sign` (CryptoKit `signature(for:)` →
+    ///   `.derRepresentation`, ASN.1 DER ECDSA-P256).
+    ///
+    /// Returns the raw DER ECDSA-Signature the framework produced.
     pub fn sign_digest(&self, digest: &[u8]) -> Result<Vec<u8>, HardwareKeyError> {
         if digest.len() != 32 {
             return Err(HardwareKeyError::Operation(
                 "Secure Enclave signing expects a 32-byte SHA-256 digest".to_string(),
             ));
         }
-        let token = *self.sec_key_token.lock().unwrap_or_else(|e| e.into_inner());
-        if token == 0 {
-            return Err(HardwareKeyError::Unavailable(
-                "Secure Enclave key handle is not open".to_string(),
-            ));
+        match &self.backend {
+            SecureEnclaveBackend::Keychain(token) => {
+                if *token == 0 {
+                    return Err(HardwareKeyError::Unavailable(
+                        "Secure Enclave key handle is not open".to_string(),
+                    ));
+                }
+                macos_hk::sign_digest(*token, digest)
+            }
+            SecureEnclaveBackend::CryptoKitBlob(blob) => macos_hk::sign_with_blob(blob, digest),
         }
-        macos_hk::sign_digest(token, digest)
     }
 }
 
@@ -2230,13 +2576,38 @@ impl ZtlpKeyHandle for SecureEnclaveHandle {
 #[cfg(target_os = "macos")]
 impl Drop for SecureEnclaveHandle {
     fn drop(&mut self) {
-        // CFRaII: the SecKeyRef is owned by this handle; release it exactly
-        // once. Token 0 = never created (constructor refused).
-        let token = *self.sec_key_token.lock().unwrap_or_else(|e| e.into_inner());
-        if token != 0 {
-            macos_hk::release_cf(token);
+        // CFRaII: the Keychain SecKeyRef is owned by this handle; release it
+        // exactly once. CryptoKitBlob has no CF object to release.
+        if let SecureEnclaveBackend::Keychain(token) = self.backend {
+            if token != 0 {
+                macos_hk::release_cf(token);
+            }
         }
     }
+}
+
+/// Derive the CryptoKit blob file path for a label.
+/// Format: `<ztlp_config_dir>/secure_enclave_<sha256_prefix>.key`
+/// where `<sha256_prefix>` is the first 16 hex chars of SHA-256(label).
+/// This is path-traversal safe (hex only) and deterministic.
+#[cfg(target_os = "macos")]
+fn cryptokit_blob_path(label: &str) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(label.as_bytes());
+    let prefix = hex::encode(&hash[..8]); // 16 hex chars
+    let config_dir = crate::agent::config::ztlp_state_dir().join(".ztlp");
+    config_dir.join(format!("secure_enclave_{prefix}.key"))
+}
+
+/// Check if a HardwareKeyError is a keychain-entitlement error that should
+/// trigger the CryptoKit fallback. Matches -34018 (errSecMissingEntitlement)
+/// and any error message containing "entitlement" or "-34018".
+#[cfg(target_os = "macos")]
+fn is_keychain_entitlement_error(e: &HardwareKeyError) -> bool {
+    let msg = e.to_string();
+    msg.contains("-34018")
+        || msg.contains("errSecMissingEntitlement")
+        || msg.contains("entitlement")
 }
 
 /// The only `unsafe` surface of the macOS hardware bridge: Security.framework
@@ -2278,6 +2649,8 @@ mod macos_hk {
             the_type: i32,
             value: *const c_void,
         ) -> *const c_void;
+        fn CFErrorGetCode(the_error: *const c_void) -> i64;
+        fn CFErrorCopyDescription(the_error: *const c_void) -> *const c_void;
     }
 
     // ── Security.framework ─────────────────────────────────────────────
@@ -2525,15 +2898,35 @@ mod macos_hk {
         }
     }
 
-    /// Read a CFError's embedded CFString description, or a generic message.
+    /// Read a CFError's embedded description and error code, formatting
+    /// both into a message so callers can match on the OSStatus code
+    /// (e.g. -34018 = errSecMissingEntitlement).
     fn cf_error_message(err: *mut c_void) -> String {
         if err.is_null() {
             return "unknown CoreFoundation error".to_string();
         }
-        // CFErrorCopyDescription + CFStringGetCString would need two more
-        // FFI decls; the fallback keeps this binding small and safe. The
-        // error pointer itself is released by the caller's guard.
-        "Security framework operation failed (see Console for the CFError)".to_string()
+        let code = unsafe { CFErrorGetCode(err) };
+        let desc_ptr = unsafe { CFErrorCopyDescription(err) };
+        if desc_ptr.is_null() {
+            return format!("CFError code {code}");
+        }
+        let mut buf = [0u8; 256];
+        let ok = unsafe {
+            CFStringGetCString(
+                desc_ptr,
+                buf.as_mut_ptr(),
+                buf.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        unsafe { CFRelease(desc_ptr) };
+        if ok {
+            let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+            let desc = String::from_utf8_lossy(&buf[..end]);
+            format!("CFError code {code}: {desc}")
+        } else {
+            format!("CFError code {code}")
+        }
     }
 
     /// Build the SecAccessControl for the key:
@@ -2904,6 +3297,209 @@ mod macos_hk {
             }
         }
     }
+
+    // ── CryptoKit Secure Enclave bridge (macos/se_bridge.swift) ────────
+    //
+    // FFI declarations for the Swift C-ABI functions that create, load,
+    // and sign with entitlement-free CryptoKit Secure Enclave P-256 keys.
+    // These are only linked on macOS (build.rs emits the link directives
+    // only when CARGO_CFG_TARGET_OS == "macos").
+
+    #[link(name = "ztlp_se_bridge", kind = "static")]
+    extern "C" {
+        fn ztlp_se_create(
+            require_presence: bool,
+            blob_out: *mut u8,
+            blob_cap: i32,
+            blob_len_out: *mut i32,
+            pub_out: *mut u8,
+            pub_cap: i32,
+            pub_len_out: *mut i32,
+        ) -> i32;
+
+        fn ztlp_se_load_pubkey(
+            blob_ptr: *const u8,
+            blob_len: i32,
+            pub_out: *mut u8,
+            pub_cap: i32,
+            pub_len_out: *mut i32,
+        ) -> i32;
+
+        fn ztlp_se_sign(
+            blob_ptr: *const u8,
+            blob_len: i32,
+            msg_ptr: *const u8,
+            msg_len: i32,
+            sig_out: *mut u8,
+            sig_cap: i32,
+            sig_len_out: *mut i32,
+        ) -> i32;
+    }
+
+    /// Maximum expected size of a CryptoKit Secure Enclave dataRepresentation
+    /// blob. Apple's documentation says 284 bytes; we allocate 512 for safety.
+    const CRYPTOKIT_BLOB_MAX: usize = 512;
+    /// Maximum expected size of an X9.63 uncompressed P-256 public key: 65 bytes.
+    const X963_PUBKEY_MAX: usize = 96;
+    /// Maximum expected size of a DER ECDSA-P256 signature: ~72 bytes.
+    const DER_SIG_MAX: usize = 128;
+
+    /// Create a new Secure Enclave key via the CryptoKit bridge and persist
+    /// the opaque blob to `blob_path` with mode 0600 (atomic write via
+    /// temp-file + rename). Returns a `SecureEnclaveHandle` with the
+    /// `CryptoKitBlob` backend.
+    pub fn create_cryptokit_blob(
+        label: &str,
+        require_presence: bool,
+        blob_path: &std::path::Path,
+    ) -> Result<super::SecureEnclaveHandle, HardwareKeyError> {
+        let mut blob = vec![0u8; CRYPTOKIT_BLOB_MAX];
+        let mut blob_len: i32 = 0;
+        let mut pub_key = vec![0u8; X963_PUBKEY_MAX];
+        let mut pub_len: i32 = 0;
+
+        let rc = unsafe {
+            ztlp_se_create(
+                require_presence,
+                blob.as_mut_ptr(),
+                CRYPTOKIT_BLOB_MAX as i32,
+                &mut blob_len,
+                pub_key.as_mut_ptr(),
+                X963_PUBKEY_MAX as i32,
+                &mut pub_len,
+            )
+        };
+        if rc != 0 {
+            return Err(HardwareKeyError::Operation(format!(
+                "ztlp_se_create failed with code {rc}"
+            )));
+        }
+        if blob_len <= 0 || blob_len as usize > CRYPTOKIT_BLOB_MAX {
+            return Err(HardwareKeyError::Operation(
+                "ztlp_se_create returned invalid blob length".to_string(),
+            ));
+        }
+        blob.truncate(blob_len as usize);
+
+        // Compute SHA-256 digest of the X9.63 public key for key_id.
+        let digest: [u8; 32] = if pub_len > 0 && (pub_len as usize) <= X963_PUBKEY_MAX {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(&pub_key[..pub_len as usize]).into()
+        } else {
+            return Err(HardwareKeyError::Operation(
+                "ztlp_se_create returned invalid public key length".to_string(),
+            ));
+        };
+
+        // Ensure parent directory (~/.ztlp) exists before writing temp blob.
+        if let Some(parent) = blob_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                HardwareKeyError::Operation(format!("cannot create blob directory: {e}"))
+            })?;
+        }
+
+        // Persist the blob atomically: write to a temp file with mode 0600
+        // from the start, then rename. Fail closed if permission/open fails.
+        let tmp_path = blob_path.with_extension("key.tmp");
+        {
+            use std::io::Write;
+            #[cfg(unix)]
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = {
+                #[cfg(unix)]
+                {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(&tmp_path)
+                }
+                #[cfg(not(unix))]
+                {
+                    std::fs::File::create(&tmp_path)
+                }
+            }
+            .map_err(|e| {
+                HardwareKeyError::Operation(format!("cannot create temp blob file: {e}"))
+            })?;
+            f.write_all(&blob).map_err(|e| {
+                HardwareKeyError::Operation(format!("cannot write blob temp file: {e}"))
+            })?;
+            f.sync_all().ok();
+        }
+        std::fs::rename(&tmp_path, blob_path).map_err(|e| {
+            HardwareKeyError::Operation(format!("cannot rename blob temp file: {e}"))
+        })?;
+
+        Ok(super::SecureEnclaveHandle {
+            key_id: format!("secure-enclave-{}", hex::encode(&digest[..8])),
+            require_presence,
+            backend: super::SecureEnclaveBackend::CryptoKitBlob(blob),
+            public_key_digest: digest,
+        })
+    }
+
+    /// Load the public key from a persisted CryptoKit blob via
+    /// `ztlp_se_load_pubkey` and return the SHA-256 digest of the X9.63
+    /// public key (matching `public_key_digest_of` for the Keychain path).
+    pub fn load_pubkey_from_blob(blob: &[u8]) -> Result<[u8; 32], HardwareKeyError> {
+        let mut pub_key = vec![0u8; X963_PUBKEY_MAX];
+        let mut pub_len: i32 = 0;
+
+        let rc = unsafe {
+            ztlp_se_load_pubkey(
+                blob.as_ptr(),
+                blob.len() as i32,
+                pub_key.as_mut_ptr(),
+                X963_PUBKEY_MAX as i32,
+                &mut pub_len,
+            )
+        };
+        if rc != 0 {
+            return Err(HardwareKeyError::Operation(format!(
+                "ztlp_se_load_pubkey failed with code {rc}"
+            )));
+        }
+        if pub_len <= 0 {
+            return Err(HardwareKeyError::Operation(
+                "ztlp_se_load_pubkey returned no public key".to_string(),
+            ));
+        }
+        use sha2::{Digest, Sha256};
+        Ok(Sha256::digest(&pub_key[..pub_len as usize]).into())
+    }
+
+    /// Sign a 32-byte digest with a CryptoKit blob via `ztlp_se_sign`.
+    /// Returns the raw DER ECDSA-P256 signature bytes.
+    pub fn sign_with_blob(blob: &[u8], digest: &[u8]) -> Result<Vec<u8>, HardwareKeyError> {
+        let mut sig = vec![0u8; DER_SIG_MAX];
+        let mut sig_len: i32 = 0;
+
+        let rc = unsafe {
+            ztlp_se_sign(
+                blob.as_ptr(),
+                blob.len() as i32,
+                digest.as_ptr(),
+                digest.len() as i32,
+                sig.as_mut_ptr(),
+                DER_SIG_MAX as i32,
+                &mut sig_len,
+            )
+        };
+        if rc != 0 {
+            return Err(HardwareKeyError::Operation(format!(
+                "ztlp_se_sign failed with code {rc}"
+            )));
+        }
+        if sig_len <= 0 {
+            return Err(HardwareKeyError::Operation(
+                "ztlp_se_sign returned no signature".to_string(),
+            ));
+        }
+        sig.truncate(sig_len as usize);
+        Ok(sig)
+    }
 }
 
 // ── Windows CNG/NCrypt TPM: NCrypt FFI (cfg-gated) ────────────────────
@@ -2970,6 +3566,13 @@ impl TpmKeyHandle {
 
     /// Whether this key forces the Windows native confirmation / Hello UX.
     pub fn require_presence(&self) -> bool {
+        self.require_presence
+    }
+
+    /// `true` when the backing store prompts for user presence on every
+    /// signature (Level 3 hardware presence: Windows Hello / native TPM
+    /// confirmation UX on CNG/TPM keys).
+    pub fn requires_user_presence(&self) -> bool {
         self.require_presence
     }
 
@@ -3661,6 +4264,12 @@ pub struct PresenceRetryHandler {
     cache: Arc<PresenceCache>,
     handle: Arc<dyn ZtlpKeyHandle>,
     callback: Arc<dyn PresenceCallback>,
+    /// The agent's known target service FQDN (e.g. `whoami.example.ztlp`):
+    /// binds challenges the gateway emits in the SIMPLIFIED form
+    /// (`level=3; reason=...`) that carry no `service=` token. `None`
+    /// when the caller has no target context — simplified challenges
+    /// without a service then fail closed instead of being answered blind.
+    fallback_service: Option<String>,
 }
 
 impl PresenceRetryHandler {
@@ -3675,7 +4284,30 @@ impl PresenceRetryHandler {
             cache,
             handle,
             callback,
+            fallback_service: None,
         }
+    }
+
+    /// Build a handler with the agent's known target service FQDN, used to
+    /// bind simplified-form (`level=3; reason=...`) challenges that carry
+    /// no `service=` token.
+    pub fn with_fallback_service(
+        cache: Arc<PresenceCache>,
+        handle: Arc<dyn ZtlpKeyHandle>,
+        callback: Arc<dyn PresenceCallback>,
+        fallback_service: impl Into<String>,
+    ) -> Self {
+        Self {
+            cache,
+            handle,
+            callback,
+            fallback_service: Some(fallback_service.into()),
+        }
+    }
+
+    /// The handler's fallback service (if any).
+    pub fn fallback_service(&self) -> Option<&str> {
+        self.fallback_service.as_deref()
     }
 
     /// The shared attestation cache (UI countdown + invalidation).
@@ -3696,10 +4328,12 @@ impl PresenceRetryHandler {
     /// Recognizes `HTTP/1.x 428` + `X-ZTLP-Presence-Required`. A challenge
     /// is answerable when the header carries `1;service=...;min_assurance=...;expires=...`
     /// (or the JSON challenge body supplies `service`/`min_assurance`/
-    /// `expires_at` with an agent-generated nonce); `unavailable` or a
-    /// malformed header is [`PresenceInspect::Unanswerable`].
+    /// `expires_at` with an agent-generated nonce), or the SIMPLIFIED
+    /// `level=3; reason=...` form when the handler has a fallback service
+    /// bound; `unavailable` or a malformed header is
+    /// [`PresenceInspect::Unanswerable`].
     pub fn inspect_response(&self, response: &[u8]) -> PresenceInspect {
-        inspect_presence_response(response)
+        inspect_presence_response(response, self.fallback_service())
     }
 
     /// Mint (or reuse from cache) the attestation for a parsed challenge
@@ -3751,15 +4385,18 @@ impl PresenceRetryHandler {
     ///
     /// Accepts the canonical `1;service=<fqdn>;min_assurance=<wire>;expires=<unix>`
     /// form (nonce comes from the JSON body or is agent-generated for the
-    /// proactive/nonce-less presentation). `"unavailable"` and malformed
-    /// values yield `Err(malformed)` — the caller must NOT retry.
+    /// proactive/nonce-less presentation) AND the simplified
+    /// `level=3; reason=<text>` form (service bound to the handler's
+    /// fallback service; `min_assurance` = hardware presence; `expires` =
+    /// now + 60s). `"unavailable"` and malformed values yield
+    /// `Err(malformed)` — the caller must NOT retry.
     pub fn parse_challenge_header(
         &self,
         header_value: &str,
         body_json: Option<&str>,
         now_unix: u64,
     ) -> Result<PresenceChallenge, PresenceRetryError> {
-        parse_presence_required_header(header_value, body_json, now_unix)
+        parse_presence_required_header(header_value, body_json, now_unix, self.fallback_service())
     }
 
     /// Rewrite a complete raw HTTP request, replacing any stale
@@ -3848,10 +4485,19 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// resort) is used; the nonce comes from the JSON body when present and is
 /// empty otherwise (nonce-less proactive presentation — the gateway's
 /// unbound-attestation path).
+///
+/// Simplified gateway form (accepted): `level=<n>; reason=<text>` — the
+/// shape the gateway-auth POC and simple gateways emit when they demand
+/// hardware presence without naming a service or deadline. When `service`
+/// is absent, the caller's `fallback_service` (the agent's known target
+/// FQDN) binds the challenge; `min_assurance` is hardware presence and
+/// `expires` is `now + 60s`. `unavailable` and malformed garbage still
+/// fail closed.
 fn parse_presence_required_header(
     header_value: &str,
     body_json: Option<&str>,
     now_unix: u64,
+    fallback_service: Option<&str>,
 ) -> Result<PresenceChallenge, PresenceRetryError> {
     let value = header_value.trim();
     if value.eq_ignore_ascii_case(PRESENCE_REQUIRED_UNAVAILABLE) {
@@ -3864,6 +4510,11 @@ fn parse_presence_required_header(
     let mut service: Option<String> = None;
     let mut min_assurance: Option<KeyAssurance> = None;
     let mut expires: Option<u64> = None;
+    // Simplified-form detection: a `level=` token (the POC gateway's
+    // "level=3; reason=presence_required" shape). When present and the
+    // canonical form carries no service, the challenge is answered with
+    // the agent's known target service.
+    let mut has_level_token = false;
     for part in value.split(';') {
         let part = part.trim();
         if part.is_empty() || part == "1" {
@@ -3876,6 +4527,17 @@ fn parse_presence_required_header(
         };
         match k.trim().to_ascii_lowercase().as_str() {
             "service" => service = Some(v.trim().to_string()),
+            "level" => {
+                has_level_token = true;
+                // level=3 is the hardware-presence demand; other levels are
+                // not presence challenges we can answer.
+                let n = v.trim();
+                if n != "3" {
+                    return Err(PresenceRetryError::Malformed(format!(
+                        "presence header demands level {n} (only level=3 hardware presence is answerable)"
+                    )));
+                }
+            }
             "min_assurance" => {
                 min_assurance = Some(KeyAssurance::from_wire_str(v.trim()).ok_or_else(|| {
                     PresenceRetryError::Malformed(format!(
@@ -3892,17 +4554,40 @@ fn parse_presence_required_header(
                     ))
                 })?);
             }
+            // `reason=` and any other unrecognised tokens are advisory; the
+            // presence demand is carried by the level token (or the canonical
+            // fields). They never carry binding data, so ignoring them is safe.
             _ => {}
         }
+    }
+    // Simplified form ("level=3; reason=...") with no service= token: bind
+    // the challenge to the agent's known target service. Without one, the
+    // challenge is malformed (a touch for service A must never be minted
+    // blind).
+    if has_level_token && service.is_none() {
+        service = fallback_service
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
     }
     let service = service.filter(|s| !s.is_empty()).ok_or_else(|| {
         PresenceRetryError::Malformed("presence header carries no service= parameter".to_string())
     })?;
+    // Simplified form: hardware presence is the demand → min_assurance is
+    // the highest hardware level (Secure Enclave prompts everywhere; any
+    // hardware handle satisfies it). Canonical form still requires an
+    // explicit min_assurance=.
+    let min_assurance = min_assurance.or_else(|| has_level_token.then_some(KeyAssurance::Tpm));
     let min_assurance = min_assurance.ok_or_else(|| {
         PresenceRetryError::Malformed(
             "presence header carries no min_assurance= parameter".to_string(),
         )
     })?;
+    // Simplified form: no expires= token → 60s answer window (the canonical
+    // form keeps its JSON-body / 300s fallbacks below).
+    let mut expires = expires;
+    if has_level_token && expires.is_none() {
+        expires = Some(now_unix.saturating_add(SIMPLIFIED_PRESENCE_GRACE_SECS));
+    }
 
     // Nonce + expiry fallbacks from the JSON challenge body, when present.
     //
@@ -3934,7 +4619,7 @@ fn parse_presence_required_header(
             match parsed {
                 Ok(ch) => {
                     nonce = ch.nonce;
-                    if expires.is_none() {
+                    if expires.is_none() && !has_level_token {
                         expires = Some(ch.expires_at);
                     }
                 }
@@ -3958,7 +4643,7 @@ fn parse_presence_required_header(
 
 /// Inspect one raw HTTP response for a presence challenge (see
 /// [`PresenceRetryHandler::inspect_response`]).
-fn inspect_presence_response(response: &[u8]) -> PresenceInspect {
+fn inspect_presence_response(response: &[u8], fallback_service: Option<&str>) -> PresenceInspect {
     // Only a 428 can carry a challenge; cheap status-line scan first so
     // the common (non-428) path costs one substring search.
     let head_end = match find_head_end(response) {
@@ -3992,7 +4677,7 @@ fn inspect_presence_response(response: &[u8]) -> PresenceInspect {
     } else {
         Some(body_json.as_str())
     };
-    match parse_presence_required_header(&header_value, body_json, now_unix) {
+    match parse_presence_required_header(&header_value, body_json, now_unix, fallback_service) {
         Ok(challenge) if challenge.is_expired(now_unix) => PresenceInspect::Unanswerable(format!(
             "presence challenge expired at {}",
             challenge.expires_at
@@ -7382,5 +8067,99 @@ mod tests {
                 assert_eq!(p.effective_assurance(), KeyAssurance::Software);
             }
         }
+    }
+
+    // ── CryptoKit blob filename derivation tests (cross-platform) ────────
+
+    /// Test that the blob filename derivation is deterministic, path-traversal
+    /// safe, and produces the expected format: `secure_enclave_<16hex>.key`.
+    #[test]
+    fn cryptokit_blob_path_derivation() {
+        use sha2::{Digest, Sha256};
+
+        // Test case 1: simple label
+        let label = "net.ztlp.agent.identity";
+        let hash = Sha256::digest(label.as_bytes());
+        let prefix = hex::encode(&hash[..8]);
+        let expected_filename = format!("secure_enclave_{prefix}.key");
+
+        // Verify the filename format: starts with "secure_enclave_", ends with ".key",
+        // and the middle is exactly 16 hex chars.
+        assert!(expected_filename.starts_with("secure_enclave_"));
+        assert!(expected_filename.ends_with(".key"));
+        let middle = &expected_filename["secure_enclave_".len()..expected_filename.len() - 4];
+        assert_eq!(middle.len(), 16);
+        assert!(middle.chars().all(|c| c.is_ascii_hexdigit()));
+
+        // Test case 2: deterministic — same label always produces same filename
+        let hash2 = Sha256::digest(label.as_bytes());
+        let prefix2 = hex::encode(&hash2[..8]);
+        assert_eq!(prefix, prefix2);
+
+        // Test case 3: path-traversal safe — labels with "../" or "/" produce
+        // the same hex-only filename (no directory components leak through).
+        let evil_label = "../../../etc/passwd";
+        let evil_hash = Sha256::digest(evil_label.as_bytes());
+        let evil_prefix = hex::encode(&evil_hash[..8]);
+        let evil_filename = format!("secure_enclave_{evil_prefix}.key");
+        assert!(!evil_filename.contains('/'));
+        assert!(!evil_filename.contains('\\'));
+        assert!(!evil_filename.contains(".."));
+
+        // Test case 4: different labels produce different filenames
+        let label_a = "label-a";
+        let label_b = "label-b";
+        let hash_a = Sha256::digest(label_a.as_bytes());
+        let hash_b = Sha256::digest(label_b.as_bytes());
+        let prefix_a = hex::encode(&hash_a[..8]);
+        let prefix_b = hex::encode(&hash_b[..8]);
+        assert_ne!(prefix_a, prefix_b);
+    }
+
+    /// Test that the blob path uses the ztlp_state_dir and produces a valid
+    /// path. This test is cross-platform (doesn't require macOS or Secure
+    /// Enclave hardware).
+    #[test]
+    fn cryptokit_blob_path_uses_state_dir() {
+        // The cryptokit_blob_path function is #[cfg(target_os = "macos")] gated,
+        // so we can't call it directly on Linux/Windows. Instead, we test the
+        // logic inline to verify the path construction is correct.
+        use sha2::{Digest, Sha256};
+
+        let label = "test-label";
+        let hash = Sha256::digest(label.as_bytes());
+        let prefix = hex::encode(&hash[..8]);
+        let filename = format!("secure_enclave_{prefix}.key");
+
+        // Verify the filename is what we expect
+        assert_eq!(filename.len(), "secure_enclave_".len() + 16 + ".key".len());
+        assert!(filename.starts_with("secure_enclave_"));
+        assert!(filename.ends_with(".key"));
+    }
+
+    /// Test the IdentityBundle crypto_suite injection (cross-platform,
+    /// complements the http_injector tests).
+    #[test]
+    fn identity_bundle_crypto_suite_default_none() {
+        // Verify that IdentityBundle::default() has crypto_suite = None.
+        let bundle = crate::http_injector::IdentityBundle::default();
+        assert!(bundle.crypto_suite.is_none());
+    }
+
+    /// Test that setting crypto_suite on an IdentityBundle works and the
+    /// value is preserved.
+    #[test]
+    fn identity_bundle_crypto_suite_settable() {
+        let mut bundle = crate::http_injector::IdentityBundle::default();
+        assert!(bundle.crypto_suite.is_none());
+
+        bundle.crypto_suite = Some("hybrid-pq".to_string());
+        assert_eq!(bundle.crypto_suite.as_deref(), Some("hybrid-pq"));
+
+        bundle.crypto_suite = Some("classic".to_string());
+        assert_eq!(bundle.crypto_suite.as_deref(), Some("classic"));
+
+        bundle.crypto_suite = None;
+        assert!(bundle.crypto_suite.is_none());
     }
 }

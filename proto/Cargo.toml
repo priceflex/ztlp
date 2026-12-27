@@ -148,6 +148,7 @@ toml = "0.8"
 toml_edit = "0.22"
 base64 = "0.22"
 ed25519-dalek = { version = "3.0.0", features = ["alloc"] }
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 curve25519-dalek = "5.1.0"
 libc = "0.2"
 rustls-pemfile = "2"

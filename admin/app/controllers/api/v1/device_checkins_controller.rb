@@ -156,17 +156,13 @@ class Api::V1::DeviceCheckinsController < ActionController::Base
       return render_unauthorized("Concurrent check-in detected (try again).")
     end
 
-    # Build the audit details from REQUEST-LOCAL validated telemetry, not from
-    # a reload. After a successful CAS the device row holds exactly what this
-    # request wrote (update_all bypasses the in-memory instance, but the row
-    # was just updated), so the audit correctly describes the telemetry THIS
-    # request accepted. Re-reading the device would risk associating another
-    # concurrent request's version with this request's audit event if that
-    # other request committed between the CAS and the reload (CodeRabbit #3,
-    # Minor/Data Integrity): request A writes T1+version V1, request B writes
-    # T2+version V2, then A reloads and sees B's V2 but records it with A's
-    # IP. Build audit from the local updates hash instead.
-    audit_version = updates[:agent_version] || device.agent_version
+    # Build audit details from REQUEST-LOCAL validated telemetry only. When
+    # the request omits agent_version, record nil to describe what THIS request
+    # accepted (no fallback to device.agent_version, which may be stale from
+    # lookup if a concurrent request advanced the row). A post-update reload is
+    # also avoided: it could read another request's version and associate it
+    # with this request's audit (CodeRabbit #3, Greptile #1).
+    audit_version = updates[:agent_version]
     AuditLog.record!("device.checkin", ip: request.remote_ip, status: "ok",
                      details: { device: device.name, node_id: device.node_id_hex,
                                 agent_version: audit_version })

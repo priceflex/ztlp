@@ -159,17 +159,20 @@ ML-DSA requires new fields in KEY records (NS record type `0x01`).
 **Reader upgrade requirement:** Old NS/agent readers cannot parse extended 0x0003 KEY records without these legacy fields. The NS MUST NOT serve 0x0003 KEY records to readers that have not been upgraded to understand the extended schema. Upgrade order: (1) NS store schema, (2) agent/proto readers, (3) gateway verifiers, (4) admin panel display.
 
 **Example extended record with compatibility fields:**
+
+The new fields (`tunnel_public_key`, `signing_public_key_classical`, `signing_public_key_pq`) are CBOR byte strings. The legacy fields (`public_key`, `signing_public_key`, `node_id`) MUST stay lowercase hexadecimal text: enrollment stores them that way (`ns/lib/ztlp_ns/enrollment.ex`), and the NS store indexes/compares them as text (`enrolled_refresh_match?/3`, registration auth). Encoding the legacy fields as byte strings would break those lookups. Hex values below shown as `<hex…>` placeholders:
+
 ```cbor
 {
   "algorithm": "Ed25519+ML-DSA-65",
-  "public_key": <<32 bytes>>,              ; legacy alias for tunnel_public_key
+  "public_key": "<64-char lowercase hex>",           ; legacy alias for tunnel_public_key (hex text, NOT bytes)
   "tunnel_key_type": "X25519",
   "tunnel_public_key": <<32 bytes>>,
   "signing_key_type": "Ed25519+ML-DSA-65",
-  "signing_public_key": <<32 bytes>>,      ; legacy alias for signing_public_key_classical
+  "signing_public_key": "<64-char lowercase hex>",   ; legacy alias for signing_public_key_classical (hex text, NOT bytes)
   "signing_public_key_classical": <<32 bytes>>,
   "signing_public_key_pq": <<1952 bytes>>,
-  "node_id": <<16 bytes>>,                 ; REQUIRED by current readers
+  "node_id": "<32-char lowercase hex>",              ; REQUIRED by current readers (hex text, NOT bytes)
   "sig_suite": 0x0003
 }
 ```

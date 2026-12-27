@@ -90,7 +90,15 @@ defmodule ZtlpGateway.Quic.PqGroups do
   defp require_hybrid_pq_or_raise do
     case probe() do
       :hybrid_available ->
-        %{}
+        # NOTE: probe() reports the OTP-linked libcrypto version, which is NOT
+        # the TLS backend quicer/msquic actually uses (quicer may bundle its own
+        # quictls). We cannot confirm the actual quicer backend's TLS group
+        # configuration from Elixir, so strict mode must refuse to start until
+        # upstream quicer exposes a reliable backend capability check.
+        raise "PQ-7: ZTLP_GATEWAY_QUIC_REQUIRE_HYBRID_PQ is set but the quicer/msquic backend cannot " <>
+                "be verified for X25519MLKEM768 hybrid PQ support. The OTP-linked libcrypto appears hybrid-capable, " <>
+                "but this does not guarantee quicer's bundled TLS backend matches. " <>
+                "Strict mode refuses startup until upstream quicer exposes a verified backend check."
 
       :classical_only ->
         raise "PQ-7: ZTLP_GATEWAY_QUIC_REQUIRE_HYBRID_PQ is set but the OTP-linked crypto library " <>

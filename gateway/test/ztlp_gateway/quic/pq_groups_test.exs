@@ -27,6 +27,7 @@ defmodule ZtlpGateway.Quic.PqGroupsTest do
 
       for {version, expected} <- fixtures do
         parsed = parse_version_fixture(version)
+
         assert PqGroups.classify(parsed) == expected,
                "version fixture #{inspect(version)} should classify as #{inspect(expected)}"
       end
@@ -76,17 +77,13 @@ defmodule ZtlpGateway.Quic.PqGroupsTest do
     test "raises in strict mode when backend cannot provide hybrid PQ" do
       System.put_env("ZTLP_GATEWAY_QUIC_REQUIRE_HYBRID_PQ", "1")
 
-      # The strict-mode gate is driven by the probe, which reads the live
-      # environment. We verify the gate fires when the probe reports
-      # classical-only or unknown (the common case in CI).
-      case PqGroups.probe() do
-        :hybrid_available ->
-          assert PqGroups.listener_options() == %{}
-
-        _ ->
-          assert_raise RuntimeError, ~r/PQ-7: ZTLP_GATEWAY_QUIC_REQUIRE_HYBRID_PQ/, fn ->
-            PqGroups.listener_options()
-          end
+      # Strict mode always raises: the probe reads the OTP-linked libcrypto, which is
+      # NOT the TLS backend quicer/msquic actually uses (quicer may bundle its own
+      # quictls). We cannot confirm the actual quicer backend from Elixir, so strict
+      # mode refuses startup regardless of what the probe reports, until upstream
+      # quicer exposes a verified backend capability check.
+      assert_raise RuntimeError, ~r/PQ-7: ZTLP_GATEWAY_QUIC_REQUIRE_HYBRID_PQ/, fn ->
+        PqGroups.listener_options()
       end
 
       System.delete_env("ZTLP_GATEWAY_QUIC_REQUIRE_HYBRID_PQ")

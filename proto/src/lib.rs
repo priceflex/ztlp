@@ -200,6 +200,8 @@ pub mod pacing;
 #[cfg(feature = "tokio-runtime")]
 pub mod policy;
 #[cfg(feature = "tokio-runtime")]
+pub mod policy_hot_reload;
+#[cfg(feature = "tokio-runtime")]
 pub mod punch;
 #[cfg(feature = "tokio-runtime")]
 pub mod punch_agent;

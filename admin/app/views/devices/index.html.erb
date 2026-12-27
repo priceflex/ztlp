@@ -7,7 +7,8 @@
 <div class="toolbar">
   <div class="seg" role="group" aria-label="Filter by status">
     <% DevicesController::FILTERS.each do |key, label| %>
-      <a href="<%= devices_path(status: key) %>"<% if @status == key %> aria-current="page"<% end %>><%= label %></a>
+      <%# ADM-3A: preserve target_version when navigating between status filters %>
+      <a href="<%= devices_path(status: key, target_version: @target_version.presence) %>"<% if @status == key %> aria-current="page"<% end %>><%= label %></a>
     <% end %>
   </div>
   <span class="sub">Add device creates an enrollment code (string, QR, command) for the machine to redeem; devices already on the name server are adopted by reconcile.</span>
@@ -18,8 +19,9 @@
     <thead><tr><th>Name</th><th>Platform</th><th>Owner</th><th>Key source &middot; Assurance</th><th>Agent</th><th>Fleet</th><th>Last seen</th><th>Status</th></tr></thead>
     <tbody>
       <% @devices.each do |d| %>
-        <tr data-act="open" data-drawer="<%= device_path(d) %>" tabindex="0">
-          <td><div class="strong mono"><a href="<%= device_path(d) %>"><%= d.name %></a></div>
+        <%# ADM-3A: preserve target_version in device drawer and links %>
+        <tr data-act="open" data-drawer="<%= device_path(d, target_version: @target_version.presence) %>" tabindex="0">
+          <td><div class="strong mono"><a href="<%= device_path(d, target_version: @target_version.presence) %>"><%= d.name %></a></div>
               <div class="sub mono"><%= d.ns_name %></div></td>
           <td class="nowrap"><%= d.platform.present? ? d.platform : "—" %></td>
           <td class="nowrap">

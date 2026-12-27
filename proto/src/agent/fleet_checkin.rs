@@ -5,12 +5,20 @@
 //!
 //! ```text
 //! POST /api/v1/devices/<node_id>/checkin
-//! X-ZTLP-Timestamp: <unix seconds>
-//! X-ZTLP-Signature: <hex Ed25519 signature>
+//! X-Fleet-Timestamp: <unix seconds>
+//! X-Fleet-Signature: <hex Ed25519 signature>
 //! Content-Type: application/json
 //!
 //! {"agent_version":"...","platform":"...","health":{...}}
 //! ```
+//!
+//! Note the X-Fleet-* header names: the hosted admin gateway runs with
+//! --http-inject-headers, which strips incoming X-ZTLP-* headers (it
+//! injects its own timestamp + HMAC signature under that prefix), so the
+//! agent's check-in signature must travel under headers outside the
+//! reserved prefix. The panel twin
+//! (`admin/app/controllers/api/v1/device_checkins_controller.rb`) reads
+//! the same X-Fleet-* names.
 //!
 //! The panel verifies the signature against the Ed25519 key the device
 //! enrolled with (`signing_pubkey_hex` on the DEVICE record). The canonical
@@ -51,7 +59,7 @@ pub fn checkin_path(node_id_hex: &str) -> String {
 ///
 /// `body` MUST be the exact bytes that will be POSTed (the panel hashes the
 /// raw request body). `timestamp` is the same Unix-seconds value sent in the
-/// `X-ZTLP-Timestamp` header.
+/// `X-Fleet-Timestamp` header.
 pub fn canonical_message(path: &str, timestamp: u64, body: &[u8]) -> String {
     let digest = Sha256::digest(body);
     format!("POST\n{path}\n{timestamp}\n{}", hex::encode(digest))
@@ -62,7 +70,7 @@ pub fn canonical_message(path: &str, timestamp: u64, body: &[u8]) -> String {
 pub struct CheckinRequest {
     /// Request path, e.g. `/api/v1/devices/<node_id>/checkin`.
     pub path: String,
-    /// Unix seconds sent in `X-ZTLP-Timestamp` (and bound into the signature).
+    /// Unix seconds sent in `X-Fleet-Timestamp` (and bound into the signature).
     pub timestamp: u64,
     /// Exact body bytes to POST (signed byte-for-byte).
     pub body: Vec<u8>,
@@ -71,12 +79,12 @@ pub struct CheckinRequest {
 }
 
 impl CheckinRequest {
-    /// Value for the `X-ZTLP-Timestamp` header.
+    /// Value for the `X-Fleet-Timestamp` header.
     pub fn timestamp_header(&self) -> String {
         self.timestamp.to_string()
     }
 
-    /// Value for the `X-ZTLP-Signature` header.
+    /// Value for the `X-Fleet-Signature` header.
     pub fn signature_header(&self) -> &str {
         &self.signature_hex
     }

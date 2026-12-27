@@ -36,10 +36,13 @@ class Device < ApplicationRecord
   # minutes. Devices that never POSTed a signed check-in fall back to
   # last_seen_at (written by enrollment redeem / reconcile) so a freshly
   # enrolled device is not shown as offline before its first check-in.
+  # ADM-3A R1: also fall back to enrolled_at (set by DevicePickup.check for
+  # automatically enrolled devices) so the initial online reference covers
+  # that path, not just manual redemption.
   ONLINE_WINDOW = 15.minutes
 
   def checkin_reference_at
-    last_checkin_at || last_seen_at
+    last_checkin_at || last_seen_at || enrolled_at
   end
 
   def online?(now = Time.current)

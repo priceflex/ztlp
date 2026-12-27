@@ -260,12 +260,21 @@ class DevicesControllerTest < ActionDispatch::IntegrationTest
     @laptop.update!(last_checkin_at: 2.minutes.ago, agent_version: "0.35.17")
     get devices_path(target_version: "0.35.18")
     assert_response :success
-    body = response.body
-    assert_includes body, "Online"
-    assert_includes body, "Offline"
-    # Version drift: alice-mbp runs 0.35.17 but the fleet target is 0.35.18.
-    assert_includes body, "drift"
-    assert_includes body, "0.35.17"
+
+    # ADM-3A R1: scope badge assertions to each device row (issue #12).
+    # alice-mbp row: online + drift (0.35.17 != 0.35.18 target).
+    assert_select "tr[data-drawer=?]", device_path(@laptop, target_version: "0.35.18") do
+      assert_select "span.badge.ok", text: "Online"
+      assert_select "span.badge.warn", text: "drift"
+    end
+    # fileserver01 row: offline (never checked in).
+    assert_select "tr[data-drawer=?]", device_path(@server, target_version: "0.35.18") do
+      assert_select "span.badge.bad", text: "Offline"
+    end
+    # laptop1 row: offline (never checked in).
+    assert_select "tr[data-drawer=?]", device_path(@laptop1, target_version: "0.35.18") do
+      assert_select "span.badge.bad", text: "Offline"
+    end
   end
 
   test "index omits the drift indicator when every device is on the target version" do
@@ -293,6 +302,25 @@ class DevicesControllerTest < ActionDispatch::IntegrationTest
     assert_includes body, "Online"
     assert_includes body, "Last check-in"
     assert_includes body, "0.35.17"
-    assert_includes body, "3" # tunnels count from health_json
+
+    # ADM-3A R1: scope tunnel count assertion to the Health row (issue #13).
+    # The agent version "0.35.17" contains "3", so a page-wide search for "3"
+    # would pass even if the Health row were missing. Select the Health row
+    # and verify the tunnels key has the distinct count value there.
+    assert_select "dl.kv" do |dl_list|
+      found_health = false
+      dl_list.search("dt").each do |dt|
+        if dt.text.strip == "Health"
+          found_health = true
+          dd = dt.at_xpath("following-sibling::dd[1]")
+          refute_nil dd, "Health row must have a dd element"
+          dd_text = dd.text
+          # The tunnels value is rendered as "3" with the key label "tunnels".
+          assert_includes dd_text, "tunnels"
+          assert_match(/tunnels.*?3/, dd_text, "Health row must show tunnels count 3")
+        end
+      end
+      assert found_health, "show page must include a Health row when health_json is present"
+    end
   end
 end

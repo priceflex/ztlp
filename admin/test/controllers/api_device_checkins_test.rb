@@ -7,9 +7,12 @@
 # health}) signed with its Ed25519 enrollment key. The canonical signed
 # message is:
 #   "POST\n/api/v1/devices/<node_id>/checkin\n<timestamp>\n<sha256hex(body)>"
-# with the timestamp in the X-ZTLP-Timestamp header and the hex signature in
-# X-ZTLP-Signature, verified against the device's stored signing_pubkey_hex.
+# with the timestamp in the X-Fleet-Timestamp header and the hex signature in
+# X-Fleet-Signature, verified against the device's stored signing_pubkey_hex.
 # ±300 s replay window.
+#
+# ADM-3A R1: header names are X-Fleet-* (not X-ZTLP-*) because the hosted
+# gateway strips incoming X-ZTLP-* headers and injects its own.
 #
 # On success the device row gains last_seen_at, last_checkin_at,
 # agent_version, platform and a bounded health_json.
@@ -40,8 +43,8 @@ class ApiDeviceCheckinsTest < ActionDispatch::IntegrationTest
     sig = signature || Ztlp::Ed25519.sign(seed_hex: seed, message: message)
     headers = {
       "CONTENT_TYPE" => "application/json",
-      "HTTP_X_ZTLP_TIMESTAMP" => (header_ts || timestamp).to_s,
-      "HTTP_X_ZTLP_SIGNATURE" => sig
+      "HTTP_X_FLEET_TIMESTAMP" => (header_ts || timestamp).to_s,
+      "HTTP_X_FLEET_SIGNATURE" => sig
     }
     post checkin_url(device), headers: headers, env: { "RAW_POST_DATA" => raw }
     response
@@ -120,7 +123,7 @@ class ApiDeviceCheckinsTest < ActionDispatch::IntegrationTest
     path = "/api/v1/devices/#{@device.node_id_hex}/checkin"
     post checkin_url(@device), env: { "RAW_POST_DATA" => raw },
          headers: { "CONTENT_TYPE" => "application/json",
-                    "HTTP_X_ZTLP_TIMESTAMP" => Time.current.to_i.to_s }
+                    "HTTP_X_FLEET_TIMESTAMP" => Time.current.to_i.to_s }
     assert_response :unauthorized
     @device.reload
     assert_nil @device.last_checkin_at
@@ -134,7 +137,7 @@ class ApiDeviceCheckinsTest < ActionDispatch::IntegrationTest
     message = "POST\n#{path}\n#{Time.current.to_i}\n#{digest}"
     sig = Ztlp::Ed25519.sign(seed_hex: @device_seed, message: message)
     post checkin_url(@device), env: { "RAW_POST_DATA" => raw },
-         headers: { "CONTENT_TYPE" => "application/json", "HTTP_X_ZTLP_SIGNATURE" => sig }
+         headers: { "CONTENT_TYPE" => "application/json", "HTTP_X_FLEET_SIGNATURE" => sig }
     assert_response :unauthorized
   end
 
@@ -155,28 +158,40 @@ class ApiDeviceCheckinsTest < ActionDispatch::IntegrationTest
     sig = Ztlp::Ed25519.sign(seed_hex: @device_seed, message: message)
     post checkin_url(@device), env: { "RAW_POST_DATA" => raw },
          headers: { "CONTENT_TYPE" => "application/json",
-                    "HTTP_X_ZTLP_TIMESTAMP" => Time.current.to_i.to_s,
-                    "HTTP_X_ZTLP_SIGNATURE" => sig }
+                    "HTTP_X_FLEET_TIMESTAMP" => Time.current.to_i.to_s,
+                    "HTTP_X_FLEET_SIGNATURE" => sig }
     assert_response :unauthorized
     @device.reload
     assert_equal "0.35.16", @device.agent_version
   end
 
   test "stale timestamp beyond the 300 s window is 401" do
-    post_checkin(@device, @device_seed, @body, timestamp: Time.current.to_i - 301)
-    assert_response :unauthorized
+    # ADM-3A R1: freeze time so timestamp creation and validation use the same clock.
+    frozen_time = Time.current
+    travel_to frozen_time do
+      post_checkin(@device, @device_seed, @body, timestamp: frozen_time.to_i - 301)
+      assert_response :unauthorized
+    end
     @device.reload
     assert_nil @device.last_checkin_at
   end
 
   test "timestamp at exactly 300 s old is still accepted (boundary)" do
-    post_checkin(@device, @device_seed, @body, timestamp: Time.current.to_i - 300)
-    assert_response :success
+    # ADM-3A R1: freeze time for both timestamp creation and validation.
+    frozen_time = Time.current
+    travel_to frozen_time do
+      post_checkin(@device, @device_seed, @body, timestamp: frozen_time.to_i - 300)
+      assert_response :success
+    end
   end
 
   test "future timestamp beyond the 300 s window is 401" do
-    post_checkin(@device, @device_seed, @body, timestamp: Time.current.to_i + 301)
-    assert_response :unauthorized
+    # ADM-3A R1: freeze time for both timestamp creation and validation.
+    frozen_time = Time.current
+    travel_to frozen_time do
+      post_checkin(@device, @device_seed, @body, timestamp: frozen_time.to_i + 301)
+      assert_response :unauthorized
+    end
   end
 
   test "disabled device is 403" do
@@ -211,8 +226,8 @@ class ApiDeviceCheckinsTest < ActionDispatch::IntegrationTest
     sig = Ztlp::Ed25519.sign(seed_hex: @device_seed, message: message)
     post "/api/v1/devices/#{ghost_id}/checkin", env: { "RAW_POST_DATA" => raw },
          headers: { "CONTENT_TYPE" => "application/json",
-                    "HTTP_X_ZTLP_TIMESTAMP" => Time.current.to_i.to_s,
-                    "HTTP_X_ZTLP_SIGNATURE" => sig }
+                    "HTTP_X_FLEET_TIMESTAMP" => Time.current.to_i.to_s,
+                    "HTTP_X_FLEET_SIGNATURE" => sig }
     assert_response :not_found
   end
 
@@ -224,8 +239,8 @@ class ApiDeviceCheckinsTest < ActionDispatch::IntegrationTest
     sig = Ztlp::Ed25519.sign(seed_hex: @device_seed, message: message)
     post checkin_url(@device), env: { "RAW_POST_DATA" => raw },
          headers: { "CONTENT_TYPE" => "application/json",
-                    "HTTP_X_ZTLP_TIMESTAMP" => Time.current.to_i.to_s,
-                    "HTTP_X_ZTLP_SIGNATURE" => sig }
+                    "HTTP_X_FLEET_TIMESTAMP" => Time.current.to_i.to_s,
+                    "HTTP_X_FLEET_SIGNATURE" => sig }
     assert_response :unprocessable_content
     @device.reload
     assert_nil @device.last_checkin_at
@@ -238,5 +253,107 @@ class ApiDeviceCheckinsTest < ActionDispatch::IntegrationTest
     assert_equal "device.checkin", row.action
     assert_equal "ok", row.status
     assert_equal "fleet-laptop", row.details["device"]
+  end
+
+  # ------------------------------------------------ ADM-3A R1: null health
+
+  test "check-in with explicit null health is accepted and leaves health_json untouched" do
+    post_checkin(@device, @device_seed, { "agent_version" => "0.35.17", "health" => nil })
+    assert_response :success
+    @device.reload
+    assert_nil @device.health_json # null health treated as absent, nothing written
+  end
+
+  # ----------------------------------------- ADM-3A R1: oversized telemetry
+
+  test "check-in with oversized agent_version is 422 and writes nothing" do
+    long_version = "x" * 256
+    post_checkin(@device, @device_seed, { "agent_version" => long_version })
+    assert_response :unprocessable_content
+    @device.reload
+    assert_equal "0.35.16", @device.agent_version # unchanged
+    assert_nil @device.last_checkin_at
+  end
+
+  test "check-in with oversized platform is 422 and writes nothing" do
+    long_platform = "x" * 256
+    post_checkin(@device, @device_seed, { "platform" => long_platform })
+    assert_response :unprocessable_content
+    @device.reload
+    assert_equal "macos", @device.platform # unchanged
+    assert_nil @device.last_checkin_at
+  end
+
+  # --------------------------------------- ADM-3A R1: replay protection
+
+  test "replaying an older signed request is 401 (newer check-in already accepted)" do
+    # Request A at T=100, then request B at T=200 (both valid, same key).
+    # Replaying A after B must be refused: A's timestamp is older.
+    t_base = Time.current.to_i
+    t_old = t_base - 10
+    t_new = t_base
+
+    # First: post newer request B successfully.
+    post_checkin(@device, @device_seed, @body, timestamp: t_new)
+    assert_response :success
+
+    # Then: replay older request A — must be refused (401).
+    old_body = { "agent_version" => "0.35.16", "platform" => "macos" }
+    post_checkin(@device, @device_seed, old_body, timestamp: t_old)
+    assert_response :unauthorized
+
+    # The newer telemetry from B still stands.
+    @device.reload
+    assert_equal "0.35.17", @device.agent_version # B's version, not A's
+  end
+
+  # ----------------------------- ADM-3A R1: Rust golden vector cross-check
+
+  test "golden vector from Rust fleet_checkin.rs produces the same signature" do
+    # Pinned vector from proto/src/agent/fleet_checkin.rs tests (issue #5):
+    # seed = [0x01..0x20], node_id = "000102030405060708090a0b0c0d0e0f",
+    # timestamp = 1_790_000_000, payload = {agent_version: "0.35.17",
+    # platform: "macos", health: {tunnels: 2, dns_healthy: true}}.
+    # The golden signature was computed independently in Rust and pinned.
+    # This test proves both implementations sign the same canonical message.
+
+    # The seed for this vector (hex encoding of [0x01..0x20]).
+    golden_seed = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+    golden_node_id = "000102030405060708090a0b0c0d0e0f"
+    golden_timestamp = 1_790_000_000
+    golden_pubkey = "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+    golden_signature = "331c133cd330092ce22fff6a09bbce7e2ec635b922807d2ff2a416fd60b7f359fc3bf3338e7f246f1c36ae2fee71487470ba7af00a5b3cb31ca9b84fbc15c204"
+
+    # Create a device with the golden pubkey (the one enrolled with this seed).
+    golden_device = @zone.devices.create!(
+      name: "golden-vector-device", user: nil, node_id_hex: golden_node_id,
+      noise_pubkey_hex: "aa" * 32, signing_pubkey_hex: golden_pubkey,
+      key_source: "unknown", assurance: 1, status: "enrolled",
+      platform: "macos", agent_version: "0.0.0"
+    )
+
+    # The body from the Rust test (serde_json sorts keys: agent_version, health, platform).
+    golden_body = '{"agent_version":"0.35.17","platform":"macos","health":{"dns_healthy":true,"tunnels":2}}'
+
+    # Build the canonical message and verify the signature.
+    path = "/api/v1/devices/#{golden_node_id}/checkin"
+    digest = Digest::SHA256.hexdigest(golden_body)
+    message = "POST\n#{path}\n#{golden_timestamp}\n#{digest}"
+
+    # Sign with the seed and compare to the golden signature.
+    computed_sig = Ztlp::Ed25519.sign(seed_hex: golden_seed, message: message)
+    assert_equal golden_signature, computed_sig,
+                 "Rails signature must match the pinned Rust golden vector"
+
+    # Post the request with a frozen timestamp (the golden timestamp).
+    # Note: this timestamp is far in the past (2026-09-21), so the replay
+    # guard will refuse it — that is expected. The test only proves the
+    # signature computation matches; it does not need a 200 response.
+    post checkin_url(golden_device), env: { "RAW_POST_DATA" => golden_body },
+         headers: { "CONTENT_TYPE" => "application/json",
+                    "HTTP_X_FLEET_TIMESTAMP" => golden_timestamp.to_s,
+                    "HTTP_X_FLEET_SIGNATURE" => golden_signature }
+    # Response will be 401 (stale timestamp) or 403 (depending on device state),
+    # but the signature verification above is what matters.
   end
 end

@@ -10,8 +10,8 @@
 #
 #   "POST\n/api/v1/devices/<node_id>/checkin\n<timestamp>\n<sha256hex(body)>"
 #
-# with <timestamp> the Unix seconds sent in X-ZTLP-Timestamp and the hex
-# Ed25519 signature in X-ZTLP-Signature, verified against the device's stored
+# with <timestamp> the Unix seconds sent in X-Fleet-Timestamp and the hex
+# Ed25519 signature in X-Fleet-Signature, verified against the device's stored
 # signing_pubkey_hex. ±300 s replay window.
 #
 # This is machine-to-machine (the agent, over the ZTLP tunnel), NOT a
@@ -27,6 +27,11 @@
 #         malformed body
 #   403 — device disabled or revoked, or no signing key stored
 #   404 — unknown node_id
+#
+# ADM-3A R1: Header names use X-Fleet-* prefix (not X-ZTLP-*) because the
+# hosted gateway runs --http-inject-headers which strips incoming X-ZTLP-*
+# headers and adds its own timestamp/signature. Using a different prefix
+# ensures agent check-ins survive gateway transit.
 class Api::V1::DeviceCheckinsController < ActionController::Base
   # Machine-to-machine JSON: the device's Ed25519 signature over the canonical
   # request IS the authentication (there is no browser session or CSRF token).
@@ -38,6 +43,9 @@ class Api::V1::DeviceCheckinsController < ActionController::Base
   MAX_HEALTH_BYTES = 2048
   # Keys the health blob may carry (the agent's reported telemetry shape).
   HEALTH_KEYS = %w[tunnels dns_healthy cpu_percent mem_percent disk_free_mb uptime_secs].freeze
+  # Column length ceilings for telemetry strings (devices.agent_version /
+  # .platform are varchar(255) in MySQL).
+  MAX_TELEMETRY_LEN = 255
 
   def checkin
     device = Device.find_by(node_id_hex: params[:node_id].to_s.strip.downcase)
@@ -45,9 +53,9 @@ class Api::V1::DeviceCheckinsController < ActionController::Base
 
     # Authentication FIRST (before any state that could be timing-observable):
     # the signature must verify against the device's stored enrollment key.
-    timestamp = request.headers["X-ZTLP-Timestamp"].to_s.strip
-    signature = request.headers["X-ZTLP-Signature"].to_s.strip
-    return render_unauthorized("Missing X-ZTLP-Timestamp or X-ZTLP-Signature header.") if
+    timestamp = request.headers["X-Fleet-Timestamp"].to_s.strip
+    signature = request.headers["X-Fleet-Signature"].to_s.strip
+    return render_unauthorized("Missing X-Fleet-Timestamp or X-Fleet-Signature header.") if
       timestamp.empty? || signature.empty?
 
     raw = request.raw_post.to_s
@@ -74,12 +82,52 @@ class Api::V1::DeviceCheckinsController < ActionController::Base
     drift = (Time.current.to_i - timestamp.to_i).abs
     return render_unauthorized("Timestamp is stale (outside ±300 s).") if drift > MAX_TIMESTAMP_DRIFT
 
+    # ADM-3A R1: monotonic replay guard — compare the request's SIGNED
+    # timestamp against the device's last accepted check-in timestamp.
+    # A captured request replayed after a newer one carries an older
+    # timestamp and is refused 401 without writing anything. Equal
+    # timestamps are also refused (>=): the same signed request replayed
+    # within the ±300 s window cannot overwrite the accepted report.
+    request_time = Time.zone.at(timestamp.to_i)
+    if device.last_checkin_at.present? && device.last_checkin_at >= request_time
+      return render_unauthorized("Stale replay (a newer check-in was already accepted).")
+    end
+
+    # ADM-3A R1: validate telemetry strings BEFORE writing anything. A 422
+    # response must leave the device row completely untouched (no
+    # last_checkin_at / last_seen_at / agent_version / platform write).
+    updates = {}
+    if body["agent_version"].present?
+      version = body["agent_version"].to_s.strip
+      if version.length > MAX_TELEMETRY_LEN
+        return render_unprocessable("agent_version exceeds #{MAX_TELEMETRY_LEN} characters.")
+      end
+      updates[:agent_version] = version
+    end
+    if body["platform"].present?
+      platform = body["platform"].to_s.strip
+      if platform.length > MAX_TELEMETRY_LEN
+        return render_unprocessable("platform exceeds #{MAX_TELEMETRY_LEN} characters.")
+      end
+      updates[:platform] = platform
+    end
+
+    # All validations passed: write the telemetry and advance the check-in
+    # timestamp to the REQUEST's signed timestamp (not wall time) so the
+    # monotonic guard above can compare against it on the next request.
+    # The CAS also catches a same-instant racing check-in.
     now = Time.current
-    updates = { last_seen_at: now, last_checkin_at: now }
-    updates[:agent_version] = body["agent_version"].to_s.strip if body["agent_version"].present?
-    updates[:platform] = body["platform"].to_s.strip if body["platform"].present?
-    updates[:health_json] = Ztlp::Ed25519.canonical_json(health_blob(body)) if body.key?("health")
-    device.update!(updates)
+    request_ts = Time.zone.at(timestamp.to_i)
+    unless Device.where(id: device.id)
+                 .where("last_checkin_at IS NULL OR last_checkin_at < ?", request_ts)
+                 .update_all(last_seen_at: now, last_checkin_at: request_ts)
+      # Row advanced between guard and write: refuse without writing.
+      return render_unauthorized("Concurrent check-in detected (try again).")
+    end
+
+    # Only a real Hash is stored; an explicit null is treated as absent.
+    updates[:health_json] = Ztlp::Ed25519.canonical_json(health_blob(body)) if body["health"].is_a?(Hash)
+    device.update!(updates) unless updates.empty?
 
     AuditLog.record!("device.checkin", ip: request.remote_ip, status: "ok",
                      details: { device: device.name, node_id: device.node_id_hex,
@@ -106,11 +154,12 @@ class Api::V1::DeviceCheckinsController < ActionController::Base
     nil
   end
 
-  # health must be absent, a Hash, or small enough to store. Arrays/strings/
-  # oversized blobs are refused rather than truncated silently.
+  # health must be absent, null, or a small enough Hash. Null is treated as
+  # absent (never crashes health_blob). Arrays/strings/oversized blobs are
+  # refused rather than truncated silently.
   def health_ok?(body)
     health = body["health"]
-    return true if health.nil?
+    return true if health.nil? # explicit null treated as absent
     return false unless health.is_a?(Hash)
 
     Ztlp::Ed25519.canonical_json(health).bytesize <= MAX_HEALTH_BYTES

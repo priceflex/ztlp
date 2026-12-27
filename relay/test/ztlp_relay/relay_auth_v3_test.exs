@@ -411,12 +411,6 @@ defmodule ZtlpRelay.AuthV3Test do
       # while every live row stays inside its replay window.
       now = System.system_time(:second)
 
-      # Reset the purge meta so the next insert runs a full purge + cap
-      # cycle (cap enforcement is opportunistic — once per minute).
-      if :ets.info(:ztlp_relay_v3_purge_meta, :name) != :undefined do
-        :ets.delete_all_objects(:ztlp_relay_v3_purge_meta)
-      end
-
       # Fill the cache to the cap with rows that are all still live.
       cap = 100_000
 
@@ -427,8 +421,7 @@ defmodule ZtlpRelay.AuthV3Test do
       end
 
       # A new frame now hits the cap: it must be REJECTED (fail closed),
-      # not silently evict a live record. The purge cycle runs on this
-      # insert; nothing expired, so the cap cannot be freed.
+      # not silently evict a live record.
       new_key = :crypto.strong_rand_bytes(32)
       assert {:error, :replay_cache_full} = AuthV3.check_and_record_nonce(new_key, now)
 
@@ -440,6 +433,14 @@ defmodule ZtlpRelay.AuthV3Test do
       existing_key = <<1::64, "filler"::binary>>
       assert {:error, :replayed_nonce} = AuthV3.check_and_record_nonce(existing_key, now)
       assert {:error, :replayed_nonce} = AuthV3.check_and_record_nonce(existing_key, now)
+
+      # A second fresh insert WITHIN THE SAME purge window (without
+      # resetting purge meta) must still be REJECTED — capacity is now
+      # enforced on EVERY insert, not just on the 60-second purge tick
+      # (review comments greptile#1/coderabbit#2).
+      another_key = :crypto.strong_rand_bytes(32)
+      assert {:error, :replay_cache_full} = AuthV3.check_and_record_nonce(another_key, now)
+      refute :ets.member(:ztlp_relay_v3_cache, another_key)
 
       # All cap rows are still present: nothing unexpired was evicted.
       assert :ets.info(:ztlp_relay_v3_cache, :size) == cap

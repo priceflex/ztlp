@@ -467,12 +467,14 @@ defmodule ZtlpRelay.AuthV3 do
         {:error, :replayed_nonce}
 
       _ ->
-        # Not replayed (or expired) — record it, then enforce the cap.
-        # If the cache is still full afterwards, roll back the insert
-        # and fail closed so the frame is rejected before any side effect.
+        # Opportunistic purge of expired rows (throttled), then record
+        # the frame and enforce the cap on EVERY insert. If the cache is
+        # still full afterwards, roll back the insert and fail closed so
+        # the frame is rejected before any side effect.
+        maybe_purge_expired()
         :ets.insert(:ztlp_relay_v3_cache, {replay_key, expiry})
 
-        case maybe_enforce_cache_cap() do
+        case enforce_row_cap() do
           {:error, :replay_cache_full} ->
             :ets.delete(:ztlp_relay_v3_cache, replay_key)
             {:error, :replay_cache_full}
@@ -485,20 +487,16 @@ defmodule ZtlpRelay.AuthV3 do
 
   # Opportunistic purge of expired rows: runs at most once per
   # @purge_interval_s so the hot path stays cheap. Uses a select-delete
-  # over the expiry column.
-  #
-  # Returns :ok if the purge succeeded, or {:error, :replay_cache_full}
-  # if the cache is still over capacity after purging (review comment #5:
-  # unexpired replay records are never evicted; the caller fails closed).
-  @spec maybe_enforce_cache_cap() :: :ok | {:error, :replay_cache_full}
-  defp maybe_enforce_cache_cap do
+  # over the expiry column. Only *purging* is throttled — capacity is
+  # checked on every insert (review comments greptile#1/coderabbit#2).
+  @spec maybe_purge_expired() :: :ok
+  defp maybe_purge_expired do
     now = System.system_time(:second)
     last_purge = :ets.whereis(:ztlp_relay_v3_purge_meta) |> safe_lookup_last_purge()
 
     if last_purge == nil || now - last_purge >= @purge_interval_s do
       store_last_purge(now)
       purge_expired(now)
-      enforce_row_cap(now)
     end
   end
 
@@ -528,24 +526,25 @@ defmodule ZtlpRelay.AuthV3 do
     :ok
   end
 
-  # Hard cap on replay-cache rows. Unexpired replay records are NEVER
-  # evicted (review comment #5): evicting a live record would let the
-  # same still-valid signed frame be accepted again as a replay (e.g. a
-  # captured GATEWAY_REGISTER_V3 re-registered from another UDP source).
-  # Only records past their expiry are purged (see `purge_expired/1`).
-  # When capacity is exhausted and no expired rows can be freed, the
-  # caller (the insert path) fails closed with `{:error,
-  # :replay_cache_full}` BEFORE any routing or registration side effect.
-  defp enforce_row_cap(now) do
+  # Hard cap on replay-cache rows — checked on EVERY insert (review
+  # comments greptile#1/coderabbit#2), not just on the purge tick.
+  # Unexpired replay records are NEVER evicted (review comment #5):
+  # evicting a live record would let the same still-valid signed frame
+  # be accepted again as a replay. Capacity is enforced by rejecting new
+  # inserts (caller fails closed with `{:error, :replay_cache_full}`
+  # BEFORE any routing or registration side effect).
+  defp enforce_row_cap do
     if :ets.info(:ztlp_relay_v3_cache, :name) != :undefined do
       count = :ets.info(:ztlp_relay_v3_cache, :size)
 
       if count > @max_cache_rows do
         # One-pass purge of everything already expired; live rows remain.
-        purge_expired(now)
+        purge_expired(System.system_time(:second))
 
         if :ets.info(:ztlp_relay_v3_cache, :size) > @max_cache_rows do
           {:error, :replay_cache_full}
+        else
+          :ok
         end
       end
     end

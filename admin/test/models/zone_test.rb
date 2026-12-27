@@ -44,4 +44,43 @@ class ZonePrimaryTest < ActiveSupport::TestCase
     z.authority_seed_ct = "ab" * 32
     assert z.valid?
   end
+
+  test "relay_addrs must be IP-literal SocketAddr syntax (hostname relays rejected)" do
+    ENV["ZTLP_ZONE"] = "relaytest.ztlp"
+    z = Zone.primary
+
+    # Hostname relays are rejected: the agent dials relays as SocketAddr and would
+    # refuse a hostname with BadRelay, discarding the whole signed policy.
+    z.relay_addrs = [ "relay1.example.ztlp:23099" ]
+    assert_not z.valid?, "hostname relay must be rejected"
+    assert_match(/IP literal/i, z.errors[:relay_addrs].first)
+
+    # Valid IPv4:port entries are accepted.
+    z.relay_addrs = [ "203.0.113.10:23099", "10.0.0.9:23095" ]
+    assert z.valid?
+
+    # Valid bracketed IPv6 entries are accepted.
+    z.relay_addrs = [ "[2001:db8::1]:23099" ]
+    assert z.valid?
+
+    # Unbracketed IPv6 is rejected (SocketAddr splits at the wrong colon).
+    z.relay_addrs = [ "2001:db8::1:23099" ]
+    assert_not z.valid?, "unbracketed IPv6 must be rejected"
+
+    # Bracketed IPv4 is rejected (SocketAddr rejects brackets on IPv4).
+    z.relay_addrs = [ "[203.0.113.7]:23099" ]
+    assert_not z.valid?, "bracketed IPv4 must be rejected"
+
+    # Port 0 is rejected (must be 1-65535).
+    z.relay_addrs = [ "203.0.113.10:0" ]
+    assert_not z.valid?, "port 0 must be rejected"
+
+    # Port 65536 is rejected.
+    z.relay_addrs = [ "203.0.113.10:65536" ]
+    assert_not z.valid?, "port 65536 must be rejected"
+
+    # Empty list is valid (no relays).
+    z.relay_addrs = []
+    assert z.valid?
+  end
 end

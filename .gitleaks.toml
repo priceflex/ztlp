@@ -115,9 +115,13 @@ regexes = [
   # proto/src/bin/ztlp-cli.rs:11960,11972 — ZTLP ED25519 PEM format-string
   # templates containing literal "{}" / eprintln! placeholders (never matches
   # a real base64-encoded key body).
-  '''^-----BEGIN ZTLP ED25519 PRIVATE KEY-----\\\\n\{\}\\\\n-----END ZTLP ED25519 PRIVATE KEY-----$''',
-  '''^-----BEGIN ZTLP ED25519 PRIVATE KEY-----"\);\s*eprintln!\("\{\}", secret_b64\);\s*eprintln!\("-----END ZTLP ED25519 PRIVATE KEY-----$''',
-  # proto/src/bin/ztlp-cli.rs:13675 — pre-existing JSON/eprintln PEM format
-  # strings with literal {} placeholders (format-string templates, not key material).
-  '-----BEGIN ZTLP ED25519 PRIVATE KEY-----\\\\n\\{\\}\\\\n-----END ZTLP ED25519 PRIVATE KEY-----',
+  '''^-----BEGIN ZTLP ED25519 PRIVATE KEY-----\\\\n{}\\\\n-----END ZTLP ED25519 PRIVATE KEY-----''',
+  '''^-----BEGIN ZTLP ED25519 PRIVATE KEY-----"\);\s*eprintln!\("{}", secret_b64\);\s*eprintln!\("-----END ZTLP ED25519 PRIVATE KEY-----''',
+
+  # ── Policy envelope test fixture (documented dummy key material) ─────
+  # admin/test/fixtures/policy_envelope_fixture.json — cross-language test fixture
+  # with deterministic Ed25519 test keys (seed [0x11; 32]) and signature. These are
+  # test-only public keys and signatures for integration testing, not real secrets.
+  '''^d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737$''',
+  '''^09aef67bedf8a6436fb228645468117886b32fe769b98568fe37a3c4ef0335e5ab08bcf69435e45bd6331972d892435b9ca4b1495119e7dd774fdf1838611d05$''',
 ]

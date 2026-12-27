@@ -1,0 +1,37 @@
+{
+  "policy": {
+    "dns": {
+      "zones": [
+        "fixture.ztlp"
+      ]
+    },
+    "expires_at": 4102444800,
+    "issued_at": 1700000000,
+    "pinned_gateways": [
+      {
+        "node_id": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "signing_pubkey_hex": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"
+      }
+    ],
+    "service_allow_list": [
+      {
+        "allow": [
+          "group:eng",
+          "*"
+        ],
+        "name": "internal-api"
+      }
+    ],
+    "tunnel": {
+      "prefer_relay": true,
+      "relays": [
+        "203.0.113.10:23099",
+        "203.0.113.11:23099"
+      ]
+    },
+    "version": 1,
+    "zone": "fixture.ztlp"
+  },
+  "signature_hex": "09aef67bedf8a6436fb228645468117886b32fe769b98568fe37a3c4ef0335e5ab08bcf69435e45bd6331972d892435b9ca4b1495119e7dd774fdf1838611d05",
+  "signer_pubkey_hex": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
+}

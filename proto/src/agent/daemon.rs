@@ -6918,7 +6918,14 @@ async fn connect_one(
     ),
     Box<dyn std::error::Error + Send + Sync>,
 > {
-    let std_socket = std::net::UdpSocket::bind(bind_addr)?;
+    // Bind the socket in the destination's family: the configured bind is
+    // typically the IPv4 wildcard `0.0.0.0:0`, and sending from an IPv4
+    // socket to an IPv4-mapped IPv6 relay/peer fails with EAFNOSUPPORT on
+    // Linux (same family-matched bind as `agent::proxy::run_proxy`).
+    // Hostname binds are resolved first and the operator's chosen address/port
+    // survives whenever its family already matches the destination (PR #229 review fix).
+    let std_socket =
+        std::net::UdpSocket::bind(super::proxy::resolve_bind_for(attempt.addr, bind_addr).await)?;
 
     if attempt.via == DialVia::Relay {
         let ts = std::time::SystemTime::now()

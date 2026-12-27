@@ -23,6 +23,52 @@ class Zone < ApplicationRecord
   validates :name, presence: true, uniqueness: true,
                    format: { with: DNS_NAME, message: "must be a lowercase dotted DNS name (e.g. chooseforce.ztlp)" }
   validates :ns_addr, presence: true
+
+  # Relay entries must be IP-literal SocketAddr syntax (IPv4 "a.b.c.d:port" or
+  # bracketed IPv6 "[...]:port") with port 1-65535 — the exact grammar the agent's
+  # Rust SocketAddr parser accepts. Hostname relays (relay1.example.ztlp:23099) are
+  # rejected at save time: the agent would refuse them with BadRelay, discarding the
+  # whole signed policy (DNS zones + gateway pins included) until the relay is fixed.
+  validate :validate_relay_addrs
+
+  IPV4_PORT = /\A(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d{1,5})\z/
+  IPV6_PORT = /\A\[(.+)\]:(\d{1,5})\z/
+
+  def validate_relay_addrs
+    return if relay_addrs.blank?
+
+    Array(relay_addrs).each do |addr|
+      unless addr.is_a?(String)
+        errors.add(:relay_addrs, "must be strings")
+        next
+      end
+
+      port = nil
+      if (m = addr.match(IPV4_PORT))
+        unless (0..255).cover?(m.captures[0..3].map(&:to_i).max)
+          errors.add(:relay_addrs, "#{addr} is not a valid IPv4 address")
+        end
+        port = m[5].to_i
+      elsif (m = addr.match(IPV6_PORT))
+        errors.add(:relay_addrs, "#{addr} is not a valid bracketed IPv6 address") unless valid_ipv6?(m[1])
+        port = m[2].to_i
+      else
+        errors.add(:relay_addrs, "#{addr} is not IP:port — use an IP literal (hostname relays are not supported)")
+        next
+      end
+
+      errors.add(:relay_addrs, "#{addr} has invalid port #{port} (must be 1-65535)") unless (1..65_535).cover?(port)
+    end
+  end
+
+  def valid_ipv6?(host)
+    return false if host.empty?
+    addr = IPAddr.new(host)
+    addr.ipv6?
+  rescue IPAddr::Error
+    false
+  end
+
   # 64-hex Ed25519 seed, exactly identity.json's signing_key_seed.
   validates :authority_seed_ct, format: { with: /\A\h{64}\z/ }, allow_nil: true
   # Home NS Ed25519 PUBLIC key (the NS logs it as "NS registration public key"). Enrollment tokens

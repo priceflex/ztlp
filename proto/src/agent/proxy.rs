@@ -31,7 +31,7 @@
 //! 8. Exit when either side closes
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -699,6 +699,72 @@ fn resolved_peer_addr(resolution: &NsResolution) -> SocketAddr {
     resolution.addr
 }
 
+/// The wildcard bind address whose family matches a destination.
+///
+/// An IPv4 socket cannot send to an IPv6 destination — Linux returns
+/// `EAFNOSUPPORT` (os error 97). Zone policies may carry IPv4-mapped IPv6
+/// relay entries (`[::ffff:203.0.113.7]:23099`), which parse as V6
+/// `SocketAddr`s, so the tunnel socket must be bound in the destination's
+/// family. Same per-dial family-matched bind the QUIC dialer uses since
+/// v0.32.1 (`multi_candidate_dial.rs`). Shared with `agent::daemon`'s
+/// `connect_one` dial path.
+pub(crate) fn wildcard_bind_for(dest: SocketAddr) -> &'static str {
+    match dest {
+        SocketAddr::V4(_) => "0.0.0.0:0",
+        SocketAddr::V6(_) => "[::]:0",
+    }
+}
+
+/// Choose the tunnel bind string for dialing `dest`.
+///
+/// - Wildcard bind (`0.0.0.0:0` / `[::]:0`): replaced by the
+///   family-matched wildcard (`wildcard_bind_for`) so an IPv4 socket never
+///   sends to an IPv6-mapped destination (EAFNOSUPPORT on Linux).
+/// - Concrete bind (literal IP + port): kept whenever its family already
+///   matches the destination; otherwise family-matched wildcard.
+/// - Hostname bind (`localhost:23099` etc.): resolved FIRST, then family-
+///   matched exactly like a literal. If no resolved address matches the
+///   family, falls back to the family-matched wildcard — a hostname that
+///   only exists in the other family cannot be dialed through anyway.
+///   Regression: PR #229 review — a hostname bind previously failed
+///   `parse::<SocketAddr>()` and was thrown away for `0.0.0.0:0`, losing
+///   the operator's chosen local address and port.
+///
+/// Async because the hostname fallback uses `tokio::net::lookup_host`: a
+/// slow or unavailable DNS server must not block the Tokio worker thread
+/// (the timeout around `connect_one` cannot interrupt a synchronous
+/// `to_socket_addrs()` call, so the lookup would exceed its deadline and
+/// stall other agent work — PR #229 Greptile review).
+pub(crate) async fn resolve_bind_for(send_addr: SocketAddr, bind: &str) -> String {
+    // Literal bind: keep it when the family matches, else wildcard.
+    if let Ok(bound) = bind.parse::<SocketAddr>() {
+        if bound.is_ipv4() == send_addr.is_ipv4() {
+            return bind.to_string();
+        }
+        return wildcard_bind_for(send_addr).to_string();
+    }
+
+    // Hostname bind: resolve before comparing families (PR #229 fix).
+    // `lookup_host` is awaitable — the resolver yields to the runtime
+    // instead of parking the worker thread.
+    match tokio::net::lookup_host(bind).await {
+        Ok(mut host) => {
+            if let Some(resolved) = host.find(|a| a.is_ipv4() == send_addr.is_ipv4()) {
+                return resolved.to_string();
+            }
+            // No resolved address in the destination's family.
+            wildcard_bind_for(send_addr).to_string()
+        }
+        Err(_) => {
+            // Unparseable and unresolvable bind: nothing usable — the
+            // family-matched wildcard is the only dialable choice;
+            // TransportNode::bind will surface the config error if the
+            // fallback also fails.
+            wildcard_bind_for(send_addr).to_string()
+        }
+    }
+}
+
 fn decode_reject_payload(plaintext: &[u8]) -> Option<String> {
     if !RejectFrame::is_reject(plaintext) {
         return None;
@@ -847,9 +913,6 @@ pub async fn run_proxy(
             .unwrap_or_else(|| "unknown".to_string())
     );
 
-    // ── Establish ZTLP tunnel ───────────────────────────────────────────
-    let node = TransportNode::bind(&config.tunnel.bind).await?;
-
     let peer_addr = resolved_peer_addr(&resolution);
 
     // ── Determine send address (relay or direct) ────────────────────────
@@ -862,6 +925,15 @@ pub async fn run_proxy(
     } else {
         peer_addr
     };
+
+    // Bind the tunnel socket in the destination's family: the configured
+    // bind is typically the IPv4 wildcard `0.0.0.0:0`, and sending from an
+    // IPv4 socket to an IPv4-mapped IPv6 relay/peer fails with
+    // EAFNOSUPPORT on Linux. Hostname binds are resolved first and the
+    // operator's chosen address/port survives whenever its family already
+    // matches the destination (PR #229 review fix).
+    let bind_addr = resolve_bind_for(send_addr, &config.tunnel.bind).await;
+    let node = TransportNode::bind(&bind_addr).await?;
 
     let session_id = SessionId::generate();
     let mut ctx = HandshakeContext::new_initiator(&identity)?;
@@ -2274,6 +2346,42 @@ mod tests {
         };
 
         assert_eq!(resolved_peer_addr(&resolution), resolution.addr);
+    }
+
+    // ── IPv4-mapped IPv6 relays (PR #229 CodeRabbit) ─────────────────────
+    //
+    // Zone policies accept `[::ffff:203.0.113.7]:23099`; sending from the
+    // default IPv4 tunnel socket to that V6 address fails with EAFNOSUPPORT,
+    // so the tunnel socket is bound in the destination's family.
+
+    #[test]
+    fn wildcard_bind_matches_destination_family() {
+        let v4: SocketAddr = "203.0.113.7:23099".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:23099".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:203.0.113.7]:23099".parse().unwrap();
+
+        assert_eq!(wildcard_bind_for(v4), "0.0.0.0:0");
+        assert_eq!(wildcard_bind_for(v6), "[::]:0");
+        // IPv4-mapped IPv6 parses as V6 — needs the V6 socket.
+        assert_eq!(wildcard_bind_for(mapped), "[::]:0");
+        assert!(mapped.is_ipv6());
+    }
+
+    #[tokio::test]
+    async fn v6_socket_sends_to_ipv4_mapped_address() {
+        // The regression this fix addresses: an IPv4-bound socket cannot
+        // send_to a V6 (incl. IPv4-mapped) destination — EAFNOSUPPORT.
+        // Binding [::]:0 makes the send succeed (kernel dual-stack).
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:23099".parse().unwrap();
+        let sock = tokio::net::UdpSocket::bind(wildcard_bind_for(mapped))
+            .await
+            .expect("bind v6 wildcard");
+        // No listener on the other end: a send either succeeds or fails with
+        // a connection-refused class error — never EAFNOSUPPORT (os 97).
+        let res = sock.send_to(&[0u8; 8], mapped).await;
+        if let Err(e) = res {
+            assert_ne!(e.raw_os_error(), Some(97), "EAFNOSUPPORT: {e}");
+        }
     }
 
     #[test]

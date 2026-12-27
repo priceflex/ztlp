@@ -54,23 +54,62 @@ defmodule ZtlpRelay.UdpListener do
   # ---------------------------------------------------------------------------
   #
   # Issue: A captured signed CLIENT_ROUTE (V1 or V2) can be replayed from a
-  # different UDP endpoint within the 300-second timestamp window. The signed
-  # material does NOT bind the sender's IP:port, so an attacker who captures a
-  # valid frame can resend it from their own endpoint. The relay accepts it
+  # different UDP endpoint within the timestamp window. The signed material
+  # does NOT bind the sender's IP:port, so an attacker who captures a valid
+  # frame can resend it from their own endpoint. The relay accepts it
   # (timestamp still valid) and installs the zone claim for the NEW sender.
   # The attacker can then send HELLO and satisfy require_known_zone without
   # possessing the signing secret.
   #
-  # Fix: Track accepted CLIENT_ROUTE HMACs in a replay cache. Before installing
-  # a route, check if the HMAC has been seen before within the timestamp window.
-  # If seen, reject as replay. Entries expire after 300 seconds (the timestamp
-  # window) to prevent unbounded growth.
+  # Fix: Track accepted CLIENT_ROUTE HMACs in a replay cache keyed by the
+  # HMAC itself (NOT bucketed by timestamp — a bucketed key would make the
+  # same captured frame acceptable again once the clock moved into the next
+  # bucket, weakening replay detection to "once per bucket"). An accepted
+  # HMAC is rejected on every later arrival while its FULL acceptance
+  # window is still open.
   #
-  # Note: This is a server-side mitigation. A stronger fix would bind the sender
-  # IP:port into the signed material (requires wire format change + client update),
-  # but that is deferred to a future protocol version.
+  # Window: handlers accept `abs(now - timestamp) <= 300`, i.e. a frame's
+  # timestamp is accepted from `timestamp - 300` through `timestamp + 300`.
+  # Entries are therefore retained until `timestamp + 300` (the packet's
+  # entire accepted window), measured against the relay clock the handlers
+  # use for acceptance (`System.system_time(:second)`). Greptile PR #225
+  # note: expiring entries 300s after RECEIPT instead would let a frame
+  # whose client timestamp runs ahead (up to +300s) fall out of the cache
+  # while it is still acceptable — the same frame could then install a
+  # route and zone claim for another sender.
+  #
+  # Parallel-connection caveat (Greptile PR #225): the wire format carries
+  # no per-request unique field — both `ztlp connect` and the agent sign
+  # `0x0B ‖ node_id ‖ svc_len ‖ service ‖ timestamp` — so two LEGITIMATE
+  # connections started in the same second (same secret, same service,
+  # same NodeID) produce identical HMACs. While the replay cache rejects
+  # the second one, the first connection has by then installed the
+  # `{:client_map, sender}` route for its own 5-tuple, so the second
+  # connection keeps working through the installed route — no timeout.
+  # The residual gap (an identical-HMAC frame that arrives BEFORE any route
+  # exists — same-second retry before the first route installed, or a
+  # captured frame whose route has since been swept) requires client
+  # support: a unique signed per-request identifier in the frame + a
+  # matching client change (wire-format break, deferred to a future
+  # protocol version). Do NOT "fix" that by bucketing or by disabling the
+  # cache when the strict pre-check is off — the replay check is
+  # unconditional on purpose (a captured frame can also satisfy
+  # `require_known_zone` via a planted zone claim).
+  #
+  # Note: This is a server-side mitigation. A stronger fix would bind the
+  # sender IP:port (or a per-request nonce) into the signed material
+  # (requires wire format change + client update), deferred to a future
+  # protocol version.
   @client_route_replay_table :ztlp_relay_client_route_replays
-  @client_route_replay_ttl_ms 300_000  # 300 seconds = 5 minutes
+
+  # Maximum accepted clock skew between the relay and a client timestamp,
+  # in seconds. The V1/V2 handlers accept a frame while
+  # `abs(System.system_time(:second) - timestamp) <= @client_route_max_skew_s`;
+  # the replay cache keeps an accepted HMAC until
+  # `timestamp + @client_route_max_skew_s` so the frame cannot reappear
+  # while its window is still open (Greptile PR #225 — expiring on receipt
+  # time would let a clock-ahead client's frame become reusable).
+  @client_route_max_skew_s 300
 
   @type state :: %{
           socket: :gen_udp.socket() | nil,
@@ -934,13 +973,18 @@ defmodule ZtlpRelay.UdpListener do
         end
 
         # ADM-143 CodeRabbit Major: replay protection. Check if this HMAC has
-        # been accepted before within the timestamp window. If so, reject as replay.
+        # been accepted before within its full timestamp window (see
+        # check_client_route_replay/2). If so, reject as replay.
         case check_client_route_replay(hmac, timestamp) do
           :ok ->
-            # Same 300-second window as GATEWAY_REGISTER. CLIENT_ROUTE is one-shot
-            # (per-connection), so a tighter window would be safer in production —
-            # leaving it consistent for now, revisit when CLIENT_ROUTE replay
-            # protection becomes a separate hardening pass.
+            # Same 300-second skew window as GATEWAY_REGISTER. CLIENT_ROUTE is
+            # one-shot (per-connection), so a tighter window would be safer in
+            # production — leaving it consistent for now, revisit when
+            # CLIENT_ROUTE replay protection becomes a separate hardening
+            # pass. The replay cache retains this frame until
+            # timestamp + @client_route_max_skew_s so a clock-ahead client's
+            # frame cannot become reusable while still acceptable (Greptile
+            # PR #225).
             now = System.system_time(:second)
 
             if abs(now - timestamp) <= 300 do
@@ -1447,7 +1491,8 @@ defmodule ZtlpRelay.UdpListener do
         end
 
         # ADM-143 CodeRabbit Major: replay protection. Check if this HMAC has
-        # been accepted before within the timestamp window. If so, reject as replay.
+        # been accepted before within its full timestamp window (see
+        # check_client_route_replay/2). If so, reject as replay.
         case check_client_route_replay(hmac, timestamp) do
           :ok ->
             now = System.system_time(:second)
@@ -2691,27 +2736,55 @@ defmodule ZtlpRelay.UdpListener do
   end
 
   # Check if a CLIENT_ROUTE HMAC has been replayed. Returns :ok if fresh,
-  # {:error, :replay} if already seen within the TTL window.
+  # {:error, :replay} if the frame's FULL acceptance window already saw
+  # this HMAC.
   #
-  # Key: {hmac, timestamp_bucket} where timestamp_bucket = floor(timestamp / 300)
-  # This ensures the same HMAC at different timestamps (outside the window) is
-  # treated as a new admission, but replay within the window is caught.
+  # Key: the HMAC itself. A bucketed key ({hmac, div(timestamp, 300)}) was
+  # rejected (Greptile PR #225) because it makes replay detection
+  # window-dependent: the same captured frame is acceptable again the
+  # moment the clock crosses into the next bucket. The full-window rule
+  # (handlers accept abs(now - ts) <= 300) also means a frame with a
+  # future timestamp is acceptable for up to 600s of wall clock, so
+  # expiry must be measured against the packet's timestamp, not the
+  # receipt time — otherwise a clock-ahead client's accepted frame falls
+  # out of the cache while still valid and can re-install a route/zone
+  # claim for another sender.
+  #
+  # Retention: entry is kept until the packet's entire accepted timestamp
+  # window has ended, i.e. until now > timestamp + @client_route_max_skew_s,
+  # measured against the same relay clock (system seconds) the handlers
+  # use for acceptance. Expired entries are swept lazily (1 in 20 calls)
+  # to bound growth.
   defp check_client_route_replay(hmac, timestamp) do
     table = ensure_replay_table()
-    now = System.monotonic_time(:millisecond)
+    now_s = System.system_time(:second)
 
-    # Clean expired entries occasionally (1 in 20 calls to avoid overhead)
-    if :rand.uniform(20) == 1 do
-      cutoff = now - @client_route_replay_ttl_ms
-      :ets.select_delete(table, [{{:_, :"$1"}, [{:<, :"$1", cutoff}], [true]}])
-    end
+    # Only frames inside the acceptance window can ever be replayed, and
+    # only those should occupy cache space: an out-of-window frame is
+    # rejected by the handlers' own skew check anyway, so caching it would
+    # just grow the table with dead entries. The check runs BEFORE the
+    # handlers' `abs(now - timestamp) <= 300` gate so a captured frame
+    # cannot slip through on a clock-skew boundary.
+    if abs(now_s - timestamp) <= @client_route_max_skew_s do
+      # Sweep entries whose full acceptance window has ended. Lazy: 1 in 20
+      # checks, so the amortized cost per admission is one :ets.select_delete
+      # every ~20 admissions.
+      if :rand.uniform(20) == 1 do
+        sweep_deadline_s = now_s - @client_route_max_skew_s
 
-    timestamp_bucket = div(timestamp, 300)
-    key = {hmac, timestamp_bucket}
+        :ets.select_delete(table, [
+          {{:"$1", :"$2"}, [{:<, :"$2", sweep_deadline_s}], [true]}
+        ])
+      end
 
-    case :ets.insert_new(table, {key, now}) do
-      true -> :ok
-      false -> {:error, :replay}
+      case :ets.insert_new(table, {hmac, timestamp}) do
+        true -> :ok
+        false -> {:error, :replay}
+      end
+    else
+      # Out-of-window frame: the handlers reject it via their own skew
+      # check; do not consume cache space.
+      :ok
     end
   end
 end

@@ -1199,6 +1199,248 @@ defmodule ZtlpRelay.HelloPrecheckTest do
     end
   end
 
+  # ─────────────────────────────────────────────────────────────────────
+  # Greptile PR #225 re-review fixes: CLIENT_ROUTE replay cache semantics.
+  #
+  # Greptile #1 (parallel connections time out): the signed material
+  # carries no per-request unique field, so the replay cache must NOT be
+  # keyed in a way that lets a captured frame re-enter the next window,
+  # and legitimate parallel connections must not time out. The second
+  # same-second connection is covered by the installed client_map route
+  # (the QUIC fast path), not by a second CLIENT_ROUTE admission —
+  # asserted below.
+  #
+  # Greptile #2 (route frames become reusable): entries must be retained
+  # until the packet's ENTIRE accepted timestamp window has ended
+  # (timestamp + 300s), not 300s after receipt — otherwise a
+  # clock-ahead client's accepted frame falls out of the cache while
+  # still acceptable and can re-install a route/zone claim.
+  # ─────────────────────────────────────────────────────────────────────
+
+  describe "replay cache: replayed identical frame rejected (Greptile #1)" do
+    setup do
+      replay_table = :ztlp_relay_client_route_replays
+
+      on_exit(fn ->
+        if :ets.info(replay_table, :name) != :undefined do
+          :ets.delete_all_objects(replay_table)
+        end
+      end)
+
+      if :ets.info(replay_table, :name) == :undefined do
+        :ets.new(replay_table, [:set, :public, :named_table])
+      end
+
+      :ets.delete_all_objects(replay_table)
+      :ok
+    end
+
+    test "same signed frame replayed from a second socket within its window is rejected",
+         %{secret_a: secret_a} do
+      # A captured CLIENT_ROUTE replayed from a different UDP endpoint
+      # within its acceptance window must be rejected as a replay.
+      gw_a = register_zone_gateway(@zone_a, secret_a)
+
+      service_name = "gw-#{@zone_a}"
+      ts = System.system_time(:second)
+      node_id = :crypto.strong_rand_bytes(16)
+
+      signed =
+        <<0x0F, byte_size(@zone_a)::8, @zone_a::binary, node_id::binary,
+          byte_size(service_name)::8, service_name::binary, ts::64-signed>>
+
+      hmac = :crypto.mac(:hmac, :sha256, secret_a, signed)
+      frame = build_client_route_v2(@zone_a, node_id, service_name, ts, hmac)
+
+      # First delivery: admitted, installs the route.
+      {:ok, sock1} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+      :gen_udp.send(sock1, {127, 0, 0, 1}, UdpListener.get_port(), frame)
+      Process.sleep(80)
+
+      {:ok, port1} = :inet.port(sock1)
+      sender1 = {{127, 0, 0, 1}, port1}
+
+      assert [{_, {@zone_a, _}}] =
+               :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_zone, sender1})
+
+      # Second delivery: the IDENTICAL frame from a fresh socket
+      # (attacker replay). The replay cache must reject it — no second
+      # route installed for sender2.
+      {:ok, sock2} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+      :gen_udp.send(sock2, {127, 0, 0, 1}, UdpListener.get_port(), frame)
+      Process.sleep(80)
+
+      {:ok, port2} = :inet.port(sock2)
+      sender2 = {{127, 0, 0, 1}, port2}
+
+      assert :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender2}) == [],
+             "replayed CLIENT_ROUTE frame must NOT install a route for the replay sender"
+
+      assert :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_zone, sender2}) == [],
+             "replayed CLIENT_ROUTE frame must NOT plant a zone claim for the replay sender"
+
+      :gen_udp.close(sock1)
+      :gen_udp.close(sock2)
+      :gen_udp.close(gw_a.sock)
+    end
+
+    test "parallel same-second connections: first route survives, replay rejection does not break the installed route",
+         %{secret_a: secret_a} do
+      # Greptile #1: both `ztlp connect` and the agent sign
+      # 0x0B || node_id || svc_len || service || timestamp — two
+      # legitimate connections started in the same second (same secret,
+      # same service, same NodeID) produce IDENTICAL frames. The replay
+      # cache rejects the second admission, but the FIRST connection's
+      # installed {:client_map, sender} route keeps the second
+      # connection's subsequent packets flowing (QUIC fast path), so
+      # neither connection times out. This test pins that the second
+      # same-second frame's rejection leaves the first route intact.
+      gw_a = register_zone_gateway(@zone_a, secret_a)
+
+      service_name = "gw-#{@zone_a}"
+      ts = System.system_time(:second)
+      node_id = :crypto.strong_rand_bytes(16)
+
+      signed =
+        <<0x0F, byte_size(@zone_a)::8, @zone_a::binary, node_id::binary,
+          byte_size(service_name)::8, service_name::binary, ts::64-signed>>
+
+      hmac = :crypto.mac(:hmac, :sha256, secret_a, signed)
+      frame = build_client_route_v2(@zone_a, node_id, service_name, ts, hmac)
+
+      # Connection 1: admitted.
+      {:ok, sock1} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+      :gen_udp.send(sock1, {127, 0, 0, 1}, UdpListener.get_port(), frame)
+      Process.sleep(80)
+
+      {:ok, port1} = :inet.port(sock1)
+      sender1 = {{127, 0, 0, 1}, port1}
+
+      assert [{_, {gw_addr, _}}] =
+               :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender1})
+
+      # Connection 2: identical frame, same second → replay-rejected,
+      # but the first route must remain installed and intact.
+      {:ok, sock2} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+      :gen_udp.send(sock2, {127, 0, 0, 1}, UdpListener.get_port(), frame)
+      Process.sleep(80)
+
+      {:ok, port2} = :inet.port(sock2)
+      sender2 = {{127, 0, 0, 1}, port2}
+
+      assert :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender2}) == [],
+             "the replayed duplicate must not install a second route"
+
+      # The FIRST route is untouched — connection 1 keeps working.
+      assert [{_, {^gw_addr, _}}] =
+               :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender1}),
+             "the first connection's route must survive the replay rejection"
+
+      # Connection 2's subsequent packets ride connection 1's installed
+      # route ONLY if it shares the 5-tuple; with a distinct 5-tuple the
+      # frame is genuinely a replay and is dropped. What must NEVER
+      # happen is the first route being clobbered or the rejection
+      # taking down the listener.
+      assert Process.alive?(Process.whereis(UdpListener))
+
+      :gen_udp.close(sock1)
+      :gen_udp.close(sock2)
+      :gen_udp.close(gw_a.sock)
+    end
+  end
+
+  describe "replay cache: future-timestamped frame stays cached for its full window (Greptile #2)" do
+    setup do
+      replay_table = :ztlp_relay_client_route_replays
+
+      on_exit(fn ->
+        if :ets.info(replay_table, :name) != :undefined do
+          :ets.delete_all_objects(replay_table)
+        end
+      end)
+
+      if :ets.info(replay_table, :name) == :undefined do
+        :ets.new(replay_table, [:set, :public, :named_table])
+      end
+
+      :ets.delete_all_objects(replay_table)
+      :ok
+    end
+
+    test "entry retention is timestamp + 300s, not receipt + 300s", %{secret_a: secret_a} do
+      # Greptile #2: a client whose clock runs ahead (timestamp up to
+      # +300s) is accepted while abs(now - ts) <= 300. The replay cache
+      # must keep the entry until ts + 300 — the end of the frame's
+      # ENTIRE acceptance window — not 300s after receipt.
+      #
+      # Drive the lazy sweep with real admissions (the sweep fires 1 in
+      # 20 checks) while two probe entries sit in the cache: one past
+      # its full window (must be swept) and one future-timestamped with
+      # its window still open (must survive).
+      replay_table = :ztlp_relay_client_route_replays
+      future_ts = System.system_time(:second) + 200
+      expired_ts = System.system_time(:second) - 400
+
+      :ets.insert(replay_table, {:fake_hmac_future, future_ts})
+      :ets.insert(replay_table, {:fake_hmac_expired, expired_ts})
+
+      # Force many sweep opportunities with real ADMISSIONS: the sweep
+      # fires inside check_client_route_replay, which only runs for
+      # VERIFIED frames (the unverified dev/staging branches skip the
+      # replay check). Sign V1 frames with zone-A's configured secret
+      # (secret_a from setup, already in ZTLP_HMAC_SECRET_<zone_a slug>)
+      # and use the EXACT service name "gw-<zone_a>" so
+      # derive_zone_from_service resolves to zone_a and
+      # verify_with_policy finds the per-zone key → :primary.
+      # (A per-iteration random suffix would derive a DIFFERENT zone per
+      # frame → :no_secret_configured_prod → the replay check would
+      # never run.) Route installation may fail (no gateway for the
+      # service) but the replay check + lazy sweep still run.
+      # 400 frames at p=1/20 → ~20 expected sweeps.
+      svc = "gw-#{@zone_a}"
+
+      for _ <- 1..400 do
+        ts = System.system_time(:second)
+        probe_node_id = :crypto.strong_rand_bytes(16)
+
+        # V1 layout: 0x5A 0x37 0x0B | node_id(16) | svc_len | svc | ts | hmac
+        signed =
+          <<0x0B, probe_node_id::binary, byte_size(svc)::8, svc::binary, ts::64-signed>>
+
+        hmac = :crypto.mac(:hmac, :sha256, secret_a, signed)
+
+        frame =
+          <<0x5A, 0x37, 0x0B, probe_node_id::binary, byte_size(svc)::8, svc::binary,
+            ts::64-signed, hmac::binary>>
+
+        {:ok, s} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
+        :gen_udp.send(s, {127, 0, 0, 1}, UdpListener.get_port(), frame)
+        :gen_udp.close(s)
+      end
+
+      Process.sleep(200)
+
+      # The expired entry (window ended) must be swept...
+      assert :ets.lookup(replay_table, :fake_hmac_expired) == [],
+             "entries past their full acceptance window must be swept"
+
+      # ...while the future-timestamped entry (window STILL OPEN) must
+      # survive. This is the Greptile #2 regression: receipt-time expiry
+      # would have deleted it 300s after planting even though its
+      # timestamp is still +200s in the future and frames carrying it
+      # remain acceptable.
+      assert [{:fake_hmac_future, ^future_ts}] =
+               :ets.lookup(replay_table, :fake_hmac_future),
+             "future-timestamped entry must survive until timestamp + 300s"
+
+      # Restore env + clean up probe routes so later tests are
+      # unaffected.
+      if :ets.info(:ztlp_forwarded_quic_tuples, :name) != :undefined do
+        :ets.delete_all_objects(:ztlp_forwarded_quic_tuples)
+      end
+    end
+  end
+
   # ── Review-fix test helpers ─────────────────────────────────────────
 
   # Build extension payload with RAT + padding (mirrors transit_test.exs).

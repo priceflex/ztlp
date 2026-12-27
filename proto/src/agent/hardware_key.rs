@@ -1587,9 +1587,37 @@ pub fn verify_presence_attestation(
     now_unix: u64,
     max_age_secs: u64,
 ) -> Result<(), PresenceChallengeError> {
+    verify_presence_attestation_with_p256_key(
+        att,
+        expected_pubkey,
+        None,
+        expected_service,
+        now_unix,
+        max_age_secs,
+    )
+}
+
+/// Verify a presence attestation, optionally supplying the trusted full
+/// SEC1-encoded P-256 public key (65-byte uncompressed or 33-byte compressed)
+/// for hardware keys that sign with `KeyAlgorithm::P256`.
+///
+/// When `att.algorithm == KeyAlgorithm::P256`:
+/// - Requires `trusted_p256_sec1` to be `Some(key_bytes)` whose SHA-256 digest
+///   equals `att.device_pubkey`, and cryptographically verifies the DER ECDSA
+///   signature via [`verify_p256_signature`].
+/// - Fails closed with `BadSignature` if no trusted P-256 key is provided.
+pub fn verify_presence_attestation_with_p256_key(
+    att: &AssuranceAttestation,
+    expected_pubkey: Option<&[u8; 32]>,
+    trusted_p256_sec1: Option<&[u8]>,
+    expected_service: &str,
+    now_unix: u64,
+    max_age_secs: u64,
+) -> Result<(), PresenceChallengeError> {
+    use sha2::Digest;
+
     // (a) Signature over the canonical payload, dispatched on the declared
-    //     algorithm (Ed25519 verifies; P-256 carries the honest binding
-    //     digest — see verify_attestation_signature).
+    //     algorithm.
     let payload = AssuranceAttestation::canonical_payload(
         &att.device_pubkey,
         att.assurance,
@@ -1598,8 +1626,26 @@ pub fn verify_presence_attestation(
         &att.nonce,
         &att.service,
     );
-    verify_attestation_signature(&att.device_pubkey, &payload, &att.signature, att.algorithm)
-        .map_err(|_| PresenceChallengeError::BadSignature)?;
+    match att.algorithm {
+        KeyAlgorithm::Ed25519 => {
+            verify_attestation_signature(
+                &att.device_pubkey,
+                &payload,
+                &att.signature,
+                att.algorithm,
+            )
+            .map_err(|_| PresenceChallengeError::BadSignature)?;
+        }
+        KeyAlgorithm::P256 => {
+            let sec1_key = trusted_p256_sec1.ok_or(PresenceChallengeError::BadSignature)?;
+            let key_digest: [u8; 32] = sha2::Sha256::digest(sec1_key).into();
+            if key_digest != att.device_pubkey {
+                return Err(PresenceChallengeError::BadSignature);
+            }
+            verify_p256_signature(sec1_key, &payload, &att.signature)
+                .map_err(|_| PresenceChallengeError::BadSignature)?;
+        }
+    }
 
     // (e) Device binding: when expected_pubkey is Some, the attested key must
     //     equal the tunnel's key. When None, skip this check (used by
@@ -2400,17 +2446,26 @@ impl SecureEnclaveHandle {
         }
 
         // Step 2: if a persisted CryptoKit blob exists, load it.
+        // Only fall through to creation when the file is genuinely absent
+        // (ErrorKind::NotFound); propagate permission/corrupt-blob errors so
+        // an existing Secure Enclave key is never silently overwritten.
         let blob_path = cryptokit_blob_path(label);
-        if blob_path.exists() {
-            if let Ok(blob) = std::fs::read(&blob_path) {
-                if let Ok(digest) = macos_hk::load_pubkey_from_blob(&blob) {
-                    return Ok(Self {
-                        key_id: format!("secure-enclave-{}", hex::encode(&digest[..8])),
-                        require_presence,
-                        backend: SecureEnclaveBackend::CryptoKitBlob(blob),
-                        public_key_digest: digest,
-                    });
-                }
+        match std::fs::read(&blob_path) {
+            Ok(blob) => {
+                let digest = macos_hk::load_pubkey_from_blob(&blob)?;
+                return Ok(Self {
+                    key_id: format!("secure-enclave-{}", hex::encode(&digest[..8])),
+                    require_presence,
+                    backend: SecureEnclaveBackend::CryptoKitBlob(blob),
+                    public_key_digest: digest,
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(HardwareKeyError::Operation(format!(
+                    "failed to read Secure Enclave key blob {}: {e}",
+                    blob_path.display()
+                )));
             }
         }
 
@@ -2540,7 +2595,7 @@ fn cryptokit_blob_path(label: &str) -> std::path::PathBuf {
     use sha2::{Digest, Sha256};
     let hash = Sha256::digest(label.as_bytes());
     let prefix = hex::encode(&hash[..8]); // 16 hex chars
-    let config_dir = crate::agent::config::ztlp_state_dir();
+    let config_dir = crate::agent::config::ztlp_state_dir().join(".ztlp");
     config_dir.join(format!("secure_enclave_{prefix}.key"))
 }
 

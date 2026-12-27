@@ -161,6 +161,8 @@ migrate_hmac_secret() { # migrate_hmac_secret <env-file> <new-slug> <old-slug...
     [[ -n "$old" && "$old" != "$new" ]] || continue
     v="$(envget "$f" "ZTLP_HMAC_SECRET_${old}")"
     if [[ -n "$v" ]]; then
+      # Ensure the file ends with a newline before appending (avoids corrupting the last line)
+      [[ ! -s "$f" || -z "$(tail -c1 "$f")" ]] || echo >> "$f"
       echo "ZTLP_HMAC_SECRET_${new}=$v" >> "$f"; chmod 600 "$f"
       log "migrated saved zone secret: ZTLP_HMAC_SECRET_${old} -> ZTLP_HMAC_SECRET_${new}"
       return 0
@@ -467,9 +469,11 @@ relay_stack_secret() { # relay_stack_secret <slug>
   if grep -q "ZTLP_HMAC_SECRET_${slug}:" "$compose"; then
     # B-6 comment #5: the compose entry alone does not prove the RUNNING
     # relay carries it — an earlier recreation can have failed and left the
-    # compose entry behind. Never treat the entry as proof: fall through and
-    # re-apply the running configuration on every follow-up run.
-    log "relay compose: ZTLP_HMAC_SECRET_${slug} already present; re-applying running relay env"
+    # compose entry behind. Fall through; below we skip recreation only when
+    # the RUNNING container verifiably carries the canonical secret, so the
+    # ETS session routing table survives routine admin commands (Greptile
+    # B-6 #1) while a stopped/failed relay is still repaired.
+    log "relay compose: ZTLP_HMAC_SECRET_${slug} already present; checking running relay"
   else
     # B-6 comment #6: build the candidate compose first; only replace the
     # working file when the edit is well-formed and the canonical var really
@@ -494,14 +498,32 @@ relay_stack_secret() { # relay_stack_secret <slug>
       log "relay compose: added ZTLP_HMAC_SECRET_${slug}"
     fi
     # Validate the candidate before replacing the working file: the relay's
-    # environment must now carry the canonical var. (Unsupported layouts —
-    # list-style environment, no environment block — fail here; the working
-    # compose file is left untouched.)
-    if ! grep -A40 -E '^[[:space:]]+relay:' "$tmp" | grep -q "ZTLP_HMAC_SECRET_${slug}:"; then
+    # environment must now carry the canonical var. Inspect the COMPLETE relay
+    # service block (not a fixed line window — a valid mapping block behind
+    # many comment lines must not false-fail, CodeRabbit #3). Unsupported
+    # layouts — list-style environment, no environment block — fail here; the
+    # working compose file is left untouched.
+    if ! awk -v slug="$slug" '
+      /^[^[:space:]]/ { in_relay = ($0 ~ /^[[:space:]]*relay:/) }
+      in_relay && $0 ~ ("ZTLP_HMAC_SECRET_" slug ":") { found = 1 }
+      END { exit !found }
+    ' "$tmp"; then
       rm -f "$tmp"
       die "cannot add ZTLP_HMAC_SECRET_${slug} to the relay environment in $compose: unsupported layout (relay service needs a mapping-style environment: block); fix the file by hand and re-run"
     fi
     mv "$tmp" "$compose"
+  fi
+  # Skip recreation only when the RUNNING relay verifiably carries the
+  # canonical secret (CodeRabbit #4): a stopped relay, a failed inspection,
+  # or a missing/different value must still trigger recreation, preserving
+  # retries after an earlier failed update — while an already-configured
+  # relay is not restarted needlessly (its in-memory ETS session routing
+  # table survives routine admin commands, Greptile #1).
+  if docker inspect --format '{{.State.Running}}' ztlp-relay 2>/dev/null | grep -q true \
+     && docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' ztlp-relay 2>/dev/null \
+        | grep -q "^ZTLP_HMAC_SECRET_${slug}="; then
+    log "relay: running container already carries ZTLP_HMAC_SECRET_${slug}; leaving it alone"
+    return 0
   fi
   # Recreate ONLY the relay: the NS needs no configuration change, and
   # recreating it clears enrollment_log, which would make --link-admin demand

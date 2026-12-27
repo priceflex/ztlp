@@ -31,7 +31,7 @@
 //! 8. Exit when either side closes
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -715,6 +715,44 @@ pub(crate) fn wildcard_bind_for(dest: SocketAddr) -> &'static str {
     }
 }
 
+/// Choose the tunnel bind string for dialing `dest`.
+///
+/// - Wildcard bind (`0.0.0.0:0` / `[::]:0`): replaced by the
+///   family-matched wildcard (`wildcard_bind_for`) so an IPv4 socket never
+///   sends to an IPv6-mapped destination (EAFNOSUPPORT on Linux).
+/// - Concrete bind (literal IP + port): kept whenever its family already
+///   matches the destination; otherwise family-matched wildcard.
+/// - Hostname bind (`localhost:23099` etc.): resolved FIRST, then family-
+///   matched exactly like a literal. If no resolved address matches the
+///   family, falls back to the family-matched wildcard — a hostname that
+///   only exists in the other family cannot be dialed through anyway.
+///   Regression: PR #229 review — a hostname bind previously failed
+///   `parse::<SocketAddr>()` and was thrown away for `0.0.0.0:0`, losing
+///   the operator's chosen local address and port.
+pub(crate) fn resolve_bind_for(send_addr: SocketAddr, bind: &str) -> String {
+    // Literal bind: keep it when the family matches, else wildcard.
+    if let Ok(bound) = bind.parse::<SocketAddr>() {
+        if bound.is_ipv4() == send_addr.is_ipv4() {
+            return bind.to_string();
+        }
+        return wildcard_bind_for(send_addr).to_string();
+    }
+
+    // Hostname bind: resolve before comparing families (PR #229 fix).
+    if let Ok(mut host) = bind.to_socket_addrs() {
+        if let Some(resolved) = host.find(|a| a.is_ipv4() == send_addr.is_ipv4()) {
+            return resolved.to_string();
+        }
+        // No resolved address in the destination's family.
+        return wildcard_bind_for(send_addr).to_string();
+    }
+
+    // Unparseable and unresolvable bind: nothing usable — the
+    // family-matched wildcard is the only dialable choice; TransportNode::bind
+    // will surface the config error if the fallback also fails.
+    wildcard_bind_for(send_addr).to_string()
+}
+
 fn decode_reject_payload(plaintext: &[u8]) -> Option<String> {
     if !RejectFrame::is_reject(plaintext) {
         return None;
@@ -879,12 +917,10 @@ pub async fn run_proxy(
     // Bind the tunnel socket in the destination's family: the configured
     // bind is typically the IPv4 wildcard `0.0.0.0:0`, and sending from an
     // IPv4 socket to an IPv4-mapped IPv6 relay/peer fails with
-    // EAFNOSUPPORT on Linux. The operator's bind is kept whenever its family
-    // already matches the destination.
-    let bind_addr = match config.tunnel.bind.parse::<SocketAddr>() {
-        Ok(bound) if bound.is_ipv4() == send_addr.is_ipv4() => config.tunnel.bind.clone(),
-        _ => wildcard_bind_for(send_addr).to_string(),
-    };
+    // EAFNOSUPPORT on Linux. Hostname binds are resolved first and the
+    // operator's chosen address/port survives whenever its family already
+    // matches the destination (PR #229 review fix).
+    let bind_addr = resolve_bind_for(send_addr, &config.tunnel.bind);
     let node = TransportNode::bind(&bind_addr).await?;
 
     let session_id = SessionId::generate();

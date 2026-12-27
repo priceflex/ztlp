@@ -111,7 +111,10 @@ defmodule ZtlpGateway.Attestation do
     - `:trusted_roots` — list of DER/PEM root CA certificates to trust
       (defaults to the bundled Yubico PIV Root CA)
     - `:claimed_public_key` — when set, the leaf certificate's
-      SubjectPublicKeyInfo must match this key (DER or raw point)
+      SubjectPublicKeyInfo must match this key. Accepted forms: the raw
+      EC point, the canonical RSA key encoding (length-prefixed n/e), or a
+      DER-encoded SubjectPublicKeyInfo, which is decoded to its raw key
+      before comparison.
     - `:require_challenge_in_extension` — when true (default false), a
       challenge-binding extension must be present; see module docs
   """
@@ -555,6 +558,27 @@ defmodule ZtlpGateway.Attestation do
   end
 
   defp public_key_material(_), do: {:error, {:unsupported_public_key_type, :leaf_key}}
+
+  # Same extraction for DER-encoded SPKI claims, which :public_key.der_decode/2
+  # decodes as {:SubjectPublicKeyInfo, {:AlgorithmIdentifier, oid, curve_params}, key}.
+  # For ECDSA, oid is {1,2,840,10045,2,1} and key is the raw EC point bytes.
+  # For RSA, oid is {1,2,840,113549,1,1,1} and key is {:RSAPublicKey, n, e}.
+  defp plain_spki_key_material({:SubjectPublicKeyInfo, {:AlgorithmIdentifier, {1, 2, 840, 10045, 2, 1}, _curve_params}, key})
+       when is_binary(key) do
+    {:ok, key}
+  end
+
+  defp plain_spki_key_material({:SubjectPublicKeyInfo, {:AlgorithmIdentifier, {1, 2, 840, 10045, 3, 1, 7}, _curve_params}, key})
+       when is_binary(key) do
+    {:ok, key}
+  end
+
+  defp plain_spki_key_material({:SubjectPublicKeyInfo, {:AlgorithmIdentifier, {1, 2, 840, 113549, 1, 1, 1}, _}, {:RSAPublicKey, n, e}})
+       when is_integer(n) and is_integer(e) do
+    n_bin = encode_bigint(n)
+    e_bin = encode_bigint(e)
+    {:ok, <<(byte_size(n_bin))::32, n_bin::binary, (byte_size(e_bin))::32, e_bin::binary>>}
+  end
 
   # Encode a positive integer as a minimal big-endian binary (no leading zeros).
   defp encode_bigint(0), do: <<0>>
@@ -1349,6 +1373,9 @@ defmodule ZtlpGateway.Attestation do
   # or as DER SPKI). We compare against the leaf's already-extracted raw key
   # material (validated as EC or RSA before this call), so an unsupported key
   # type can never match via the <<0>> sentinel.
+  #
+  # DER SubjectPublicKeyInfo claims are decoded and compared to the raw key
+  # material before the equality check.
   defp verify_public_key_binding(leaf_key_material, opts) do
     case Keyword.get(opts, :claimed_public_key) do
       nil ->
@@ -1360,10 +1387,14 @@ defmodule ZtlpGateway.Attestation do
         {:error, {:invalid_claimed_public_key, :empty}}
 
       claimed when is_binary(claimed) ->
-        # Compare against the raw public key material (EC point or RSA key bytes).
         cond do
           # Direct match against raw key material.
           leaf_key_material == claimed ->
+            :ok
+
+          # If the claim is a DER SPKI, decode it and compare the inner
+          # key against the raw material.
+          der_spki_match?(claimed, leaf_key_material) ->
             :ok
 
           true ->
@@ -1374,6 +1405,27 @@ defmodule ZtlpGateway.Attestation do
         {:error, {:invalid_claimed_public_key, :not_binary}}
     end
   end
+
+  # Decode a DER SubjectPublicKeyInfo claim and extract its raw key material.
+  # Returns true when the decoded key matches the provided leaf material.
+  # Uses :public_key.der_decode/2 because a bare SPKI is not a certificate and
+  # cannot be passed to pkix_decode_cert/2.
+  defp der_spki_match?(<<0x30, _::binary>> = der_spki, leaf_material) do
+    try do
+      spki = :public_key.der_decode(:SubjectPublicKeyInfo, der_spki)
+
+      case plain_spki_key_material(spki) do
+        {:ok, ^leaf_material} -> true
+        _ -> false
+      end
+    rescue
+      _ -> false
+    catch
+      _, _ -> false
+    end
+  end
+
+  defp der_spki_match?(_, _), do: false
 
   # ---- Challenge binding ------------------------------------------------
 

@@ -341,6 +341,38 @@ defmodule ZtlpGateway.AttestationTest do
                )
     end
 
+    test "accepts a DER SubjectPublicKeyInfo claimed public key (P-256 leaf)" do
+      chain = CertHelper.generate_test_chain()
+      challenge = Attestation.generate_challenge()
+
+      # Supply the leaf's SPKI in DER form; the verifier must decode it
+      # to the raw key and the binding must verify.
+      spki_der = CertHelper.extract_spki_der(chain.leaf_der)
+      pem_bundle = CertHelper.generate_pem_bundle(chain)
+
+      assert {:ok, _result} =
+               Attestation.verify(:yubikey, pem_bundle, challenge,
+                 trusted_roots: [chain.root_der],
+                 claimed_public_key: spki_der
+               )
+    end
+
+    test "rejects a DER SPKI claim for a different key" do
+      chain = CertHelper.generate_test_chain()
+      other_chain = CertHelper.generate_test_chain()
+      challenge = Attestation.generate_challenge()
+
+      # Claim the other chain's SPKI: binding must fail.
+      wrong_spki = CertHelper.extract_spki_der(other_chain.leaf_der)
+      pem_bundle = CertHelper.generate_pem_bundle(chain)
+
+      assert {:error, :public_key_mismatch} =
+               Attestation.verify(:yubikey, pem_bundle, challenge,
+                 trusted_roots: [chain.root_der],
+                 claimed_public_key: wrong_spki
+               )
+    end
+
     test "rejects a challenge binding with a mismatched public key" do
       chain = CertHelper.generate_test_chain()
       other_chain = CertHelper.generate_test_chain()

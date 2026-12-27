@@ -529,6 +529,34 @@ defmodule ZtlpGateway.AttestationTest.CertHelper do
   end
 
   @doc """
+  Extract the DER-encoded SubjectPublicKeyInfo from a DER certificate, for use
+  as a DER SPKI claimed_public_key in binding tests.
+  """
+  def extract_spki_der(der) do
+    tmp = Path.join(System.tmp_dir!(), "spki_extract_#{:erlang.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+
+    try do
+      # Write cert to temp file, extract pubkey via openssl, convert to DER
+      cert_path = Path.join(tmp, "cert.pem")
+      File.write!(cert_path, der_to_pem(der))
+
+      {_out, 0} = System.cmd("openssl", ["x509", "-in", cert_path, "-pubkey", "-noout", "-out", Path.join(tmp, "pub.pem")])
+      pub_pem = File.read!(Path.join(tmp, "pub.pem"))
+
+      [b64] =
+        Regex.run(~r/-----BEGIN PUBLIC KEY-----(.*?)-----END PUBLIC KEY-----/s, pub_pem,
+          capture: :all_but_first
+        )
+
+      {:ok, spki_der} = Base.decode64(String.replace(b64, ~r/\s+/, ""))
+      spki_der
+    after
+      File.rm_rf!(tmp)
+    end
+  end
+
+  @doc """
   Generate a chain whose LEAF carries an unknown CRITICAL extension
   (OID 1.2.3.4.5.6.1), which the attestation validator must reject.
   Returns %{root_der, intermediate_der, leaf_der}.

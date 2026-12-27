@@ -2325,7 +2325,7 @@ defmodule ZtlpRelay.HelloPrecheckTest do
 
       # First delivery: admitted, registers the gateway as authenticated.
       :gen_udp.send(sock1, {127, 0, 0, 1}, UdpListener.get_port(), frame)
-      assert wait_for_registration({127, 0, 0, 1, port1}, node_id, 2_000) == :ok
+      assert wait_for_registration({{127, 0, 0, 1}, port1}, node_id, 2_000) == :ok
 
       gw =
         GatewayForwarder.dynamic_gateways()
@@ -2341,17 +2341,16 @@ defmodule ZtlpRelay.HelloPrecheckTest do
 
       replay_gw =
         GatewayForwarder.dynamic_gateways()
-        |> Enum.filter(&(&1.address == {127, 0, 0, 1} and &1.node_id == node_id))
+        |> Enum.filter(&(&1.node_id == node_id))
 
       assert length(replay_gw) == 1,
              "replayed registration must NOT create a second authenticated entry for the replay sender"
 
-      assert Enum.all?(replay_gw, fn gw -> gw.address == {127, 0, 0, 1} and gw.port == port1 end)
+      assert Enum.all?(replay_gw, fn gw -> gw.address == {{127, 0, 0, 1}, port1} end)
 
       # And the replay sender has no authenticated zone: its second-peer
       # join must fail closed under require_known_zone.
-      assert {:ok, %{zones: []}} =
-               GatewayForwarder.lookup_by_sender({127, 0, 0, 1, port2})
+      assert :error = GatewayForwarder.lookup_by_sender({{127, 0, 0, 1}, port2})
 
       # V2 frames carry the FULL zone id explicitly (no 16-byte service
       # truncation), so the allowlist uses the full @zone_a here.
@@ -2409,7 +2408,7 @@ defmodule ZtlpRelay.HelloPrecheckTest do
       frame = <<0x5A, 0x37, 0x0A, node_id::binary, service_raw::binary, ttl::32, ts::64, hmac::binary>>
 
       :gen_udp.send(sock1, {127, 0, 0, 1}, UdpListener.get_port(), frame)
-      assert wait_for_registration({127, 0, 0, 1, port1}, node_id, 2_000) == :ok
+      assert wait_for_registration({{127, 0, 0, 1}, port1}, node_id, 2_000) == :ok
 
       :gen_udp.send(sock2, {127, 0, 0, 1}, UdpListener.get_port(), frame)
       Process.sleep(150)
@@ -2421,10 +2420,9 @@ defmodule ZtlpRelay.HelloPrecheckTest do
       assert length(entries) == 1,
              "replayed V1 registration must NOT create a second entry for the replay sender"
 
-      assert hd(entries).address == {127, 0, 0, 1} and elem(hd(entries).address, 1) == port1
+      assert hd(entries).address == {{127, 0, 0, 1}, port1}
 
-      assert {:ok, %{zones: []}} =
-               GatewayForwarder.lookup_by_sender({127, 0, 0, 1, port2})
+      assert :error = GatewayForwarder.lookup_by_sender({{127, 0, 0, 1}, port2})
 
       :gen_udp.close(sock1)
       :gen_udp.close(sock2)
@@ -2439,10 +2437,11 @@ defmodule ZtlpRelay.HelloPrecheckTest do
       {:ok, port} = :inet.port(sock)
       node_id = :crypto.strong_rand_bytes(16)
       service_raw = pad16("gw-#{@zone_a}")
+      base_ts = System.system_time(:second)
 
-      for _ <- 1..5 do
+      for i <- 0..4 do
         ttl = 60
-        ts = System.system_time(:second)
+        ts = base_ts + i
         signed = <<0x0E, byte_size(@zone_a)::8, @zone_a::binary, node_id::binary, service_raw::binary, ttl::32, ts::64>>
         hmac = :crypto.mac(:hmac, :sha256, secret_a_for(:heartbeat), signed)
         zone_len = byte_size(@zone_a)
@@ -2454,6 +2453,8 @@ defmodule ZtlpRelay.HelloPrecheckTest do
         :gen_udp.send(sock, {127, 0, 0, 1}, UdpListener.get_port(), frame)
         Process.sleep(30)
       end
+
+      assert wait_for_registration({{127, 0, 0, 1}, port}, node_id, 2_000) == :ok
 
       # Same node_id re-registered 5 times with distinct timestamps: the
       # store keeps ONE entry per (node_id, service_name) — the latest.
@@ -2467,7 +2468,7 @@ defmodule ZtlpRelay.HelloPrecheckTest do
       # The last heartbeat's timestamp is what the entry carries. V2 frames
       # carry the zone id explicitly (the service field is a routing label
       # only), so the resolved zone is the full zone id.
-      assert {:ok, %{zones: [@zone_a]}} = GatewayForwarder.lookup_by_sender({127, 0, 0, 1, port})
+      assert {:ok, %{zones: [@zone_a]}} = GatewayForwarder.lookup_by_sender({{127, 0, 0, 1}, port})
 
       :gen_udp.close(sock)
     end

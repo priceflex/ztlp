@@ -102,8 +102,8 @@ regexes = [
   # proto/src/bin/ztlp-cli.rs:11960,11972 — ZTLP ED25519 PEM format-string
   # templates containing literal "{}" / eprintln! placeholders (never matches
   # a real base64-encoded key body).
-  '''^-----BEGIN ZTLP ED25519 PRIVATE KEY-----\\\\n\\{\\}\\\\n-----END ZTLP ED25519 PRIVATE KEY-----$''',
-  '''^-----BEGIN ZTLP ED25519 PRIVATE KEY-----"\);\\s*eprintln!\("\{\}", secret_b64\);\\s*eprintln!\("-----END ZTLP ED25519 PRIVATE KEY-----$''',
+  '''^-----BEGIN ZTLP ED25519 PRIVATE KEY-----\\\\n{}\\\\n-----END ZTLP ED25519 PRIVATE KEY-----''',
+  '''^-----BEGIN ZTLP ED25519 PRIVATE KEY-----"\);\s*eprintln!\("{}", secret_b64\);\s*eprintln!\("-----END ZTLP ED25519 PRIVATE KEY-----''',
 
   # ── Policy envelope test fixture (documented dummy key material) ─────
   # admin/test/fixtures/policy_envelope_fixture.json — cross-language test fixture

@@ -62,8 +62,9 @@ class Zone < ApplicationRecord
   end
 
   def valid_ipv6?(host)
-    return false if host.empty? || host.include?(".") # SocketAddr rejects IPv4-mapped/IPv4-in-IPv6 brackets
-    !!IPAddr.new(host) # stdlib validates compression, hex groups, etc.
+    return false if host.empty?
+    addr = IPAddr.new(host)
+    addr.ipv6?
   rescue IPAddr::Error
     false
   end

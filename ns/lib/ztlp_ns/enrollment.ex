@@ -1026,7 +1026,7 @@ defmodule ZtlpNs.Enrollment do
 
   # Fields only a fresh claim of the name sets; a re-enroll of an already
   # claimed name carries over the existing record's values (or their absence).
-  @owner_fields ["enrollment_ref", "signing_public_key"]
+  @owner_fields ["enrollment_ref", "signing_public_key", "assurance", "key_source"]
 
   defp do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, existing, assurance, key_source) do
     pubkey_hex = Base.encode16(pubkey, case: :lower)

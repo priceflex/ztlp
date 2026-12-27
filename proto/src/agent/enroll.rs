@@ -343,13 +343,26 @@ pub async fn enroll_with_token(
         } else {
             None
         };
+        // SEC-226 (B-4 review): on the encrypted path, only a reply that decrypts
+        // under the pinned ns_key may select the downgraded retry. An
+        // unauthenticated plaintext reply must not change the request body.
+        // We check whether the reply was successfully decrypted; if not on the
+        // encrypted path, we skip the retry logic entirely and wait for the next
+        // receive (the outer loop will timeout and retry the whole exchange).
         let check_body: &[u8] = match decrypted {
             Some(ref d) => d.as_slice(),
             None => {
-                &buf[..reply
-                    .as_ref()
-                    .map(|r| r.as_ref().map(|(l, _)| *l).unwrap_or(0))
-                    .unwrap_or(0)]
+                // On encrypted path with no successful decrypt: skip retry logic.
+                // Return a sentinel that won't match should_retry_enroll_without_signing_key.
+                // The caller will see no retry triggered and continue waiting.
+                if encrypted {
+                    &[]
+                } else {
+                    &buf[..reply
+                        .as_ref()
+                        .map(|r| r.as_ref().map(|(l, _)| *l).unwrap_or(0))
+                        .unwrap_or(0)]
+                }
             }
         };
         if should_retry_enroll_without_signing_key(check_body) {

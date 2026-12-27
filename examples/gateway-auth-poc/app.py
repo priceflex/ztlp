@@ -149,6 +149,7 @@ _ASSURANCE_ALIASES = {
     "2": 2,
     "hardware": 2,
     "hardware_key": 2,  # KeyAssurance::as_wire_str canonical spelling
+    "device-bound": 2,  # admin Ztlp::Assurance wire for level 3 (capped to 2 in gateway)
     "yubikey": 2,       # KeyAssurance::as_wire_str canonical spelling
     "fido2": 2,         # KeyAssurance::as_wire_str canonical spelling
     "tpm": 2,

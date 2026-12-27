@@ -9,6 +9,9 @@ import unittest
 from unittest.mock import patch, MagicMock
 from pathlib import Path
 import importlib.util
+import hashlib
+import hmac
+from datetime import datetime, timezone
 
 # Build paths relative to this test file's location (not absolute worktree paths)
 _examples_dir = Path(__file__).resolve().parent
@@ -38,27 +41,48 @@ class TestB4AssuranceWireStrings(unittest.TestCase):
     
     def test_whoami_displays_assurance_fields(self):
         """whoami should read the assurance field from the signed gateway headers."""
-        # B-4: exercise whoami_app.verify() directly — the old test only
-        # echoed headers it placed in a mock, so it passed even if whoami
-        # stopped reading assurance entirely (Greptile #6).
-        headers = {
-            "X-ZTLP-authenticated": "1",
-            "X-ZTLP-admin-email": "user@example.com",
-            "X-ZTLP-device-name": "test-device",
-            "X-ZTLP-zone": "example.ztlp",
-            "X-ZTLP-group": "staff",
-            "X-ZTLP-assurance": "secure_enclave",
-            "X-ZTLP-audience": "whoami.example.com",
-            "X-ZTLP-timestamp": "2026-12-27T00:00:00Z",
+        # B-4: exercise whoami_app.verify() directly with properly signed headers.
+        secret = "test-secret"
+        fields = {
+            "authenticated": "1",
+            "admin-email": "user@example.com",
+            "device-name": "test-device",
+            "zone": "example.ztlp",
+            "group": "staff",
+            "assurance": "secure_enclave",
+            "audience": "whoami.example.com",
+            "timestamp": "2026-12-27T00:00:00Z",
         }
-        out = whoami_app.verify(headers)
-        self.assertEqual(out["assurance"], "secure_enclave")
-        self.assertEqual(out["zone"], "example.ztlp")
-        self.assertTrue(out["via_ztlp"])
+        # Sign the headers
+        canonical = "\n".join(sorted(f"x-ztlp-{k}:{v}" for k, v in fields.items()))
+        signature = hmac.new(secret.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+        headers = {f"X-ZTLP-{k}": v for k, v in fields.items()}
+        headers["X-ZTLP-Signature"] = signature
+
+        with patch.object(whoami_app, "SECRET", secret), \
+             patch.object(whoami_app, "AUDIENCE", fields["audience"]), \
+             patch.object(whoami_app, "MAX_AGE", 999999):
+            out = whoami_app.verify(headers)
+            self.assertTrue(out["verified"], 
+                            f"Signed headers must verify, got reason: {out['reason']}")
+            self.assertEqual(out["assurance"], "secure_enclave")
+            self.assertEqual(out["zone"], "example.ztlp")
+            self.assertTrue(out["via_ztlp"])
+        
         # And the device-bound / hardware spellings flow through verbatim too.
         for wire in ("device-bound", "hardware", "tpm", "software", "unknown"):
-            out = whoami_app.verify(dict(headers, **{"X-ZTLP-assurance": wire}))
-            self.assertEqual(out["assurance"], wire)
+            fields["assurance"] = wire
+            canonical = "\n".join(sorted(f"x-ztlp-{k}:{v}" for k, v in fields.items()))
+            signature = hmac.new(secret.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+            headers = {f"X-ZTLP-{k}": v for k, v in fields.items()}
+            headers["X-ZTLP-Signature"] = signature
+            
+            with patch.object(whoami_app, "SECRET", secret), \
+                 patch.object(whoami_app, "AUDIENCE", fields["audience"]), \
+                 patch.object(whoami_app, "MAX_AGE", 999999):
+                out = whoami_app.verify(headers)
+                self.assertTrue(out["verified"], f"Re-signed header must verify for {wire}")
+                self.assertEqual(out["assurance"], wire)
     
     def test_gateway_auth_poc_parse_assurance_level(self):
         """gateway-auth-poc should parse canonical wire strings to levels."""
@@ -110,6 +134,15 @@ class TestB4AssuranceWireStrings(unittest.TestCase):
                 level, label, desc = gateway_app.parse_assurance_level(alias)
                 self.assertEqual(level, expected_level, 
                                 f"Alias '{alias}' should map to level {expected_level}")
+
+    def test_device_bound_maps_to_level_2(self):
+        """B-4 review: post-pickup device-bound (admin level-3 wire string) maps to level 2."""
+        # Admin assurance maps secure_enclave to level 4, then pickup caps to 3,
+        # then Records.device_data publishes "device-bound" as the level-3 wire
+        # string. The gateway must accept this value so /level/2 succeeds.
+        level, label, desc = gateway_app.parse_assurance_level("device-bound")
+        self.assertGreaterEqual(level, 2,
+                                "'device-bound' should be hardware-backed (level >= 2)")
 
 
 if __name__ == '__main__':

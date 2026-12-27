@@ -3126,7 +3126,20 @@ defmodule ZtlpRelay.UdpListener do
   defp ensure_gateway_replay_table do
     case :ets.whereis(@gateway_replay_table) do
       :undefined ->
-        :ets.new(@gateway_replay_table, [:set, :public, :named_table])
+        opts =
+          case Process.whereis(ZtlpRelay.Supervisor) do
+            pid when is_pid(pid) ->
+              [:set, :public, :named_table, {:heir, pid, :replay_heir}, read_concurrency: true]
+
+            _ ->
+              [:set, :public, :named_table, read_concurrency: true]
+          end
+
+        try do
+          :ets.new(@gateway_replay_table, opts)
+        rescue
+          ArgumentError -> :ets.whereis(@gateway_replay_table)
+        end
 
       tid ->
         tid

@@ -82,9 +82,17 @@ defmodule ZtlpRelay.Application do
 
         opts = [strategy: :one_for_one, name: ZtlpRelay.Supervisor]
 
-        # Initialize stats and necessary ETS tables on application start
-        if :ets.info(:ztlp_forwarded_sessions, :name) == :undefined do
-          :ets.new(:ztlp_forwarded_sessions, [:named_table, :public, :set, read_concurrency: true])
+        # Initialize stats and necessary ETS tables on application start.
+        # Replay tables live under the application master (outside UdpListener)
+        # so accepted registrations/routes stay rejected across listener restarts.
+        for table <- [
+              :ztlp_forwarded_sessions,
+              :ztlp_relay_gateway_replays,
+              :ztlp_relay_client_route_replays
+            ] do
+          if :ets.info(table, :name) == :undefined do
+            :ets.new(table, [:named_table, :public, :set, read_concurrency: true])
+          end
         end
 
         Supervisor.start_link(children, opts)

@@ -11,7 +11,7 @@ require "test_helper"
 
 class DeviceFleetCheckinTest < ActiveSupport::TestCase
   def setup
-    @zone = Zone.create!(name: "trs.ztlp", ns_addr: "127.0.0.1:9103")
+    @zone = Zone.create!(name: "example.ztlp", ns_addr: "127.0.0.1:9103")
   end
 
   def build(over = {})

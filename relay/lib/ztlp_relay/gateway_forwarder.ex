@@ -39,7 +39,8 @@ defmodule ZtlpRelay.GatewayForwarder do
           node_id: binary(),
           service_name: String.t(),
           expires_at: integer(),
-          registered_at: integer()
+          registered_at: integer(),
+          authenticated: boolean()
         }
 
   @type state :: %{
@@ -232,10 +233,11 @@ defmodule ZtlpRelay.GatewayForwarder do
           {:inet.ip_address(), non_neg_integer()},
           binary(),
           String.t(),
-          non_neg_integer()
+          non_neg_integer(),
+          boolean()
         ) :: :ok
-  def register_dynamic_gateway(address, node_id, service_name, ttl) do
-    GenServer.cast(__MODULE__, {:register_dynamic, address, node_id, service_name, ttl})
+  def register_dynamic_gateway(address, node_id, service_name, ttl, authenticated \\ false) do
+    GenServer.cast(__MODULE__, {:register_dynamic, address, node_id, service_name, ttl, authenticated})
   end
 
   @doc "List currently registered dynamic gateways."
@@ -248,6 +250,38 @@ defmodule ZtlpRelay.GatewayForwarder do
   @spec count() :: non_neg_integer()
   def count do
     GenServer.call(__MODULE__, :count)
+  end
+
+  @doc """
+  Look up a dynamic gateway registration by its source address ({ip, port}
+  as seen by the relay). Returns `{:ok, %{zone: zone | nil, zones: zones,
+  service_name: name}}` when the address has a live (non-expired)
+  registration, `:error` otherwise.
+
+  ADM-143 CodeRabbit r30: the second-peer admission gate uses this to
+  resolve a registered gateway's zone when it joins a half-open session —
+  gateways install no client-zone claim, so the HELLO pre-check would
+  otherwise deny them under `require_known_zone`.
+
+  ADM-143 CodeRabbit r34: `:zones` lists the zones of EVERY live
+  AUTHENTICATED registration at the address (deduped, sorted) — an
+  endpoint holding authenticated `gw:zoneA` and `gw:zoneB`
+  registrations resolves both. Zone admission for a second-peer join
+  must come from this list (admit when ANY authenticated zone is
+  allowed), never from the first address match: registrations refresh
+  out of order, so a first-match lookup alternates between admission
+  and rejection as entries are refreshed, and an unverified entry
+  shadowing an authenticated one would wrongly deny the join under
+  `require_known_zone`. `:zone` is kept for the single-registration
+  common case: `List.first(zones)`. Unauthenticated (dev/staging
+  unverified) registrations are excluded from BOTH fields — they stay
+  usable for routing but can never supply a zone claim.
+  """
+  @spec lookup_by_sender({:inet.ip_address(), :inet.port_number()}) ::
+          {:ok, %{zone: String.t() | nil, zones: [String.t()], service_name: String.t()}}
+          | :error
+  def lookup_by_sender(address) do
+    GenServer.call(__MODULE__, {:lookup_by_sender, address})
   end
 
   @doc """
@@ -347,7 +381,7 @@ defmodule ZtlpRelay.GatewayForwarder do
   end
 
   @impl true
-  def handle_cast({:register_dynamic, address, node_id, service_name, ttl}, state) do
+  def handle_cast({:register_dynamic, address, node_id, service_name, ttl, authenticated}, state) do
     blocked = Config.blocked_gateway_addresses()
 
     if MapSet.member?(blocked, address) do
@@ -378,7 +412,8 @@ defmodule ZtlpRelay.GatewayForwarder do
         node_id: node_id,
         service_name: service_name,
         expires_at: expires_at,
-        registered_at: System.monotonic_time(:millisecond)
+        registered_at: System.monotonic_time(:millisecond),
+        authenticated: authenticated
       }
 
       # Setup NAT 5-tuple table for transparent 0.0.0.0 bypass via the Elixir relay.
@@ -852,6 +887,60 @@ defmodule ZtlpRelay.GatewayForwarder do
     case hit do
       nil -> {:reply, :error, state}
       gw -> {:reply, {:ok, gw.service_name}, state}
+    end
+  end
+
+  def handle_call({:lookup_by_sender, address}, _from, state) do
+    now = System.monotonic_time(:second)
+
+    live =
+      Enum.filter(state.dynamic_gateways, fn gw ->
+        gw.address == address and gw.expires_at > now
+      end)
+
+    case live do
+      [] ->
+        {:reply, :error, state}
+
+      _ ->
+        # ADM-143 CodeRabbit r34: resolve the admission zone(s) from the
+        # LIVE AUTHENTICATED registrations at this address — never from
+        # the first address match. Registrations with different service
+        # names coexist at one endpoint and each refreshed entry is
+        # prepended, so a first-match lookup returns whichever live
+        # registration was refreshed LAST: an allowlist containing only
+        # zoneA would alternate between admit/reject as zoneA/zoneB
+        # entries refresh, and an unauthenticated entry can shadow an
+        # authenticated one (returning no zone and denying the join
+        # under require_known_zone). Collect EVERY authenticated zone;
+        # the caller admits when any is allowed. Unverified
+        # (dev/staging) registrations stay usable for routing but are
+        # excluded from the zone claim entirely.
+        zones =
+          live
+          |> Enum.filter(& &1.authenticated)
+          |> Enum.flat_map(fn gw ->
+            case gw.service_name do
+              "gw:" <> zone when zone != "" -> [zone]
+              "gw-" <> zone when zone != "" -> [zone]
+              _ -> []
+            end
+          end)
+          |> Enum.uniq()
+          |> Enum.sort()
+
+        first =
+          Enum.find(live, fn gw ->
+            gw.authenticated and String.starts_with?(gw.service_name, "gw:")
+          end) || hd(live)
+
+        {:reply,
+         {:ok,
+          %{
+            zone: List.first(zones),
+            zones: zones,
+            service_name: first.service_name
+          }}, state}
     end
   end
 

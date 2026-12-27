@@ -366,3 +366,94 @@ async fn test_max_sessions_enforced() {
 
     supervisor.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn test_recent_failure_stats_survive_session_removal() {
+    let config = SupervisorConfig {
+        max_restarts_in_window: 3,
+        restart_window: Duration::from_secs(10),
+        backoff_base: Duration::from_millis(10),
+        max_sessions: 10,
+        max_backoff: Duration::from_secs(60),
+    };
+
+    let supervisor = SessionSupervisor::new(config).await.unwrap().into_arc();
+
+    // Spawn a worker that will crash multiple times
+    let crash_key = SessionKey::new("stats-test", "zone1");
+    supervisor
+        .clone()
+        .spawn_session(crash_key.clone(), || panic!("Crash for stats test"))
+        .await
+        .unwrap();
+
+    // Let it crash a few times so restart_times accumulates
+    sleep(Duration::from_millis(300)).await;
+
+    // Get stats while session is still active
+    let stats_active = supervisor.get_stats().await;
+    let restarts_before = stats_active.restarts_in_window;
+
+    // Manually trigger session removal (simulating worker completion)
+    supervisor.remove_session(&crash_key).await;
+
+    // Get stats after removal - should still report the restarts
+    let stats_removed = supervisor.get_stats().await;
+    let restarts_after = stats_removed.restarts_in_window;
+
+    // Verify restart count is preserved after session removal (Greptile #1)
+    assert!(
+        restarts_before > 0,
+        "Should have recorded some restarts before removal"
+    );
+    assert_eq!(
+        restarts_before, restarts_after,
+        "restarts_in_window should be preserved after session removal: before={}, after={}",
+        restarts_before, restarts_after
+    );
+
+    supervisor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_circuit_breaker_stats_survive_removal() {
+    let config = SupervisorConfig {
+        max_restarts_in_window: 2,
+        restart_window: Duration::from_secs(10),
+        backoff_base: Duration::from_millis(10),
+        max_sessions: 10,
+        max_backoff: Duration::from_secs(60),
+    };
+
+    let supervisor = SessionSupervisor::new(config).await.unwrap().into_arc();
+
+    // Spawn a worker that will crash and trip the circuit breaker
+    let crash_key = SessionKey::new("breaker-test", "zone1");
+    supervisor
+        .clone()
+        .spawn_session(crash_key.clone(), || panic!("Crash for breaker test"))
+        .await
+        .unwrap();
+
+    // Wait for circuit breaker to open
+    sleep(Duration::from_millis(500)).await;
+
+    // Verify circuit breaker is open while session is active
+    let stats_active = supervisor.get_stats().await;
+    assert!(
+        stats_active.circuit_breaker_open,
+        "Circuit breaker should be open before removal"
+    );
+
+    // Remove the session
+    supervisor.remove_session(&crash_key).await;
+
+    // Verify circuit breaker state is preserved after removal (Greptile #1)
+    let stats_removed = supervisor.get_stats().await;
+    assert!(
+        stats_removed.circuit_breaker_open,
+        "Circuit breaker state should be preserved after session removal"
+    );
+
+    supervisor.shutdown().await.unwrap();
+}

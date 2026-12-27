@@ -143,8 +143,18 @@ pub struct SessionSupervisor {
     config: SupervisorConfig,
     sessions: RwLock<HashMap<SessionKey, SessionHandle>>,
     total_restarts: AtomicUsize,
+    /// Recent failure details for sessions that have left the registry (Greptile #1).
+    /// Keyed by SessionKey, stores restart times and circuit breaker state.
+    recent_failures: RwLock<HashMap<SessionKey, RecentFailureInfo>>,
     /// Shutdown signal: workers check this flag and exit.
     shutdown_flag: AtomicBool,
+}
+
+/// Recent failure information retained after a session is removed.
+#[derive(Debug, Clone)]
+struct RecentFailureInfo {
+    restart_times: Vec<Instant>,
+    circuit_breaker_open: bool,
 }
 
 impl SessionSupervisor {
@@ -154,6 +164,7 @@ impl SessionSupervisor {
             config,
             sessions: RwLock::new(HashMap::new()),
             total_restarts: AtomicUsize::new(0),
+            recent_failures: RwLock::new(HashMap::new()),
             shutdown_flag: AtomicBool::new(false),
         })
     }
@@ -360,30 +371,62 @@ impl SessionSupervisor {
         delay.min(self.config.max_backoff)
     }
 
-    /// Remove a session from the registry.
-    async fn remove_session(&self, key: &SessionKey) {
-        let mut sessions = self.sessions.write().await;
-        sessions.remove(key);
+    /// Remove a session from the registry, preserving recent failure details (Greptile #1).
+    pub async fn remove_session(&self, key: &SessionKey) {
+        // Move session data out to preserve recent failures before removing from registry
+        let session_data = {
+            let mut sessions = self.sessions.write().await;
+            sessions.remove(key)
+        };
+
+        if let Some(handle) = session_data {
+            // Read restart times and circuit breaker state before storing
+            let times = handle.handle.restart_times.read().await;
+            let circuit_open = handle.handle.circuit_breaker_open.load(Ordering::SeqCst);
+
+            // Store in recent failures for stats reporting
+            let mut recent = self.recent_failures.write().await;
+            recent.insert(
+                key.clone(),
+                RecentFailureInfo {
+                    restart_times: times.clone(),
+                    circuit_breaker_open: circuit_open,
+                },
+            );
+        }
     }
 
     /// Get current supervisor statistics.
+    ///
+    /// Includes recent failure details for sessions that have left the registry (Greptile #1).
     pub async fn get_stats(&self) -> SupervisorStats {
         let sessions = self.sessions.read().await;
+        let recent = self.recent_failures.read().await;
 
         // Aggregate circuit breaker state: open if ANY session has it open
         let mut any_circuit_open = false;
         let mut restarts_in_window = 0;
+        let cutoff = Instant::now()
+            .checked_sub(self.config.restart_window)
+            .unwrap_or_else(Instant::now);
 
+        // Count active sessions
         for handle in sessions.values() {
             if handle.handle.circuit_breaker_open.load(Ordering::SeqCst) {
                 any_circuit_open = true;
             }
 
             let times = handle.handle.restart_times.read().await;
-            let cutoff = Instant::now()
-                .checked_sub(self.config.restart_window)
-                .unwrap_or_else(Instant::now);
             restarts_in_window += times.iter().filter(|&&t| t >= cutoff).count();
+        }
+
+        // Count recent failures (sessions that left registry but within window)
+        for info in recent.values() {
+            if info.circuit_breaker_open {
+                any_circuit_open = true;
+            }
+
+            restarts_in_window += info.restart_times.iter().filter(|&&t| t >= cutoff).count();
         }
 
         SupervisorStats {

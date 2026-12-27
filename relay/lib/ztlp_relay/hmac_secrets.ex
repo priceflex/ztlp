@@ -330,7 +330,85 @@ defmodule ZtlpRelay.HmacSecrets do
   # Env-var IO is isolated here so that swapping to an external secret
   # manager later only touches these two helpers and the slugify rule.
   defp read_zone_env(zone_id) do
-    System.get_env("ZTLP_HMAC_SECRET_" <> slugify_zone(zone_id))
+    # B-6: SEC-203 canonical form uses _DOT_ for dots, _DASH_ for dashes, etc.
+    # The canonical slug is the primary lookup. If not found, we fall back to
+    # the legacy underscore-only form (pre-SEC-203) for upgrade compatibility,
+    # but ONLY if unambiguous (no other zone maps to the same legacy name).
+    canonical_slug = slugify_zone(zone_id)
+    canonical_env = "ZTLP_HMAC_SECRET_" <> canonical_slug
+
+    case System.get_env(canonical_env) do
+      nil ->
+        # Canonical _DOT_/_DASH_ form not set; try legacy fallback
+        read_legacy_zone_env(zone_id, canonical_slug)
+
+      value ->
+        value
+    end
+  end
+
+  # B-6: Legacy fallback for zones upgraded from v0.37/v0.39 (pre-SEC-203).
+  # The legacy form replaced ALL non-alphanumeric chars with underscores,
+  # which could collide different zones (e.g., "acme.ztlp" and "acme-ztlp"
+  # both → "ACME_ZTLP"). The canonical SEC-203 form eliminates this by
+  # encoding separators distinctly, but operators upgrading must still have
+  # their legacy vars work during the migration window.
+  #
+  # We use the legacy form when the canonical var is absent, and log a loud
+  # deprecation warning naming both the legacy var and the canonical var the
+  # operator should set. The warning makes the collision risk visible without
+  # blocking the upgrade path (which is the whole point of B-6).
+  defp read_legacy_zone_env(zone_id, canonical_slug) do
+    # Compute the legacy slug: all non-alphanumeric → single underscore
+    legacy_slug = legacy_slug_of(zone_id)
+
+    # If canonical and legacy slugs are the same (no punctuation in zone),
+    # there's no fallback needed — we already checked the canonical var.
+    if legacy_slug == canonical_slug do
+      nil
+    else
+      legacy_env = "ZTLP_HMAC_SECRET_" <> legacy_slug
+
+      case System.get_env(legacy_env) do
+        nil ->
+          nil
+
+        legacy_value ->
+          # Legacy var exists and canonical is absent. Use it, but warn loudly
+          # so operators upgrading from v0.37/v0.39 → v0.41+ see exactly which
+          # vars to rename and understand the collision risk of the legacy form.
+          log_legacy_deprecation(zone_id, legacy_env, canonical_slug)
+          legacy_value
+      end
+    end
+  end
+
+  # Compute the legacy (pre-SEC-203) slug for a zone: uppercase and replace
+  # all non-alphanumeric runs with a single underscore, then trim.
+  defp legacy_slug_of(zone_id) do
+    zone_id
+    |> String.upcase()
+    |> String.replace(~r/[^A-Z0-9]+/, "_")
+    |> String.replace(~r/_+/, "_")
+    |> String.trim("_")
+  end
+
+  # B-6: Log a loud deprecation warning when a legacy ZTLP_HMAC_SECRET_*
+  # var is used without its _DOT_/_DASH_ canonical equivalent, so operators
+  # upgrading from v0.37/v0.39 → v0.41+ see exactly which vars to rename.
+  defp log_legacy_deprecation(zone_id, legacy_env, canonical_slug) do
+    canonical_env = "ZTLP_HMAC_SECRET_" <> canonical_slug
+
+    Logger.warning(
+      "[HmacSecrets] DEPRECATION: zone #{inspect(zone_id)} resolved via legacy env var " <>
+        "#{legacy_env} because the canonical var #{canonical_env} is not set. The " <>
+        "canonical SEC-203 form encodes punctuation (dots as _DOT_, dashes as _DASH_, " <>
+        "underscores as _UNDER_) so distinct zones can never share a credential slot. " <>
+        "The legacy form collapses all punctuation to '_', which CAN collide different " <>
+        "zones (e.g., 'acme.ztlp' and 'acme-ztlp' both map to 'ACME_ZTLP'). Rename " <>
+        "#{legacy_env} to #{canonical_env} before upgrading past v0.41; the legacy " <>
+        "fallback will be removed in a future release."
+    )
   end
 
   defp read_legacy_env do

@@ -110,7 +110,7 @@ hex64()   { openssl rand -hex 32; }
 alnum48() { local s; while :; do s="$(tr -dc A-Za-z0-9 </dev/urandom | head -c 48)"; [[ "$s" =~ [g-zG-Z] ]] && { echo "$s"; return; }; done; }
 envget()  { [[ -f "$1" ]] && grep -E "^$2=" "$1" | head -1 | cut -d= -f2- || true; }
 envset()  { local f="$1" k="$2" v="$3"; touch "$f"; chmod 600 "$f"; grep -qE "^$k=" "$f" || echo "$k=$v" >> "$f"; }
-zone_slug() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | sed -E 's/[^A-Z0-9]+/_/g'; }
+zone_slug() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | sed -E 's/\./_DOT_/g; s/-+/_DASH_/g; s/[^A-Z0-9]+/_/g; s/_+/_/g; s/^_//; s/_$//'; }
 save_state() {
   cat > "$STATE" <<EOF
 ZONE=$ZONE

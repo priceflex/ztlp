@@ -6602,7 +6602,7 @@ dependencies = [
 
 [[package]]
 name = "ztlp-proto"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6644,9 +6644,11 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml 0.8.23",
+ "toml_edit 0.22.27",
  "tracing",
  "tracing-subscriber",
  "windows-service",
+ "x509-parser",
  "zeroize",
  "ztlp-crypto",
 ]

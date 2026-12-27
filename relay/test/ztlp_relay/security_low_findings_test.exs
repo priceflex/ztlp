@@ -373,9 +373,16 @@ defmodule ZtlpRelay.SecurityLowFindingsTest do
   describe "SEC-205: All decoded message variants are handled safely" do
     setup do
       case Process.whereis(RelayRegistry) do
-        nil -> {:ok, _pid} = RelayRegistry.start_link(sweep_interval_ms: 60_000_000)
-        pid -> pid
+        nil -> :ok
+        pid ->
+          try do
+            GenServer.stop(pid, :normal, 5000)
+          catch
+            :exit, _ -> :ok
+          end
       end
+
+      start_supervised!({RelayRegistry, [sweep_interval_ms: 60_000_000]})
 
       node_id = :crypto.strong_rand_bytes(16)
 
@@ -486,9 +493,16 @@ defmodule ZtlpRelay.SecurityLowFindingsTest do
   describe "SEC-206: LEAVE handler validates sender ownership" do
     setup do
       case Process.whereis(RelayRegistry) do
-        nil -> {:ok, _pid} = RelayRegistry.start_link(sweep_interval_ms: 60_000_000)
-        pid -> pid
+        nil -> :ok
+        pid ->
+          try do
+            GenServer.stop(pid, :normal, 5000)
+          catch
+            :exit, _ -> :ok
+          end
       end
+
+      start_supervised!({RelayRegistry, [sweep_interval_ms: 60_000_000]})
 
       node_id = :crypto.strong_rand_bytes(16)
 
@@ -583,9 +597,16 @@ defmodule ZtlpRelay.SecurityLowFindingsTest do
   describe "SEC-207: SESSION_SYNC requires registered peer" do
     setup do
       case Process.whereis(RelayRegistry) do
-        nil -> {:ok, _pid} = RelayRegistry.start_link(sweep_interval_ms: 60_000_000)
-        pid -> pid
+        nil -> :ok
+        pid ->
+          try do
+            GenServer.stop(pid, :normal, 5000)
+          catch
+            :exit, _ -> :ok
+          end
       end
+
+      start_supervised!({RelayRegistry, [sweep_interval_ms: 60_000_000]})
 
       node_id = :crypto.strong_rand_bytes(16)
 

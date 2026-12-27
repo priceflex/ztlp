@@ -240,6 +240,9 @@ This ensures that a record signed with suite 0x0001 cannot be replayed as 0x0003
 ### 6.2 Protocol Crate (`proto/`)
 
 - [ ] KEY record CBOR encoding/decoding with new fields (Section 4.2)
+- [ ] Encode every extended key field explicitly as a CBOR byte string: `tunnel_public_key`, `signing_public_key_classical`, and `signing_public_key_pq`; do not rely on `Record.serialize/1`, whose generic encoder represents UTF-8-valid binaries as CBOR text strings
+- [ ] When implementing the extended KEY reader, require byte strings for all three extended key fields and reject text-string encodings
+- [ ] Keep legacy `public_key`, `signing_public_key`, and `node_id` fields as lowercase hexadecimal text strings for existing readers
 - [ ] Agent identity generation: Ed25519 + ML-DSA-65 composite keypair
 - [ ] Check-in payload includes `signing_key_type` and `signing_public_key_pq`
 - [ ] Verifier branches on `sig_suite` and `signing_key_type`

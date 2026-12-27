@@ -74,8 +74,9 @@ defmodule ZtlpGateway.Quic.PqGroups do
   quicer 0.4.8 / msquic do not accept an explicit key-exchange group list, so
   this returns an empty map today. The hook exists so that when a future quicer
   release exposes group configuration, the gateway can wire it in one place.
-  In strict mode with a classical-only (or unknown) backend this raises so the
-  listener refuses to start; otherwise a classical-only backend logs a warning.
+  In strict mode every probe result currently refuses startup: the OTP-linked
+  libcrypto probe cannot verify the TLS backend quicer/msquic actually uses.
+  Outside strict mode, a classical-only result logs a warning.
   """
   @spec listener_options() :: map()
   def listener_options do

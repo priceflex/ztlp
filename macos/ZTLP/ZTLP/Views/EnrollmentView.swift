@@ -8,6 +8,11 @@ import SwiftUI
 
 struct EnrollmentView: View {
     @ObservedObject var viewModel: EnrollmentViewModel
+    /// Whether this sheet was opened with explicit re-enroll consent (the
+    /// Settings "Re-enroll Device" button). CodeRabbit PR #220: scope the
+    /// consent to the sheet that requested it — closing one sheet must not
+    /// clear the flag another open sheet relies on.
+    var isExplicitReEnroll: Bool = false
     @Environment(\.dismiss) private var dismiss
 
     @State private var manualEntryText = ""
@@ -34,7 +39,6 @@ struct EnrollmentView: View {
             // Close button (top-right X)
             Button {
                 viewModel.reset()
-                viewModel.clearReEnrollConsent()
                 dismiss()
             } label: {
                 Image(systemName: "xmark.circle.fill")
@@ -45,9 +49,6 @@ struct EnrollmentView: View {
             .buttonStyle(.borderless)
             .padding(12)
             .help("Close")
-        }
-        .onDisappear {
-            viewModel.clearReEnrollConsent()
         }
     }
 
@@ -174,7 +175,7 @@ struct EnrollmentView: View {
                 .buttonStyle(.bordered)
 
                 Button {
-                    viewModel.enroll()
+                    viewModel.enroll(isExplicitReEnroll: isExplicitReEnroll)
                 } label: {
                     Label("Enroll Device", systemImage: "checkmark.circle")
                 }
@@ -232,7 +233,6 @@ struct EnrollmentView: View {
 
             Button("Done") {
                 viewModel.reset()
-                viewModel.clearReEnrollConsent()
                 manualEntryText = ""
                 dismiss()
             }
@@ -263,7 +263,6 @@ struct EnrollmentView: View {
             HStack(spacing: 12) {
                 Button("Close") {
                     viewModel.reset()
-                    viewModel.clearReEnrollConsent()
                     dismiss()
                 }
                 .buttonStyle(.bordered)

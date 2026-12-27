@@ -74,11 +74,9 @@ final class EnrollmentViewModel: ObservableObject {
     /// daemon could not create its HTTPS certificate). `nil` = no warning.
     @Published private(set) var daemonEnrollWarning: String?
 
-    /// B-2/B-3 FIX: Set to `true` by SettingsView when the user presses the
-    /// explicit "Re-enroll Device" button. The enrollment sheet reads this
-    /// flag and passes it through to `enrollDaemon(replacing:)` so the daemon
-    /// runs `ztlp setup --force`. Ordinary "Enroll Device" keeps this `false`.
-    var isExplicitReEnroll = false
+    /// B-2/B-3 FIX: The shared EnrollmentViewModel no longer carries re-enroll
+    /// consent (CodeRabbit PR #220): consent is scoped per-sheet and passed to
+    /// enroll(). Only replaceIdentityForEnroll() helpers remain here.
 
     // MARK: - Dependencies
 
@@ -119,7 +117,14 @@ final class EnrollmentViewModel: ObservableObject {
 
     // MARK: - Enrollment
 
-    func enroll() {
+    /// Enroll with the given re-enroll consent flag.
+    ///
+    /// B-2/B-3 FIX (2026-12-27): Pass `isExplicitReEnroll` as a parameter
+    /// rather than reading from shared view model state. This scopes the
+    /// consent to the specific sheet that requested it (SettingsView vs Home
+    /// sheet), preventing one sheet's close from clearing the flag another
+    /// open sheet relies on.
+    func enroll(isExplicitReEnroll: Bool = false) {
         guard case .tokenParsed(let tokenInfo) = state else { return }
 
         state = .enrolling
@@ -167,16 +172,8 @@ final class EnrollmentViewModel: ObservableObject {
     func reset() {
         state = .idle
         daemonEnrollWarning = nil
-        // Greptile P1 fix: do NOT clear isExplicitReEnroll here — this is
-        // called for "Try Again" and token-review "Cancel" which keep the
-        // sheet open.  The flag is now cleared by the view when the sheet
-        // actually closes (see EnrollmentView.onDisappear / close button).
-    }
-
-    /// Clear the re-enroll consent flag.  Called when the enrollment sheet
-    /// closes so the next open starts fresh.
-    func clearReEnrollConsent() {
-        isExplicitReEnroll = false
+        // CodeRabbit PR #220: re-enroll consent is now scoped per-sheet and
+        // passed to enroll(); there is no shared flag left to clear.
     }
 
     /// B-5 FIX: an EXPLICIT user-initiated Re-enroll (the Settings "Re-enroll

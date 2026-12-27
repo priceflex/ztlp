@@ -368,55 +368,60 @@ async fn test_max_sessions_enforced() {
 }
 
 #[tokio::test]
-async fn test_recent_failure_stats_survive_session_removal() {
+async fn test_explicit_removal_preserves_history_while_session_active() {
     let config = SupervisorConfig {
-        max_restarts_in_window: 3,
+        max_restarts_in_window: 5,
         restart_window: Duration::from_secs(10),
-        backoff_base: Duration::from_millis(10),
+        backoff_base: Duration::from_secs(60), // Long backoff keeps session in registry
         max_sessions: 10,
         max_backoff: Duration::from_secs(60),
     };
 
     let supervisor = SessionSupervisor::new(config).await.unwrap().into_arc();
 
-    // Spawn a worker that will crash multiple times
-    let crash_key = SessionKey::new("stats-test", "zone1");
+    // Spawn a worker that crashes once then waits in long backoff
+    let crash_key = SessionKey::new("explicit-remove-test", "zone1");
     supervisor
         .clone()
-        .spawn_session(crash_key.clone(), || panic!("Crash for stats test"))
+        .spawn_session(crash_key.clone(), || {
+            panic!("Crash for explicit removal test")
+        })
         .await
         .unwrap();
 
-    // Let it crash a few times so restart_times accumulates
-    sleep(Duration::from_millis(300)).await;
+    // Wait for one restart to be recorded
+    sleep(Duration::from_millis(100)).await;
 
-    // Get stats while session is still active
+    // Verify session is still active (in long backoff, not yet cleaned up)
+    // CodeRabbit PR233 #3: assert active_sessions == 1 before explicit removal
     let stats_active = supervisor.get_stats().await;
+    assert_eq!(
+        stats_active.active_sessions, 1,
+        "Session should still be active (in backoff) before explicit removal"
+    );
+    assert!(
+        stats_active.restarts_in_window > 0,
+        "Should have recorded restarts before removal"
+    );
+
     let restarts_before = stats_active.restarts_in_window;
 
-    // Manually trigger session removal (simulating worker completion)
+    // Explicitly remove the session while it's still in backoff
     supervisor.remove_session(&crash_key).await;
 
-    // Get stats after removal - should still report the restarts
+    // Verify history is preserved after explicit removal
     let stats_removed = supervisor.get_stats().await;
-    let restarts_after = stats_removed.restarts_in_window;
-
-    // Verify restart count is preserved after session removal (Greptile #1)
-    assert!(
-        restarts_before > 0,
-        "Should have recorded some restarts before removal"
-    );
     assert_eq!(
-        restarts_before, restarts_after,
-        "restarts_in_window should be preserved after session removal: before={}, after={}",
-        restarts_before, restarts_after
+        stats_removed.restarts_in_window, restarts_before,
+        "restarts_in_window should be preserved after explicit removal: before={}, after={}",
+        restarts_before, stats_removed.restarts_in_window
     );
 
     supervisor.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn test_circuit_breaker_stats_survive_removal() {
+async fn test_automatic_cleanup_preserves_breaker_history() {
     let config = SupervisorConfig {
         max_restarts_in_window: 2,
         restart_window: Duration::from_secs(10),
@@ -428,31 +433,34 @@ async fn test_circuit_breaker_stats_survive_removal() {
     let supervisor = SessionSupervisor::new(config).await.unwrap().into_arc();
 
     // Spawn a worker that will crash and trip the circuit breaker
-    let crash_key = SessionKey::new("breaker-test", "zone1");
+    let crash_key = SessionKey::new("auto-cleanup-test", "zone1");
     supervisor
         .clone()
-        .spawn_session(crash_key.clone(), || panic!("Crash for breaker test"))
+        .spawn_session(crash_key.clone(), || {
+            panic!("Crash for automatic cleanup test")
+        })
         .await
         .unwrap();
 
-    // Wait for circuit breaker to open
+    // Wait for circuit breaker to open and worker to exit via automatic cleanup
+    // (backoff: 10ms, 20ms = ~30ms + overhead for 2 crashes, then breaker opens)
     sleep(Duration::from_millis(500)).await;
 
-    // Verify circuit breaker is open while session is active
-    let stats_active = supervisor.get_stats().await;
-    assert!(
-        stats_active.circuit_breaker_open,
-        "Circuit breaker should be open before removal"
+    // Verify the worker exited and was cleaned up automatically
+    let stats_after_cleanup = supervisor.get_stats().await;
+    assert_eq!(
+        stats_after_cleanup.active_sessions, 0,
+        "Session should be cleaned up automatically after breaker opens"
     );
 
-    // Remove the session
-    supervisor.remove_session(&crash_key).await;
-
-    // Verify circuit breaker state is preserved after removal (Greptile #1)
-    let stats_removed = supervisor.get_stats().await;
+    // Verify circuit breaker state is preserved after automatic cleanup (Greptile #1)
     assert!(
-        stats_removed.circuit_breaker_open,
-        "Circuit breaker state should be preserved after session removal"
+        stats_after_cleanup.circuit_breaker_open,
+        "Circuit breaker state should be preserved after automatic cleanup"
+    );
+    assert!(
+        stats_after_cleanup.restarts_in_window > 0,
+        "Restart count should be preserved after automatic cleanup"
     );
 
     supervisor.shutdown().await.unwrap();

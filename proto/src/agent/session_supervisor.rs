@@ -103,6 +103,8 @@ pub struct SupervisorStats {
 #[derive(Clone)]
 struct SessionHandle {
     key: SessionKey,
+    /// Monotonic generation counter for this session (increments on each restart)
+    generation: u64,
     handle: Arc<SessionHandleInner>,
 }
 
@@ -117,9 +119,10 @@ struct SessionHandleInner {
 }
 
 impl SessionHandle {
-    fn new(key: SessionKey) -> Self {
+    fn new(key: SessionKey, generation: u64) -> Self {
         Self {
             key,
+            generation,
             handle: Arc::new(SessionHandleInner {
                 join_handle: RwLock::new(None),
                 restart_count: AtomicUsize::new(0),
@@ -150,6 +153,8 @@ pub struct SessionSupervisor {
     /// Keyed by SessionKey, stores restart times and circuit breaker state.
     /// Backed by a BTreeMap so expiry/pruning walks keys in deterministic order.
     recent_failures: RwLock<BTreeMap<SessionKey, RecentFailureInfo>>,
+    /// Monotonic counter for assigning generation numbers to session handles.
+    next_generation: AtomicUsize,
     /// Shutdown signal: workers check this flag and exit.
     shutdown_flag: AtomicBool,
 }
@@ -161,6 +166,9 @@ struct RecentFailureInfo {
     circuit_breaker_open: bool,
     /// When this record was last written; pruned once older than `restart_window`.
     recorded_at: Instant,
+    /// Identity of the session generation that produced this record.
+    /// Distinct generations sharing a SessionKey must not clobber each other.
+    generation: u64,
 }
 
 impl SessionSupervisor {
@@ -171,6 +179,7 @@ impl SessionSupervisor {
             sessions: RwLock::new(HashMap::new()),
             total_restarts: AtomicUsize::new(0),
             recent_failures: RwLock::new(BTreeMap::new()),
+            next_generation: AtomicUsize::new(1),
             shutdown_flag: AtomicBool::new(false),
         })
     }
@@ -206,7 +215,8 @@ impl SessionSupervisor {
 
         // Atomic reservation: check limits AND insert placeholder under ONE write lock
         // This prevents races where concurrent callers both pass checks before either inserts.
-        let session_handle = SessionHandle::new(key.clone());
+        let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) as u64;
+        let session_handle = SessionHandle::new(key.clone(), generation);
         {
             let mut sessions = self.sessions.write().await;
 
@@ -386,12 +396,19 @@ impl SessionSupervisor {
     /// cannot be clobbered by the exiting worker's cleanup (Greptile R13 #1:
     /// worker cleanup is ownership-checked via `cleanup_session`).
     ///
-    /// Callers must not hold supervisor locks across this await.
+    /// Registry removal, retained-history publication, and the old record
+    /// capture happen in one critical section so a concurrent `get_stats()`
+    /// cannot observe a gap where the session is in neither representation
+    /// (CodeRabbit PR233 #1). Per-session reads happen outside the lock.
     pub async fn remove_session(&self, key: &SessionKey) {
-        // Move session data out to preserve recent failures before removing from registry
-        let session_data = {
+        // Phase 1: Capture live handles atomically with registry removal.
+        // The old retained record is read (not removed) under the same lock so
+        // the publish below can merge instead of clobber it (CodeRabbit #2).
+        let (session_data, old_failure) = {
             let mut sessions = self.sessions.write().await;
-            sessions.remove(key)
+            let data = sessions.remove(key);
+            let old = self.recent_failures.read().await.get(key).cloned();
+            (data, old)
         };
 
         if let Some(handle) = session_data {
@@ -401,21 +418,18 @@ impl SessionSupervisor {
             handle.cancel().await;
 
             // Read restart times and circuit breaker state before storing
+            // (per-session reads stay outside registry critical sections)
             let times = handle.handle.restart_times.read().await;
             let circuit_open = handle.handle.circuit_breaker_open.load(Ordering::SeqCst);
 
-            // Store in recent failures for stats reporting (skip empty records)
-            if !times.is_empty() || circuit_open {
-                let mut recent = self.recent_failures.write().await;
-                recent.insert(
-                    key.clone(),
-                    RecentFailureInfo {
-                        restart_times: times.clone(),
-                        circuit_breaker_open: circuit_open,
-                        recorded_at: Instant::now(),
-                    },
-                );
-            }
+            self.publish_failure_record(
+                key.clone(),
+                handle.generation,
+                &times,
+                circuit_open,
+                old_failure.as_ref(),
+            )
+            .await;
         }
     }
 
@@ -426,39 +440,108 @@ impl SessionSupervisor {
     /// passed in. This prevents an old worker from removing a replacement that
     /// was started after it exited.
     async fn cleanup_session(&self, key: SessionKey, old_handle: SessionHandle) {
-        let mut sessions = self.sessions.write().await;
+        // Phase 1: Ownership check + atomic capture of retained record.
+        // Registry removal and old-record read happen in one critical section
+        // so get_stats() cannot observe a gap (CodeRabbit PR233 #1).
+        let (should_remove, old_failure) = {
+            let mut sessions = self.sessions.write().await;
 
-        // Only remove if the registry still points to *this* worker's handle.
-        // If a caller replaced it with a new session, we leave that alone.
-        if let Some(current_handle) = sessions.get(&key) {
-            // Use Arc::ptr_eq to compare the inner Arc pointer. If they differ,
-            // someone else owns the key now, so do nothing.
-            if !Arc::ptr_eq(&current_handle.handle, &old_handle.handle) {
-                return;
+            // Only remove if the registry still points to *this* worker's handle.
+            // If a caller replaced it with a new session, we leave that alone.
+            let should_remove = if let Some(current_handle) = sessions.get(&key) {
+                // Use Arc::ptr_eq to compare the inner Arc pointer. If they differ,
+                // someone else owns the key now, so do nothing.
+                Arc::ptr_eq(&current_handle.handle, &old_handle.handle)
+            } else {
+                false
+            };
+
+            if should_remove {
+                sessions.remove(&key);
+                let old = self.recent_failures.read().await.get(&key).cloned();
+                (true, old)
+            } else {
+                (false, None)
             }
+        };
+
+        if !should_remove {
+            return;
         }
 
-        sessions.remove(&key);
-        drop(sessions);
-
-        // Preserve stats for completed session (same logic as remove_session)
+        // Phase 2: Publish retained failure record with merge logic
+        // (per-session reads stay outside registry critical sections)
         let times = old_handle.handle.restart_times.read().await;
         let circuit_open = old_handle
             .handle
             .circuit_breaker_open
             .load(Ordering::SeqCst);
 
-        if !times.is_empty() || circuit_open {
-            let mut recent = self.recent_failures.write().await;
-            recent.insert(
-                key,
-                RecentFailureInfo {
-                    restart_times: times.clone(),
-                    circuit_breaker_open: circuit_open,
-                    recorded_at: Instant::now(),
-                },
-            );
+        self.publish_failure_record(
+            key,
+            old_handle.generation,
+            &times,
+            circuit_open,
+            old_failure.as_ref(),
+        )
+        .await;
+    }
+
+    /// Publish (merge) a retained failure record for a departing session.
+    ///
+    /// Merge rules (CodeRabbit PR233 #2):
+    /// - If an old record exists for the SAME generation, merge restart times
+    ///   (deduplicating identical Instants) and OR the breaker state, so
+    ///   re-recording one generation never double-counts its restarts.
+    /// - If an old record exists for a DIFFERENT generation (a previous
+    ///   session with the same key), union the restart times and preserve the
+    ///   previous breaker state, so history across generations is preserved.
+    ///
+    /// Expired records are pruned on this write path so retained memory stays
+    /// bounded by the restart window even with `max_sessions = 1` churn.
+    async fn publish_failure_record(
+        &self,
+        key: SessionKey,
+        generation: u64,
+        times: &[Instant],
+        circuit_open: bool,
+        old: Option<&RecentFailureInfo>,
+    ) {
+        if times.is_empty() && !circuit_open && old.is_none() {
+            return;
         }
+
+        let mut recent = self.recent_failures.write().await;
+
+        let merged = match old {
+            Some(old_info) => {
+                let mut merged_times = old_info.restart_times.clone();
+                for t in times {
+                    if !merged_times.contains(t) {
+                        merged_times.push(*t);
+                    }
+                }
+                RecentFailureInfo {
+                    restart_times: merged_times,
+                    // Preserve prior breaker state; never let a merge erase it.
+                    circuit_breaker_open: circuit_open || old_info.circuit_breaker_open,
+                    recorded_at: Instant::now(),
+                    generation: generation.max(old_info.generation),
+                }
+            }
+            None => RecentFailureInfo {
+                restart_times: times.to_vec(),
+                circuit_breaker_open: circuit_open,
+                recorded_at: Instant::now(),
+                generation,
+            },
+        };
+
+        recent.insert(key, merged);
+
+        // Prune expired records during write to bound memory growth
+        // (CodeRabbit PR233 #2 quick win: prune expired history when writing)
+        self.prune_expired_failures(&mut recent);
     }
 
     /// Prune expired records from `recent_failures` in place.

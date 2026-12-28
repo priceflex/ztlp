@@ -2473,6 +2473,14 @@ impl SecureEnclaveHandle {
         // Secure Enclave key is never silently overwritten.
         let load_blob = || match std::fs::read(&blob_path) {
             Ok(blob) => {
+                // The caller may publish this key, so finish the directory
+                // sync in case the process that saved it could not.
+                sync_parent_dir(&blob_path).map_err(|e| {
+                    HardwareKeyError::Operation(format!(
+                        "cannot confirm {} is saved on disk: {e}",
+                        blob_path.display()
+                    ))
+                })?;
                 let (sec1, digest) = macos_hk::load_pubkey_from_blob(&blob)?;
                 Ok(Some(Self {
                     key_id: format!("secure-enclave-{}", hex::encode(&digest[..8])),
@@ -2736,10 +2744,22 @@ fn persist_key_blob(
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
+    sync_parent_dir(path)
+}
+
+/// Make `path`'s directory entry durable. A filesystem that cannot sync a
+/// directory at all is accepted, or its keys could never be used.
+#[cfg(any(target_os = "macos", test))]
+fn sync_parent_dir(path: &std::path::Path) -> std::io::Result<()> {
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
-        std::fs::File::open(parent)?.sync_all()?;
+        match std::fs::File::open(parent)?.sync_all() {
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) => {}
+            result => result?,
+        }
     }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
@@ -5641,14 +5661,19 @@ fn platform_self_test(touch: bool) -> Vec<HardwareCheck> {
     }
     #[cfg(target_os = "windows")]
     {
-        // Level 3 has no Windows signer yet, so there is nothing to test.
-        let _ = touch;
-        vec![HardwareCheck {
+        let mut checks = vec![HardwareCheck {
             name: "Level 2 (TPM key creation)",
             result: TpmKeyHandle::is_available()
                 .map(|()| "TPM created a key".to_string())
                 .map_err(|e| e.to_string()),
-        }]
+        }];
+        if touch {
+            checks.push(HardwareCheck {
+                name: "Level 3 (user-presence key)",
+                result: Err("not implemented on Windows yet".to_string()),
+            });
+        }
+        checks
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -8500,6 +8525,14 @@ mod tests {
         });
         let saved = std::fs::read(&path).unwrap();
         assert!(keys.iter().all(|k| *k == saved));
+    }
+
+    #[test]
+    fn sync_parent_dir_reports_a_missing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        sync_parent_dir(&dir.path().join("k.key")).unwrap();
+        #[cfg(unix)]
+        assert!(sync_parent_dir(&dir.path().join("missing/k.key")).is_err());
     }
 
     #[test]

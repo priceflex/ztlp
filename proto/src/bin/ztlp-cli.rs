@@ -1112,7 +1112,8 @@ enum AgentCommands {
     /// Test this machine's hardware keys using throwaway keys (macOS, Windows)
     #[command(name = "hardware-test")]
     HardwareTest {
-        /// Also sign with the user-presence key (prompts for Touch ID)
+        /// Also sign with the user-presence key (prompts for Touch ID; macOS
+        /// only, reported as a failure on Windows)
         #[arg(long)]
         touch: bool,
     },

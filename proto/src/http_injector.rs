@@ -269,6 +269,10 @@ pub struct IdentityBundle {
     /// ECDSA P-256 signature verified against this key (rejecting software
     /// Ed25519 self-signed claims).
     pub peer_p256_sec1: Option<Vec<u8>>,
+    /// Operator opt-in: report a `device-bound` device (hardware claimed at
+    /// enrollment but not attested) as `device-bound-presence` when its proof
+    /// verifies under its enrolled P-256 key. Off by default.
+    pub accept_unattested_presence: bool,
 }
 
 /// HW-6: Map any assurance spelling a device record may carry onto the
@@ -467,8 +471,13 @@ fn inject_headers_internal(
     #[cfg(feature = "tokio-runtime")]
     if let Some(att_wire) = incoming_presence_attestation {
         // Only allow upgrade if bundle is already hardware-backed (exclude
-        // software / device-bound levels so non-hardware devices can never
-        // obtain hardware-presence).
+        // software so non-hardware devices can never obtain
+        // hardware-presence). Unattested "device-bound" hardware needs the
+        // operator's opt-in and an enrolled P-256 key to verify against, and
+        // gets its own value so a backend can tell the two apart.
+        let unattested = bundle.assurance == "device-bound"
+            && bundle.accept_unattested_presence
+            && bundle.peer_p256_sec1.is_some();
         let bundle_is_hardware = matches!(
             bundle.assurance.as_str(),
             "secure_enclave"
@@ -480,7 +489,7 @@ fn inject_headers_internal(
                 | "hardware-presence"
         );
 
-        if bundle_is_hardware {
+        if bundle_is_hardware || unattested {
             // Device binding: require either an enrolled hardware P-256
             // presence key (`peer_p256_sec1`) OR an explicit `peer_pubkey`.
             // When `peer_p256_sec1` is enrolled, ONLY hardware P-256
@@ -512,7 +521,12 @@ fn inject_headers_internal(
                         ) {
                             Ok(()) => {
                                 // Valid hardware-presence attestation: upgrade to Level 3
-                                effective_assurance = "hardware-presence".to_string();
+                                effective_assurance = if unattested {
+                                    "device-bound-presence"
+                                } else {
+                                    "hardware-presence"
+                                }
+                                .to_string();
                             }
                             Err(_) => {
                                 // Invalid attestation: keep bundle.assurance unchanged
@@ -1699,6 +1713,7 @@ mod tests {
             crypto_suite: None,
             peer_pubkey: None,
             peer_p256_sec1: None,
+            accept_unattested_presence: false,
         }
     }
 
@@ -2927,6 +2942,7 @@ mod tests {
             crypto_suite: None,
             peer_pubkey: None,
             peer_p256_sec1: None,
+            accept_unattested_presence: false,
         };
         let raw_req = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
         let audience = "svc.test.ztlp";
@@ -2955,6 +2971,7 @@ mod tests {
             crypto_suite: None,
             peer_pubkey: None,
             peer_p256_sec1: None,
+            accept_unattested_presence: false,
         };
         let raw_req = b"POST /api HTTP/1.1\r\nHost: api.home.ztlp\r\nContent-Length: 0\r\n\r\n";
         let out = inject_headers(
@@ -2983,6 +3000,7 @@ mod tests {
             crypto_suite: None,
             peer_pubkey: None,
             peer_p256_sec1: None,
+            accept_unattested_presence: false,
         };
         // Client forges X-ZTLP-Assurance: tpm (or any value).
         let raw_req = b"GET /admin HTTP/1.1\r\n\
@@ -3022,6 +3040,7 @@ mod tests {
             crypto_suite: None,
             peer_pubkey: None,
             peer_p256_sec1: None,
+            accept_unattested_presence: false,
         };
         let raw_req = b"GET / HTTP/1.1\r\n\
                         Host: svc.corp.ztlp\r\n\
@@ -3057,6 +3076,7 @@ mod tests {
             crypto_suite: None,
             peer_pubkey: None,
             peer_p256_sec1: None,
+            accept_unattested_presence: false,
         };
         let raw_req = b"GET / HTTP/1.1\r\nHost: legacy.ztlp\r\n\r\n";
         let out = inject_headers(
@@ -3135,6 +3155,7 @@ mod tests {
             crypto_suite: None,
             peer_pubkey: None,
             peer_p256_sec1: None,
+            accept_unattested_presence: false,
         };
         normalize_bundle_assurance(&mut bundle);
         assert_eq!(bundle.assurance, "tpm");
@@ -3158,6 +3179,7 @@ mod tests {
             crypto_suite: None,
             peer_pubkey: None,
             peer_p256_sec1: None,
+            accept_unattested_presence: false,
         };
         normalize_bundle_assurance(&mut bundle);
         assert_eq!(bundle.assurance, "secure_enclave");
@@ -3218,6 +3240,7 @@ mod tests {
             crypto_suite: None,
             peer_pubkey: None,
             peer_p256_sec1: None,
+            accept_unattested_presence: false,
         };
         let raw_req = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
         let audience = "h";

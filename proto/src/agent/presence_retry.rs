@@ -1661,6 +1661,7 @@ mod tests {
             crypto_suite: Some("hybrid-pq".to_string()),
             peer_pubkey: Some(p256_digest),
             peer_p256_sec1: Some(sec1_pub),
+            accept_unattested_presence: false,
         };
         let injected = inject_headers(
             &with_att,
@@ -1679,6 +1680,31 @@ mod tests {
             !injected_str.contains("X-ZTLP-Presence-Attestation"),
             "gateway must strip client presence header before forwarding: {injected_str}"
         );
+
+        // Unattested ("device-bound") hardware upgrades only with the
+        // operator's opt-in AND an enrolled key; software never does.
+        let assurance_of = |assurance: &str, opt_in: bool, enrolled: bool| {
+            let mut b = bundle.clone();
+            b.assurance = assurance.to_string();
+            b.accept_unattested_presence = opt_in;
+            if !enrolled {
+                b.peer_p256_sec1 = None;
+            }
+            let out = inject_headers(&with_att, &b, "whoami", "2026-12-28T01:30:00Z", b"k");
+            let out = String::from_utf8(out.unwrap()).unwrap();
+            let line = out
+                .lines()
+                .find_map(|l| l.strip_prefix("X-ZTLP-Assurance: "));
+            line.unwrap().to_string()
+        };
+        assert_eq!(
+            assurance_of("device-bound", true, true),
+            "device-bound-presence"
+        );
+        assert_eq!(assurance_of("tpm", false, true), "hardware-presence");
+        assert_eq!(assurance_of("device-bound", false, true), "device-bound");
+        assert_eq!(assurance_of("device-bound", true, false), "device-bound");
+        assert_eq!(assurance_of("software", true, true), "software");
 
         // A Level-2 client attempting to self-sign with its software Ed25519
         // identity seed MUST be rejected when `peer_p256_sec1` is enrolled.

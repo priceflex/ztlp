@@ -11,6 +11,14 @@ class Ztlp::AssuranceTest < ActiveSupport::TestCase
     assert_operator Ztlp::Assurance.level("software"), :<, Ztlp::Assurance.level("device-bound")
   end
 
+  test "a user-presence proof keeps device-bound access but never counts as hardware" do
+    %w[hardware-presence device-bound-presence].each do |wire|
+      assert_equal Ztlp::Assurance.level("device-bound"), Ztlp::Assurance.request_level(wire)
+      assert_equal Ztlp::Assurance::MIN_LEVEL, Ztlp::Assurance.level(wire), "never valid on a record"
+    end
+    assert_equal Ztlp::Assurance.level("tpm"), Ztlp::Assurance.request_level("tpm")
+  end
+
   test "device_bound alias and unknown values map to the floor" do
     assert_equal Ztlp::Assurance.level("device-bound"), Ztlp::Assurance.level("device_bound")
     assert_equal 1, Ztlp::Assurance.level("no-such-value")

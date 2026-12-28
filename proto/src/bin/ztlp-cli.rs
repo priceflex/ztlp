@@ -671,6 +671,23 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         http_inject_headers: bool,
 
+        /// Accept a user-presence proof (Touch ID) from devices whose hardware
+        /// is not attested, and report them as `device-bound-presence`.
+        ///
+        /// Such devices are `device-bound` in the name server: they said at
+        /// enrollment that their key is in hardware and needs a touch, but
+        /// nothing proves it. The backend must understand the new value first.
+        /// The proof is always verified against the enrolled key, which is why
+        /// this needs `--ns-key`. Turn it on only if you trust how your devices
+        /// were enrolled.
+        #[arg(
+            long,
+            default_value_t = false,
+            requires = "http_inject_headers",
+            requires = "ns_key"
+        )]
+        accept_unattested_presence: bool,
+
         /// Shared HMAC-SHA256 secret used to sign injected `X-ZTLP-*` headers.
         /// Must match the secret configured in the upstream HeaderVerifier.
         #[arg(long, conflicts_with = "header_hmac_secret_file")]
@@ -6429,6 +6446,7 @@ async fn resolve_identity_bundle(
             crypto_suite: Some(crypto_suite_wire_name(crypto_suite).to_string()),
             peer_pubkey,
             peer_p256_sec1,
+            accept_unattested_presence: false,
         };
     }
     let (owner, zone, assurance) = match ns_query_raw(&device_name, &ns, 0x10).await {
@@ -6487,6 +6505,7 @@ async fn resolve_identity_bundle(
         crypto_suite: Some(crypto_suite_wire_name(crypto_suite).to_string()),
         peer_pubkey,
         peer_p256_sec1,
+        accept_unattested_presence: false,
     }
 }
 
@@ -6522,6 +6541,7 @@ async fn cmd_listen(
     legacy_v1_register: bool,
     ns_register_name: Option<&str>,
     http_inject_headers: bool,
+    accept_unattested_presence: bool,
     header_hmac_secret: Option<&str>,
     admin_pubkey_email: &[String],
     _quic: bool,
@@ -7520,7 +7540,7 @@ async fn cmd_listen(
                     let policy_guard = policy_engine.read().await;
                     policy_guard.clone()
                 };
-                resolve_identity_bundle(
+                let mut bundle = resolve_identity_bundle(
                     &pubkey,
                     &ns_server_owned,
                     &admin_map,
@@ -7529,7 +7549,9 @@ async fn cmd_listen(
                     ns_trust,
                     &crypto_suite_clone,
                 )
-                .await
+                .await;
+                bundle.accept_unattested_presence = accept_unattested_presence;
+                bundle
             } else {
                 ztlp_proto::http_injector::IdentityBundle::default()
             };
@@ -16946,6 +16968,7 @@ format. Use only while upgrading peers."
             legacy_v1_register,
             ns_register_name,
             http_inject_headers,
+            accept_unattested_presence,
             header_hmac_secret,
             header_hmac_secret_file,
             admin_pubkey_email,
@@ -17054,6 +17077,7 @@ format. Use only while upgrading peers."
                 *legacy_v1_register,
                 ns_register_name.as_deref(),
                 *http_inject_headers,
+                *accept_unattested_presence,
                 header_hmac_secret.as_deref(),
                 admin_pubkey_email,
                 *quic,
@@ -22833,5 +22857,26 @@ mod tests {
             .expect("normal write + EOF must finish cleanly")
             .unwrap();
         assert_eq!(received, b"HTTP/1.1 200 OK\r\n\r\n");
+    }
+
+    #[test]
+    fn accept_unattested_presence_is_opt_in() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["ztlp", "listen"];
+            args.extend(extra);
+            Cli::try_parse_from(args).map(|cli| match cli.command {
+                Commands::Listen {
+                    accept_unattested_presence,
+                    ..
+                } => accept_unattested_presence,
+                _ => unreachable!(),
+            })
+        };
+        let (inject, accept) = ("--http-inject-headers", "--accept-unattested-presence");
+        let key = ["--ns-server", "127.0.0.1:1", "--ns-key", "aa"];
+        assert!(!parse(&[inject]).unwrap());
+        assert!(parse(&[&[inject, accept], &key[..]].concat()).unwrap());
+        assert!(parse(&[&[accept], &key[..]].concat()).is_err());
+        assert!(parse(&[inject, accept]).is_err(), "needs a pinned NS key");
     }
 }

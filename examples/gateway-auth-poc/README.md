@@ -51,7 +51,7 @@ forms and numeric level forms to a level:
 | Level | Badge | Accepted raw values |
 |---|---|---|
 | 4 | Level 4 — Attested Hardware | `4`, `hardware-attested`, `attested`, `level4`, `l4` |
-| 3 | Level 3 — Hardware + User Presence | `3`, `hardware-presence`, `presence`, `level3`, `l3` |
+| 3 | Level 3 — Hardware + User Presence | `3`, `hardware-presence`, `presence`, `level3`, `l3`; also `device-bound-presence` (claimed presence, unattested hardware; labelled as such) |
 | 2 | Level 2 — Hardware Key | `2`, `hardware`, `hardware_key`, `yubikey`, `fido2`, `tpm`, `secure-enclave` (and `secure_enclave`), `level2`, `l2` |
 | 1 | Level 1 — Software Key | `1`, `software`, `level1`, `l1` |
 | 0 | Level 0 — Unknown / Unverified | anything else, `unknown`, `""` |

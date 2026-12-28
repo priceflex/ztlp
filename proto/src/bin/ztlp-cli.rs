@@ -6306,60 +6306,97 @@ fn spawn_relay_registration(
 // Falls back to the static `--admin-map` (pubkey=email pairs) when no
 // `--ns-server` is configured, or when NS is unreachable — this keeps the
 // no-NS PoC/demo path working without a live NS server.
-/// How often a tunnel may retry an incomplete identity.
-const IDENTITY_RETRY_INTERVAL: Duration = Duration::from_secs(2);
-/// Upper bound on one retry, so a slow NS delays requests only briefly.
-const IDENTITY_RETRY_TIMEOUT: Duration = Duration::from_secs(3);
+/// First delay before looking an incomplete identity up again. Doubles after
+/// every miss, up to [`IDENTITY_RETRY_MAX`].
+const IDENTITY_RETRY_MIN: Duration = Duration::from_secs(2);
+const IDENTITY_RETRY_MAX: Duration = Duration::from_secs(60);
+/// Upper bound on one lookup.
+const IDENTITY_RETRY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The identity a tunnel injects into its requests.
 ///
 /// A device can connect before the NS holds its DEVICE record (published some
-/// time after enrollment), or the lookup can fail. Without a retry that tunnel
-/// would report an unknown device until it closes. Only an incomplete identity
-/// is ever looked up again; a complete one is fixed for the tunnel's lifetime.
+/// time after enrollment), or that lookup can fail. Without a retry the tunnel
+/// would report unknown assurance and no owner until it closes. The retry runs
+/// in the background, so traffic never waits for it, and only fills in details
+/// of the device that was admitted.
 struct TunnelIdentity {
-    state: tokio::sync::Mutex<(ztlp_proto::http_injector::IdentityBundle, Instant)>,
+    state: std::sync::Mutex<TunnelIdentityState>,
+}
+
+struct TunnelIdentityState {
+    bundle: ztlp_proto::http_injector::IdentityBundle,
+    retry_at: Instant,
+    delay: Duration,
 }
 
 impl TunnelIdentity {
-    fn new(bundle: ztlp_proto::http_injector::IdentityBundle) -> Self {
+    fn new(bundle: ztlp_proto::http_injector::IdentityBundle, delay: Duration) -> Self {
         Self {
-            state: tokio::sync::Mutex::new((bundle, Instant::now())),
+            state: std::sync::Mutex::new(TunnelIdentityState {
+                bundle,
+                retry_at: Instant::now() + delay,
+                delay,
+            }),
         }
     }
 
-    fn is_complete(bundle: &ztlp_proto::http_injector::IdentityBundle) -> bool {
-        !bundle.device_name.is_empty()
-            && !bundle.assurance.is_empty()
-            && bundle.assurance != "unknown"
+    fn lock(&self) -> std::sync::MutexGuard<'_, TunnelIdentityState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The identity to inject now, calling `resolve` first if it is due.
-    async fn current<F, Fut>(
-        &self,
-        retry_interval: Duration,
+    fn assurance_known(bundle: &ztlp_proto::http_injector::IdentityBundle) -> bool {
+        !bundle.assurance.is_empty() && bundle.assurance != "unknown"
+    }
+
+    /// The identity to inject now. Starts a background lookup when one is due.
+    ///
+    /// A tunnel without a device name is never retried: admission did not see a
+    /// name, so adopting one needs a new admission, i.e. a new tunnel.
+    fn current<F, Fut>(
+        self: &std::sync::Arc<Self>,
         resolve: F,
     ) -> ztlp_proto::http_injector::IdentityBundle
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = ztlp_proto::http_injector::IdentityBundle>,
+        Fut: std::future::Future<Output = ztlp_proto::http_injector::IdentityBundle>
+            + Send
+            + 'static,
     {
-        let mut state = self.state.lock().await;
-        if Self::is_complete(&state.0) || state.1.elapsed() < retry_interval {
-            return state.0.clone();
+        let mut state = self.lock();
+        let due = !state.bundle.device_name.is_empty()
+            && !Self::assurance_known(&state.bundle)
+            && Instant::now() >= state.retry_at;
+        if due {
+            // Past the lookup's own timeout, so only one is ever in flight.
+            state.retry_at = Instant::now() + IDENTITY_RETRY_TIMEOUT + state.delay;
+            let this = std::sync::Arc::clone(self);
+            let lookup = resolve();
+            tokio::spawn(async move {
+                let fresh = tokio::time::timeout(IDENTITY_RETRY_TIMEOUT, lookup).await;
+                this.finish_retry(fresh.ok());
+            });
         }
-        let resolved = tokio::time::timeout(IDENTITY_RETRY_TIMEOUT, resolve()).await;
-        state.1 = Instant::now();
-        if let Ok(fresh) = resolved {
-            // Admission was decided for the name this tunnel already has, so
-            // never adopt a different one.
-            let same_device =
-                state.0.device_name.is_empty() || state.0.device_name == fresh.device_name;
-            if same_device && Self::is_complete(&fresh) {
-                state.0 = fresh;
+        state.bundle.clone()
+    }
+
+    fn finish_retry(&self, fresh: Option<ztlp_proto::http_injector::IdentityBundle>) {
+        let mut state = self.lock();
+        match fresh {
+            Some(mut fresh)
+                if fresh.device_name == state.bundle.device_name
+                    && Self::assurance_known(&fresh) =>
+            {
+                // The group names the rule that admitted this tunnel; a later
+                // lookup did not admit it.
+                fresh.group = std::mem::take(&mut state.bundle.group);
+                state.bundle = fresh;
+            }
+            _ => {
+                state.delay = (state.delay * 2).min(IDENTITY_RETRY_MAX);
+                state.retry_at = Instant::now() + state.delay;
             }
         }
-        state.0.clone()
     }
 }
 
@@ -7591,12 +7628,13 @@ async fn cmd_listen(
                     }
                 })
             };
+            let first_identity = if http_inject_headers_copy {
+                resolve_identity().await
+            } else {
+                ztlp_proto::http_injector::IdentityBundle::default()
+            };
             let tunnel_identity =
-                std::sync::Arc::new(TunnelIdentity::new(if http_inject_headers_copy {
-                    resolve_identity().await
-                } else {
-                    ztlp_proto::http_injector::IdentityBundle::default()
-                }));
+                std::sync::Arc::new(TunnelIdentity::new(first_identity, IDENTITY_RETRY_MIN));
 
             tokio::spawn(async move {
                 loop {
@@ -7650,9 +7688,7 @@ async fn cmd_listen(
                             // ONLY after a complete `HTTP/1.x 101` response
                             // head arrives for a pending upgrade request.
                             let (mut injector, mut resp_observer) = if inject_enabled {
-                                let bundle = tunnel_identity
-                                    .current(IDENTITY_RETRY_INTERVAL, || resolve_identity())
-                                    .await;
+                                let bundle = tunnel_identity.current(|| resolve_identity());
                                 let (inj, obs) = ztlp_proto::http_injector::RequestInjector::with_response_observer(
                                     bundle,
                                     &aud,
@@ -7742,16 +7778,11 @@ async fn cmd_listen(
                                         Ok(frame) => {
                                             let out = if let Some(inj) = injector.as_mut() {
                                                 // Keep-alive connections outlive
-                                                // the first lookup. Never wait on
-                                                // it mid-body or after an upgrade.
+                                                // the first lookup.
                                                 if inj.at_request_start() {
                                                     inj.set_bundle(
                                                         tunnel_identity
-                                                            .current(
-                                                                IDENTITY_RETRY_INTERVAL,
-                                                                || resolve_identity(),
-                                                            )
-                                                            .await,
+                                                            .current(|| resolve_identity()),
                                                     );
                                                 }
                                                 let ts = chrono::DateTime::<chrono::Utc>::from(
@@ -22899,44 +22930,61 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn tunnel_identity_recovers_once_the_device_record_exists() {
-        let t = TunnelIdentity::new(identity("d.example.ztlp", "unknown"));
-        // Still missing: keep reporting unknown.
-        let got = t
-            .current(Duration::ZERO, || async {
-                identity("d.example.ztlp", "unknown")
-            })
-            .await;
-        assert_eq!(got.assurance, "unknown");
-        let got = t
-            .current(Duration::ZERO, || async {
-                identity("d.example.ztlp", "secure_enclave")
-            })
-            .await;
-        assert_eq!(got.assurance, "secure_enclave");
-        // Complete: never looked up again.
-        let got = t
-            .current(Duration::ZERO, || async { panic!("must not resolve") })
-            .await;
-        assert_eq!(got.assurance, "secure_enclave");
+    async fn settle() {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
     }
 
     #[tokio::test]
-    async fn tunnel_identity_retry_is_rate_limited_and_never_changes_device() {
-        let t = TunnelIdentity::new(identity("d.example.ztlp", "unknown"));
-        let got = t
-            .current(Duration::from_secs(60), || async {
-                panic!("must not resolve")
-            })
-            .await;
-        assert_eq!(got.assurance, "unknown");
-        let got = t
-            .current(Duration::ZERO, || async {
-                identity("other.example.ztlp", "tpm")
-            })
-            .await;
-        assert_eq!(got.device_name, "d.example.ztlp");
-        assert_eq!(got.assurance, "unknown");
+    async fn tunnel_identity_recovers_without_blocking_requests() {
+        let mut first = identity("d.example.ztlp", "unknown");
+        first.group = "group:admitted".to_string();
+        let t = std::sync::Arc::new(TunnelIdentity::new(first, Duration::ZERO));
+        let got = t.current(|| async {
+            let mut fresh = identity("d.example.ztlp", "device-bound");
+            fresh.owner_email = "a.users.example.ztlp".to_string();
+            fresh.group = "group:later".to_string();
+            fresh
+        });
+        assert_eq!(got.assurance, "unknown", "the request must not wait");
+        settle().await;
+        let resolve = || -> std::future::Ready<_> { panic!("complete: must not resolve") };
+        let got = t.current(resolve);
+        assert_eq!(got.assurance, "device-bound");
+        assert_eq!(got.owner_email, "a.users.example.ztlp");
+        assert_eq!(got.group, "group:admitted");
+    }
+
+    #[tokio::test]
+    async fn tunnel_identity_never_changes_the_admitted_device() {
+        let named = std::sync::Arc::new(TunnelIdentity::new(
+            identity("d.example.ztlp", "unknown"),
+            Duration::ZERO,
+        ));
+        named.current(|| async { identity("other.example.ztlp", "tpm") });
+        settle().await;
+        assert_eq!(named.lock().bundle.device_name, "d.example.ztlp");
+        assert_eq!(named.lock().bundle.assurance, "unknown");
+
+        let unnamed = std::sync::Arc::new(TunnelIdentity::new(identity("", ""), Duration::ZERO));
+        let resolve = || -> std::future::Ready<_> { panic!("must not resolve") };
+        assert_eq!(unnamed.current(resolve).device_name, "");
+    }
+
+    #[tokio::test]
+    async fn tunnel_identity_runs_one_lookup_at_a_time_and_backs_off() {
+        let t = std::sync::Arc::new(TunnelIdentity::new(
+            identity("d.example.ztlp", "unknown"),
+            Duration::from_millis(1),
+        ));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        t.current(std::future::pending);
+        let resolve = || -> std::future::Ready<_> { panic!("already in flight") };
+        t.current(resolve);
+        for _ in 0..40 {
+            t.finish_retry(None);
+        }
+        assert_eq!(t.lock().delay, IDENTITY_RETRY_MAX);
     }
 }

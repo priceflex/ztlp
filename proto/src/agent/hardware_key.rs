@@ -2500,11 +2500,12 @@ impl SecureEnclaveHandle {
                 load_keychain,
                 || macos_hk::create_cryptokit_blob(label, require_presence, &blob_path),
                 || {
-                    // The next lookup reads the blob first, so a leftover one
-                    // would shadow a Keychain key created now.
+                    // A blob that was committed but not confirmed durable is
+                    // this label's key. The next lookup uses it, so never
+                    // create a competing Keychain key.
                     if !matches!(blob_path.try_exists(), Ok(false)) {
                         return Err(HardwareKeyError::Operation(format!(
-                            "could not remove the unusable key blob {}",
+                            "{} was saved but not confirmed on disk; try again",
                             blob_path.display()
                         )));
                     }
@@ -2702,18 +2703,23 @@ fn with_key_lock<T>(
     f()
 }
 
-/// Durably write a key blob to `path` and read it back.
+/// Durably save a key blob as `path`.
 ///
-/// The caller publishes the matching public key to the NS, which then pins it,
-/// so success must mean the blob survives a crash. A failure after the rename
-/// deletes the new blob: its public key was never returned, so nothing depends
-/// on it. Call with the key lock held and `path` absent.
+/// The caller publishes the matching public key to the NS, which then pins it.
+/// So everything that can reject the blob, including `verify` on the bytes read
+/// back, happens on a temporary file. The rename is the commit: from then on
+/// lookups may have returned the key, so it is never deleted, not even when
+/// syncing the directory fails. Call with the key lock held and `path` absent.
 #[cfg(any(target_os = "macos", test))]
-fn persist_key_blob(path: &std::path::Path, blob: &[u8]) -> std::io::Result<()> {
+fn persist_key_blob(
+    path: &std::path::Path,
+    blob: &[u8],
+    verify: impl FnOnce(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::io::Write;
 
     let tmp = path.with_extension(format!("key.tmp.{:016x}", rand::random::<u64>()));
-    let write = || {
+    let commit = || {
         let mut options = std::fs::OpenOptions::new();
         // Exclusive: never follow or truncate something already at this path.
         options.write(true).create_new(true);
@@ -2723,22 +2729,18 @@ fn persist_key_blob(path: &std::path::Path, blob: &[u8]) -> std::io::Result<()> 
         file.write_all(blob)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp, path)?;
-        #[cfg(unix)]
-        if let Some(parent) = path.parent() {
-            std::fs::File::open(parent)?.sync_all()?;
-        }
-        if std::fs::read(path)? != blob {
-            return Err(std::io::Error::other("key blob did not read back"));
-        }
-        Ok(())
+        verify(&std::fs::read(&tmp)?)?;
+        std::fs::rename(&tmp, path)
     };
-    let result = write();
-    if result.is_err() {
+    if let Err(e) = commit() {
         let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::remove_file(path);
+        return Err(e);
     }
-    result
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Derive the CryptoKit blob file path for a label.
@@ -3561,21 +3563,17 @@ mod macos_hk {
 
         let sec1 = pub_key[..pub_len as usize].to_vec();
 
-        super::persist_key_blob(blob_path, &blob).map_err(|e| {
+        // Only save a key whose stored copy opens as the same key.
+        super::persist_key_blob(blob_path, &blob, |saved| {
+            match load_pubkey_from_blob(saved) {
+                Ok((saved_sec1, _)) if saved_sec1 == sec1 => Ok(()),
+                Ok(_) => Err(std::io::Error::other("it reopens as a different key")),
+                Err(e) => Err(std::io::Error::other(e.to_string())),
+            }
+        })
+        .map_err(|e| {
             HardwareKeyError::Operation(format!("cannot save Secure Enclave key blob: {e}"))
         })?;
-
-        // Only hand out the key once the saved copy opens as the same key.
-        let saved = load_pubkey_from_blob(&blob);
-        if !matches!(&saved, Ok((saved_sec1, _)) if *saved_sec1 == sec1) {
-            let _ = std::fs::remove_file(blob_path);
-            return Err(HardwareKeyError::Operation(format!(
-                "saved Secure Enclave key does not reopen: {}",
-                saved
-                    .err()
-                    .map_or("different key".to_string(), |e| e.to_string())
-            )));
-        }
 
         Ok(super::SecureEnclaveHandle {
             key_id: format!("secure-enclave-{}", hex::encode(&digest[..8])),
@@ -5655,10 +5653,7 @@ fn platform_self_test(touch: bool) -> Vec<HardwareCheck> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = touch;
-        vec![HardwareCheck {
-            name: "Hardware keys",
-            result: Err("not supported on this platform".to_string()),
-        }]
+        Vec::new()
     }
 }
 
@@ -8490,7 +8485,7 @@ mod tests {
                                 || Ok(None),
                                 || {
                                     let key = vec![n; 32];
-                                    persist_key_blob(path, &key)
+                                    persist_key_blob(path, &key, |_| Ok(()))
                                         .map_err(|e| HardwareKeyError::Operation(e.to_string()))?;
                                     Ok(key)
                                 },
@@ -8508,13 +8503,21 @@ mod tests {
     }
 
     #[test]
-    fn failed_key_blob_write_leaves_nothing_behind() {
+    fn rejected_key_blob_is_never_visible() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("missing-dir").join("k.key");
-        assert!(persist_key_blob(&path, b"key").is_err());
-        assert!(!path.exists());
-        let ok = dir.path().join("k.key");
-        persist_key_blob(&ok, b"key").unwrap();
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let path = dir.path().join("k.key");
+        let files = || std::fs::read_dir(dir.path()).unwrap().count();
+
+        let rejected = persist_key_blob(&path, b"key", |saved| {
+            assert_eq!(saved, b"key");
+            assert!(!path.exists(), "visible before it was verified");
+            Err(std::io::Error::other("bad key"))
+        });
+        assert!(rejected.is_err());
+        assert_eq!(files(), 0);
+
+        persist_key_blob(&path, b"key", |_| Ok(())).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"key");
+        assert_eq!(files(), 1);
     }
 }

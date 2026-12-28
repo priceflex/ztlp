@@ -1109,7 +1109,7 @@ enum AgentCommands {
     #[command(name = "machine-status")]
     MachineStatus,
 
-    /// Test this machine's hardware keys using throwaway keys
+    /// Test this machine's hardware keys using throwaway keys (macOS, Windows)
     #[command(name = "hardware-test")]
     HardwareTest {
         /// Also sign with the user-presence key (prompts for Touch ID)
@@ -15373,6 +15373,9 @@ async fn cmd_agent_start(
 
 /// `ztlp agent hardware-test`: exits non-zero when any check fails.
 fn cmd_agent_hardware_test(touch: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if !cfg!(any(target_os = "macos", target_os = "windows")) {
+        return Err("hardware-test is only available on macOS and Windows".into());
+    }
     let checks = ztlp_proto::agent::hardware_key::hardware_self_test(touch);
     let mut failed = false;
     for check in &checks {

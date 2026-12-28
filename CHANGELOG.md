@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.43.0 — 2026-12-28
+
+- **Macs enroll with a Secure Enclave key (PRs #237, #239, #240):** enrollment from the macOS app could silently fall back to a software key. The app starts the agent without a `PATH`, so the check for a Secure Enclave failed. ZTLP now asks CryptoKit directly.
+  - New keys are created with CryptoKit and need no Keychain entitlement. An existing key, in a file or in the Keychain, is always reused, so upgrading needs no re-enrollment.
+  - A new key is verified and saved before it is used, and simultaneous first-time callers share one key. If hardware is unavailable, the agent log says why it used a software key.
+  - New `ztlp agent hardware-test [--touch]` checks hardware keys with throwaway keys (macOS and Windows; Level 3 is not implemented on Windows yet).
+- **Level 3 user presence (PRs #237, #238, #241):** when a service answers HTTP 428, the agent asks for user presence (Touch ID) and retries the request.
+  - New `ztlp listen --accept-unattested-presence`, off by default, lets a device with unattested hardware (`device-bound`), such as a Mac, answer that request. It is reported as `device-bound-presence`: the enrolled key signed the request, but the hardware and the touch are the device's claim, not proven. Requires `--ns-key`.
+  - Upgrade note: teach a backend the `device-bound-presence` value before turning the flag on. One that does not know it may treat the device as unknown.
+  - The admin panel ranks presence values as `device-bound`, so they never satisfy a `hardware` minimum.
+- **`X-ZTLP-Crypto-Suite` header (PR #237):** gateways report the tunnel's crypto suite. It is for display only and is not signed.
+- **Known issue:** a tunnel opened in the first moments after enrollment can report `unknown` assurance until it closes. Restart the app if it persists.
+
 ## v0.42.0 — 2026-12-27
 
 - **Assurance Publishing & Agent Hotfixes (PRs #220, #221, #222):**

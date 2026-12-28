@@ -2468,31 +2468,33 @@ impl SecureEnclaveHandle {
                 public_key_digest,
                 sec1_public_key,
             };
-        resolve_enclave_key(
-            // Only a genuinely absent file (NotFound) counts as "no blob";
-            // permission and corrupt-blob errors propagate so an existing
-            // Secure Enclave key is never silently overwritten.
-            || match std::fs::read(&blob_path) {
-                Ok(blob) => {
-                    let (sec1, digest) = macos_hk::load_pubkey_from_blob(&blob)?;
-                    Ok(Some(Self {
-                        key_id: format!("secure-enclave-{}", hex::encode(&digest[..8])),
-                        require_presence,
-                        backend: SecureEnclaveBackend::CryptoKitBlob(blob),
-                        public_key_digest: digest,
-                        sec1_public_key: sec1,
-                    }))
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(HardwareKeyError::Operation(format!(
-                    "failed to read Secure Enclave key blob {}: {e}",
-                    blob_path.display()
-                ))),
-            },
-            || macos_hk::load_keychain_key(label).map(|k| k.map(from_keychain)),
-            || macos_hk::create_cryptokit_blob(label, require_presence, &blob_path),
-            || macos_hk::create_keychain_key(label, require_presence).map(from_keychain),
-        )
+        with_key_lock(&blob_path, || {
+            resolve_enclave_key(
+                // Only a genuinely absent file (NotFound) counts as "no blob";
+                // permission and corrupt-blob errors propagate so an existing
+                // Secure Enclave key is never silently overwritten.
+                || match std::fs::read(&blob_path) {
+                    Ok(blob) => {
+                        let (sec1, digest) = macos_hk::load_pubkey_from_blob(&blob)?;
+                        Ok(Some(Self {
+                            key_id: format!("secure-enclave-{}", hex::encode(&digest[..8])),
+                            require_presence,
+                            backend: SecureEnclaveBackend::CryptoKitBlob(blob),
+                            public_key_digest: digest,
+                            sec1_public_key: sec1,
+                        }))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(HardwareKeyError::Operation(format!(
+                        "failed to read Secure Enclave key blob {}: {e}",
+                        blob_path.display()
+                    ))),
+                },
+                || macos_hk::load_keychain_key(label).map(|k| k.map(from_keychain)),
+                || macos_hk::create_cryptokit_blob(label, require_presence, &blob_path),
+                || macos_hk::create_keychain_key(label, require_presence).map(from_keychain),
+            )
+        })
     }
 
     /// Create (or load) a Secure Enclave P-256 key WITHOUT forcing a per-signature
@@ -2642,6 +2644,75 @@ fn resolve_enclave_key<T>(
     })
 }
 
+/// Run `f` holding an exclusive cross-process lock for the key stored at
+/// `blob_path`, so two first-time callers cannot each create a key.
+#[cfg(any(target_os = "macos", test))]
+fn with_key_lock<T>(
+    blob_path: &std::path::Path,
+    f: impl FnOnce() -> Result<T, HardwareKeyError>,
+) -> Result<T, HardwareKeyError> {
+    use crate::identity_store::{lock_sidecar_path, IdentityFileLock};
+    use std::time::{Duration, Instant};
+
+    if let Some(parent) = blob_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            HardwareKeyError::Operation(format!("cannot create {}: {e}", parent.display()))
+        })?;
+    }
+    let lock_path = lock_sidecar_path(blob_path);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let _lock = loop {
+        match IdentityFileLock::acquire(&lock_path) {
+            Ok(lock) => break lock,
+            Err(e) if Instant::now() >= deadline => {
+                return Err(HardwareKeyError::Operation(format!(
+                    "cannot lock {}: {e}",
+                    lock_path.display()
+                )));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    f()
+}
+
+/// Durably write a key blob to `path` and read it back.
+///
+/// The caller publishes the matching public key to the NS, which then pins it,
+/// so success must mean the blob survives a crash. On failure nothing is left
+/// at `path`. Call with the key lock held and `path` absent.
+#[cfg(any(target_os = "macos", test))]
+fn persist_key_blob(path: &std::path::Path, blob: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let tmp = path.with_extension(format!("key.tmp.{}", std::process::id()));
+    let write = || {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&tmp)?;
+        file.write_all(blob)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        if std::fs::read(path)? != blob {
+            return Err(std::io::Error::other("key blob did not read back"));
+        }
+        Ok(())
+    };
+    let result = write();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
 /// Derive the CryptoKit blob file path for a label.
 /// Format: `<ztlp_config_dir>/secure_enclave_<sha256_prefix>.key`
 /// where `<sha256_prefix>` is the first 16 hex chars of SHA-256(label).
@@ -2709,6 +2780,7 @@ mod macos_hk {
         ) -> *mut c_void;
         fn SecItemCopyMatching(query: *const c_void, result: *mut *const c_void) -> i32;
         fn SecItemAdd(attributes: *const c_void, result: *mut *const c_void) -> i32;
+        fn SecItemDelete(query: *const c_void) -> i32;
         fn SecKeyCreateRandomKey(parameters: *const c_void, error: *mut *mut c_void)
             -> *mut c_void;
         fn SecKeyCreateSignature(
@@ -3045,6 +3117,19 @@ mod macos_hk {
         Err(HardwareKeyError::Operation(format!(
             "SecItemCopyMatching failed with status {status}"
         )))
+    }
+
+    /// Delete the Keychain key with this label, if any. For throwaway keys.
+    pub fn delete_keychain_key(label: &str) {
+        let (Some(label), Some(class)) = (cfstr(label), cfstr(K_SEC_CLASS_KEY)) else {
+            return;
+        };
+        let (label, class) = (CfRef::new(label), CfRef::new(class));
+        if let Some(query) = cfdict(&[(K_SEC_CLASS, class.ptr()), (K_SEC_ATTR_LABEL, label.ptr())])
+        {
+            let query = CfRef::new(query);
+            unsafe { SecItemDelete(query.ptr() as *const c_void) };
+        }
     }
 
     /// Create a permanent Secure Enclave key in the Keychain
@@ -3401,9 +3486,8 @@ mod macos_hk {
     const DER_SIG_MAX: usize = 128;
 
     /// Create a new Secure Enclave key via the CryptoKit bridge and persist
-    /// the opaque blob to `blob_path` with mode 0600 (atomic write via
-    /// temp-file + rename). Returns a `SecureEnclaveHandle` with the
-    /// `CryptoKitBlob` backend.
+    /// the opaque blob to `blob_path` (see [`super::persist_key_blob`]).
+    /// Returns a `SecureEnclaveHandle` with the `CryptoKitBlob` backend.
     pub fn create_cryptokit_blob(
         label: &str,
         require_presence: bool,
@@ -3449,46 +3533,21 @@ mod macos_hk {
 
         let sec1 = pub_key[..pub_len as usize].to_vec();
 
-        // Ensure parent directory (~/.ztlp) exists before writing temp blob.
-        if let Some(parent) = blob_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                HardwareKeyError::Operation(format!("cannot create blob directory: {e}"))
-            })?;
-        }
-
-        // Persist the blob atomically: write to a temp file with mode 0600
-        // from the start, then rename. Fail closed if permission/open fails.
-        let tmp_path = blob_path.with_extension("key.tmp");
-        {
-            use std::io::Write;
-            #[cfg(unix)]
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = {
-                #[cfg(unix)]
-                {
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .create(true)
-                        .truncate(true)
-                        .mode(0o600)
-                        .open(&tmp_path)
-                }
-                #[cfg(not(unix))]
-                {
-                    std::fs::File::create(&tmp_path)
-                }
-            }
-            .map_err(|e| {
-                HardwareKeyError::Operation(format!("cannot create temp blob file: {e}"))
-            })?;
-            f.write_all(&blob).map_err(|e| {
-                HardwareKeyError::Operation(format!("cannot write blob temp file: {e}"))
-            })?;
-            f.sync_all().ok();
-        }
-        std::fs::rename(&tmp_path, blob_path).map_err(|e| {
-            HardwareKeyError::Operation(format!("cannot rename blob temp file: {e}"))
+        super::persist_key_blob(blob_path, &blob).map_err(|e| {
+            HardwareKeyError::Operation(format!("cannot save Secure Enclave key blob: {e}"))
         })?;
+
+        // Only hand out the key once the saved copy opens as the same key.
+        let saved = load_pubkey_from_blob(&blob);
+        if !matches!(&saved, Ok((saved_sec1, _)) if *saved_sec1 == sec1) {
+            let _ = std::fs::remove_file(blob_path);
+            return Err(HardwareKeyError::Operation(format!(
+                "saved Secure Enclave key does not reopen: {}",
+                saved
+                    .err()
+                    .map_or("different key".to_string(), |e| e.to_string())
+            )));
+        }
 
         Ok(super::SecureEnclaveHandle {
             key_id: format!("secure-enclave-{}", hex::encode(&digest[..8])),
@@ -5593,7 +5652,7 @@ fn enclave_self_test(
         }
         let backend = match handle.backend {
             SecureEnclaveBackend::CryptoKitBlob(_) => "CryptoKit",
-            SecureEnclaveBackend::Keychain(_) => "Keychain (test key left behind)",
+            SecureEnclaveBackend::Keychain(_) => "Keychain",
         };
         if !sign {
             return Ok(format!(
@@ -5619,7 +5678,10 @@ fn enclave_self_test(
         Ok(format!("{backend}: created, reloaded, signed and verified"))
     };
     let result = run();
-    let _ = std::fs::remove_file(cryptokit_blob_path(label));
+    let blob_path = cryptokit_blob_path(label);
+    let _ = std::fs::remove_file(&blob_path);
+    let _ = std::fs::remove_file(crate::identity_store::lock_sidecar_path(&blob_path));
+    macos_hk::delete_keychain_key(label);
     result
 }
 
@@ -8383,5 +8445,48 @@ mod tests {
             err.contains("ck-reason") && err.contains("kc-reason"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn concurrent_first_time_callers_share_one_persisted_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("secure_enclave_test.key");
+        let keys: Vec<Vec<u8>> = std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..8u8)
+                .map(|n| {
+                    let path = &path;
+                    scope.spawn(move || {
+                        with_key_lock(path, || {
+                            resolve_enclave_key(
+                                || Ok(std::fs::read(path).ok()),
+                                || Ok(None),
+                                || {
+                                    let key = vec![n; 32];
+                                    persist_key_blob(path, &key)
+                                        .map_err(|e| HardwareKeyError::Operation(e.to_string()))?;
+                                    Ok(key)
+                                },
+                                || panic!("must not fall back"),
+                            )
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+            callers.into_iter().map(|c| c.join().unwrap()).collect()
+        });
+        let saved = std::fs::read(&path).unwrap();
+        assert!(keys.iter().all(|k| *k == saved));
+    }
+
+    #[test]
+    fn failed_key_blob_write_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing-dir").join("k.key");
+        assert!(persist_key_blob(&path, b"key").is_err());
+        assert!(!path.exists());
+        let ok = dir.path().join("k.key");
+        persist_key_blob(&ok, b"key").unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

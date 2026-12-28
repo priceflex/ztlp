@@ -180,10 +180,16 @@ pub enum OutgoingChunkKind {
 }
 
 /// Tracks HTTP/1.1 request-body framing on a single client->tunnel stream so
-/// proactive presence header injection only occurs at true request boundaries.
+/// proactive presence header injection only occurs at true request boundaries
+/// and resumes cleanly after `Content-Length` or `Transfer-Encoding: chunked`
+/// request bodies (or split request heads).
 #[derive(Debug, Default)]
 pub struct HttpRequestBoundaryTracker {
     remaining_body: usize,
+    in_chunked_body: bool,
+    chunked_tail: Vec<u8>,
+    in_split_head: bool,
+    head_tail: Vec<u8>,
     passthrough_forever: bool,
 }
 
@@ -192,26 +198,68 @@ impl HttpRequestBoundaryTracker {
         Self::default()
     }
 
+    fn starts_with_http_method(chunk: &[u8]) -> bool {
+        chunk.starts_with(b"GET ")
+            || chunk.starts_with(b"HEAD ")
+            || chunk.starts_with(b"OPTIONS ")
+            || chunk.starts_with(b"DELETE ")
+            || chunk.starts_with(b"POST ")
+            || chunk.starts_with(b"PUT ")
+            || chunk.starts_with(b"PATCH ")
+    }
+
+    fn scan_chunked_end(&mut self, bytes: &[u8]) -> bool {
+        let mut combined = Vec::with_capacity(self.chunked_tail.len() + bytes.len());
+        combined.extend_from_slice(&self.chunked_tail);
+        combined.extend_from_slice(bytes);
+        let ended = combined == b"0\r\n\r\n"
+            || combined.ends_with(b"\r\n0\r\n\r\n")
+            || combined.windows(7).any(|w| w == b"\r\n0\r\n\r\n");
+        if ended {
+            self.chunked_tail.clear();
+            self.in_chunked_body = false;
+            true
+        } else {
+            let keep = combined.len().min(6);
+            self.chunked_tail = combined[combined.len() - keep..].to_vec();
+            false
+        }
+    }
+
     /// Observe the next outgoing chunk and classify whether it is a genuine
     /// HTTP/1.x request head or body/passthrough bytes.
     pub fn observe_chunk(&mut self, chunk: &[u8]) -> OutgoingChunkKind {
         if self.passthrough_forever {
             return OutgoingChunkKind::BodyOrPassthrough;
         }
+        if self.in_split_head {
+            let mut combined = Vec::with_capacity(self.head_tail.len() + chunk.len());
+            combined.extend_from_slice(&self.head_tail);
+            combined.extend_from_slice(chunk);
+            if combined.windows(4).any(|w| w == b"\r\n\r\n") {
+                self.in_split_head = false;
+                self.head_tail.clear();
+            } else {
+                let keep = combined.len().min(3);
+                self.head_tail = combined[combined.len() - keep..].to_vec();
+            }
+            return OutgoingChunkKind::BodyOrPassthrough;
+        }
+        if self.in_chunked_body {
+            self.scan_chunked_end(chunk);
+            return OutgoingChunkKind::BodyOrPassthrough;
+        }
         if self.remaining_body > 0 {
             if chunk.len() <= self.remaining_body {
                 self.remaining_body -= chunk.len();
             } else {
-                // Body ended mid-chunk with coalesced trailing bytes; stop
-                // attempting boundary rewriting on this connection.
                 self.remaining_body = 0;
-                self.passthrough_forever = true;
             }
             return OutgoingChunkKind::BodyOrPassthrough;
         }
 
-        if !is_http_request_with_complete_head(chunk) {
-            // Non-HTTP traffic (SSH/RDP/binary) or split request head: pass through.
+        if !Self::starts_with_http_method(chunk) {
+            // Genuine non-HTTP traffic (SSH/RDP/binary): pass through forever.
             self.passthrough_forever = true;
             return OutgoingChunkKind::BodyOrPassthrough;
         }
@@ -221,7 +269,11 @@ impl HttpRequestBoundaryTracker {
             .position(|w| w == b"\r\n\r\n")
             .map(|p| p + 4)
         else {
-            self.passthrough_forever = true;
+            // Split plain-HTTP request head: pass through this head, then resume
+            // boundary detection on the next keep-alive request once CRLFCRLF lands.
+            self.in_split_head = true;
+            let keep = chunk.len().min(3);
+            self.head_tail = chunk[chunk.len() - keep..].to_vec();
             return OutgoingChunkKind::BodyOrPassthrough;
         };
 
@@ -243,8 +295,6 @@ impl HttpRequestBoundaryTracker {
                 if name.eq_ignore_ascii_case("content-length") {
                     if let Ok(len) = value.parse::<usize>() {
                         content_length = len;
-                    } else {
-                        self.passthrough_forever = true;
                     }
                 } else if name.eq_ignore_ascii_case("transfer-encoding")
                     && value.to_ascii_lowercase().contains("chunked")
@@ -256,15 +306,18 @@ impl HttpRequestBoundaryTracker {
             }
         }
 
-        if is_chunked || is_upgrade {
+        if is_upgrade {
             self.passthrough_forever = true;
+        } else if is_chunked {
+            self.in_chunked_body = true;
+            self.chunked_tail.clear();
+            let trailing = &chunk[head_end..];
+            if !trailing.is_empty() {
+                self.scan_chunked_end(trailing);
+            }
         } else if content_length > 0 {
             let body_in_chunk = chunk.len().saturating_sub(head_end);
-            if body_in_chunk > content_length {
-                self.passthrough_forever = true;
-            } else {
-                self.remaining_body = content_length - body_in_chunk;
-            }
+            self.remaining_body = content_length.saturating_sub(body_in_chunk);
         }
 
         OutgoingChunkKind::RequestHead {
@@ -882,6 +935,40 @@ mod tests {
             tracker.observe_chunk(b"GET /after HTTP/1.1\r\nHost: whoami.example.ztlp\r\n\r\n"),
             OutgoingChunkKind::RequestHead { replayable: true },
             "next request after Content-Length body completes must be detected"
+        );
+
+        // Chunked upload resumes request detection on next keep-alive request
+        assert_eq!(
+            tracker.observe_chunk(
+                b"POST /stream HTTP/1.1\r\nHost: whoami.example.ztlp\r\nTransfer-Encoding: chunked\r\n\r\n"
+            ),
+            OutgoingChunkKind::RequestHead { replayable: false }
+        );
+        assert_eq!(
+            tracker.observe_chunk(b"4\r\ndata\r\n0\r\n\r\n"),
+            OutgoingChunkKind::BodyOrPassthrough
+        );
+        assert_eq!(
+            tracker
+                .observe_chunk(b"GET /after-chunked HTTP/1.1\r\nHost: whoami.example.ztlp\r\n\r\n"),
+            OutgoingChunkKind::RequestHead { replayable: true },
+            "request detection must resume after chunked upload completes"
+        );
+
+        // Split plain-HTTP head resumes request detection on next keep-alive request
+        assert_eq!(
+            tracker.observe_chunk(b"GET /split HTTP/1.1\r\nHost: whoami."),
+            OutgoingChunkKind::BodyOrPassthrough
+        );
+        assert_eq!(
+            tracker.observe_chunk(b"example.ztlp\r\n\r\n"),
+            OutgoingChunkKind::BodyOrPassthrough
+        );
+        assert_eq!(
+            tracker
+                .observe_chunk(b"GET /after-split HTTP/1.1\r\nHost: whoami.example.ztlp\r\n\r\n"),
+            OutgoingChunkKind::RequestHead { replayable: true },
+            "request detection must resume after split head completes"
         );
     }
 

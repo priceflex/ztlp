@@ -164,6 +164,115 @@ pub fn attach_attestation_header(request: &[u8], attestation_wire: &str) -> Opti
     Some(out)
 }
 
+/// Classification of an outgoing client->tunnel chunk at HTTP/1.1 request
+/// boundaries, preventing upload body bytes from ever being mistaken for a
+/// new HTTP request head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutgoingChunkKind {
+    /// Body bytes, chunked/upgraded stream, or non-HTTP protocol bytes: must
+    /// be forwarded verbatim without header injection.
+    BodyOrPassthrough,
+    /// A genuine HTTP/1.x request head starting at byte 0 of this chunk.
+    RequestHead {
+        /// True when the request is bodyless and safe/idempotent to replay on 428.
+        replayable: bool,
+    },
+}
+
+/// Tracks HTTP/1.1 request-body framing on a single client->tunnel stream so
+/// proactive presence header injection only occurs at true request boundaries.
+#[derive(Debug, Default)]
+pub struct HttpRequestBoundaryTracker {
+    remaining_body: usize,
+    passthrough_forever: bool,
+}
+
+impl HttpRequestBoundaryTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Observe the next outgoing chunk and classify whether it is a genuine
+    /// HTTP/1.x request head or body/passthrough bytes.
+    pub fn observe_chunk(&mut self, chunk: &[u8]) -> OutgoingChunkKind {
+        if self.passthrough_forever {
+            return OutgoingChunkKind::BodyOrPassthrough;
+        }
+        if self.remaining_body > 0 {
+            if chunk.len() <= self.remaining_body {
+                self.remaining_body -= chunk.len();
+            } else {
+                // Body ended mid-chunk with coalesced trailing bytes; stop
+                // attempting boundary rewriting on this connection.
+                self.remaining_body = 0;
+                self.passthrough_forever = true;
+            }
+            return OutgoingChunkKind::BodyOrPassthrough;
+        }
+
+        if !is_http_request_with_complete_head(chunk) {
+            // Non-HTTP traffic (SSH/RDP/binary) or split request head: pass through.
+            self.passthrough_forever = true;
+            return OutgoingChunkKind::BodyOrPassthrough;
+        }
+
+        let Some(head_end) = chunk
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|p| p + 4)
+        else {
+            self.passthrough_forever = true;
+            return OutgoingChunkKind::BodyOrPassthrough;
+        };
+
+        let head_str = match std::str::from_utf8(&chunk[..head_end]) {
+            Ok(s) => s,
+            Err(_) => {
+                self.passthrough_forever = true;
+                return OutgoingChunkKind::BodyOrPassthrough;
+            }
+        };
+
+        let mut content_length: usize = 0;
+        let mut is_chunked = false;
+        let mut is_upgrade = false;
+        for line in head_str.split("\r\n").skip(1) {
+            if let Some((name, value)) = line.split_once(':') {
+                let name = name.trim();
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("content-length") {
+                    if let Ok(len) = value.parse::<usize>() {
+                        content_length = len;
+                    } else {
+                        self.passthrough_forever = true;
+                    }
+                } else if name.eq_ignore_ascii_case("transfer-encoding")
+                    && value.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                } else if name.eq_ignore_ascii_case("upgrade") {
+                    is_upgrade = true;
+                }
+            }
+        }
+
+        if is_chunked || is_upgrade {
+            self.passthrough_forever = true;
+        } else if content_length > 0 {
+            let body_in_chunk = chunk.len().saturating_sub(head_end);
+            if body_in_chunk > content_length {
+                self.passthrough_forever = true;
+            } else {
+                self.remaining_body = content_length - body_in_chunk;
+            }
+        }
+
+        OutgoingChunkKind::RequestHead {
+            replayable: is_replayable_http_request(chunk),
+        }
+    }
+}
+
 /// Returns true when `request` begins with an HTTP/1.x request method and
 /// contains a complete header block (`\r\n\r\n`), regardless of whether it
 /// carries a body. Used for proactive cached presence header attachment so
@@ -752,6 +861,28 @@ mod tests {
         let with_att = attach_attestation_header(post_req, "att-wire-123").unwrap();
         let s = String::from_utf8(with_att).unwrap();
         assert!(s.contains("X-ZTLP-Presence-Attestation: att-wire-123\r\n\r\nbody"));
+
+        // Boundary tracker never mistakes an upload body chunk for a new HTTP request head
+        let mut tracker = HttpRequestBoundaryTracker::new();
+        let upload_body = b"POST /example HTTP/1.1\r\nHost: x\r\n\r\n";
+        let upload_head = format!(
+            "POST /upload HTTP/1.1\r\nHost: whoami.example.ztlp\r\nContent-Length: {}\r\n\r\n",
+            upload_body.len()
+        );
+        assert_eq!(
+            tracker.observe_chunk(upload_head.as_bytes()),
+            OutgoingChunkKind::RequestHead { replayable: false }
+        );
+        assert_eq!(
+            tracker.observe_chunk(upload_body),
+            OutgoingChunkKind::BodyOrPassthrough,
+            "upload body chunk starting with POST must never be treated as a request head"
+        );
+        assert_eq!(
+            tracker.observe_chunk(b"GET /after HTTP/1.1\r\nHost: whoami.example.ztlp\r\n\r\n"),
+            OutgoingChunkKind::RequestHead { replayable: true },
+            "next request after Content-Length body completes must be detected"
+        );
     }
 
     #[test]

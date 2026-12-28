@@ -4383,8 +4383,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     use super::presence_retry::{
-        attach_attestation_header, global_presence_cache, is_http_request_with_complete_head,
-        is_replayable_http_request, proactive_presence_header,
+        attach_attestation_header, global_presence_cache, proactive_presence_header,
+        HttpRequestBoundaryTracker, OutgoingChunkKind,
     };
 
     let DialedTunnel {
@@ -4403,6 +4403,7 @@ where
         Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
     let retried_this_req: Arc<std::sync::atomic::AtomicBool> =
         Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut req_boundary = HttpRequestBoundaryTracker::new();
 
     // The splash gate may already have read the first request head; it must
     // be stamped like everything after it.
@@ -4434,26 +4435,26 @@ where
                     (None, Some(bytes)) => bytes.to_vec(),
                     (None, None) => Vec::new(),
                 };
-                if !out.is_empty() && is_http_request_with_complete_head(&out) {
-                    let replay_entry = if is_replayable_http_request(&out) {
-                        Some(out.clone())
-                    } else {
-                        None
-                    };
-                    if let Ok(mut q) = replay_queue.lock() {
-                        q.push_back(replay_entry);
-                    }
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    if let Some(wire) = proactive_presence_header(
-                        global_presence_cache(),
-                        &ztlp_name_for_stamp,
-                        now,
-                    ) {
-                        if let Some(rewritten) = attach_attestation_header(&out, &wire) {
-                            out = rewritten;
+                if !out.is_empty() {
+                    if let OutgoingChunkKind::RequestHead { replayable } =
+                        req_boundary.observe_chunk(&out)
+                    {
+                        let replay_entry = if replayable { Some(out.clone()) } else { None };
+                        if let Ok(mut q) = replay_queue.lock() {
+                            q.push_back(replay_entry);
+                        }
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        if let Some(wire) = proactive_presence_header(
+                            global_presence_cache(),
+                            &ztlp_name_for_stamp,
+                            now,
+                        ) {
+                            if let Some(rewritten) = attach_attestation_header(&out, &wire) {
+                                out = rewritten;
+                            }
                         }
                     }
                 }
@@ -4508,6 +4509,7 @@ where
             identity.clone(),
             inflight_reqs,
             retried_this_req,
+            req_boundary,
         )
         .await;
         debug!("tunnel closed: {} (session {})", ztlp_name, session_id);
@@ -4520,8 +4522,10 @@ where
             None => initial.to_vec(),
         };
         if !first.is_empty() {
-            if is_http_request_with_complete_head(&first) {
-                let replay_entry = if is_replayable_http_request(&first) {
+            if let OutgoingChunkKind::RequestHead { replayable } =
+                req_boundary.observe_chunk(&first)
+            {
+                let replay_entry = if replayable {
                     Some(first.clone())
                 } else {
                     None
@@ -4563,6 +4567,7 @@ where
         identity.clone(),
         inflight_reqs,
         retried_this_req,
+        req_boundary,
     )
     .await;
 
@@ -4594,14 +4599,15 @@ async fn run_bridge_pumps<R, W>(
     identity: NodeIdentity,
     inflight_reqs: Arc<std::sync::Mutex<std::collections::VecDeque<Option<Vec<u8>>>>>,
     retried_this_req: Arc<std::sync::atomic::AtomicBool>,
+    mut req_boundary: super::presence_retry::HttpRequestBoundaryTracker,
 ) where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
     use super::presence_retry::{
-        attach_attestation_header, global_presence_cache, is_http_request_with_complete_head,
-        is_replayable_http_request, mint_live_presence_attestation, parse_428_response_head,
-        proactive_presence_header, LIVE_PRESENCE_KEY_ID,
+        attach_attestation_header, global_presence_cache, mint_live_presence_attestation,
+        parse_428_response_head, proactive_presence_header, OutgoingChunkKind,
+        LIVE_PRESENCE_KEY_ID,
     };
     use std::sync::atomic::Ordering;
 
@@ -4631,13 +4637,11 @@ async fn run_bridge_pumps<R, W>(
                     if out.is_empty() {
                         continue;
                     }
-                    if is_http_request_with_complete_head(&out) {
+                    if let OutgoingChunkKind::RequestHead { replayable } =
+                        req_boundary.observe_chunk(&out)
+                    {
                         retried_up.store(false, Ordering::SeqCst);
-                        let replay_entry = if is_replayable_http_request(&out) {
-                            Some(out.clone())
-                        } else {
-                            None
-                        };
+                        let replay_entry = if replayable { Some(out.clone()) } else { None };
                         if let Ok(mut q) = replay_up.lock() {
                             q.push_back(replay_entry);
                         }

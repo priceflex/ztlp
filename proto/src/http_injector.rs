@@ -775,6 +775,11 @@ impl RequestInjector {
         (injector, observer)
     }
 
+    /// Use `bundle` for request heads completed from now on.
+    pub fn set_bundle(&mut self, bundle: IdentityBundle) {
+        self.bundle = bundle;
+    }
+
     fn fail(&mut self, err: InjectError) -> Result<Vec<u8>, InjectError> {
         self.buf.clear();
         self.state = InjectorState::Failed;

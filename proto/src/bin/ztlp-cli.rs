@@ -6292,10 +6292,10 @@ fn spawn_relay_registration(
 //
 // Resolves the full X-ZTLP-* identity bundle for one authenticated tunnel,
 // by the tunnel's verified peer pubkey — NEVER from anything the connecting
-// agent self-reports. Called ONCE per tunnel (right after the Noise
-// handshake), and the result is cached for the tunnel's lifetime so the
-// per-request streaming injector (RequestInjector) doesn't re-hit NS on
-// every keep-alive request.
+// agent self-reports. Called right after the Noise handshake; a complete
+// result is kept for the tunnel's lifetime so the per-request streaming
+// injector (RequestInjector) doesn't re-hit NS on every keep-alive request.
+// An incomplete one is retried, see TunnelIdentity.
 //
 // Resolution chain (mirrors the DEVICE/GROUP registry ops in
 // cmd_admin_devices / cmd_admin_group_check):
@@ -6306,6 +6306,63 @@ fn spawn_relay_registration(
 // Falls back to the static `--admin-map` (pubkey=email pairs) when no
 // `--ns-server` is configured, or when NS is unreachable — this keeps the
 // no-NS PoC/demo path working without a live NS server.
+/// How often a tunnel may retry an incomplete identity.
+const IDENTITY_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+/// Upper bound on one retry, so a slow NS delays requests only briefly.
+const IDENTITY_RETRY_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The identity a tunnel injects into its requests.
+///
+/// A device can connect before the NS holds its DEVICE record (published some
+/// time after enrollment), or the lookup can fail. Without a retry that tunnel
+/// would report an unknown device until it closes. Only an incomplete identity
+/// is ever looked up again; a complete one is fixed for the tunnel's lifetime.
+struct TunnelIdentity {
+    state: tokio::sync::Mutex<(ztlp_proto::http_injector::IdentityBundle, Instant)>,
+}
+
+impl TunnelIdentity {
+    fn new(bundle: ztlp_proto::http_injector::IdentityBundle) -> Self {
+        Self {
+            state: tokio::sync::Mutex::new((bundle, Instant::now())),
+        }
+    }
+
+    fn is_complete(bundle: &ztlp_proto::http_injector::IdentityBundle) -> bool {
+        !bundle.device_name.is_empty()
+            && !bundle.assurance.is_empty()
+            && bundle.assurance != "unknown"
+    }
+
+    /// The identity to inject now, calling `resolve` first if it is due.
+    async fn current<F, Fut>(
+        &self,
+        retry_interval: Duration,
+        resolve: F,
+    ) -> ztlp_proto::http_injector::IdentityBundle
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ztlp_proto::http_injector::IdentityBundle>,
+    {
+        let mut state = self.state.lock().await;
+        if Self::is_complete(&state.0) || state.1.elapsed() < retry_interval {
+            return state.0.clone();
+        }
+        let resolved = tokio::time::timeout(IDENTITY_RETRY_TIMEOUT, resolve()).await;
+        state.1 = Instant::now();
+        if let Ok(fresh) = resolved {
+            // Admission was decided for the name this tunnel already has, so
+            // never adopt a different one.
+            let same_device =
+                state.0.device_name.is_empty() || state.0.device_name == fresh.device_name;
+            if same_device && Self::is_complete(&fresh) {
+                state.0 = fresh;
+            }
+        }
+        state.0.clone()
+    }
+}
+
 /// Upper bound on the QUIC gateway's per-connection admission check (NS name
 /// lookup + policy evaluation). Exceeding it denies the connection.
 const QUIC_ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -7493,37 +7550,49 @@ async fn cmd_listen(
                 peer_identity, audience
             );
 
-            // Resolve the full NS-authoritative identity bundle ONCE per
-            // tunnel (right after the handshake, using the cryptographically
-            // verified peer pubkey) and cache it for the tunnel's lifetime.
-            // Every HTTP request on this tunnel gets the SAME resolved bundle
-            // + a fresh per-request timestamp/signature — no NS round-trip
-            // per request. See resolve_identity_bundle() for the pubkey ->
-            // device -> owner -> group resolution chain and its static
-            // --admin-map fallback.
-            let identity_bundle = if http_inject_headers_copy {
+            // Resolve the full NS-authoritative identity bundle right after
+            // the handshake, using the cryptographically verified peer pubkey,
+            // and keep it for the tunnel (see TunnelIdentity for when it is
+            // looked up again). Every HTTP request gets the bundle + a fresh
+            // per-request timestamp/signature. See resolve_identity_bundle()
+            // for the pubkey -> device -> owner -> group resolution chain and
+            // its static --admin-map fallback.
+            let resolve_identity = {
                 let pubkey = tunnel_peer_pubkey.clone().unwrap_or_default();
-                // [PR #223 review #2] Read the policy engine while holding the read lock,
-                // clone it, then release the lock BEFORE awaiting network operations.
-                // This prevents slow namespace lookups from blocking new connections that
-                // need to acquire the same lock for policy reloads.
-                let policy_snapshot = {
-                    let policy_guard = policy_engine.read().await;
-                    policy_guard.clone()
-                };
-                resolve_identity_bundle(
-                    &pubkey,
-                    &ns_server_owned,
-                    &admin_map,
-                    &policy_snapshot,
-                    &audience,
-                    ns_trust,
-                    &crypto_suite_clone,
-                )
-                .await
-            } else {
-                ztlp_proto::http_injector::IdentityBundle::default()
+                let audience = audience.clone();
+                let policy_engine = policy_engine.clone();
+                std::sync::Arc::new(move || {
+                    let pubkey = pubkey.clone();
+                    let ns_server = ns_server_owned.clone();
+                    let admin_map = admin_map.clone();
+                    let audience = audience.clone();
+                    let policy_engine = policy_engine.clone();
+                    let ns_trust = ns_trust.clone();
+                    let crypto_suite = crypto_suite_clone.clone();
+                    async move {
+                        // [PR #223 review #2] Clone the policy and release the
+                        // lock BEFORE the network lookups, so a slow NS never
+                        // blocks connections or policy reloads.
+                        let policy_snapshot = policy_engine.read().await.clone();
+                        resolve_identity_bundle(
+                            &pubkey,
+                            &ns_server,
+                            &admin_map,
+                            &policy_snapshot,
+                            &audience,
+                            ns_trust,
+                            &crypto_suite,
+                        )
+                        .await
+                    }
+                })
             };
+            let tunnel_identity =
+                std::sync::Arc::new(TunnelIdentity::new(if http_inject_headers_copy {
+                    resolve_identity().await
+                } else {
+                    ztlp_proto::http_injector::IdentityBundle::default()
+                }));
 
             tokio::spawn(async move {
                 loop {
@@ -7547,7 +7616,8 @@ async fn cmd_listen(
                         let (mut t_read, mut t_write) = tcp.into_split();
 
                         let hmac = hmac_secret.clone();
-                        let bundle = identity_bundle.clone();
+                        let tunnel_identity = tunnel_identity.clone();
+                        let resolve_identity = resolve_identity.clone();
                         let aud = audience.clone();
                         let inject_enabled = http_inject_headers_copy;
 
@@ -7576,6 +7646,9 @@ async fn cmd_listen(
                             // ONLY after a complete `HTTP/1.x 101` response
                             // head arrives for a pending upgrade request.
                             let (mut injector, mut resp_observer) = if inject_enabled {
+                                let bundle = tunnel_identity
+                                    .current(IDENTITY_RETRY_INTERVAL, || resolve_identity())
+                                    .await;
                                 let (inj, obs) = ztlp_proto::http_injector::RequestInjector::with_response_observer(
                                     bundle,
                                     &aud,
@@ -7664,6 +7737,15 @@ async fn cmd_listen(
                                     match noise_stream::read_ztlp_frame(&mut q_recv).await {
                                         Ok(frame) => {
                                             let out = if let Some(inj) = injector.as_mut() {
+                                                // Keep-alive connections outlive
+                                                // the first lookup.
+                                                inj.set_bundle(
+                                                    tunnel_identity
+                                                        .current(IDENTITY_RETRY_INTERVAL, || {
+                                                            resolve_identity()
+                                                        })
+                                                        .await,
+                                                );
                                                 let ts = chrono::DateTime::<chrono::Utc>::from(
                                                     SystemTime::now(),
                                                 )
@@ -22799,5 +22881,54 @@ mod tests {
             .expect("normal write + EOF must finish cleanly")
             .unwrap();
         assert_eq!(received, b"HTTP/1.1 200 OK\r\n\r\n");
+    }
+
+    fn identity(name: &str, assurance: &str) -> ztlp_proto::http_injector::IdentityBundle {
+        ztlp_proto::http_injector::IdentityBundle {
+            device_name: name.to_string(),
+            assurance: assurance.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn tunnel_identity_recovers_once_the_device_record_exists() {
+        let t = TunnelIdentity::new(identity("d.example.ztlp", "unknown"));
+        // Still missing: keep reporting unknown.
+        let got = t
+            .current(Duration::ZERO, || async {
+                identity("d.example.ztlp", "unknown")
+            })
+            .await;
+        assert_eq!(got.assurance, "unknown");
+        let got = t
+            .current(Duration::ZERO, || async {
+                identity("d.example.ztlp", "secure_enclave")
+            })
+            .await;
+        assert_eq!(got.assurance, "secure_enclave");
+        // Complete: never looked up again.
+        let got = t
+            .current(Duration::ZERO, || async { panic!("must not resolve") })
+            .await;
+        assert_eq!(got.assurance, "secure_enclave");
+    }
+
+    #[tokio::test]
+    async fn tunnel_identity_retry_is_rate_limited_and_never_changes_device() {
+        let t = TunnelIdentity::new(identity("d.example.ztlp", "unknown"));
+        let got = t
+            .current(Duration::from_secs(60), || async {
+                panic!("must not resolve")
+            })
+            .await;
+        assert_eq!(got.assurance, "unknown");
+        let got = t
+            .current(Duration::ZERO, || async {
+                identity("other.example.ztlp", "tpm")
+            })
+            .await;
+        assert_eq!(got.device_name, "d.example.ztlp");
+        assert_eq!(got.assurance, "unknown");
     }
 }

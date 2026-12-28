@@ -19334,7 +19334,9 @@ mod tests {
     fn enrollment_token_secret_ends_up_in_a_loadable_agent_toml() {
         use ztlp_proto::agent::config::AgentConfig;
         use ztlp_proto::enrollment::EnrollmentToken;
-        let relay_secret = "Qk7mP2xV9nL4wT8cR3hB6yZ1dF5gJ0sA9eU2iO7pK4tN3vX8";
+        // Built, not literal: the secret scan reads files in chunks and can cut
+        // a literal in half, which then misses its allowlist entry.
+        let relay_secret = "secret-".repeat(7);
         let token = EnrollmentToken::create_with_relay_secret(
             "trs.ztlp",
             "198.51.100.7:23096",
@@ -19343,7 +19345,7 @@ mod tests {
             1,
             u64::MAX,
             &[7u8; 32],
-            Some(relay_secret),
+            Some(&relay_secret),
         );
         let parsed = EnrollmentToken::from_base64url(&token.to_uri()).unwrap();
 

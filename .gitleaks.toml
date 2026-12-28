@@ -82,7 +82,7 @@ regexes = [
   # proto/src/agent/config.rs:1475 — Rust unit test with a hardcoded dummy
   # relay secret (test-only constant; proto/ is out of SEC-4 scope).
   '''^06984504bf07f1cd8462fd9909dcd39cd3e04beb96100a3bbe45eb6113025103$''',
-  # proto/src/bin/ztlp-cli.rs:16497 — Rust unit test dummy secret.
+  # ns/test/ztlp_ns/enrollment_test.exs — unit test dummy relay secret.
   '''^Qk7mP2xV9nL4wT8cR3hB6yZ1dF5gJ0sA9eU2iO7pK4tN3vX8$''',
   # ── ADM-3A fleet check-in golden vector (deterministic cross-language) ──
   # admin/test/controllers/api_device_checkins_test.rb:324 +

@@ -2474,7 +2474,10 @@ impl SecureEnclaveHandle {
         let load_blob = || match std::fs::read(&blob_path) {
             Ok(blob) => {
                 // The caller may publish this key, so finish the directory
-                // sync in case the process that saved it could not.
+                // sync in case the process that saved it could not. This fails
+                // closed on purpose: a readable key is refused until the sync
+                // works, because an error is recoverable and publishing a key
+                // that a crash can still lose is not. The blob is kept.
                 sync_parent_dir(&blob_path).map_err(|e| {
                     HardwareKeyError::Operation(format!(
                         "cannot confirm {} is saved on disk: {e}",
@@ -5622,7 +5625,7 @@ pub struct HardwareCheck {
 /// Exercise this machine's hardware keys with throwaway keys, never the
 /// enrolled ones. `touch` also signs with the user-presence key, which prompts.
 pub fn hardware_self_test(touch: bool) -> Vec<HardwareCheck> {
-    let selection = select_enrollment_key(false);
+    let selection = select_enrollment_key(force_software_key_env());
     let mut checks = vec![HardwareCheck {
         name: "Enrollment picks hardware",
         result: if selection.hardware_available {

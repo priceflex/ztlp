@@ -675,7 +675,8 @@ enum Commands {
         /// is not attested, and report them as `device-bound-presence`.
         ///
         /// Such devices are `device-bound` in the name server: they said at
-        /// enrollment that their key is in hardware, but nothing proves it.
+        /// enrollment that their key is in hardware and needs a touch, but
+        /// nothing proves it. The backend must understand the new value first.
         /// The proof is always verified against the enrolled key, which is why
         /// this needs `--ns-key`. Turn it on only if you trust how your devices
         /// were enrolled.

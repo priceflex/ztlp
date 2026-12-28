@@ -31,7 +31,7 @@ class ApplicationController < ActionController::Base
     end
 
     @gateway_identity = r
-    return if Ztlp::Assurance.level(r.assurance) >= Ztlp::Assurance.level(ENV.fetch("ZTLP_MIN_ASSURANCE", "unknown"))
+    return if Ztlp::Assurance.request_level(r.assurance) >= Ztlp::Assurance.level(ENV.fetch("ZTLP_MIN_ASSURANCE", "unknown"))
 
     @gate_actual, @gate_required = r.assurance, ENV["ZTLP_MIN_ASSURANCE"]
     AuditLog.record!("auth.assurance_insufficient", ip: request.remote_ip, status: "denied",

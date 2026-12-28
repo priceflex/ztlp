@@ -171,9 +171,9 @@ _ASSURANCE_ALIASES = {
 _WIRE_DESCRIPTIONS = {
     # Gateway run with --accept-unattested-presence.
     "device-bound-presence": (
-        "Level 3 — User Presence, Unattested Hardware",
-        "Presence proof verified under the enrolled key; the device's claim that "
-        "the key is in hardware is accepted by the operator, not proven"),
+        "Level 3 — Claimed User Presence, Unattested Hardware",
+        "Request signed by the enrolled presence key. That the key is in hardware "
+        "and needs a touch is the device's claim, accepted by the operator, not proven"),
 }
 
 
@@ -226,7 +226,7 @@ def _looks_hex(raw):
 GATES = {
     "1": (1, "General Access", "Basic verified identity"),
     "2": (2, "Admin Page", "Hardware key (Mac Secure Enclave / Windows TPM 2.0) required"),
-    "3": (3, "Sensitive Action", "Touch ID / Windows Hello / YubiKey presence required"),
+    "3": (3, "Sensitive Action", "User presence required (Touch ID / Windows Hello / YubiKey), proven or operator-accepted"),
     "4": (4, "High-Assurance Vault", "Manufacturer-attested hardware key required"),
 }
 

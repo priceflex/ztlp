@@ -20,12 +20,13 @@ module Ztlp
       "yubikey" => 4,
       "fido2" => 4,
       "hardware" => 4,  # coarse legacy
-      # A gateway's user-presence proof. It shows control of the enrolled key,
-      # not that the key is in attested hardware, so it stays at device-bound.
-      "hardware-presence" => 3,
-      "device-bound-presence" => 3,
       "unknown" => 1
     }.freeze
+
+    # Sent by gateways after a user-presence proof, never stored on a record.
+    # A proof shows control of the enrolled key, not that the key is in attested
+    # hardware, so both rank as device-bound.
+    PRESENCE_WIRES = %w[hardware-presence device-bound-presence].freeze
 
     # 4 = "hardware" but until attestation is verified (ATTESTATION_VERIFIED=1)
     # it is presented as unverified.
@@ -55,6 +56,12 @@ module Ztlp
       return CANONICAL_WIRE_TO_LEVEL[value.to_s] if CANONICAL_WIRE_TO_LEVEL.key?(value.to_s)
       # Fall back to legacy LEVELS map
       LEVELS.fetch(value.to_s, 1)
+    end
+
+    # Level of a gateway's signed X-ZTLP-Assurance header. Records use .level,
+    # so a request-only value can never set a stored device's level.
+    def self.request_level(value)
+      PRESENCE_WIRES.include?(value.to_s) ? level("device-bound") : level(value)
     end
 
     def self.attested? = ENV["ATTESTATION_VERIFIED"] == "1"

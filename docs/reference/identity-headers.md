@@ -29,9 +29,13 @@ context without requiring backends to understand ZTLP directly.
 |-------|------------|-------------|
 | `hardware` | Key in tamper-resistant hardware | YubiKey, TPM 2.0, Secure Enclave |
 | `device-bound` | Key bound to device, extractable with effort | Keychain, credential manager |
-| `device-bound-presence` | Same as `device-bound`, plus a user-presence proof verified under the enrolled key. Sent only with `ztlp listen --accept-unattested-presence`; the hardware itself is not proven | Touch ID on a Mac |
+| `device-bound-presence` | `device-bound`, and the request carries a proof signed by the enrolled presence key. That the key is in hardware and needs a touch is the device's claim, not proven | Touch ID on a Mac |
 | `software` | Key stored in a file on disk | PEM file, JSON keyfile |
 | `unknown` | Key source cannot be determined | — |
+
+`device-bound-presence` is sent only by `ztlp listen --accept-unattested-presence`, and it replaces
+`device-bound` on requests that carry a valid proof. Teach each backend this value before turning the
+flag on: one that does not know it may treat the device as unknown.
 
 ### Key Attestation
 

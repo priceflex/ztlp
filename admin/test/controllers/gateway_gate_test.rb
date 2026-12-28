@@ -70,8 +70,8 @@ class GatewayGateTest < ActionDispatch::IntegrationTest
     assert AuditLog.exists?(action: "auth.login_ztlp", admin_id: @admin.id)
   end
 
-  test "assurance floor: a user-presence proof passes device-bound but not hardware" do
-    %w[hardware-presence device-bound-presence].each do |wire|
+  %w[hardware-presence device-bound-presence].each do |wire|
+    test "assurance floor: #{wire} passes device-bound but not hardware" do
       ENV["ZTLP_MIN_ASSURANCE"] = "device-bound"
       get root_path, headers: tunnel_headers(assurance: wire)
       assert_response :success

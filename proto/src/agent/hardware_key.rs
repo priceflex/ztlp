@@ -2662,10 +2662,11 @@ fn cryptokit_blob_path(label: &str) -> std::path::PathBuf {
 /// Check if a Keychain `HardwareKeyError` should trigger fallback to the
 /// entitlement-free CryptoKit Secure Enclave blob path (`ztlp_se_create`).
 ///
-/// Matches entitlement (-34018), parameter (-50), interaction-not-allowed
-/// (-25308), and Keychain API failures (`SecItemCopyMatching` /
-/// `SecKeyCreateRandomKey`), while never masking `Unavailable` (no Secure
-/// Enclave hardware) or `UserCancelled`.
+/// Only matches entitlement errors (`-34018` / `errSecMissingEntitlement`) and
+/// parameter rejections (`-50` / `errSecParam`). Transient Keychain lookup
+/// failures such as locked-keychain (`-25308` / `errSecInteractionNotAllowed`)
+/// or generic `SecItemCopyMatching` errors are NOT swallowed so an existing
+/// enrolled Keychain key is never silently replaced by a new CryptoKit blob.
 #[cfg(any(target_os = "macos", test))]
 fn should_fallback_to_cryptokit_blob(e: &HardwareKeyError) -> bool {
     match e {
@@ -2673,10 +2674,9 @@ fn should_fallback_to_cryptokit_blob(e: &HardwareKeyError) -> bool {
             msg.contains("-34018")
                 || msg.contains("errSecMissingEntitlement")
                 || msg.contains("entitlement")
-                || msg.contains("-50")
-                || msg.contains("-25308")
-                || msg.contains("SecItemCopyMatching")
-                || msg.contains("SecKeyCreateRandomKey")
+                || msg.contains("status -50")
+                || msg.contains("OSStatus -50")
+                || msg.contains("errSecParam")
         }
         _ => false,
     }
@@ -8238,12 +8238,11 @@ mod tests {
 
     #[test]
     fn cryptokit_fallback_triggers_on_keychain_errors_only() {
-        // Keychain entitlement, parameter (-50), interaction (-25308), and
-        // SecItem/SecKey API failures must fall back to CryptoKit blobs.
+        // Keychain entitlement (-34018) and parameter (-50) failures fall back
+        // to the entitlement-free CryptoKit Secure Enclave blob path.
         for msg in [
             "SecItemCopyMatching failed with status -50",
             "SecKeyCreateRandomKey failed: OSStatus -34018 (errSecMissingEntitlement)",
-            "SecItemCopyMatching failed with status -25308",
             "missing keychain entitlement",
         ] {
             assert!(
@@ -8252,13 +8251,19 @@ mod tests {
             );
         }
 
-        // Genuine absence of Secure Enclave hardware or unrelated errors must
-        // NOT fall back to CryptoKit.
-        assert!(!should_fallback_to_cryptokit_blob(
-            &HardwareKeyError::Unavailable("Secure Enclave not present".to_string())
-        ));
-        assert!(!should_fallback_to_cryptokit_blob(
-            &HardwareKeyError::Operation("corrupt blob format".to_string())
-        ));
+        // Transient Keychain lock (-25308), generic lookup failures, genuine
+        // absence of Secure Enclave hardware, and unrelated errors must NOT
+        // fall back (never silently replace an existing Keychain key).
+        for err in [
+            HardwareKeyError::Operation("SecItemCopyMatching failed with status -25308".into()),
+            HardwareKeyError::Operation("SecItemCopyMatching failed with status -25293".into()),
+            HardwareKeyError::Unavailable("Secure Enclave not present".into()),
+            HardwareKeyError::Operation("corrupt blob format".into()),
+        ] {
+            assert!(
+                !should_fallback_to_cryptokit_blob(&err),
+                "unexpected CryptoKit fallback for: {err}"
+            );
+        }
     }
 }

@@ -18,6 +18,7 @@ defmodule ZtlpNs.SecurityFixesTest do
       
       # Verify the function exists and the module compiles
       assert Code.ensure_loaded?(CertAuthority)
+      Code.ensure_loaded!(CertAuthority)
       assert function_exported?(CertAuthority, :init_ca, 1)
     end
   end
@@ -27,6 +28,7 @@ defmodule ZtlpNs.SecurityFixesTest do
     test "insert_atomic checks ownership before replacing records" do
       # The fix involves checking ownership within the Mnesia transaction
       # Test validates the function signature exists and is callable
+      Code.ensure_loaded!(Store)
       assert function_exported?(Store, :insert_atomic, 2)
     end
   end
@@ -35,6 +37,7 @@ defmodule ZtlpNs.SecurityFixesTest do
   describe "SEC-57: Delegation namespace scope enforcement" do
     test "lookup_verified function exists and is public" do
       # Query.lookup_verified is public and should be exported
+      Code.ensure_loaded!(Query)
       assert function_exported?(Query, :lookup_verified, 2)
     end
   end
@@ -45,6 +48,7 @@ defmodule ZtlpNs.SecurityFixesTest do
       # The verify_chain function should detect cycles and enforce depth limits
       # This is tested through integration after the fixes are applied
       # For now, we validate the function structure is correct
+      Code.ensure_loaded!(Query)
       assert function_exported?(Query, :lookup_verified, 2)
     end
   end

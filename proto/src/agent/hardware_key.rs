@@ -2468,31 +2468,48 @@ impl SecureEnclaveHandle {
                 public_key_digest,
                 sec1_public_key,
             };
+        // Only a genuinely absent file (NotFound) counts as "no blob";
+        // permission and corrupt-blob errors propagate so an existing
+        // Secure Enclave key is never silently overwritten.
+        let load_blob = || match std::fs::read(&blob_path) {
+            Ok(blob) => {
+                let (sec1, digest) = macos_hk::load_pubkey_from_blob(&blob)?;
+                Ok(Some(Self {
+                    key_id: format!("secure-enclave-{}", hex::encode(&digest[..8])),
+                    require_presence,
+                    backend: SecureEnclaveBackend::CryptoKitBlob(blob),
+                    public_key_digest: digest,
+                    sec1_public_key: sec1,
+                }))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(HardwareKeyError::Operation(format!(
+                "failed to read Secure Enclave key blob {}: {e}",
+                blob_path.display()
+            ))),
+        };
+        let load_keychain = || macos_hk::load_keychain_key(label).map(|k| k.map(from_keychain));
+
+        // Loading an existing key needs no lock and no write access.
+        if let Some(key) = find_enclave_key(load_blob, load_keychain)? {
+            return Ok(key);
+        }
         with_key_lock(&blob_path, || {
             resolve_enclave_key(
-                // Only a genuinely absent file (NotFound) counts as "no blob";
-                // permission and corrupt-blob errors propagate so an existing
-                // Secure Enclave key is never silently overwritten.
-                || match std::fs::read(&blob_path) {
-                    Ok(blob) => {
-                        let (sec1, digest) = macos_hk::load_pubkey_from_blob(&blob)?;
-                        Ok(Some(Self {
-                            key_id: format!("secure-enclave-{}", hex::encode(&digest[..8])),
-                            require_presence,
-                            backend: SecureEnclaveBackend::CryptoKitBlob(blob),
-                            public_key_digest: digest,
-                            sec1_public_key: sec1,
-                        }))
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                    Err(e) => Err(HardwareKeyError::Operation(format!(
-                        "failed to read Secure Enclave key blob {}: {e}",
-                        blob_path.display()
-                    ))),
-                },
-                || macos_hk::load_keychain_key(label).map(|k| k.map(from_keychain)),
+                load_blob,
+                load_keychain,
                 || macos_hk::create_cryptokit_blob(label, require_presence, &blob_path),
-                || macos_hk::create_keychain_key(label, require_presence).map(from_keychain),
+                || {
+                    // The next lookup reads the blob first, so a leftover one
+                    // would shadow a Keychain key created now.
+                    if !matches!(blob_path.try_exists(), Ok(false)) {
+                        return Err(HardwareKeyError::Operation(format!(
+                            "could not remove the unusable key blob {}",
+                            blob_path.display()
+                        )));
+                    }
+                    macos_hk::create_keychain_key(label, require_presence).map(from_keychain)
+                },
             )
         })
     }
@@ -2616,6 +2633,18 @@ fn keychain_status_means_no_key(status: i32) -> bool {
     matches!(status, ERR_SEC_ITEM_NOT_FOUND | ERR_SEC_MISSING_ENTITLEMENT)
 }
 
+/// Load an existing Secure Enclave key: the persisted blob, else the Keychain.
+#[cfg(any(target_os = "macos", test))]
+fn find_enclave_key<T>(
+    load_blob: impl FnOnce() -> Result<Option<T>, HardwareKeyError>,
+    load_keychain: impl FnOnce() -> Result<Option<T>, HardwareKeyError>,
+) -> Result<Option<T>, HardwareKeyError> {
+    match load_blob()? {
+        Some(key) => Ok(Some(key)),
+        None => load_keychain(),
+    }
+}
+
 /// Pick the Secure Enclave key for a label: existing keys always win over
 /// creation, and creation prefers CryptoKit. Kept free of platform calls so the
 /// ordering is testable everywhere.
@@ -2626,10 +2655,7 @@ fn resolve_enclave_key<T>(
     create_cryptokit: impl FnOnce() -> Result<T, HardwareKeyError>,
     create_keychain: impl FnOnce() -> Result<T, HardwareKeyError>,
 ) -> Result<T, HardwareKeyError> {
-    if let Some(key) = load_blob()? {
-        return Ok(key);
-    }
-    if let Some(key) = load_keychain()? {
+    if let Some(key) = find_enclave_key(load_blob, load_keychain)? {
         return Ok(key);
     }
     let cryptokit_err = match create_cryptokit() {
@@ -2679,16 +2705,18 @@ fn with_key_lock<T>(
 /// Durably write a key blob to `path` and read it back.
 ///
 /// The caller publishes the matching public key to the NS, which then pins it,
-/// so success must mean the blob survives a crash. On failure nothing is left
-/// at `path`. Call with the key lock held and `path` absent.
+/// so success must mean the blob survives a crash. A failure after the rename
+/// deletes the new blob: its public key was never returned, so nothing depends
+/// on it. Call with the key lock held and `path` absent.
 #[cfg(any(target_os = "macos", test))]
 fn persist_key_blob(path: &std::path::Path, blob: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
 
-    let tmp = path.with_extension(format!("key.tmp.{}", std::process::id()));
+    let tmp = path.with_extension(format!("key.tmp.{:016x}", rand::random::<u64>()));
     let write = || {
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        // Exclusive: never follow or truncate something already at this path.
+        options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = options.open(&tmp)?;

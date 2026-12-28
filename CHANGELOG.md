@@ -6,11 +6,11 @@
   - New keys are created with CryptoKit and need no Keychain entitlement. An existing key, in a file or in the Keychain, is always reused, so upgrading needs no re-enrollment.
   - A new key is verified and saved before it is used, and simultaneous first-time callers share one key. If hardware is unavailable, the agent log says why it used a software key.
   - New `ztlp agent hardware-test [--touch]` checks hardware keys with throwaway keys (macOS and Windows; Level 3 is not implemented on Windows yet).
-- **Level 3 user presence (PRs #237, #238, #241):** when a service answers HTTP 428, the agent asks for user presence (Touch ID) and retries the request.
-  - New `ztlp listen --accept-unattested-presence`, off by default, lets a device with unattested hardware (`device-bound`), such as a Mac, answer that request. It is reported as `device-bound-presence`: the enrolled key signed the request, but the hardware and the touch are the device's claim, not proven. Requires `--ns-key`.
+- **Level 3 user presence (PRs #237, #238, #241):** when a service answers HTTP 428 with a presence challenge, the agent asks for user presence (Touch ID) and retries the request. Only requests without a body are retried; a POST gets the 428 back, without a prompt.
+  - New `ztlp listen --accept-unattested-presence`, off by default, lets a device with unattested hardware (`device-bound`), such as a Mac, answer that request. It is reported as `device-bound-presence`: the enrolled key signed the request, but the hardware and the touch are the device's claim, not proven. Requires `--http-inject-headers` and `--ns-key`.
   - Upgrade note: teach a backend the `device-bound-presence` value before turning the flag on. One that does not know it may treat the device as unknown.
   - The admin panel ranks presence values as `device-bound`, so they never satisfy a `hardware` minimum.
-- **`X-ZTLP-Crypto-Suite` header (PR #237):** gateways report the tunnel's crypto suite. It is for display only and is not signed.
+- **`X-ZTLP-Crypto-Suite` header (PR #237):** gateways report the crypto suite they are configured for. It is not the negotiated suite: a `hybrid-pq` gateway sends `hybrid-pq` even when a tunnel fell back to classic. For display only, not signed.
 - **Known issue:** a tunnel opened in the first moments after enrollment can report `unknown` assurance until it closes. Restart the app if it persists.
 
 ## v0.42.0 — 2026-12-27

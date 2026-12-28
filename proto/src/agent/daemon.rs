@@ -5266,7 +5266,14 @@ where
             )
             .await
         }
-        GateOutcome::DialFailed { error, .. } => Err(error),
+        GateOutcome::DialFailed { error, .. } => {
+            use tokio::io::AsyncWriteExt;
+            if let Some(page) = stall_response_for_port(port, ztlp_name, deadline) {
+                let _ = stream.write_all(&page).await;
+                let _ = stream.shutdown().await;
+            }
+            Err(error)
+        }
         GateOutcome::DialAborted { .. } => Err("tunnel dial task aborted".into()),
         GateOutcome::Served(what) => {
             debug!(

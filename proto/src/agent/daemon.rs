@@ -4753,12 +4753,14 @@ async fn run_bridge_pumps<R, W>(
                         } => {
                             incomplete_head_up.store(false, Ordering::SeqCst);
                             retried_up.store(false, Ordering::SeqCst);
-                            let entry = InflightHttpRequest {
-                                replay_bytes: if replayable { Some(out.clone()) } else { None },
-                                is_head,
-                            };
-                            if let Ok(mut q) = replay_up.lock() {
-                                q.push_back(entry);
+                            if !accounting_lost_up.load(Ordering::SeqCst) {
+                                let entry = InflightHttpRequest {
+                                    replay_bytes: if replayable { Some(out.clone()) } else { None },
+                                    is_head,
+                                };
+                                if let Ok(mut q) = replay_up.lock() {
+                                    q.push_back(entry);
+                                }
                             }
                             let now = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -4777,11 +4779,13 @@ async fn run_bridge_pumps<R, W>(
                         OutgoingChunkKind::CompletedSplitHead { is_head } => {
                             incomplete_head_up.store(false, Ordering::SeqCst);
                             retried_up.store(false, Ordering::SeqCst);
-                            if let Ok(mut q) = replay_up.lock() {
-                                q.push_back(InflightHttpRequest {
-                                    replay_bytes: None,
-                                    is_head,
-                                });
+                            if !accounting_lost_up.load(Ordering::SeqCst) {
+                                if let Ok(mut q) = replay_up.lock() {
+                                    q.push_back(InflightHttpRequest {
+                                        replay_bytes: None,
+                                        is_head,
+                                    });
+                                }
                             }
                         }
                         OutgoingChunkKind::IncompleteHead => {
@@ -4936,6 +4940,13 @@ async fn run_bridge_pumps<R, W>(
                 .unwrap_or(false);
 
             let (resp_kind, assembled) = resp_boundary.observe_frame(&raw_payload, front_is_head);
+            if resp_boundary.is_passthrough_forever()
+                && !accounting_lost.swap(true, Ordering::SeqCst)
+            {
+                if let Ok(mut q) = inflight_reqs.lock() {
+                    q.clear();
+                }
+            }
             let payload = match assembled {
                 Some(v) if v.is_empty() => continue,
                 Some(v) => v,

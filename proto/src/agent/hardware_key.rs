@@ -2406,25 +2406,36 @@ pub(crate) fn shared_macos_presence_handle(
     HANDLE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn cached_macos_presence_pubkey() -> &'static std::sync::OnceLock<Vec<u8>> {
+    static PUBKEY: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    &PUBKEY
+}
+
 ///
 /// Creating the Secure Enclave key does NOT prompt Touch ID — macOS only
 /// prompts `.userPresence` when `.sign()` is later called on a Level-3 `428`.
 pub fn enroll_or_load_presence_public_key() -> Option<Vec<u8>> {
     #[cfg(target_os = "macos")]
     {
-        let mut guard = shared_macos_presence_handle()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        // Fast path: once initialized, return the immutable 65-byte SEC1
+        // public key without ever acquiring the interactive signing mutex.
+        if let Some(pk) = cached_macos_presence_pubkey().get() {
+            return Some(pk.clone());
+        }
+        let mut guard = shared_macos_presence_handle().try_lock().ok()?;
         if guard.is_none() {
             match SecureEnclaveHandle::new_with_presence("ztlp.presence.key", true) {
                 Ok(h) => *guard = Some(h),
                 Err(_) => return None,
             }
         }
-        guard
+        let pk = guard
             .as_ref()
             .map(|h| h.sec1_public_key().to_vec())
-            .filter(|b| b.len() == 65 && b[0] == 0x04)
+            .filter(|b| b.len() == 65 && b[0] == 0x04)?;
+        let _ = cached_macos_presence_pubkey().set(pk.clone());
+        Some(pk)
     }
     #[cfg(not(target_os = "macos"))]
     {

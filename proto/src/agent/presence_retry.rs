@@ -94,7 +94,9 @@ pub fn mint_live_presence_attestation(
 ) -> Result<AssuranceAttestation, String> {
     #[cfg(target_os = "macos")]
     {
-        use super::hardware_key::{shared_macos_presence_handle, SecureEnclaveHandle};
+        use super::hardware_key::{
+            cached_macos_presence_pubkey, shared_macos_presence_handle, SecureEnclaveHandle,
+        };
         use rand::RngCore;
 
         if !KeyAssurance::SecureEnclave.meets_minimum(min_assurance) {
@@ -104,12 +106,23 @@ pub fn mint_live_presence_attestation(
             ));
         }
 
-        let mut guard = shared_macos_presence_handle()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        // Non-blocking try_lock: if another connection already has an active
+        // (or timed-out) biometric sheet holding the handle, fail fast so this
+        // connection forwards its buffered 428 instead of queuing behind it.
+        let mut guard = match shared_macos_presence_handle().try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err("Secure Enclave presence prompt already in progress".to_string());
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        };
         if guard.is_none() {
             let handle = SecureEnclaveHandle::new_with_presence("ztlp.presence.key", true)
                 .map_err(|e| format!("Secure Enclave presence key unavailable: {e}"))?;
+            let pk = handle.sec1_public_key().to_vec();
+            if pk.len() == 65 && pk[0] == 0x04 {
+                let _ = cached_macos_presence_pubkey().set(pk);
+            }
             *guard = Some(handle);
         }
 
@@ -676,6 +689,12 @@ impl HttpResponseBoundaryTracker {
     /// before closing the client socket on upstream EOF.
     pub fn take_pending_prefix(&mut self) -> Option<Vec<u8>> {
         self.split_head_buf.take().filter(|v| !v.is_empty())
+    }
+
+    /// True once response-boundary tracking has permanently fallen back to
+    /// passthrough (e.g. upgraded, close-delimited, or non-HTTP stream).
+    pub fn is_passthrough_forever(&self) -> bool {
+        self.passthrough_forever
     }
 
     /// Observe the next downstream frame. If a split response head was being

@@ -388,8 +388,10 @@ defmodule ZtlpNs.RegistrationAuth do
   record's `enrollment_ref`, `assurance`, and `key_source`; the registrant never sends them, so without this a
   refresh would erase them. A record rewritten for a different key gets none.
   """
-  @spec scrub_enrollment_ref(String.t(), atom(), map()) :: map()
-  def scrub_enrollment_ref(name, type, data) do
+  @spec scrub_enrollment_ref(String.t(), atom(), map(), keyword()) :: map()
+  def scrub_enrollment_ref(name, type, data, opts \\ []) do
+    enrolled_refresh? = Keyword.get(opts, :enrolled_refresh?, false)
+
     data =
       data
       |> Map.delete("enrollment_ref")
@@ -418,11 +420,13 @@ defmodule ZtlpNs.RegistrationAuth do
         case Map.get(existing.data, "presence_public_key") do
           nil ->
             # Authenticated one-time upgrade path for existing hardware-enrolled
-            # devices (signed check-in by the device's enrolled Ed25519 key):
-            # accept a valid P-256 SEC1 presence key ONLY when the existing
-            # record is hardware-backed and has no presence key yet. Once set,
-            # it is immutable across future check-ins.
-            if hardware_assurance?(Map.get(existing.data, "assurance")) and
+            # devices: ONLY allow installing the first presence_public_key when
+            # the request was authenticated by the device's own enrolled Ed25519
+            # signing key (`enrolled_refresh?: true`), the existing record is
+            # hardware-backed, and the point lies on NIST P-256. Never allow
+            # unsigned callers or zone registrars to bind a device's first key.
+            if enrolled_refresh? and
+                 hardware_assurance?(Map.get(existing.data, "assurance")) and
                  valid_p256_sec1_hex?(incoming_presence) do
               Map.put(data, "presence_public_key", String.downcase(incoming_presence))
             else

@@ -751,7 +751,10 @@ defmodule ZtlpNs.Server do
         # enrollment_ref is written only by the NS enrollment path: drop a client-sent value and
         # keep the one the NS wrote (Enrollment.enrollment_ref/1) when the same key re-registers,
         # so the admin panel can still find it after a check-in.
-        stored_data = RegistrationAuth.scrub_enrollment_ref(name, type, data)
+        stored_data =
+          RegistrationAuth.scrub_enrollment_ref(name, type, data,
+            enrolled_refresh?: enrolled_refresh?
+          )
 
         now = System.system_time(:second)
 

@@ -237,6 +237,30 @@ impl HttpRequestBoundaryTracker {
     const MAX_SPLIT_HEAD_BYTES: usize = 16 * 1024;
     const MAX_CHUNK_LINE_BYTES: usize = 1024;
 
+    /// True when a partial HTTP/1.x request head is currently buffered across
+    /// reads (before `\r\n\r\n`).
+    pub fn has_incomplete_head(&self) -> bool {
+        self.split_head_buf.is_some()
+    }
+
+    fn could_be_http_method_prefix(chunk: &[u8]) -> bool {
+        if chunk.is_empty() || chunk.len() >= 8 {
+            return false;
+        }
+        const METHODS: &[&[u8]] = &[
+            b"GET ",
+            b"HEAD ",
+            b"POST ",
+            b"PUT ",
+            b"DELETE ",
+            b"PATCH ",
+            b"OPTIONS ",
+            b"CONNECT ",
+            b"TRACE ",
+        ];
+        METHODS.iter().any(|m| m.starts_with(chunk))
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -458,6 +482,10 @@ impl HttpRequestBoundaryTracker {
         }
 
         if !Self::starts_with_http_method(chunk) {
+            if Self::could_be_http_method_prefix(chunk) {
+                self.split_head_buf = Some(chunk.to_vec());
+                return OutgoingChunkKind::IncompleteHead;
+            }
             // Genuine non-HTTP traffic (SSH/RDP/binary): pass through forever.
             self.passthrough_forever = true;
             return OutgoingChunkKind::BodyOrPassthrough;
@@ -739,12 +767,10 @@ impl HttpResponseBoundaryTracker {
             return (IncomingResponseKind::BodyOrPassthrough, out_buf);
         }
 
-        if status_code == 428 {
-            return (IncomingResponseKind::Challenge428Head, out_buf);
-        }
-
-        // Non-428 final response: track its body length so body frames never
-        // spoof a status line.
+        // Final response (including 428): track its body length so body frames
+        // never spoof a status line when a 428 is forwarded without retry.
+        // If `pump_down` drains and replays a 428, it resets this state via
+        // `reset_after_drained_428()`.
         let no_body = is_head_request || status_code == 204 || status_code == 304;
         if !no_body {
             let mut content_length: Option<usize> = None;
@@ -786,7 +812,11 @@ impl HttpResponseBoundaryTracker {
             self.passthrough_forever = true;
         }
 
-        (IncomingResponseKind::Non428ResponseHead, out_buf)
+        if status_code == 428 {
+            (IncomingResponseKind::Challenge428Head, out_buf)
+        } else {
+            (IncomingResponseKind::Non428ResponseHead, out_buf)
+        }
     }
 }
 

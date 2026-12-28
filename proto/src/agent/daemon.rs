@@ -4692,9 +4692,17 @@ async fn run_bridge_pumps<R, W>(
     let replay_gate_up = replay_gate.clone();
     // Set while `pump_up` has forwarded an incomplete pipelined request head
     // (before `\r\n\r\n`) so `pump_down` declines 428 replay instead of
-    // splicing a replayed request mid-header.
-    let incomplete_head = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // splicing a replayed request mid-header. Initialize from `req_boundary`
+    // so an incomplete head forwarded during `first_exchange` is preserved.
+    let incomplete_head = Arc::new(std::sync::atomic::AtomicBool::new(
+        req_boundary.has_incomplete_head(),
+    ));
     let incomplete_head_up = incomplete_head.clone();
+    // Cancels `pump_up` immediately when `pump_down` hits a first-response
+    // deadline timeout so `tokio::join!(pump_up, pump_down)` never hangs if
+    // the client keeps its sending side open after receiving the 504.
+    let (cancel_up_tx, mut cancel_up_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut cancel_up_tx = Some(cancel_up_tx);
 
     let q_send = Arc::new(tokio::sync::Mutex::new(q_send));
     let q_send_up = q_send.clone();
@@ -4709,7 +4717,11 @@ async fn run_bridge_pumps<R, W>(
         }
         let mut buf = vec![0u8; 65000];
         loop {
-            match local_read.read(&mut buf).await {
+            let read_res = tokio::select! {
+                _ = &mut cancel_up_rx => break,
+                res = local_read.read(&mut buf) => res,
+            };
+            match read_res {
                 Ok(0) => break,
                 Ok(n) => {
                     // Stamp request heads on TLS-terminated connections. The
@@ -4830,6 +4842,9 @@ async fn run_bridge_pumps<R, W>(
                                 let _ = local_write.write_all(&page).await;
                             }
                             let _ = local_write.shutdown().await;
+                            if let Some(tx) = cancel_up_tx.take() {
+                                let _ = tx.send(());
+                            }
                             return;
                         }
                     },
@@ -4843,6 +4858,9 @@ async fn run_bridge_pumps<R, W>(
                     Ok(payload) => (q_recv, Some(payload)),
                     Err(_) => {
                         let _ = local_write.shutdown().await;
+                        if let Some(tx) = cancel_up_tx.take() {
+                            let _ = tx.send(());
+                        }
                         return;
                     }
                 }
@@ -4866,6 +4884,9 @@ async fn run_bridge_pumps<R, W>(
                                     stall_response_for_port(port, &ztlp_name, Some(d))
                                 {
                                     let _ = local_write.write_all(&page).await;
+                                }
+                                if let Some(tx) = cancel_up_tx.take() {
+                                    let _ = tx.send(());
                                 }
                                 break;
                             }
@@ -5228,7 +5249,7 @@ where
     let key = tracker_key(ztlp_name, port);
 
     let started = tokio::time::Instant::now();
-    let outcome = run_gated(
+    let gate_fut = run_gated(
         &mut stream,
         ztlp_name,
         &key,
@@ -5247,8 +5268,25 @@ where
                 deadline,
             )
         },
-    )
-    .await;
+    );
+    let outcome = match deadline {
+        Some(d) => match tokio::time::timeout(d, gate_fut).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                use tokio::io::AsyncWriteExt;
+                if let Some(page) = stall_response_for_port(port, ztlp_name, Some(d)) {
+                    let _ = stream.write_all(&page).await;
+                    let _ = stream.shutdown().await;
+                }
+                return Err(format!(
+                    "accept-to-first-byte deadline ({:?}) expired for {} (port {})",
+                    d, ztlp_name, port
+                )
+                .into());
+            }
+        },
+        None => gate_fut.await,
+    };
 
     match outcome {
         GateOutcome::Proceed { head, tunnel } => {

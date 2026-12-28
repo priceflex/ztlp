@@ -672,13 +672,19 @@ enum Commands {
         http_inject_headers: bool,
 
         /// Accept a user-presence proof (Touch ID) from devices whose hardware
-        /// is not attested, and report them as `hardware-presence`.
+        /// is not attested, and report them as `device-bound-presence`.
         ///
         /// Such devices are `device-bound` in the name server: they said at
         /// enrollment that their key is in hardware, but nothing proves it.
-        /// The proof itself is always verified against the enrolled key. Turn
-        /// this on only if you trust how your devices were enrolled.
-        #[arg(long, default_value_t = false, requires = "http_inject_headers")]
+        /// The proof is always verified against the enrolled key, which is why
+        /// this needs `--ns-key`. Turn it on only if you trust how your devices
+        /// were enrolled.
+        #[arg(
+            long,
+            default_value_t = false,
+            requires = "http_inject_headers",
+            requires = "ns_key"
+        )]
         accept_unattested_presence: bool,
 
         /// Shared HMAC-SHA256 secret used to sign injected `X-ZTLP-*` headers.
@@ -22831,9 +22837,11 @@ mod tests {
                 _ => unreachable!(),
             })
         };
-        assert!(!parse(&["--http-inject-headers"]).unwrap());
-        let both = ["--http-inject-headers", "--accept-unattested-presence"];
-        assert!(parse(&both).unwrap());
-        assert!(parse(&["--accept-unattested-presence"]).is_err());
+        let (inject, accept) = ("--http-inject-headers", "--accept-unattested-presence");
+        let key = ["--ns-server", "127.0.0.1:1", "--ns-key", "aa"];
+        assert!(!parse(&[inject]).unwrap());
+        assert!(parse(&[&[inject, accept], &key[..]].concat()).unwrap());
+        assert!(parse(&[&[accept], &key[..]].concat()).is_err());
+        assert!(parse(&[inject, accept]).is_err(), "needs a pinned NS key");
     }
 }

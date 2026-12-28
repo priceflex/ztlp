@@ -122,6 +122,13 @@ class TestB4AssuranceWireStrings(unittest.TestCase):
                 self.assertGreaterEqual(level, 2, 
                                        f"'{wire_string}' should be hardware-backed (level >= 2)")
     
+    def test_unattested_presence_is_level_3_but_labelled_unattested(self):
+        level, label, desc = gateway_app.parse_assurance_level("device-bound-presence")
+        self.assertEqual(level, 3)
+        self.assertIn("Unattested", label)
+        self.assertIn("not proven", desc)
+        self.assertNotIn("Unattested", gateway_app.parse_assurance_level("hardware-presence")[1])
+
     def test_gateway_auth_poc_alias_mapping(self):
         """gateway-auth-poc should map legacy aliases to canonical forms."""
         # Test that legacy aliases are mapped correctly

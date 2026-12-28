@@ -71,13 +71,15 @@ class GatewayGateTest < ActionDispatch::IntegrationTest
   end
 
   test "assurance floor: a user-presence proof passes device-bound but not hardware" do
-    ENV["ZTLP_MIN_ASSURANCE"] = "device-bound"
-    get root_path, headers: tunnel_headers(assurance: "hardware-presence")
-    assert_response :success
-    assert_select "#rail-me", /device-bound/
-    ENV["ZTLP_MIN_ASSURANCE"] = "hardware"
-    get root_path, headers: tunnel_headers(assurance: "hardware-presence")
-    assert_response :forbidden
+    %w[hardware-presence device-bound-presence].each do |wire|
+      ENV["ZTLP_MIN_ASSURANCE"] = "device-bound"
+      get root_path, headers: tunnel_headers(assurance: wire)
+      assert_response :success
+      assert_select "#rail-me", /device-bound/
+      ENV["ZTLP_MIN_ASSURANCE"] = "hardware"
+      get root_path, headers: tunnel_headers(assurance: wire)
+      assert_response :forbidden
+    end
   end
 
   test "assurance floor: below ZTLP_MIN_ASSURANCE is 403 + auth.assurance_insufficient" do

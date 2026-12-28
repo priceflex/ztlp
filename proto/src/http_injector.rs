@@ -269,8 +269,8 @@ pub struct IdentityBundle {
     /// ECDSA P-256 signature verified against this key (rejecting software
     /// Ed25519 self-signed claims).
     pub peer_p256_sec1: Option<Vec<u8>>,
-    /// Operator opt-in: let a `device-bound` device (hardware claimed at
-    /// enrollment but not attested) reach `hardware-presence` with a proof that
+    /// Operator opt-in: report a `device-bound` device (hardware claimed at
+    /// enrollment but not attested) as `device-bound-presence` when its proof
     /// verifies under its enrolled P-256 key. Off by default.
     pub accept_unattested_presence: bool,
 }
@@ -473,7 +473,11 @@ fn inject_headers_internal(
         // Only allow upgrade if bundle is already hardware-backed (exclude
         // software so non-hardware devices can never obtain
         // hardware-presence). Unattested "device-bound" hardware needs the
-        // operator's opt-in and an enrolled P-256 key to verify against.
+        // operator's opt-in and an enrolled P-256 key to verify against, and
+        // gets its own value so a backend can tell the two apart.
+        let unattested = bundle.assurance == "device-bound"
+            && bundle.accept_unattested_presence
+            && bundle.peer_p256_sec1.is_some();
         let bundle_is_hardware = matches!(
             bundle.assurance.as_str(),
             "secure_enclave"
@@ -483,11 +487,9 @@ fn inject_headers_internal(
                 | "hardware"
                 | "hardware-attested"
                 | "hardware-presence"
-        ) || (bundle.assurance == "device-bound"
-            && bundle.accept_unattested_presence
-            && bundle.peer_p256_sec1.is_some());
+        );
 
-        if bundle_is_hardware {
+        if bundle_is_hardware || unattested {
             // Device binding: require either an enrolled hardware P-256
             // presence key (`peer_p256_sec1`) OR an explicit `peer_pubkey`.
             // When `peer_p256_sec1` is enrolled, ONLY hardware P-256
@@ -519,7 +521,12 @@ fn inject_headers_internal(
                         ) {
                             Ok(()) => {
                                 // Valid hardware-presence attestation: upgrade to Level 3
-                                effective_assurance = "hardware-presence".to_string();
+                                effective_assurance = if unattested {
+                                    "device-bound-presence"
+                                } else {
+                                    "hardware-presence"
+                                }
+                                .to_string();
                             }
                             Err(_) => {
                                 // Invalid attestation: keep bundle.assurance unchanged

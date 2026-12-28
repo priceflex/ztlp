@@ -142,6 +142,7 @@ _ASSURANCE_ALIASES = {
     # Level 3 — hardware + verified user presence
     "3": 3,
     "hardware-presence": 3,
+    "device-bound-presence": 3,  # see _WIRE_DESCRIPTIONS
     "presence": 3,
     "level3": 3,
     "l3": 3,
@@ -166,6 +167,16 @@ _ASSURANCE_ALIASES = {
 }
 
 
+# Values whose guarantee differs from their level's usual description.
+_WIRE_DESCRIPTIONS = {
+    # Gateway run with --accept-unattested-presence.
+    "device-bound-presence": (
+        "Level 3 — User Presence, Unattested Hardware",
+        "Presence proof verified under the enrolled key; the device's claim that "
+        "the key is in hardware is accepted by the operator, not proven"),
+}
+
+
 def parse_assurance_level(raw):
     """Map a raw X-ZTLP-Assurance value to (level, badge, description).
 
@@ -177,7 +188,7 @@ def parse_assurance_level(raw):
     """
     key = (raw or "").strip().lower()
     level = _ASSURANCE_ALIASES.get(key, 0)
-    label, description = ASSURANCE_LEVELS[level]
+    label, description = _WIRE_DESCRIPTIONS.get(key, ASSURANCE_LEVELS[level])
     return level, label, description
 
 

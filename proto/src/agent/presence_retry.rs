@@ -1699,8 +1699,9 @@ mod tests {
         };
         assert_eq!(
             assurance_of("device-bound", true, true),
-            "hardware-presence"
+            "device-bound-presence"
         );
+        assert_eq!(assurance_of("tpm", false, true), "hardware-presence");
         assert_eq!(assurance_of("device-bound", false, true), "device-bound");
         assert_eq!(assurance_of("device-bound", true, false), "device-bound");
         assert_eq!(assurance_of("software", true, true), "software");

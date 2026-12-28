@@ -1426,6 +1426,11 @@ defmodule ZtlpNs.Enrollment do
   Fingerprint of an enrollment token's 16-byte nonce: the first 16 bytes of its SHA-256, as 32
   lowercase hex characters. Written to the enrolled device's KEY record as `enrollment_ref`.
   """
+  @spec enrollment_ref(binary()) :: String.t()
+  def enrollment_ref(nonce) when is_binary(nonce) do
+    :crypto.hash(:sha256, nonce) |> binary_part(0, 16) |> Base.encode16(case: :lower)
+  end
+
   @hardware_assurances ~w(hardware tpm secure_enclave yubikey fido2 hardware-attested)
 
   defp hardware_assurance?(ass) when is_binary(ass), do: ass in @hardware_assurances
@@ -1449,11 +1454,6 @@ defmodule ZtlpNs.Enrollment do
   end
 
   defp valid_p256_sec1_point?(_), do: false
-
-  @spec enrollment_ref(binary()) :: String.t()
-  def enrollment_ref(nonce) when is_binary(nonce) do
-    :crypto.hash(:sha256, nonce) |> binary_part(0, 16) |> Base.encode16(case: :lower)
-  end
 
   # B-4: normalize assurance wire string to the canonical vocabulary.
   # Canonical: "software", "tpm", "secure_enclave", "yubikey", "fido2"

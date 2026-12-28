@@ -2522,23 +2522,25 @@ impl SecureEnclaveHandle {
             }
         }
 
-        // Step 3: try the Keychain path first.
-        match macos_hk::create_or_load_key(label, require_presence) {
-            Ok((sec_key, sec1_public_key, public_key_digest)) => Ok(Self {
-                key_id: format!("secure-enclave-{}", hex::encode(&public_key_digest[..8])),
-                require_presence,
-                backend: SecureEnclaveBackend::Keychain(sec_key),
-                public_key_digest,
-                sec1_public_key,
-            }),
-            Err(e) => {
-                // Step 4: on Keychain entitlement / parameter / interaction
-                // failures (-34018, -50, -25308, etc.), fall back to the
-                // entitlement-free CryptoKit Secure Enclave blob path.
-                if should_fallback_to_cryptokit_blob(&e) {
-                    macos_hk::create_cryptokit_blob(label, require_presence, &blob_path)
-                } else {
-                    Err(e)
+        // Step 3: create the Secure Enclave P-256 key via the entitlement-free
+        // CryptoKit bridge first (`SecureEnclave.P256.Signing.PrivateKey`,
+        // persisted as a 284-byte hardware-UID-encrypted blob at `blob_path`).
+        // This avoids Keychain entitlement errors (-34018) and Keychain prompts
+        // on CLI/helper binaries without keychain-access-groups entitlements.
+        match macos_hk::create_cryptokit_blob(label, require_presence, &blob_path) {
+            Ok(handle) => Ok(handle),
+            Err(cryptokit_err) => {
+                // Step 4: fall back to the legacy Keychain path only if
+                // CryptoKit creation itself failed.
+                match macos_hk::create_or_load_key(label, require_presence) {
+                    Ok((sec_key, sec1_public_key, public_key_digest)) => Ok(Self {
+                        key_id: format!("secure-enclave-{}", hex::encode(&public_key_digest[..8])),
+                        require_presence,
+                        backend: SecureEnclaveBackend::Keychain(sec_key),
+                        public_key_digest,
+                        sec1_public_key,
+                    }),
+                    Err(_) => Err(cryptokit_err),
                 }
             }
         }
@@ -2657,46 +2659,6 @@ fn cryptokit_blob_path(label: &str) -> std::path::PathBuf {
     let prefix = hex::encode(&hash[..8]); // 16 hex chars
     let config_dir = crate::agent::config::ztlp_state_dir().join(".ztlp");
     config_dir.join(format!("secure_enclave_{prefix}.key"))
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn contains_os_status(msg: &str, code: i32) -> bool {
-    let needle = code.to_string();
-    let bytes = msg.as_bytes();
-    let mut start = 0;
-    while let Some(rel) = msg[start..].find(&needle) {
-        let idx = start + rel;
-        let end = idx + needle.len();
-        let prev_ok = idx == 0 || !bytes[idx - 1].is_ascii_digit();
-        let next_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
-        if prev_ok && next_ok {
-            return true;
-        }
-        start = end;
-    }
-    false
-}
-
-/// Check if a Keychain `HardwareKeyError` should trigger fallback to the
-/// entitlement-free CryptoKit Secure Enclave blob path (`ztlp_se_create`).
-///
-/// Only matches entitlement errors (`-34018` / `errSecMissingEntitlement`) and
-/// parameter rejections (`-50` / `errSecParam`). Transient Keychain lookup
-/// failures such as locked-keychain (`-25308` / `errSecInteractionNotAllowed`)
-/// or generic `SecItemCopyMatching` errors are NOT swallowed so an existing
-/// enrolled Keychain key is never silently replaced by a new CryptoKit blob.
-#[cfg(any(target_os = "macos", test))]
-fn should_fallback_to_cryptokit_blob(e: &HardwareKeyError) -> bool {
-    match e {
-        HardwareKeyError::Operation(msg) => {
-            contains_os_status(msg, -34018)
-                || msg.contains("errSecMissingEntitlement")
-                || msg.contains("entitlement")
-                || contains_os_status(msg, -50)
-                || msg.contains("errSecParam")
-        }
-        _ => false,
-    }
 }
 
 /// The only `unsafe` surface of the macOS hardware bridge: Security.framework
@@ -8251,39 +8213,5 @@ mod tests {
 
         bundle.crypto_suite = None;
         assert!(bundle.crypto_suite.is_none());
-    }
-
-    #[test]
-    fn cryptokit_fallback_triggers_on_keychain_errors_only() {
-        // Keychain entitlement (-34018) and parameter (-50) failures fall back
-        // to the entitlement-free CryptoKit Secure Enclave blob path.
-        for msg in [
-            "SecItemCopyMatching failed with status -50",
-            "SecKeyCreateRandomKey failed: CFError code -50: invalid parameter",
-            "SecKeyCreateRandomKey failed: OSStatus -34018 (errSecMissingEntitlement)",
-            "missing keychain entitlement",
-        ] {
-            assert!(
-                should_fallback_to_cryptokit_blob(&HardwareKeyError::Operation(msg.to_string())),
-                "expected CryptoKit fallback for: {msg}"
-            );
-        }
-
-        // Transient Keychain lock (-25308), generic lookup failures, unrelated
-        // numeric codes (-500), genuine absence of Secure Enclave hardware,
-        // and unrelated errors must NOT fall back (never silently replace an
-        // existing Keychain key).
-        for err in [
-            HardwareKeyError::Operation("SecItemCopyMatching failed with status -25308".into()),
-            HardwareKeyError::Operation("SecItemCopyMatching failed with status -25293".into()),
-            HardwareKeyError::Operation("SecItemCopyMatching failed with status -500".into()),
-            HardwareKeyError::Unavailable("Secure Enclave not present".into()),
-            HardwareKeyError::Operation("corrupt blob format".into()),
-        ] {
-            assert!(
-                !should_fallback_to_cryptokit_blob(&err),
-                "unexpected CryptoKit fallback for: {err}"
-            );
-        }
     }
 }

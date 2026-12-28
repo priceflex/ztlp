@@ -403,12 +403,15 @@ defmodule ZtlpNs.RegistrationAuth do
         |> Map.delete(:assurance)
         |> Map.delete("key_source")
         |> Map.delete(:key_source)
+        |> Map.delete("presence_public_key")
+        |> Map.delete(:presence_public_key)
 
       with {:ok, existing} <- Store.lookup(name, :key),
            true <- same_field?(existing.data, data, "public_key") do
         data = maybe_preserve_field(data, existing.data, "enrollment_ref")
         data = maybe_preserve_field(data, existing.data, "assurance")
-        maybe_preserve_field(data, existing.data, "key_source")
+        data = maybe_preserve_field(data, existing.data, "key_source")
+        maybe_preserve_field(data, existing.data, "presence_public_key")
       else
         _ -> data
       end

@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "tokio-runtime")]
-use crate::agent::hardware_key::{verify_presence_attestation, AssuranceAttestation};
+use crate::agent::hardware_key::{
+    verify_presence_attestation_with_p256_key, AssuranceAttestation, KeyAlgorithm,
+};
 
 // Create alias for HMAC-SHA256
 type HmacSha256 = Hmac<Sha256>;
@@ -261,6 +263,12 @@ pub struct IdentityBundle {
     /// SKIPPED (fail-closed) — an attacker cannot replay another device's
     /// presence attestation on a different tunnel.
     pub peer_pubkey: Option<[u8; 32]>,
+    /// Enrolled 65-byte uncompressed X9.63 SEC1 P-256 hardware user-presence
+    /// public key from the device's NS `RECORD_KEY` (`presence_public_key`).
+    /// When `Some`, Level-3 presence verification requires a real hardware
+    /// ECDSA P-256 signature verified against this key (rejecting software
+    /// Ed25519 self-signed claims).
+    pub peer_p256_sec1: Option<Vec<u8>>,
 }
 
 /// HW-6: Map any assurance spelling a device record may carry onto the
@@ -472,32 +480,42 @@ fn inject_headers_internal(
         );
 
         if bundle_is_hardware {
-            // Device binding: require the bundle's authenticated peer pubkey
-            // so an attacker cannot replay another device's presence
-            // attestation on a different tunnel (Greptile PR #237 fix).
+            // Device binding: require either an enrolled hardware P-256
+            // presence key (`peer_p256_sec1`) OR an explicit `peer_pubkey`.
+            // When `peer_p256_sec1` is enrolled, ONLY hardware P-256
+            // attestations are accepted (a Level-2 client with a software
+            // Ed25519 seed cannot forge Level 3).
             if let Some(expected_pubkey) = bundle.peer_pubkey {
                 // Parse and verify the attestation
                 if let Ok(attestation) = AssuranceAttestation::from_wire(&att_wire) {
-                    let now_unix = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
+                    let algo_allowed = match (&bundle.peer_p256_sec1, attestation.algorithm) {
+                        (Some(_), KeyAlgorithm::P256) => true,
+                        (Some(_), KeyAlgorithm::Ed25519) => false,
+                        (None, _) => true,
+                    };
+                    if algo_allowed {
+                        let now_unix = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
 
-                    // Verify signature, freshness, hardware backing, service
-                    // match, AND device binding (expected_pubkey).
-                    match verify_presence_attestation(
-                        &attestation,
-                        Some(&expected_pubkey),
-                        audience,
-                        now_unix,
-                        300,
-                    ) {
-                        Ok(()) => {
-                            // Valid hardware-presence attestation: upgrade to Level 3
-                            effective_assurance = "hardware-presence".to_string();
-                        }
-                        Err(_) => {
-                            // Invalid attestation: keep bundle.assurance unchanged
+                        // Verify signature, freshness, hardware backing, service
+                        // match, AND device binding (expected_pubkey + P-256 SEC1).
+                        match verify_presence_attestation_with_p256_key(
+                            &attestation,
+                            Some(&expected_pubkey),
+                            bundle.peer_p256_sec1.as_deref(),
+                            audience,
+                            now_unix,
+                            300,
+                        ) {
+                            Ok(()) => {
+                                // Valid hardware-presence attestation: upgrade to Level 3
+                                effective_assurance = "hardware-presence".to_string();
+                            }
+                            Err(_) => {
+                                // Invalid attestation: keep bundle.assurance unchanged
+                            }
                         }
                     }
                 }
@@ -1679,6 +1697,7 @@ mod tests {
             pubkey_fingerprint: "deadbeef01".to_string(),
             crypto_suite: None,
             peer_pubkey: None,
+            peer_p256_sec1: None,
         }
     }
 
@@ -2906,6 +2925,7 @@ mod tests {
             pubkey_fingerprint: "abcdef01".to_string(),
             crypto_suite: None,
             peer_pubkey: None,
+            peer_p256_sec1: None,
         };
         let raw_req = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
         let audience = "svc.test.ztlp";
@@ -2933,6 +2953,7 @@ mod tests {
             pubkey_fingerprint: "12345678".to_string(),
             crypto_suite: None,
             peer_pubkey: None,
+            peer_p256_sec1: None,
         };
         let raw_req = b"POST /api HTTP/1.1\r\nHost: api.home.ztlp\r\nContent-Length: 0\r\n\r\n";
         let out = inject_headers(
@@ -2960,6 +2981,7 @@ mod tests {
             pubkey_fingerprint: "deadbeef".to_string(),
             crypto_suite: None,
             peer_pubkey: None,
+            peer_p256_sec1: None,
         };
         // Client forges X-ZTLP-Assurance: tpm (or any value).
         let raw_req = b"GET /admin HTTP/1.1\r\n\
@@ -2998,6 +3020,7 @@ mod tests {
             pubkey_fingerprint: "cafe".to_string(),
             crypto_suite: None,
             peer_pubkey: None,
+            peer_p256_sec1: None,
         };
         let raw_req = b"GET / HTTP/1.1\r\n\
                         Host: svc.corp.ztlp\r\n\
@@ -3032,6 +3055,7 @@ mod tests {
             pubkey_fingerprint: "00".to_string(),
             crypto_suite: None,
             peer_pubkey: None,
+            peer_p256_sec1: None,
         };
         let raw_req = b"GET / HTTP/1.1\r\nHost: legacy.ztlp\r\n\r\n";
         let out = inject_headers(
@@ -3109,6 +3133,7 @@ mod tests {
             pubkey_fingerprint: "ab".to_string(),
             crypto_suite: None,
             peer_pubkey: None,
+            peer_p256_sec1: None,
         };
         normalize_bundle_assurance(&mut bundle);
         assert_eq!(bundle.assurance, "tpm");
@@ -3131,6 +3156,7 @@ mod tests {
             pubkey_fingerprint: "cd".to_string(),
             crypto_suite: None,
             peer_pubkey: None,
+            peer_p256_sec1: None,
         };
         normalize_bundle_assurance(&mut bundle);
         assert_eq!(bundle.assurance, "secure_enclave");
@@ -3190,6 +3216,7 @@ mod tests {
             pubkey_fingerprint: "ff".to_string(),
             crypto_suite: None,
             peer_pubkey: None,
+            peer_p256_sec1: None,
         };
         let raw_req = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
         let audience = "h";

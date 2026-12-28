@@ -4626,7 +4626,7 @@ async fn run_bridge_pumps<R, W>(
     mut stamper: Option<super::forwarded_proto::ForwardedProtoStamper>,
     client_eof: bool,
     ztlp_name: String,
-    identity: NodeIdentity,
+    _identity: NodeIdentity,
     inflight_reqs: Arc<
         std::sync::Mutex<std::collections::VecDeque<super::presence_retry::InflightHttpRequest>>,
     >,
@@ -4675,7 +4675,7 @@ async fn run_bridge_pumps<R, W>(
                     if out.is_empty() {
                         continue;
                     }
-                    let _gate = replay_gate_up.lock().await;
+                    let mut gate = Some(replay_gate_up.lock().await);
                     match req_boundary.observe_chunk(&out) {
                         OutgoingChunkKind::RequestHead {
                             replayable,
@@ -4712,7 +4712,11 @@ async fn run_bridge_pumps<R, W>(
                                 });
                             }
                         }
-                        OutgoingChunkKind::BodyOrPassthrough => {}
+                        OutgoingChunkKind::BodyOrPassthrough => {
+                            // Release the replay gate before awaiting large upload
+                            // writes so `pump_down` is never blocked on body chunks.
+                            drop(gate.take());
+                        }
                     }
                     // A frame is capped at u16::MAX; stamping adds ~24 bytes,
                     // so split rather than fail on a full-size read.
@@ -4732,6 +4736,7 @@ async fn run_bridge_pumps<R, W>(
                             }
                         }
                     }
+                    drop(gate);
                     if failed {
                         break;
                     }
@@ -4874,10 +4879,10 @@ async fn run_bridge_pumps<R, W>(
                         // Only auto-retry if the stream is cleanly aligned at the end of the 428 body.
                         let body_len = buffered_428.len().saturating_sub(parsed.head_end);
                         if drained_ok && body_len == expected_body_len {
-                            let ident_clone = identity.clone();
                             let svc_clone = ztlp_name.clone();
+                            let min_assurance = parsed.min_assurance;
                             let att_res = tokio::task::spawn_blocking(move || {
-                                mint_live_presence_attestation(&ident_clone, &svc_clone, now)
+                                mint_live_presence_attestation(&svc_clone, min_assurance, now)
                             })
                             .await;
 
@@ -4948,6 +4953,10 @@ async fn run_bridge_pumps<R, W>(
                     }
                 }
             }
+        }
+        // Flush any buffered split response prefix before closing on EOF.
+        if let Some(prefix) = resp_boundary.take_pending_prefix() {
+            let _ = local_write.write_all(&prefix).await;
         }
         let _ = local_write.shutdown().await;
     });

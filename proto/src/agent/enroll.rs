@@ -275,7 +275,12 @@ pub async fn enroll_with_token(
     let assurance_wire =
         crate::http_injector::normalize_assurance_wire(key_selection.assurance.as_wire_str());
     let key_source_wire = key_source_for_backend(key_selection.backend).to_string();
-    let enroll_body = build_enroll_packet(
+    // HW-5: enroll the device's hardware user-presence P-256 public key
+    // (65-byte SEC1, macOS Secure Enclave `.userPresence`) on RECORD_KEY so
+    // gateways cryptographically verify Level-3 presence proofs against
+    // hardware signatures rather than the software Ed25519 signing seed.
+    let presence_pubkey = crate::agent::hardware_key::enroll_or_load_presence_public_key();
+    let enroll_body = build_enroll_packet_with_presence(
         &token_bin,
         pubkey_bytes,
         node_id_bytes,
@@ -284,6 +289,7 @@ pub async fn enroll_with_token(
         Some(&signing_pubkey),
         Some(&assurance_wire),
         Some(&key_source_wire),
+        presence_pubkey.as_deref(),
     );
 
     // SEC-226 (SEC-73 + SEC-89): when the token pins the NS registration key
@@ -379,6 +385,18 @@ pub async fn enroll_with_token(
             //   2. Legacy format — neither extension.
             let first_retry: Option<&[u8; 32]> = Some(&signing_pubkey);
             for retry_body in [
+                // 0. v0.42 B-4 format (without trailing presence_pubkey)
+                build_enroll_packet(
+                    &token_bin,
+                    pubkey_bytes,
+                    node_id_bytes,
+                    &full_name,
+                    addr_str,
+                    first_retry,
+                    Some(&assurance_wire),
+                    Some(&key_source_wire),
+                ),
+                // 1. v0.35.19 format — signing key only
                 build_enroll_packet(
                     &token_bin,
                     pubkey_bytes,
@@ -389,6 +407,7 @@ pub async fn enroll_with_token(
                     None,
                     None,
                 ),
+                // 2. Legacy format — no trailing extensions
                 build_enroll_packet(
                     &token_bin,
                     pubkey_bytes,
@@ -1046,6 +1065,41 @@ pub fn extract_json_number_field(body: &str, field: &str) -> Option<u64> {
 /// store them in the KEY record. This allows admin/whoami to read them
 /// consistently and enables hardware-backed assurance gates. `None` produces
 /// the pre-v0.42 wire format (no assurance/key_source fields).
+#[allow(clippy::too_many_arguments)]
+pub fn build_enroll_packet_with_presence(
+    token: &[u8],
+    pubkey: &[u8],
+    node_id: &[u8; 16],
+    name: &str,
+    addr: &str,
+    signing_pubkey: Option<&[u8; 32]>,
+    assurance: Option<&str>,
+    key_source: Option<&str>,
+    presence_pubkey: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut buf = build_enroll_packet(
+        token,
+        pubkey,
+        node_id,
+        name,
+        addr,
+        signing_pubkey,
+        assurance,
+        key_source,
+    );
+    // HW-5: Optional 65-byte uncompressed X9.63 SEC1 P-256 hardware presence
+    // public key (only appended when all preceding extensions are present).
+    if signing_pubkey.is_some() && assurance.is_some() && key_source.is_some() {
+        if let Some(ppk) = presence_pubkey {
+            if ppk.len() == 65 && ppk[0] == 0x04 {
+                buf.extend_from_slice(&(ppk.len() as u16).to_be_bytes());
+                buf.extend_from_slice(ppk);
+            }
+        }
+    }
+    buf
+}
+
 pub fn build_enroll_packet(
     token: &[u8],
     pubkey: &[u8],

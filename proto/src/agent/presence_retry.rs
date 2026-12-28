@@ -76,17 +76,20 @@ pub fn sign_presence_attestation_with_identity(
     }
 }
 
-/// Perform a real hardware user-presence verification and mint a device-bound
-/// [`AssuranceAttestation`] for `target_service`.
+/// Perform a real hardware user-presence verification and mint a
+/// hardware-signed [`AssuranceAttestation`] for `target_service`.
 ///
-/// - On macOS: exercises a Secure Enclave `.userPresence` key (`Touch ID` /
-///   Apple Watch / system password). Fails closed on any error or cancellation
-///   (never falls back to software).
+/// - On macOS: signs the attestation canonical payload **directly** with the
+///   device's Secure Enclave `.userPresence` P-256 key (`Touch ID` / Apple
+///   Watch / system password) via `AssuranceAttestation::mint_for_service`.
+///   The software Ed25519 identity seed is NEVER used — the gateway verifies
+///   the hardware ECDSA P-256 signature against the device's NS-enrolled
+///   `presence_public_key`. Enforces `min_assurance` before prompting.
 /// - On other platforms: fails closed until a platform hardware-presence
 ///   signer is wired.
 pub fn mint_live_presence_attestation(
-    identity: &NodeIdentity,
     target_service: &str,
+    min_assurance: KeyAssurance,
     now_unix: u64,
 ) -> Result<AssuranceAttestation, String> {
     #[cfg(target_os = "macos")]
@@ -94,6 +97,13 @@ pub fn mint_live_presence_attestation(
         use super::hardware_key::SecureEnclaveHandle;
         use rand::RngCore;
         use std::sync::Mutex;
+
+        if !KeyAssurance::SecureEnclave.meets_minimum(min_assurance) {
+            return Err(format!(
+                "challenge requires {} assurance, which Secure Enclave does not satisfy",
+                min_assurance.as_wire_str()
+            ));
+        }
 
         static SE_PRESENCE_KEY: OnceLock<Mutex<Option<SecureEnclaveHandle>>> = OnceLock::new();
         let mutex = SE_PRESENCE_KEY.get_or_init(|| Mutex::new(None));
@@ -104,28 +114,21 @@ pub fn mint_live_presence_attestation(
             *guard = Some(handle);
         }
 
-        let mut challenge_bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut challenge_bytes);
+        let mut nonce = vec![0u8; 16];
+        rand::thread_rng().fill_bytes(&mut nonce);
 
         let handle = guard
             .as_ref()
             .ok_or_else(|| "Secure Enclave presence key not initialized".to_string())?;
-        // Trigger real macOS Touch ID / Watch / password sheet in hardware.
-        handle
-            .sign(&challenge_bytes)
-            .map_err(|e| format!("Secure Enclave user presence verification failed: {e}"))?;
-
-        Ok(sign_presence_attestation_with_identity(
-            identity,
-            KeyAssurance::SecureEnclave,
-            target_service,
-            now_unix,
-        ))
+        // Signs directly inside the Secure Enclave (.userPresence -> Touch ID)
+        // producing a real P-256 hardware signature verified by the gateway.
+        AssuranceAttestation::mint_for_service(handle, now_unix as i64, nonce, target_service)
+            .map_err(|e| format!("Secure Enclave user presence signing failed: {e}"))
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (identity, target_service, now_unix);
+        let _ = (target_service, min_assurance, now_unix);
         Err("hardware user-presence signing is not available on this platform".to_string())
     }
 }
@@ -628,6 +631,12 @@ impl HttpResponseBoundaryTracker {
         self.split_head_buf = None;
     }
 
+    /// Take any buffered split response prefix so the caller can flush it
+    /// before closing the client socket on upstream EOF.
+    pub fn take_pending_prefix(&mut self) -> Option<Vec<u8>> {
+        self.split_head_buf.take().filter(|v| !v.is_empty())
+    }
+
     /// Observe the next downstream frame. If a split response head was being
     /// buffered and finishes in this frame, returns `(kind, Some(full_bytes))`
     /// so the caller has the complete assembled response head + trailing bytes.
@@ -840,6 +849,8 @@ pub struct Parsed428 {
     /// Exact response body length from `Content-Length`, required so we can
     /// drain the 428 body cleanly without desynchronising HTTP/1.1 keep-alive.
     pub content_length: usize,
+    /// Minimum hardware assurance level required by the challenge.
+    pub min_assurance: KeyAssurance,
 }
 
 /// Inspect a downstream frame to see whether it begins an answerable
@@ -910,9 +921,15 @@ pub fn parse_428_response_head(
         return None;
     }
 
+    // Reject already-expired challenges before prompting the user.
+    if challenge.expires_at <= now_unix {
+        return None;
+    }
+
     Some(Parsed428 {
         head_end,
         content_length,
+        min_assurance: challenge.min_assurance,
     })
 }
 
@@ -1326,6 +1343,18 @@ mod tests {
             "must reject 428 naming another service"
         );
 
+        // Rejects expired canonical challenge
+        let expired_428 = format!(
+            "HTTP/1.1 428 Precondition Required\r\n\
+             Content-Length: 0\r\n\
+             X-ZTLP-Presence-Required: 1;service=whoami.example.ztlp;min_assurance=tpm;expires={}\r\n\r\n",
+            now - 1
+        );
+        assert!(
+            parse_428_response_head(expired_428.as_bytes(), "whoami.example.ztlp", now).is_none(),
+            "must reject expired 428 challenge before minting"
+        );
+
         // Rejects chunked / missing Content-Length / Connection: close
         let chunked_428 = b"HTTP/1.1 428 Precondition Required\r\n\
             Transfer-Encoding: chunked\r\n\
@@ -1495,26 +1524,55 @@ mod tests {
     #[test]
     fn test_live_presence_attestation_upgrades_gateway_to_level_3() {
         use crate::http_injector::{inject_headers, IdentityBundle};
-        let identity = NodeIdentity::generate().unwrap();
-        let peer_pubkey = identity.signing_key().verifying_key().to_bytes();
+        use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+        use sha2::{Digest, Sha256};
+
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
 
-        let att = sign_presence_attestation_with_identity(
-            &identity,
+        // Simulate an enrolled hardware P-256 user-presence key (e.g. macOS
+        // Secure Enclave `.userPresence`) whose 65-byte SEC1 public key is
+        // stored in NS RECORD_KEY `presence_public_key`.
+        let p256_sk = SigningKey::from_bytes(&[0x33u8; 32].into()).unwrap();
+        let sec1_pub = p256_sk
+            .verifying_key()
+            .to_sec1_point(false)
+            .as_bytes()
+            .to_vec();
+        assert_eq!(sec1_pub.len(), 65);
+        assert_eq!(sec1_pub[0], 0x04);
+        let p256_digest: [u8; 32] = Sha256::digest(&sec1_pub).into();
+
+        let nonce = vec![0xAAu8; 16];
+        let payload = AssuranceAttestation::canonical_payload(
+            &p256_digest,
             KeyAssurance::SecureEnclave,
+            KeyAlgorithm::P256,
+            now as i64,
+            &nonce,
             "whoami.example.ztlp",
-            now,
         );
-        let wire = att.to_wire();
+        let sig: Signature = p256_sk.sign(&payload);
+        let sig_raw: [u8; 64] = sig.to_bytes().into();
+
+        let hw_att = AssuranceAttestation {
+            device_pubkey: p256_digest,
+            assurance: KeyAssurance::SecureEnclave,
+            algorithm: KeyAlgorithm::P256,
+            timestamp_unix: now as i64,
+            nonce,
+            signature: sig_raw,
+            service: "whoami.example.ztlp".to_string(),
+        };
+        let wire = hw_att.to_wire();
 
         let cache = PresenceCache::new();
         cache.insert_with_policy(
             "whoami.example.ztlp",
             LIVE_PRESENCE_KEY_ID,
-            att,
+            hw_att,
             KeyAssurance::SecureEnclave,
             now,
         );
@@ -1531,9 +1589,10 @@ mod tests {
             zone: String::new(),
             group: String::new(),
             assurance: "hardware".to_string(),
-            pubkey_fingerprint: hex::encode(peer_pubkey),
+            pubkey_fingerprint: hex::encode(p256_digest),
             crypto_suite: Some("hybrid-pq".to_string()),
-            peer_pubkey: Some(peer_pubkey),
+            peer_pubkey: Some(p256_digest),
+            peer_p256_sec1: Some(sec1_pub),
         };
         let injected = inject_headers(
             &with_att,
@@ -1546,11 +1605,35 @@ mod tests {
         let injected_str = String::from_utf8(injected).unwrap();
         assert!(
             injected_str.contains("X-ZTLP-Assurance: hardware-presence\r\n"),
-            "gateway must upgrade hardware -> hardware-presence: {injected_str}"
+            "gateway must upgrade hardware -> hardware-presence for valid P-256 hardware proof: {injected_str}"
         );
         assert!(
             !injected_str.contains("X-ZTLP-Presence-Attestation"),
             "gateway must strip client presence header before forwarding: {injected_str}"
+        );
+
+        // A Level-2 client attempting to self-sign with its software Ed25519
+        // identity seed MUST be rejected when `peer_p256_sec1` is enrolled.
+        let sw_identity = NodeIdentity::generate().unwrap();
+        let forged_ed25519 = sign_presence_attestation_with_identity(
+            &sw_identity,
+            KeyAssurance::SecureEnclave,
+            "whoami.example.ztlp",
+            now,
+        );
+        let with_forged = attach_attestation_header(raw_req, &forged_ed25519.to_wire()).unwrap();
+        let forged_injected = inject_headers(
+            &with_forged,
+            &bundle,
+            "whoami",
+            "2026-12-28T01:30:00Z",
+            b"test-secret",
+        )
+        .expect("inject_headers must succeed");
+        let forged_str = String::from_utf8(forged_injected).unwrap();
+        assert!(
+            forged_str.contains("X-ZTLP-Assurance: hardware\r\n"),
+            "software Ed25519 self-signed proof must NEVER upgrade to hardware-presence: {forged_str}"
         );
     }
 }

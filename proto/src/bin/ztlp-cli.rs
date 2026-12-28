@@ -6354,7 +6354,7 @@ async fn resolve_identity_bundle(
     // (#128) the record is checked (signature when a key is pinned); one that
     // does not pass reads as absent, so the bundle carries no NS identity.
     if let Some(t) = trust {
-        let (owner, zone, assurance, signing_pubkey_hex) = match t
+        let (owner, zone, assurance) = match t
             .lookup
             .record(
                 t.addr,
@@ -6368,10 +6368,20 @@ async fn resolve_identity_bundle(
                 rec.data_str("zone").unwrap_or_default(),
                 rec.data_str("assurance")
                     .unwrap_or_else(|| "unknown".to_string()),
-                rec.data_str("signing_public_key"),
             ),
-            None => (String::new(), String::new(), "unknown".to_string(), None),
+            None => (String::new(), String::new(), "unknown".to_string()),
         };
+        // Enrollment stores the device's Ed25519 `signing_public_key` on its
+        // ZTLP_KEY (`RECORD_KEY`, 0x01) record, not on RECORD_DEVICE (0x10).
+        let signing_pubkey_hex = t
+            .lookup
+            .record(
+                t.addr,
+                &device_name,
+                ztlp_proto::gateway_ns_verify::RECORD_KEY,
+            )
+            .await
+            .and_then(|rec| rec.data_str("signing_public_key"));
         // PR #195 review fix OTH[11]: normalize the assurance to the
         // canonical wire vocabulary BEFORE the bundle is built (and before
         // the eight-field HMAC signature is computed downstream). A device
@@ -6402,9 +6412,7 @@ async fn resolve_identity_bundle(
             peer_pubkey,
         };
     }
-    let (owner, zone, assurance, signing_pubkey_hex) = match ns_query_raw(&device_name, &ns, 0x10)
-        .await
-    {
+    let (owner, zone, assurance) = match ns_query_raw(&device_name, &ns, 0x10).await {
         Ok(Some(result)) => {
             let owner = cbor_extract_string(&result.data_bytes, "owner").unwrap_or_default();
             let zone = cbor_extract_string(&result.data_bytes, "zone").unwrap_or_default();
@@ -6413,11 +6421,15 @@ async fn resolve_identity_bundle(
             // currently attested, so treat as advisory.
             let assurance = cbor_extract_string(&result.data_bytes, "assurance")
                 .unwrap_or_else(|| "unknown".to_string());
-            let signing_pubkey_hex = cbor_extract_string(&result.data_bytes, "signing_public_key");
-            (owner, zone, assurance, signing_pubkey_hex)
+            (owner, zone, assurance)
         }
-        _ => (String::new(), String::new(), "unknown".to_string(), None),
+        _ => (String::new(), String::new(), "unknown".to_string()),
     };
+    let signing_pubkey_hex =
+        match ns_query_raw(&device_name, &ns, ztlp_proto::gateway_ns_verify::RECORD_KEY).await {
+            Ok(Some(result)) => cbor_extract_string(&result.data_bytes, "signing_public_key"),
+            _ => None,
+        };
     // PR #195 review fix OTH[11]: normalize the assurance to the canonical
     // wire vocabulary (same as the trust branch above) so every production
     // bundle carries one clean assurance spelling into the eight-field HMAC.

@@ -4384,7 +4384,7 @@ where
 {
     use super::presence_retry::{
         attach_attestation_header, global_presence_cache, proactive_presence_header,
-        HttpRequestBoundaryTracker, OutgoingChunkKind,
+        HttpRequestBoundaryTracker, InflightHttpRequest, OutgoingChunkKind,
     };
 
     let DialedTunnel {
@@ -4396,10 +4396,10 @@ where
         _keep,
     } = tunnel;
 
-    // FIFO queue of in-flight HTTP requests on this connection: `Some(req)` for
-    // bodyless replayable requests, `None` for non-replayable ones. Popped in
-    // `pump_down` as responses arrive so pipelined requests can never mismatch.
-    let inflight_reqs: Arc<std::sync::Mutex<std::collections::VecDeque<Option<Vec<u8>>>>> =
+    // FIFO queue of in-flight HTTP requests on this connection, preserving
+    // `is_head` even on non-replayable/replayed entries so response-body
+    // framing stays exact.
+    let inflight_reqs: Arc<std::sync::Mutex<std::collections::VecDeque<InflightHttpRequest>>> =
         Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
     let retried_this_req: Arc<std::sync::atomic::AtomicBool> =
         Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4437,10 +4437,16 @@ where
                 };
                 if !out.is_empty() {
                     match req_boundary.observe_chunk(&out) {
-                        OutgoingChunkKind::RequestHead { replayable } => {
-                            let replay_entry = if replayable { Some(out.clone()) } else { None };
+                        OutgoingChunkKind::RequestHead {
+                            replayable,
+                            is_head,
+                        } => {
+                            let entry = InflightHttpRequest {
+                                replay_bytes: if replayable { Some(out.clone()) } else { None },
+                                is_head,
+                            };
                             if let Ok(mut q) = replay_queue.lock() {
-                                q.push_back(replay_entry);
+                                q.push_back(entry);
                             }
                             let now = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -4456,9 +4462,12 @@ where
                                 }
                             }
                         }
-                        OutgoingChunkKind::CompletedSplitHead => {
+                        OutgoingChunkKind::CompletedSplitHead { is_head } => {
                             if let Ok(mut q) = replay_queue.lock() {
-                                q.push_back(None);
+                                q.push_back(InflightHttpRequest {
+                                    replay_bytes: None,
+                                    is_head,
+                                });
                             }
                         }
                         OutgoingChunkKind::BodyOrPassthrough => {}
@@ -4529,14 +4538,20 @@ where
         };
         if !first.is_empty() {
             match req_boundary.observe_chunk(&first) {
-                OutgoingChunkKind::RequestHead { replayable } => {
-                    let replay_entry = if replayable {
-                        Some(first.clone())
-                    } else {
-                        None
+                OutgoingChunkKind::RequestHead {
+                    replayable,
+                    is_head,
+                } => {
+                    let entry = InflightHttpRequest {
+                        replay_bytes: if replayable {
+                            Some(first.clone())
+                        } else {
+                            None
+                        },
+                        is_head,
                     };
                     if let Ok(mut q) = inflight_reqs.lock() {
-                        q.push_back(replay_entry);
+                        q.push_back(entry);
                     }
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -4550,9 +4565,12 @@ where
                         }
                     }
                 }
-                OutgoingChunkKind::CompletedSplitHead => {
+                OutgoingChunkKind::CompletedSplitHead { is_head } => {
                     if let Ok(mut q) = inflight_reqs.lock() {
-                        q.push_back(None);
+                        q.push_back(InflightHttpRequest {
+                            replay_bytes: None,
+                            is_head,
+                        });
                     }
                 }
                 OutgoingChunkKind::BodyOrPassthrough => {}
@@ -4609,7 +4627,9 @@ async fn run_bridge_pumps<R, W>(
     client_eof: bool,
     ztlp_name: String,
     identity: NodeIdentity,
-    inflight_reqs: Arc<std::sync::Mutex<std::collections::VecDeque<Option<Vec<u8>>>>>,
+    inflight_reqs: Arc<
+        std::sync::Mutex<std::collections::VecDeque<super::presence_retry::InflightHttpRequest>>,
+    >,
     retried_this_req: Arc<std::sync::atomic::AtomicBool>,
     mut req_boundary: super::presence_retry::HttpRequestBoundaryTracker,
 ) where
@@ -4619,7 +4639,7 @@ async fn run_bridge_pumps<R, W>(
     use super::presence_retry::{
         attach_attestation_header, global_presence_cache, mint_live_presence_attestation,
         parse_428_response_head, proactive_presence_header, HttpResponseBoundaryTracker,
-        IncomingResponseKind, OutgoingChunkKind, LIVE_PRESENCE_KEY_ID,
+        IncomingResponseKind, InflightHttpRequest, OutgoingChunkKind, LIVE_PRESENCE_KEY_ID,
     };
     use std::sync::atomic::Ordering;
 
@@ -4657,11 +4677,17 @@ async fn run_bridge_pumps<R, W>(
                     }
                     let _gate = replay_gate_up.lock().await;
                     match req_boundary.observe_chunk(&out) {
-                        OutgoingChunkKind::RequestHead { replayable } => {
+                        OutgoingChunkKind::RequestHead {
+                            replayable,
+                            is_head,
+                        } => {
                             retried_up.store(false, Ordering::SeqCst);
-                            let replay_entry = if replayable { Some(out.clone()) } else { None };
+                            let entry = InflightHttpRequest {
+                                replay_bytes: if replayable { Some(out.clone()) } else { None },
+                                is_head,
+                            };
                             if let Ok(mut q) = replay_up.lock() {
-                                q.push_back(replay_entry);
+                                q.push_back(entry);
                             }
                             let now = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -4677,10 +4703,13 @@ async fn run_bridge_pumps<R, W>(
                                 }
                             }
                         }
-                        OutgoingChunkKind::CompletedSplitHead => {
+                        OutgoingChunkKind::CompletedSplitHead { is_head } => {
                             retried_up.store(false, Ordering::SeqCst);
                             if let Ok(mut q) = replay_up.lock() {
-                                q.push_back(None);
+                                q.push_back(InflightHttpRequest {
+                                    replay_bytes: None,
+                                    is_head,
+                                });
                             }
                         }
                         OutgoingChunkKind::BodyOrPassthrough => {}
@@ -4758,11 +4787,7 @@ async fn run_bridge_pumps<R, W>(
             let front_is_head = inflight_reqs
                 .lock()
                 .ok()
-                .and_then(|q| {
-                    q.front()
-                        .and_then(|opt| opt.as_ref())
-                        .map(|req| req.starts_with(b"HEAD "))
-                })
+                .and_then(|q| q.front().map(|entry| entry.is_head))
                 .unwrap_or(false);
 
             let (resp_kind, assembled) = resp_boundary.observe_frame(&raw_payload, front_is_head);
@@ -4795,7 +4820,7 @@ async fn run_bridge_pumps<R, W>(
                     let _gate = replay_gate.lock().await;
                     let (saved_req, queue_empty) = match inflight_reqs.lock() {
                         Ok(mut q) => {
-                            let req = q.pop_front().flatten();
+                            let req = q.pop_front().and_then(|e| e.replay_bytes);
                             (req, q.is_empty())
                         }
                         Err(_) => (None, false),
@@ -4887,7 +4912,10 @@ async fn run_bridge_pumps<R, W>(
                                     if send_ok {
                                         resp_boundary.reset_after_drained_428();
                                         if let Ok(mut q) = inflight_reqs.lock() {
-                                            q.push_front(None);
+                                            q.push_front(InflightHttpRequest {
+                                                replay_bytes: None,
+                                                is_head: saved_req.starts_with(b"HEAD "),
+                                            });
                                         }
                                         info!(
                                             "HW-5: replayed {} request after hardware presence verification",

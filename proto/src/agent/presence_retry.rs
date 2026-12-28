@@ -174,13 +174,29 @@ pub enum OutgoingChunkKind {
     BodyOrPassthrough,
     /// A split HTTP/1.x request head just finished its `\r\n\r\n` terminator:
     /// forward verbatim (no mid-head injection), but callers MUST push a
-    /// non-replayable (`None`) FIFO slot so in-flight request tracking stays 1:1.
-    CompletedSplitHead,
+    /// non-replayable FIFO slot (preserving `is_head`) so in-flight request
+    /// tracking stays 1:1.
+    CompletedSplitHead {
+        /// True when the completed split request was a `HEAD` request.
+        is_head: bool,
+    },
     /// A genuine HTTP/1.x request head starting at byte 0 of this chunk.
     RequestHead {
         /// True when the request is bodyless and safe/idempotent to replay on 428.
         replayable: bool,
+        /// True when the request is a `HEAD` request.
+        is_head: bool,
     },
+}
+
+/// FIFO entry tracking an in-flight HTTP/1.x request on a bridged connection.
+#[derive(Debug, Clone)]
+pub struct InflightHttpRequest {
+    /// Buffered request head when eligible for automatic 428 replay.
+    pub replay_bytes: Option<Vec<u8>>,
+    /// True when this request is `HEAD` (whose HTTP response never carries a
+    /// message body even when `Content-Length > 0`).
+    pub is_head: bool,
 }
 
 /// RFC 9112 chunked transfer-coding parser state for `HttpRequestBoundaryTracker`.
@@ -407,8 +423,9 @@ impl HttpRequestBoundaryTracker {
             if let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4) {
                 let head_bytes = buf[..head_end].to_vec();
                 let trailing = buf[head_end..].to_vec();
+                let is_head = head_bytes.starts_with(b"HEAD ");
                 self.apply_request_head_framing(&head_bytes, &trailing);
-                return OutgoingChunkKind::CompletedSplitHead;
+                return OutgoingChunkKind::CompletedSplitHead { is_head };
             }
             self.split_head_buf = Some(buf);
             return OutgoingChunkKind::BodyOrPassthrough;
@@ -457,6 +474,7 @@ impl HttpRequestBoundaryTracker {
 
         OutgoingChunkKind::RequestHead {
             replayable: is_replayable_http_request(chunk),
+            is_head: chunk.starts_with(b"HEAD "),
         }
     }
 }
@@ -1355,7 +1373,10 @@ mod tests {
         );
         assert_eq!(
             tracker.observe_chunk(upload_head.as_bytes()),
-            OutgoingChunkKind::RequestHead { replayable: false }
+            OutgoingChunkKind::RequestHead {
+                replayable: false,
+                is_head: false,
+            }
         );
         assert_eq!(
             tracker.observe_chunk(upload_body),
@@ -1364,7 +1385,10 @@ mod tests {
         );
         assert_eq!(
             tracker.observe_chunk(b"GET /after HTTP/1.1\r\nHost: whoami.example.ztlp\r\n\r\n"),
-            OutgoingChunkKind::RequestHead { replayable: true },
+            OutgoingChunkKind::RequestHead {
+                replayable: true,
+                is_head: false,
+            },
             "next request after Content-Length body completes must be detected"
         );
 
@@ -1373,7 +1397,10 @@ mod tests {
             tracker.observe_chunk(
                 b"POST /stream HTTP/1.1\r\nHost: whoami.example.ztlp\r\nTransfer-Encoding: chunked\r\n\r\n"
             ),
-            OutgoingChunkKind::RequestHead { replayable: false }
+            OutgoingChunkKind::RequestHead {
+                replayable: false,
+                is_head: false,
+            }
         );
         // Chunk 1: 9 bytes containing `\r\n0\r\n\r\n` inside the payload
         assert_eq!(
@@ -1399,7 +1426,10 @@ mod tests {
         assert_eq!(
             tracker
                 .observe_chunk(b"GET /after-chunked HTTP/1.1\r\nHost: whoami.example.ztlp\r\n\r\n"),
-            OutgoingChunkKind::RequestHead { replayable: true },
+            OutgoingChunkKind::RequestHead {
+                replayable: true,
+                is_head: false,
+            },
             "request detection must resume after real chunked terminator completes"
         );
 
@@ -1415,7 +1445,7 @@ mod tests {
         );
         assert_eq!(
             tracker.observe_chunk(split_rest.as_bytes()),
-            OutgoingChunkKind::CompletedSplitHead
+            OutgoingChunkKind::CompletedSplitHead { is_head: false }
         );
         assert_eq!(
             tracker.observe_chunk(split_body),
@@ -1425,7 +1455,10 @@ mod tests {
         assert_eq!(
             tracker
                 .observe_chunk(b"GET /after-split HTTP/1.1\r\nHost: whoami.example.ztlp\r\n\r\n"),
-            OutgoingChunkKind::RequestHead { replayable: true },
+            OutgoingChunkKind::RequestHead {
+                replayable: true,
+                is_head: false,
+            },
             "request detection must resume after split-head POST body completes"
         );
 

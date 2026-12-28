@@ -6306,6 +6306,24 @@ fn spawn_relay_registration(
 // Falls back to the static `--admin-map` (pubkey=email pairs) when no
 // `--ns-server` is configured, or when NS is unreachable — this keeps the
 // no-NS PoC/demo path working without a live NS server.
+/// The assurance to report for a device.
+///
+/// The admin panel records unattested hardware as `device-bound` on the DEVICE
+/// record, which hides which hardware it is. The KEY record, already checked to
+/// bind the tunnel's own key, still names it, so use that. Every other DEVICE
+/// value stands: a lower level set by an admin is never raised, and a missing
+/// DEVICE record stays unknown.
+fn device_assurance(device: String, key: Option<String>) -> String {
+    let device_bound = matches!(device.trim(), "device-bound" | "device_bound");
+    match key {
+        Some(k) if device_bound => match k.trim() {
+            "tpm" | "secure_enclave" | "secure-enclave" | "yubikey" | "fido2" => k,
+            _ => device,
+        },
+        _ => device,
+    }
+}
+
 /// How often a tunnel may retry an incomplete identity.
 const IDENTITY_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// Upper bound on one retry, so a slow NS delays requests only briefly.
@@ -6434,7 +6452,7 @@ async fn resolve_identity_bundle(
         // tunnel peer (`pubkey_lower`) before accepting its presence key so a
         // concurrent name reassignment can never bind a successor's key to an
         // existing tunnel.
-        let peer_p256_sec1 = t
+        let key_record = t
             .lookup
             .record(
                 t.addr,
@@ -6446,7 +6464,14 @@ async fn resolve_identity_bundle(
                 rec.data_str("public_key")
                     .map(|pk| pk.eq_ignore_ascii_case(&pubkey_lower))
                     .unwrap_or(false)
-            })
+            });
+        let assurance = device_assurance(
+            assurance,
+            key_record
+                .as_ref()
+                .and_then(|rec| rec.data_str("assurance")),
+        );
+        let peer_p256_sec1 = key_record
             .and_then(|rec| rec.data_str("presence_public_key"))
             .and_then(|h| hex::decode(h.trim()).ok())
             .filter(|b| b.len() == 65 && b[0] == 0x04);
@@ -6492,19 +6517,28 @@ async fn resolve_identity_bundle(
         }
         _ => (String::new(), String::new(), "unknown".to_string()),
     };
-    let peer_p256_sec1 =
+    let key_data =
         match ns_query_raw(&device_name, &ns, ztlp_proto::gateway_ns_verify::RECORD_KEY).await {
             Ok(Some(result))
                 if cbor_extract_string(&result.data_bytes, "public_key")
                     .map(|pk| pk.eq_ignore_ascii_case(&pubkey_lower))
                     .unwrap_or(false) =>
             {
-                cbor_extract_string(&result.data_bytes, "presence_public_key")
-                    .and_then(|h| hex::decode(h.trim()).ok())
-                    .filter(|b| b.len() == 65 && b[0] == 0x04)
+                Some(result.data_bytes)
             }
             _ => None,
         };
+    let assurance = device_assurance(
+        assurance,
+        key_data
+            .as_ref()
+            .and_then(|d| cbor_extract_string(d, "assurance")),
+    );
+    let peer_p256_sec1 = key_data
+        .as_ref()
+        .and_then(|d| cbor_extract_string(d, "presence_public_key"))
+        .and_then(|h| hex::decode(h.trim()).ok())
+        .filter(|b| b.len() == 65 && b[0] == 0x04);
     let peer_pubkey = peer_p256_sec1.as_deref().map(|sec1| {
         use sha2::{Digest, Sha256};
         let d: [u8; 32] = Sha256::digest(sec1).into();
@@ -22930,5 +22964,22 @@ mod tests {
             .await;
         assert_eq!(got.device_name, "d.example.ztlp");
         assert_eq!(got.assurance, "unknown");
+    }
+
+    #[test]
+    fn device_assurance_names_device_bound_hardware_only() {
+        let da = |d: &str, k: Option<&str>| device_assurance(d.into(), k.map(Into::into));
+        assert_eq!(da("device-bound", Some("secure_enclave")), "secure_enclave");
+        assert_eq!(da("device-bound", Some("tpm")), "tpm");
+        // An admin-set lower level or a missing DEVICE record is never raised.
+        assert_eq!(da("software", Some("secure_enclave")), "software");
+        assert_eq!(da("unknown", Some("secure_enclave")), "unknown");
+        // No usable hardware claim on the KEY record.
+        assert_eq!(da("device-bound", Some("software")), "device-bound");
+        assert_eq!(
+            da("device-bound", Some("hardware-attested")),
+            "device-bound"
+        );
+        assert_eq!(da("device-bound", None), "device-bound");
     }
 }

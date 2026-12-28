@@ -164,6 +164,21 @@ pub fn attach_attestation_header(request: &[u8], attestation_wire: &str) -> Opti
     Some(out)
 }
 
+/// Returns true when `request` begins with an HTTP/1.x request method and
+/// contains a complete header block (`\r\n\r\n`), regardless of whether it
+/// carries a body. Used for proactive cached presence header attachment so
+/// `POST`/`PUT`/`PATCH` also benefit from a cached Level 3 touch.
+pub fn is_http_request_with_complete_head(request: &[u8]) -> bool {
+    let is_http_method = request.starts_with(b"GET ")
+        || request.starts_with(b"HEAD ")
+        || request.starts_with(b"OPTIONS ")
+        || request.starts_with(b"DELETE ")
+        || request.starts_with(b"POST ")
+        || request.starts_with(b"PUT ")
+        || request.starts_with(b"PATCH ");
+    is_http_method && request.windows(4).any(|w| w == b"\r\n\r\n")
+}
+
 /// Returns true when `request` is a complete, bodyless, idempotent HTTP/1.x
 /// request head (`GET`, `HEAD`, `OPTIONS`, `DELETE`) that can be safely
 /// replayed on an HTTP `428` challenge.
@@ -718,6 +733,9 @@ mod tests {
         assert!(is_replayable_http_request(
             b"GET /level/3 HTTP/1.1\r\nHost: whoami.example.ztlp\r\n\r\n"
         ));
+        assert!(is_http_request_with_complete_head(
+            b"POST /level/3 HTTP/1.1\r\nHost: whoami.example.ztlp\r\nContent-Length: 4\r\n\r\nbody"
+        ));
         assert!(!is_replayable_http_request(
             b"POST /level/3 HTTP/1.1\r\nHost: whoami.example.ztlp\r\nContent-Length: 4\r\n\r\nbody"
         ));
@@ -727,6 +745,13 @@ mod tests {
         assert!(!is_replayable_http_request(
             b"GET /level/3 HTTP/1.1\r\nHost: whoami.example.ztlp\r\nTransfer-Encoding: chunked\r\n\r\n"
         ));
+
+        // Proactive attachment works on POST with body intact
+        let post_req =
+            b"POST /level/3 HTTP/1.1\r\nHost: whoami.example.ztlp\r\nContent-Length: 4\r\n\r\nbody";
+        let with_att = attach_attestation_header(post_req, "att-wire-123").unwrap();
+        let s = String::from_utf8(with_att).unwrap();
+        assert!(s.contains("X-ZTLP-Presence-Attestation: att-wire-123\r\n\r\nbody"));
     }
 
     #[test]

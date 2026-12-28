@@ -70,6 +70,16 @@ class GatewayGateTest < ActionDispatch::IntegrationTest
     assert AuditLog.exists?(action: "auth.login_ztlp", admin_id: @admin.id)
   end
 
+  test "assurance floor: a user-presence proof passes device-bound but not hardware" do
+    ENV["ZTLP_MIN_ASSURANCE"] = "device-bound"
+    get root_path, headers: tunnel_headers(assurance: "hardware-presence")
+    assert_response :success
+    assert_select "#rail-me", /device-bound/
+    ENV["ZTLP_MIN_ASSURANCE"] = "hardware"
+    get root_path, headers: tunnel_headers(assurance: "hardware-presence")
+    assert_response :forbidden
+  end
+
   test "assurance floor: below ZTLP_MIN_ASSURANCE is 403 + auth.assurance_insufficient" do
     ENV["ZTLP_MIN_ASSURANCE"] = "device-bound"
     get root_path, headers: tunnel_headers(assurance: "software")

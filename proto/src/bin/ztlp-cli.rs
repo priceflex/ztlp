@@ -6354,7 +6354,7 @@ async fn resolve_identity_bundle(
     // (#128) the record is checked (signature when a key is pinned); one that
     // does not pass reads as absent, so the bundle carries no NS identity.
     if let Some(t) = trust {
-        let (owner, zone, assurance) = match t
+        let (owner, zone, assurance, signing_pubkey_hex) = match t
             .lookup
             .record(
                 t.addr,
@@ -6368,8 +6368,9 @@ async fn resolve_identity_bundle(
                 rec.data_str("zone").unwrap_or_default(),
                 rec.data_str("assurance")
                     .unwrap_or_else(|| "unknown".to_string()),
+                rec.data_str("signing_public_key"),
             ),
-            None => (String::new(), String::new(), "unknown".to_string()),
+            None => (String::new(), String::new(), "unknown".to_string(), None),
         };
         // PR #195 review fix OTH[11]: normalize the assurance to the
         // canonical wire vocabulary BEFORE the bundle is built (and before
@@ -6379,8 +6380,12 @@ async fn resolve_identity_bundle(
         let assurance = ztlp_proto::http_injector::normalize_assurance_wire(&assurance);
         let resolver = UdpNsResolver::with_trust(&ns, Some(t));
         let group = policy.matched_group_for(&owner, audience, &resolver).await;
-        let peer_pubkey = hex::decode(&pubkey_lower)
-            .ok()
+        // Device-bound presence attestations are signed with the device's
+        // NS-attested Ed25519 `signing_public_key` (not the Noise IK X25519
+        // static key). Leave `None` when absent so verification fails closed.
+        let peer_pubkey = signing_pubkey_hex
+            .as_deref()
+            .and_then(|h| hex::decode(h.trim()).ok())
             .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
         return ztlp_proto::http_injector::IdentityBundle {
             owner_email: if owner.is_empty() {
@@ -6397,7 +6402,9 @@ async fn resolve_identity_bundle(
             peer_pubkey,
         };
     }
-    let (owner, zone, assurance) = match ns_query_raw(&device_name, &ns, 0x10).await {
+    let (owner, zone, assurance, signing_pubkey_hex) = match ns_query_raw(&device_name, &ns, 0x10)
+        .await
+    {
         Ok(Some(result)) => {
             let owner = cbor_extract_string(&result.data_bytes, "owner").unwrap_or_default();
             let zone = cbor_extract_string(&result.data_bytes, "zone").unwrap_or_default();
@@ -6406,9 +6413,10 @@ async fn resolve_identity_bundle(
             // currently attested, so treat as advisory.
             let assurance = cbor_extract_string(&result.data_bytes, "assurance")
                 .unwrap_or_else(|| "unknown".to_string());
-            (owner, zone, assurance)
+            let signing_pubkey_hex = cbor_extract_string(&result.data_bytes, "signing_public_key");
+            (owner, zone, assurance, signing_pubkey_hex)
         }
-        _ => (String::new(), String::new(), "unknown".to_string()),
+        _ => (String::new(), String::new(), "unknown".to_string(), None),
     };
     // PR #195 review fix OTH[11]: normalize the assurance to the canonical
     // wire vocabulary (same as the trust branch above) so every production
@@ -6421,8 +6429,9 @@ async fn resolve_identity_bundle(
     let resolver = UdpNsResolver::new(&ns);
     let group = policy.matched_group_for(&owner, audience, &resolver).await;
 
-    let peer_pubkey = hex::decode(&pubkey_lower)
-        .ok()
+    let peer_pubkey = signing_pubkey_hex
+        .as_deref()
+        .and_then(|h| hex::decode(h.trim()).ok())
         .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
     ztlp_proto::http_injector::IdentityBundle {
         owner_email: if owner.is_empty() {

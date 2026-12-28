@@ -172,6 +172,10 @@ pub enum OutgoingChunkKind {
     /// Body bytes, chunked/upgraded stream, or non-HTTP protocol bytes: must
     /// be forwarded verbatim without header injection.
     BodyOrPassthrough,
+    /// A split HTTP/1.x request head just finished its `\r\n\r\n` terminator:
+    /// forward verbatim (no mid-head injection), but callers MUST push a
+    /// non-replayable (`None`) FIFO slot so in-flight request tracking stays 1:1.
+    CompletedSplitHead,
     /// A genuine HTTP/1.x request head starting at byte 0 of this chunk.
     RequestHead {
         /// True when the request is bodyless and safe/idempotent to replay on 428.
@@ -380,6 +384,11 @@ impl HttpRequestBoundaryTracker {
             } else {
                 self.remaining_body = content_length - trailing.len();
             }
+        } else if !trailing.is_empty() {
+            // Bodyless request followed by coalesced bytes (e.g. pipelined next
+            // request in the same read): fail closed to passthrough so the
+            // coalesced request's framing is never misparsed.
+            self.passthrough_forever = true;
         }
     }
 
@@ -399,9 +408,9 @@ impl HttpRequestBoundaryTracker {
                 let head_bytes = buf[..head_end].to_vec();
                 let trailing = buf[head_end..].to_vec();
                 self.apply_request_head_framing(&head_bytes, &trailing);
-            } else {
-                self.split_head_buf = Some(buf);
+                return OutgoingChunkKind::CompletedSplitHead;
             }
+            self.split_head_buf = Some(buf);
             return OutgoingChunkKind::BodyOrPassthrough;
         }
         if self.chunked.is_some() {
@@ -449,6 +458,302 @@ impl HttpRequestBoundaryTracker {
         OutgoingChunkKind::RequestHead {
             replayable: is_replayable_http_request(chunk),
         }
+    }
+}
+
+/// Classification of a downstream tunnel->client HTTP/1.x frame at response
+/// boundaries so `pump_down` never mistakes response body bytes for a new
+/// status line and handles split status lines cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncomingResponseKind {
+    /// Body bytes, 1xx interim, or non-HTTP/passthrough stream: do NOT pop the
+    /// in-flight request FIFO.
+    BodyOrPassthrough,
+    /// A complete non-428 HTTP/1.x response head (pop one FIFO slot and forward).
+    Non428ResponseHead,
+    /// A complete HTTP/1.x 428 response head (eligible for presence retry).
+    Challenge428Head,
+}
+
+/// Tracks HTTP/1.1 response-body framing on a single tunnel->client stream so
+/// `pump_down` only pops the in-flight request FIFO at true response boundaries.
+#[derive(Debug, Default)]
+pub struct HttpResponseBoundaryTracker {
+    remaining_body: usize,
+    chunked: Option<ChunkedState>,
+    split_head_buf: Option<Vec<u8>>,
+    passthrough_forever: bool,
+}
+
+impl HttpResponseBoundaryTracker {
+    const MAX_SPLIT_HEAD_BYTES: usize = 16 * 1024;
+    const MAX_CHUNK_LINE_BYTES: usize = 1024;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn advance_chunked(&mut self, bytes: &[u8]) -> usize {
+        let mut i = 0;
+        while i < bytes.len() {
+            let Some(state) = self.chunked.take() else {
+                break;
+            };
+            match state {
+                ChunkedState::SizeLine(mut line) => {
+                    while i < bytes.len() {
+                        line.push(bytes[i]);
+                        i += 1;
+                        if line.ends_with(b"\r\n") {
+                            let raw = &line[..line.len() - 2];
+                            let size_part = match raw.iter().position(|b| *b == b';') {
+                                Some(semi) => &raw[..semi],
+                                None => raw,
+                            };
+                            let size_str = match std::str::from_utf8(size_part) {
+                                Ok(s) => s.trim(),
+                                Err(_) => {
+                                    self.passthrough_forever = true;
+                                    return bytes.len();
+                                }
+                            };
+                            let Ok(size) = usize::from_str_radix(size_str, 16) else {
+                                self.passthrough_forever = true;
+                                return bytes.len();
+                            };
+                            if size == 0 {
+                                self.chunked = Some(ChunkedState::Trailers {
+                                    at_line_start: true,
+                                    prev_cr: false,
+                                });
+                            } else {
+                                self.chunked = Some(ChunkedState::Data(size));
+                            }
+                            break;
+                        }
+                        if line.len() > Self::MAX_CHUNK_LINE_BYTES {
+                            self.passthrough_forever = true;
+                            return bytes.len();
+                        }
+                    }
+                    if self.chunked.is_none() {
+                        self.chunked = Some(ChunkedState::SizeLine(line));
+                    }
+                }
+                ChunkedState::Data(rem) => {
+                    let avail = bytes.len() - i;
+                    if avail < rem {
+                        self.chunked = Some(ChunkedState::Data(rem - avail));
+                        return bytes.len();
+                    }
+                    i += rem;
+                    self.chunked = Some(ChunkedState::DataCrlf(2));
+                }
+                ChunkedState::DataCrlf(rem) => {
+                    let avail = bytes.len() - i;
+                    if avail < rem {
+                        self.chunked = Some(ChunkedState::DataCrlf(rem - avail));
+                        return bytes.len();
+                    }
+                    i += rem;
+                    self.chunked = Some(ChunkedState::SizeLine(Vec::new()));
+                }
+                ChunkedState::Trailers {
+                    mut at_line_start,
+                    mut prev_cr,
+                } => {
+                    let mut done = false;
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        i += 1;
+                        if prev_cr && b == b'\n' {
+                            if at_line_start {
+                                done = true;
+                                break;
+                            }
+                            at_line_start = true;
+                            prev_cr = false;
+                        } else if b == b'\r' {
+                            prev_cr = true;
+                        } else {
+                            at_line_start = false;
+                            prev_cr = false;
+                        }
+                    }
+                    if !done {
+                        self.chunked = Some(ChunkedState::Trailers {
+                            at_line_start,
+                            prev_cr,
+                        });
+                    }
+                }
+            }
+        }
+        i
+    }
+
+    /// Could `chunk` be a valid prefix of `HTTP/1.1 ` or `HTTP/1.0 `?
+    fn could_be_http_status_prefix(chunk: &[u8]) -> bool {
+        if chunk.is_empty() {
+            return false;
+        }
+        let p1 = b"HTTP/1.1 ";
+        let p0 = b"HTTP/1.0 ";
+        let len = chunk.len().min(p1.len());
+        chunk[..len] == p1[..len] || chunk[..len] == p0[..len]
+    }
+
+    /// Reset body state after a 428 response was completely drained and replayed.
+    pub fn reset_after_drained_428(&mut self) {
+        self.remaining_body = 0;
+        self.chunked = None;
+        self.split_head_buf = None;
+    }
+
+    /// Observe the next downstream frame. If a split response head was being
+    /// buffered and finishes in this frame, returns `(kind, Some(full_bytes))`
+    /// so the caller has the complete assembled response head + trailing bytes.
+    pub fn observe_frame(
+        &mut self,
+        frame: &[u8],
+        is_head_request: bool,
+    ) -> (IncomingResponseKind, Option<Vec<u8>>) {
+        if self.passthrough_forever {
+            return (IncomingResponseKind::BodyOrPassthrough, None);
+        }
+        if self.chunked.is_some() {
+            let consumed = self.advance_chunked(frame);
+            if consumed < frame.len() {
+                self.passthrough_forever = true;
+            }
+            return (IncomingResponseKind::BodyOrPassthrough, None);
+        }
+        if self.remaining_body > 0 {
+            if frame.len() <= self.remaining_body {
+                self.remaining_body -= frame.len();
+            } else {
+                self.remaining_body = 0;
+                self.passthrough_forever = true;
+            }
+            return (IncomingResponseKind::BodyOrPassthrough, None);
+        }
+
+        let assembled: Vec<u8>;
+        let bytes: &[u8] = if let Some(mut buf) = self.split_head_buf.take() {
+            if buf.len().saturating_add(frame.len()) > Self::MAX_SPLIT_HEAD_BYTES {
+                self.passthrough_forever = true;
+                buf.extend_from_slice(frame);
+                return (IncomingResponseKind::BodyOrPassthrough, Some(buf));
+            }
+            buf.extend_from_slice(frame);
+            if !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                self.split_head_buf = Some(buf);
+                return (IncomingResponseKind::BodyOrPassthrough, Some(Vec::new()));
+            }
+            assembled = buf;
+            &assembled
+        } else {
+            if !Self::could_be_http_status_prefix(frame) {
+                self.passthrough_forever = true;
+                return (IncomingResponseKind::BodyOrPassthrough, None);
+            }
+            if !frame.windows(4).any(|w| w == b"\r\n\r\n") {
+                if frame.len() > Self::MAX_SPLIT_HEAD_BYTES {
+                    self.passthrough_forever = true;
+                    return (IncomingResponseKind::BodyOrPassthrough, None);
+                }
+                self.split_head_buf = Some(frame.to_vec());
+                return (IncomingResponseKind::BodyOrPassthrough, Some(Vec::new()));
+            }
+            frame
+        };
+
+        let out_buf = if bytes.as_ptr() == frame.as_ptr() {
+            None
+        } else {
+            Some(bytes.to_vec())
+        };
+
+        let Some(head_end) = bytes
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|p| p + 4)
+        else {
+            self.passthrough_forever = true;
+            return (IncomingResponseKind::BodyOrPassthrough, out_buf);
+        };
+        let head_str = match std::str::from_utf8(&bytes[..head_end]) {
+            Ok(s) => s,
+            Err(_) => {
+                self.passthrough_forever = true;
+                return (IncomingResponseKind::BodyOrPassthrough, out_buf);
+            }
+        };
+        let status_code: u16 = head_str
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        if status_code == 0 {
+            self.passthrough_forever = true;
+            return (IncomingResponseKind::BodyOrPassthrough, out_buf);
+        }
+        // 1xx interim responses have no body and do not consume the request FIFO slot.
+        if (100..200).contains(&status_code) {
+            if status_code == 101 {
+                self.passthrough_forever = true;
+            }
+            return (IncomingResponseKind::BodyOrPassthrough, out_buf);
+        }
+
+        if status_code == 428 {
+            return (IncomingResponseKind::Challenge428Head, out_buf);
+        }
+
+        // Non-428 final response: track its body length so body frames never
+        // spoof a status line.
+        let no_body = is_head_request || status_code == 204 || status_code == 304;
+        if !no_body {
+            let mut content_length: Option<usize> = None;
+            let mut is_chunked = false;
+            for line in head_str.split("\r\n").skip(1) {
+                if let Some((name, value)) = line.split_once(':') {
+                    let name = name.trim();
+                    let value = value.trim();
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.parse::<usize>().ok();
+                    } else if name.eq_ignore_ascii_case("transfer-encoding")
+                        && value.to_ascii_lowercase().contains("chunked")
+                    {
+                        is_chunked = true;
+                    }
+                }
+            }
+            let trailing = &bytes[head_end..];
+            if is_chunked {
+                self.chunked = Some(ChunkedState::SizeLine(Vec::new()));
+                if !trailing.is_empty() {
+                    let consumed = self.advance_chunked(trailing);
+                    if consumed < trailing.len() {
+                        self.passthrough_forever = true;
+                    }
+                }
+            } else if let Some(cl) = content_length {
+                if trailing.len() > cl {
+                    self.passthrough_forever = true;
+                } else {
+                    self.remaining_body = cl - trailing.len();
+                }
+            } else {
+                // Close-delimited response body (no Content-Length or chunked):
+                // pass through until EOF.
+                self.passthrough_forever = true;
+            }
+        } else if bytes.len() > head_end {
+            self.passthrough_forever = true;
+        }
+
+        (IncomingResponseKind::Non428ResponseHead, out_buf)
     }
 }
 
@@ -1110,7 +1415,7 @@ mod tests {
         );
         assert_eq!(
             tracker.observe_chunk(split_rest.as_bytes()),
-            OutgoingChunkKind::BodyOrPassthrough
+            OutgoingChunkKind::CompletedSplitHead
         );
         assert_eq!(
             tracker.observe_chunk(split_body),
@@ -1123,6 +1428,35 @@ mod tests {
             OutgoingChunkKind::RequestHead { replayable: true },
             "request detection must resume after split-head POST body completes"
         );
+
+        // Response boundary tracker ignores body starting with `HTTP/1.1 200 `
+        // and assembles split status lines (`HTT` + `P/1.1 428 ...`)
+        let mut resp_tracker = HttpResponseBoundaryTracker::new();
+        let fake_resp_body = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        let resp_head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            fake_resp_body.len()
+        );
+        assert_eq!(
+            resp_tracker.observe_frame(resp_head.as_bytes(), false).0,
+            IncomingResponseKind::Non428ResponseHead
+        );
+        assert_eq!(
+            resp_tracker.observe_frame(fake_resp_body, false).0,
+            IncomingResponseKind::BodyOrPassthrough,
+            "response body starting with HTTP/1.1 200 must not pop the FIFO"
+        );
+        let (k1, b1) = resp_tracker.observe_frame(b"HTT", false);
+        assert_eq!(k1, IncomingResponseKind::BodyOrPassthrough);
+        assert_eq!(b1, Some(Vec::new()));
+        let (k2, b2) = resp_tracker.observe_frame(
+            b"P/1.1 428 Precondition Required\r\nContent-Length: 0\r\nX-ZTLP-Presence-Required: level=3\r\n\r\n",
+            false,
+        );
+        assert_eq!(k2, IncomingResponseKind::Challenge428Head);
+        assert!(b2
+            .unwrap()
+            .starts_with(b"HTTP/1.1 428 Precondition Required\r\n"));
     }
 
     #[test]

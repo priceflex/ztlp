@@ -4436,26 +4436,32 @@ where
                     (None, None) => Vec::new(),
                 };
                 if !out.is_empty() {
-                    if let OutgoingChunkKind::RequestHead { replayable } =
-                        req_boundary.observe_chunk(&out)
-                    {
-                        let replay_entry = if replayable { Some(out.clone()) } else { None };
-                        if let Ok(mut q) = replay_queue.lock() {
-                            q.push_back(replay_entry);
-                        }
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        if let Some(wire) = proactive_presence_header(
-                            global_presence_cache(),
-                            &ztlp_name_for_stamp,
-                            now,
-                        ) {
-                            if let Some(rewritten) = attach_attestation_header(&out, &wire) {
-                                out = rewritten;
+                    match req_boundary.observe_chunk(&out) {
+                        OutgoingChunkKind::RequestHead { replayable } => {
+                            let replay_entry = if replayable { Some(out.clone()) } else { None };
+                            if let Ok(mut q) = replay_queue.lock() {
+                                q.push_back(replay_entry);
+                            }
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            if let Some(wire) = proactive_presence_header(
+                                global_presence_cache(),
+                                &ztlp_name_for_stamp,
+                                now,
+                            ) {
+                                if let Some(rewritten) = attach_attestation_header(&out, &wire) {
+                                    out = rewritten;
+                                }
                             }
                         }
+                        OutgoingChunkKind::CompletedSplitHead => {
+                            if let Ok(mut q) = replay_queue.lock() {
+                                q.push_back(None);
+                            }
+                        }
+                        OutgoingChunkKind::BodyOrPassthrough => {}
                     }
                 }
                 out
@@ -4522,28 +4528,34 @@ where
             None => initial.to_vec(),
         };
         if !first.is_empty() {
-            if let OutgoingChunkKind::RequestHead { replayable } =
-                req_boundary.observe_chunk(&first)
-            {
-                let replay_entry = if replayable {
-                    Some(first.clone())
-                } else {
-                    None
-                };
-                if let Ok(mut q) = inflight_reqs.lock() {
-                    q.push_back(replay_entry);
-                }
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                if let Some(wire) =
-                    proactive_presence_header(global_presence_cache(), ztlp_name, now)
-                {
-                    if let Some(rewritten) = attach_attestation_header(&first, &wire) {
-                        first = rewritten;
+            match req_boundary.observe_chunk(&first) {
+                OutgoingChunkKind::RequestHead { replayable } => {
+                    let replay_entry = if replayable {
+                        Some(first.clone())
+                    } else {
+                        None
+                    };
+                    if let Ok(mut q) = inflight_reqs.lock() {
+                        q.push_back(replay_entry);
+                    }
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    if let Some(wire) =
+                        proactive_presence_header(global_presence_cache(), ztlp_name, now)
+                    {
+                        if let Some(rewritten) = attach_attestation_header(&first, &wire) {
+                            first = rewritten;
+                        }
                     }
                 }
+                OutgoingChunkKind::CompletedSplitHead => {
+                    if let Ok(mut q) = inflight_reqs.lock() {
+                        q.push_back(None);
+                    }
+                }
+                OutgoingChunkKind::BodyOrPassthrough => {}
             }
             crate::quic_transport::noise_stream::write_ztlp_frame(&mut q_send, &first)
                 .await
@@ -4606,10 +4618,16 @@ async fn run_bridge_pumps<R, W>(
 {
     use super::presence_retry::{
         attach_attestation_header, global_presence_cache, mint_live_presence_attestation,
-        parse_428_response_head, proactive_presence_header, OutgoingChunkKind,
-        LIVE_PRESENCE_KEY_ID,
+        parse_428_response_head, proactive_presence_header, HttpResponseBoundaryTracker,
+        IncomingResponseKind, OutgoingChunkKind, LIVE_PRESENCE_KEY_ID,
     };
     use std::sync::atomic::Ordering;
+
+    // Serializes new upstream request admission against an in-progress 428
+    // replay so a pipelined request B can never sneak onto the wire between
+    // checking `queue_empty` and replaying request A.
+    let replay_gate = Arc::new(tokio::sync::Mutex::new(()));
+    let replay_gate_up = replay_gate.clone();
 
     let q_send = Arc::new(tokio::sync::Mutex::new(q_send));
     let q_send_up = q_send.clone();
@@ -4637,25 +4655,35 @@ async fn run_bridge_pumps<R, W>(
                     if out.is_empty() {
                         continue;
                     }
-                    if let OutgoingChunkKind::RequestHead { replayable } =
-                        req_boundary.observe_chunk(&out)
-                    {
-                        retried_up.store(false, Ordering::SeqCst);
-                        let replay_entry = if replayable { Some(out.clone()) } else { None };
-                        if let Ok(mut q) = replay_up.lock() {
-                            q.push_back(replay_entry);
-                        }
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        if let Some(wire) =
-                            proactive_presence_header(global_presence_cache(), &ztlp_name_up, now)
-                        {
-                            if let Some(rewritten) = attach_attestation_header(&out, &wire) {
-                                out = rewritten;
+                    let _gate = replay_gate_up.lock().await;
+                    match req_boundary.observe_chunk(&out) {
+                        OutgoingChunkKind::RequestHead { replayable } => {
+                            retried_up.store(false, Ordering::SeqCst);
+                            let replay_entry = if replayable { Some(out.clone()) } else { None };
+                            if let Ok(mut q) = replay_up.lock() {
+                                q.push_back(replay_entry);
+                            }
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            if let Some(wire) = proactive_presence_header(
+                                global_presence_cache(),
+                                &ztlp_name_up,
+                                now,
+                            ) {
+                                if let Some(rewritten) = attach_attestation_header(&out, &wire) {
+                                    out = rewritten;
+                                }
                             }
                         }
+                        OutgoingChunkKind::CompletedSplitHead => {
+                            retried_up.store(false, Ordering::SeqCst);
+                            if let Ok(mut q) = replay_up.lock() {
+                                q.push_back(None);
+                            }
+                        }
+                        OutgoingChunkKind::BodyOrPassthrough => {}
                     }
                     // A frame is capped at u16::MAX; stamping adds ~24 bytes,
                     // so split rather than fail on a full-size read.
@@ -4699,6 +4727,9 @@ async fn run_bridge_pumps<R, W>(
     let pump_down = tokio::spawn(async move {
         use tokio::io::AsyncWriteExt;
 
+        const DRAIN_428_TIMEOUT: Duration = Duration::from_secs(5);
+        let mut resp_boundary = HttpResponseBoundaryTracker::new();
+
         let (mut q_recv, mut pending_first): (quinn::RecvStream, Option<Vec<u8>>) = match down {
             BridgeDown::Stream(q_recv) => (q_recv, None),
             BridgeDown::First(first) => {
@@ -4713,10 +4744,8 @@ async fn run_bridge_pumps<R, W>(
             }
         };
 
-        const MAX_428_HEAD_BYTES: usize = 16 * 1024;
-
         loop {
-            let mut payload = match pending_first.take() {
+            let raw_payload = match pending_first.take() {
                 Some(p) => p,
                 None => {
                     match crate::quic_transport::noise_stream::read_ztlp_frame(&mut q_recv).await {
@@ -4726,144 +4755,170 @@ async fn run_bridge_pumps<R, W>(
                 }
             };
 
-            let starts_http_resp =
-                payload.starts_with(b"HTTP/1.1 ") || payload.starts_with(b"HTTP/1.0 ");
-            let is_1xx = starts_http_resp && payload.get(9) == Some(&b'1');
-            let is_428_start =
-                payload.starts_with(b"HTTP/1.1 428 ") || payload.starts_with(b"HTTP/1.0 428 ");
+            let front_is_head = inflight_reqs
+                .lock()
+                .ok()
+                .and_then(|q| {
+                    q.front()
+                        .and_then(|opt| opt.as_ref())
+                        .map(|req| req.starts_with(b"HEAD "))
+                })
+                .unwrap_or(false);
 
-            if starts_http_resp && !is_1xx && !is_428_start {
-                if let Ok(mut q) = inflight_reqs.lock() {
-                    q.pop_front();
-                }
-                if local_write.write_all(&payload).await.is_err() {
-                    break;
-                }
-                continue;
-            }
+            let (resp_kind, assembled) = resp_boundary.observe_frame(&raw_payload, front_is_head);
+            let payload = match assembled {
+                Some(v) if v.is_empty() => continue,
+                Some(v) => v,
+                None => raw_payload,
+            };
 
-            if is_428_start {
-                // Buffer split 428 response headers across multiple ZTLP frames
-                // until `\r\n\r\n` arrives (bounded to MAX_428_HEAD_BYTES).
-                while !payload.windows(4).any(|w| w == b"\r\n\r\n")
-                    && payload.len() < MAX_428_HEAD_BYTES
-                {
-                    match crate::quic_transport::noise_stream::read_ztlp_frame(&mut q_recv).await {
-                        Ok(more) => payload.extend_from_slice(&more),
-                        Err(_) => break,
-                    }
-                }
-
-                // Pop the matching FIFO request slot and only retry when no
-                // pipelined request is queued behind it.
-                let (saved_req, queue_empty) = match inflight_reqs.lock() {
-                    Ok(mut q) => {
-                        let req = q.pop_front().flatten();
-                        (req, q.is_empty())
-                    }
-                    Err(_) => (None, false),
-                };
-
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-
-                let maybe_428 = if queue_empty && !retried_this_req.load(Ordering::SeqCst) {
-                    parse_428_response_head(&payload, &ztlp_name, now)
-                } else {
-                    None
-                };
-
-                if let (Some(parsed), Some(saved_req)) = (maybe_428, saved_req) {
-                    retried_this_req.store(true, Ordering::SeqCst);
-                    // RFC 9110 §9.3.2: responses to HEAD never carry a body even
-                    // when Content-Length is non-zero.
-                    let expected_body_len = if saved_req.starts_with(b"HEAD ") {
-                        0
-                    } else {
-                        parsed.content_length
-                    };
-                    let mut buffered_428 = payload;
-                    let mut drained_ok = true;
-                    while buffered_428.len().saturating_sub(parsed.head_end) < expected_body_len {
-                        match crate::quic_transport::noise_stream::read_ztlp_frame(&mut q_recv)
-                            .await
-                        {
-                            Ok(more) => buffered_428.extend_from_slice(&more),
-                            Err(_) => {
-                                drained_ok = false;
-                                break;
-                            }
-                        }
-                    }
-
-                    // Only auto-retry if the stream is cleanly aligned at the end of the 428 body.
-                    let body_len = buffered_428.len().saturating_sub(parsed.head_end);
-                    if drained_ok && body_len == expected_body_len {
-                        let ident_clone = identity.clone();
-                        let svc_clone = ztlp_name.clone();
-                        let att_res = tokio::task::spawn_blocking(move || {
-                            mint_live_presence_attestation(&ident_clone, &svc_clone, now)
-                        })
-                        .await;
-
-                        if let Ok(Ok(att)) = att_res {
-                            let wire = att.to_wire();
-                            global_presence_cache().insert_with_policy(
-                                &ztlp_name,
-                                LIVE_PRESENCE_KEY_ID,
-                                att.clone(),
-                                att.assurance,
-                                now,
-                            );
-                            if let Some(retried_req) = attach_attestation_header(&saved_req, &wire)
-                            {
-                                let mut send_ok = true;
-                                {
-                                    let mut send_guard = q_send.lock().await;
-                                    for part in retried_req.chunks(60_000) {
-                                        if crate::quic_transport::noise_stream::write_ztlp_frame(
-                                            &mut send_guard,
-                                            part,
-                                        )
-                                        .await
-                                        .is_err()
-                                        {
-                                            send_ok = false;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if send_ok {
-                                    if let Ok(mut q) = inflight_reqs.lock() {
-                                        q.push_front(None);
-                                    }
-                                    info!(
-                                        "HW-5: replayed {} request after hardware presence verification",
-                                        ztlp_name
-                                    );
-                                    continue;
-                                }
-                            }
-                        } else {
-                            debug!(
-                                "HW-5: hardware presence verification did not succeed for {}; forwarding 428",
-                                ztlp_name
-                            );
-                        }
-                    }
-
-                    // Presence failed/cancelled or stream misaligned: deliver complete 428 to client.
-                    if local_write.write_all(&buffered_428).await.is_err() {
+            match resp_kind {
+                IncomingResponseKind::BodyOrPassthrough => {
+                    if local_write.write_all(&payload).await.is_err() {
                         break;
                     }
                     continue;
                 }
-            }
+                IncomingResponseKind::Non428ResponseHead => {
+                    if let Ok(mut q) = inflight_reqs.lock() {
+                        q.pop_front();
+                    }
+                    if local_write.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                IncomingResponseKind::Challenge428Head => {
+                    // Hold `replay_gate` across FIFO check -> presence -> replay
+                    // write so `pump_up` cannot admit a pipelined request B while
+                    // we decide whether to replay request A.
+                    let _gate = replay_gate.lock().await;
+                    let (saved_req, queue_empty) = match inflight_reqs.lock() {
+                        Ok(mut q) => {
+                            let req = q.pop_front().flatten();
+                            (req, q.is_empty())
+                        }
+                        Err(_) => (None, false),
+                    };
 
-            if local_write.write_all(&payload).await.is_err() {
-                break;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+
+                    let maybe_428 = if queue_empty && !retried_this_req.load(Ordering::SeqCst) {
+                        parse_428_response_head(&payload, &ztlp_name, now)
+                    } else {
+                        None
+                    };
+
+                    if let (Some(parsed), Some(saved_req)) = (maybe_428, saved_req) {
+                        retried_this_req.store(true, Ordering::SeqCst);
+                        // RFC 9110 §9.3.2: responses to HEAD never carry a body even
+                        // when Content-Length is non-zero.
+                        let expected_body_len = if saved_req.starts_with(b"HEAD ") {
+                            0
+                        } else {
+                            parsed.content_length
+                        };
+                        let mut buffered_428 = payload;
+                        let mut drained_ok = true;
+                        let drain_deadline = tokio::time::Instant::now() + DRAIN_428_TIMEOUT;
+                        while buffered_428.len().saturating_sub(parsed.head_end) < expected_body_len
+                        {
+                            let remaining_time = drain_deadline
+                                .saturating_duration_since(tokio::time::Instant::now());
+                            if remaining_time.is_zero() {
+                                drained_ok = false;
+                                break;
+                            }
+                            match tokio::time::timeout(
+                                remaining_time,
+                                crate::quic_transport::noise_stream::read_ztlp_frame(&mut q_recv),
+                            )
+                            .await
+                            {
+                                Ok(Ok(more)) => buffered_428.extend_from_slice(&more),
+                                Ok(Err(_)) | Err(_) => {
+                                    drained_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+
+                        // Only auto-retry if the stream is cleanly aligned at the end of the 428 body.
+                        let body_len = buffered_428.len().saturating_sub(parsed.head_end);
+                        if drained_ok && body_len == expected_body_len {
+                            let ident_clone = identity.clone();
+                            let svc_clone = ztlp_name.clone();
+                            let att_res = tokio::task::spawn_blocking(move || {
+                                mint_live_presence_attestation(&ident_clone, &svc_clone, now)
+                            })
+                            .await;
+
+                            if let Ok(Ok(att)) = att_res {
+                                let wire = att.to_wire();
+                                global_presence_cache().insert_with_policy(
+                                    &ztlp_name,
+                                    LIVE_PRESENCE_KEY_ID,
+                                    att.clone(),
+                                    att.assurance,
+                                    now,
+                                );
+                                if let Some(retried_req) =
+                                    attach_attestation_header(&saved_req, &wire)
+                                {
+                                    let mut send_ok = true;
+                                    {
+                                        let mut send_guard = q_send.lock().await;
+                                        for part in retried_req.chunks(60_000) {
+                                            if crate::quic_transport::noise_stream::write_ztlp_frame(
+                                                &mut send_guard,
+                                                part,
+                                            )
+                                            .await
+                                            .is_err()
+                                            {
+                                                send_ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if send_ok {
+                                        resp_boundary.reset_after_drained_428();
+                                        if let Ok(mut q) = inflight_reqs.lock() {
+                                            q.push_front(None);
+                                        }
+                                        info!(
+                                            "HW-5: replayed {} request after hardware presence verification",
+                                            ztlp_name
+                                        );
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                debug!(
+                                    "HW-5: hardware presence verification did not succeed for {}; forwarding 428",
+                                    ztlp_name
+                                );
+                            }
+                        }
+
+                        // Deliver buffered 428 to client. If the drain timed out
+                        // or errored, stop the stream so we never leave a
+                        // desynchronized keep-alive connection open.
+                        let _ = local_write.write_all(&buffered_428).await;
+                        if !drained_ok || body_len != expected_body_len {
+                            break;
+                        }
+                        resp_boundary.reset_after_drained_428();
+                        continue;
+                    }
+
+                    if local_write.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
         let _ = local_write.shutdown().await;

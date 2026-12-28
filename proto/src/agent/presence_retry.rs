@@ -179,6 +179,20 @@ pub enum OutgoingChunkKind {
     },
 }
 
+/// RFC 9112 chunked transfer-coding parser state for `HttpRequestBoundaryTracker`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChunkedState {
+    /// Reading `<hex-size>[;ext]\r\n`.
+    SizeLine(Vec<u8>),
+    /// Skipping `remaining` bytes of chunk payload.
+    Data(usize),
+    /// Skipping the 2-byte `\r\n` after a chunk's payload (`1` or `2` bytes left).
+    DataCrlf(usize),
+    /// Reading optional trailer headers after the `0\r\n` terminator until
+    /// an empty line (`\r\n`). `at_line_start` is true right after a `\r\n`.
+    Trailers { at_line_start: bool, prev_cr: bool },
+}
+
 /// Tracks HTTP/1.1 request-body framing on a single client->tunnel stream so
 /// proactive presence header injection only occurs at true request boundaries
 /// and resumes cleanly after `Content-Length` or `Transfer-Encoding: chunked`
@@ -186,14 +200,15 @@ pub enum OutgoingChunkKind {
 #[derive(Debug, Default)]
 pub struct HttpRequestBoundaryTracker {
     remaining_body: usize,
-    in_chunked_body: bool,
-    chunked_tail: Vec<u8>,
-    in_split_head: bool,
-    head_tail: Vec<u8>,
+    chunked: Option<ChunkedState>,
+    split_head_buf: Option<Vec<u8>>,
     passthrough_forever: bool,
 }
 
 impl HttpRequestBoundaryTracker {
+    const MAX_SPLIT_HEAD_BYTES: usize = 16 * 1024;
+    const MAX_CHUNK_LINE_BYTES: usize = 1024;
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -208,21 +223,163 @@ impl HttpRequestBoundaryTracker {
             || chunk.starts_with(b"PATCH ")
     }
 
-    fn scan_chunked_end(&mut self, bytes: &[u8]) -> bool {
-        let mut combined = Vec::with_capacity(self.chunked_tail.len() + bytes.len());
-        combined.extend_from_slice(&self.chunked_tail);
-        combined.extend_from_slice(bytes);
-        let ended = combined == b"0\r\n\r\n"
-            || combined.ends_with(b"\r\n0\r\n\r\n")
-            || combined.windows(7).any(|w| w == b"\r\n0\r\n\r\n");
-        if ended {
-            self.chunked_tail.clear();
-            self.in_chunked_body = false;
-            true
-        } else {
-            let keep = combined.len().min(6);
-            self.chunked_tail = combined[combined.len() - keep..].to_vec();
-            false
+    /// Advance the RFC 9112 chunked decoder across `bytes`. Returns the number
+    /// of bytes consumed before the chunked body ended (or `bytes.len()` if
+    /// still inside the chunked body). Sets `passthrough_forever` on malformed
+    /// chunk framing.
+    fn advance_chunked(&mut self, bytes: &[u8]) -> usize {
+        let mut i = 0;
+        while i < bytes.len() {
+            let Some(state) = self.chunked.take() else {
+                break;
+            };
+            match state {
+                ChunkedState::SizeLine(mut line) => {
+                    while i < bytes.len() {
+                        line.push(bytes[i]);
+                        i += 1;
+                        if line.ends_with(b"\r\n") {
+                            let raw = &line[..line.len() - 2];
+                            let size_part = match raw.iter().position(|b| *b == b';') {
+                                Some(semi) => &raw[..semi],
+                                None => raw,
+                            };
+                            let size_str = match std::str::from_utf8(size_part) {
+                                Ok(s) => s.trim(),
+                                Err(_) => {
+                                    self.passthrough_forever = true;
+                                    return bytes.len();
+                                }
+                            };
+                            let Ok(size) = usize::from_str_radix(size_str, 16) else {
+                                self.passthrough_forever = true;
+                                return bytes.len();
+                            };
+                            if size == 0 {
+                                self.chunked = Some(ChunkedState::Trailers {
+                                    at_line_start: true,
+                                    prev_cr: false,
+                                });
+                            } else {
+                                self.chunked = Some(ChunkedState::Data(size));
+                            }
+                            break;
+                        }
+                        if line.len() > Self::MAX_CHUNK_LINE_BYTES {
+                            self.passthrough_forever = true;
+                            return bytes.len();
+                        }
+                    }
+                    if self.chunked.is_none() {
+                        self.chunked = Some(ChunkedState::SizeLine(line));
+                    }
+                }
+                ChunkedState::Data(rem) => {
+                    let avail = bytes.len() - i;
+                    if avail < rem {
+                        self.chunked = Some(ChunkedState::Data(rem - avail));
+                        return bytes.len();
+                    }
+                    i += rem;
+                    self.chunked = Some(ChunkedState::DataCrlf(2));
+                }
+                ChunkedState::DataCrlf(rem) => {
+                    let avail = bytes.len() - i;
+                    if avail < rem {
+                        self.chunked = Some(ChunkedState::DataCrlf(rem - avail));
+                        return bytes.len();
+                    }
+                    i += rem;
+                    self.chunked = Some(ChunkedState::SizeLine(Vec::new()));
+                }
+                ChunkedState::Trailers {
+                    mut at_line_start,
+                    mut prev_cr,
+                } => {
+                    let mut done = false;
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        i += 1;
+                        if prev_cr && b == b'\n' {
+                            if at_line_start {
+                                // Empty line (`\r\n`) terminates trailers & chunked body.
+                                done = true;
+                                break;
+                            }
+                            at_line_start = true;
+                            prev_cr = false;
+                        } else if b == b'\r' {
+                            prev_cr = true;
+                        } else {
+                            at_line_start = false;
+                            prev_cr = false;
+                        }
+                    }
+                    if !done {
+                        self.chunked = Some(ChunkedState::Trailers {
+                            at_line_start,
+                            prev_cr,
+                        });
+                    }
+                }
+            }
+        }
+        i
+    }
+
+    /// Parse framing headers (`Content-Length`, `Transfer-Encoding: chunked`,
+    /// `Upgrade`) from a complete header block and apply any trailing body
+    /// bytes already present in the same chunk.
+    fn apply_request_head_framing(&mut self, head_bytes: &[u8], trailing: &[u8]) {
+        let head_str = match std::str::from_utf8(head_bytes) {
+            Ok(s) => s,
+            Err(_) => {
+                self.passthrough_forever = true;
+                return;
+            }
+        };
+
+        let mut content_length: usize = 0;
+        let mut bad_content_length = false;
+        let mut is_chunked = false;
+        let mut is_upgrade = false;
+        for line in head_str.split("\r\n").skip(1) {
+            if let Some((name, value)) = line.split_once(':') {
+                let name = name.trim();
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("content-length") {
+                    if let Ok(len) = value.parse::<usize>() {
+                        content_length = len;
+                    } else {
+                        bad_content_length = true;
+                    }
+                } else if name.eq_ignore_ascii_case("transfer-encoding")
+                    && value.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                } else if name.eq_ignore_ascii_case("upgrade") {
+                    is_upgrade = true;
+                }
+            }
+        }
+
+        if is_upgrade || bad_content_length {
+            self.passthrough_forever = true;
+        } else if is_chunked {
+            self.chunked = Some(ChunkedState::SizeLine(Vec::new()));
+            if !trailing.is_empty() {
+                let consumed = self.advance_chunked(trailing);
+                if consumed < trailing.len() {
+                    // Coalesced next request in same chunk; fail closed to passthrough.
+                    self.passthrough_forever = true;
+                }
+            }
+        } else if content_length > 0 {
+            if trailing.len() > content_length {
+                self.passthrough_forever = true;
+            } else {
+                self.remaining_body = content_length - trailing.len();
+            }
         }
     }
 
@@ -232,28 +389,36 @@ impl HttpRequestBoundaryTracker {
         if self.passthrough_forever {
             return OutgoingChunkKind::BodyOrPassthrough;
         }
-        if self.in_split_head {
-            let mut combined = Vec::with_capacity(self.head_tail.len() + chunk.len());
-            combined.extend_from_slice(&self.head_tail);
-            combined.extend_from_slice(chunk);
-            if combined.windows(4).any(|w| w == b"\r\n\r\n") {
-                self.in_split_head = false;
-                self.head_tail.clear();
+        if let Some(mut buf) = self.split_head_buf.take() {
+            if buf.len().saturating_add(chunk.len()) > Self::MAX_SPLIT_HEAD_BYTES {
+                self.passthrough_forever = true;
+                return OutgoingChunkKind::BodyOrPassthrough;
+            }
+            buf.extend_from_slice(chunk);
+            if let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4) {
+                let head_bytes = buf[..head_end].to_vec();
+                let trailing = buf[head_end..].to_vec();
+                self.apply_request_head_framing(&head_bytes, &trailing);
             } else {
-                let keep = combined.len().min(3);
-                self.head_tail = combined[combined.len() - keep..].to_vec();
+                self.split_head_buf = Some(buf);
             }
             return OutgoingChunkKind::BodyOrPassthrough;
         }
-        if self.in_chunked_body {
-            self.scan_chunked_end(chunk);
+        if self.chunked.is_some() {
+            let consumed = self.advance_chunked(chunk);
+            if consumed < chunk.len() {
+                // Coalesced next request after chunked terminator in the same read.
+                self.passthrough_forever = true;
+            }
             return OutgoingChunkKind::BodyOrPassthrough;
         }
         if self.remaining_body > 0 {
             if chunk.len() <= self.remaining_body {
                 self.remaining_body -= chunk.len();
             } else {
+                // Coalesced next request after Content-Length body in the same read.
                 self.remaining_body = 0;
+                self.passthrough_forever = true;
             }
             return OutgoingChunkKind::BodyOrPassthrough;
         }
@@ -269,56 +434,17 @@ impl HttpRequestBoundaryTracker {
             .position(|w| w == b"\r\n\r\n")
             .map(|p| p + 4)
         else {
-            // Split plain-HTTP request head: pass through this head, then resume
-            // boundary detection on the next keep-alive request once CRLFCRLF lands.
-            self.in_split_head = true;
-            let keep = chunk.len().min(3);
-            self.head_tail = chunk[chunk.len() - keep..].to_vec();
+            // Split plain-HTTP request head: buffer until CRLFCRLF so we parse
+            // its Content-Length / Transfer-Encoding before resuming.
+            if chunk.len() > Self::MAX_SPLIT_HEAD_BYTES {
+                self.passthrough_forever = true;
+            } else {
+                self.split_head_buf = Some(chunk.to_vec());
+            }
             return OutgoingChunkKind::BodyOrPassthrough;
         };
 
-        let head_str = match std::str::from_utf8(&chunk[..head_end]) {
-            Ok(s) => s,
-            Err(_) => {
-                self.passthrough_forever = true;
-                return OutgoingChunkKind::BodyOrPassthrough;
-            }
-        };
-
-        let mut content_length: usize = 0;
-        let mut is_chunked = false;
-        let mut is_upgrade = false;
-        for line in head_str.split("\r\n").skip(1) {
-            if let Some((name, value)) = line.split_once(':') {
-                let name = name.trim();
-                let value = value.trim();
-                if name.eq_ignore_ascii_case("content-length") {
-                    if let Ok(len) = value.parse::<usize>() {
-                        content_length = len;
-                    }
-                } else if name.eq_ignore_ascii_case("transfer-encoding")
-                    && value.to_ascii_lowercase().contains("chunked")
-                {
-                    is_chunked = true;
-                } else if name.eq_ignore_ascii_case("upgrade") {
-                    is_upgrade = true;
-                }
-            }
-        }
-
-        if is_upgrade {
-            self.passthrough_forever = true;
-        } else if is_chunked {
-            self.in_chunked_body = true;
-            self.chunked_tail.clear();
-            let trailing = &chunk[head_end..];
-            if !trailing.is_empty() {
-                self.scan_chunked_end(trailing);
-            }
-        } else if content_length > 0 {
-            let body_in_chunk = chunk.len().saturating_sub(head_end);
-            self.remaining_body = content_length.saturating_sub(body_in_chunk);
-        }
+        self.apply_request_head_framing(&chunk[..head_end], &chunk[head_end..]);
 
         OutgoingChunkKind::RequestHead {
             replayable: is_replayable_http_request(chunk),
@@ -937,38 +1063,65 @@ mod tests {
             "next request after Content-Length body completes must be detected"
         );
 
-        // Chunked upload resumes request detection on next keep-alive request
+        // Chunked upload whose data literally contains `\r\n0\r\n\r\n` must NOT end early
         assert_eq!(
             tracker.observe_chunk(
                 b"POST /stream HTTP/1.1\r\nHost: whoami.example.ztlp\r\nTransfer-Encoding: chunked\r\n\r\n"
             ),
             OutgoingChunkKind::RequestHead { replayable: false }
         );
+        // Chunk 1: 9 bytes containing `\r\n0\r\n\r\n` inside the payload
         assert_eq!(
-            tracker.observe_chunk(b"4\r\ndata\r\n0\r\n\r\n"),
+            tracker.observe_chunk(b"9\r\nAB\r\n0\r\n\r\n\r\n"),
+            OutgoingChunkKind::BodyOrPassthrough
+        );
+        // Chunk 2: payload looks like a fake GET request — must still be body!
+        let fake_get = b"GET /fake HTTP/1.1\r\nHost: x\r\n\r\n";
+        let chunk2 = format!("{:x}\r\n", fake_get.len());
+        assert_eq!(
+            tracker.observe_chunk(chunk2.as_bytes()),
+            OutgoingChunkKind::BodyOrPassthrough
+        );
+        assert_eq!(
+            tracker.observe_chunk(fake_get),
+            OutgoingChunkKind::BodyOrPassthrough,
+            "chunked payload containing fake GET must not be treated as a request head"
+        );
+        assert_eq!(
+            tracker.observe_chunk(b"\r\n0\r\n\r\n"),
             OutgoingChunkKind::BodyOrPassthrough
         );
         assert_eq!(
             tracker
                 .observe_chunk(b"GET /after-chunked HTTP/1.1\r\nHost: whoami.example.ztlp\r\n\r\n"),
             OutgoingChunkKind::RequestHead { replayable: true },
-            "request detection must resume after chunked upload completes"
+            "request detection must resume after real chunked terminator completes"
         );
 
-        // Split plain-HTTP head resumes request detection on next keep-alive request
+        // Split plain-HTTP POST head parses Content-Length before resuming
+        let split_body = b"POST /fake HTTP/1.1\r\nHost: x\r\n\r\n";
         assert_eq!(
-            tracker.observe_chunk(b"GET /split HTTP/1.1\r\nHost: whoami."),
+            tracker.observe_chunk(b"POST /split HTTP/1.1\r\nHost: whoami."),
+            OutgoingChunkKind::BodyOrPassthrough
+        );
+        let split_rest = format!(
+            "example.ztlp\r\nContent-Length: {}\r\n\r\n",
+            split_body.len()
+        );
+        assert_eq!(
+            tracker.observe_chunk(split_rest.as_bytes()),
             OutgoingChunkKind::BodyOrPassthrough
         );
         assert_eq!(
-            tracker.observe_chunk(b"example.ztlp\r\n\r\n"),
-            OutgoingChunkKind::BodyOrPassthrough
+            tracker.observe_chunk(split_body),
+            OutgoingChunkKind::BodyOrPassthrough,
+            "body of a split-head POST must not be mistaken for a request head"
         );
         assert_eq!(
             tracker
                 .observe_chunk(b"GET /after-split HTTP/1.1\r\nHost: whoami.example.ztlp\r\n\r\n"),
             OutgoingChunkKind::RequestHead { replayable: true },
-            "request detection must resume after split head completes"
+            "request detection must resume after split-head POST body completes"
         );
     }
 

@@ -4368,6 +4368,7 @@ where
 /// stream is on a connection that already existed, the first exchange is
 /// watched (`reconnect::first_exchange`) and the request is carried on a
 /// connection from `redial` if that one turns out to be dead.
+#[allow(clippy::too_many_arguments)]
 async fn bridge_tunnel<S>(
     stream: S,
     tunnel: DialedTunnel,
@@ -4376,10 +4377,16 @@ async fn bridge_tunnel<S>(
     port: u16,
     tls_terminated: bool,
     redial: Option<RedialFn>,
+    identity: &NodeIdentity,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    use super::presence_retry::{
+        attach_attestation_header, global_presence_cache, is_replayable_http_request,
+        proactive_presence_header,
+    };
+
     let DialedTunnel {
         _conn,
         mut q_send,
@@ -4388,6 +4395,13 @@ where
         reused,
         _keep,
     } = tunnel;
+
+    // Track the latest replayable HTTP request head so `pump_down` can
+    // automatically replay it with `X-ZTLP-Presence-Attestation` on HTTP 428.
+    let last_replayable_req: Arc<std::sync::Mutex<Option<Vec<u8>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let retried_this_req: Arc<std::sync::atomic::AtomicBool> =
+        Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     // The splash gate may already have read the first request head; it must
     // be stamped like everything after it.
@@ -4409,12 +4423,44 @@ where
             cap: super::reconnect::REPLAY_CAP,
             eof_ends: false,
         };
+        let ztlp_name_for_stamp = ztlp_name.to_string();
+        let replay_slot = last_replayable_req.clone();
         let outcome = {
-            let mut stamp = |chunk: Option<&[u8]>| match (stamper.as_mut(), chunk) {
-                (Some(st), Some(bytes)) => st.feed(bytes),
-                (Some(st), None) => st.finish(),
-                (None, Some(bytes)) => bytes.to_vec(),
-                (None, None) => Vec::new(),
+            let mut stamp = |chunk: Option<&[u8]>| {
+                let mut out = match (stamper.as_mut(), chunk) {
+                    (Some(st), Some(bytes)) => st.feed(bytes),
+                    (Some(st), None) => st.finish(),
+                    (None, Some(bytes)) => bytes.to_vec(),
+                    (None, None) => Vec::new(),
+                };
+                if !out.is_empty() {
+                    if is_replayable_http_request(&out) {
+                        if let Ok(mut g) = replay_slot.lock() {
+                            *g = Some(out.clone());
+                        }
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        if let Some(wire) = proactive_presence_header(
+                            global_presence_cache(),
+                            &ztlp_name_for_stamp,
+                            now,
+                        ) {
+                            if let Some(rewritten) = attach_attestation_header(&out, &wire) {
+                                out = rewritten;
+                            }
+                        }
+                    } else if out.starts_with(b"POST ")
+                        || out.starts_with(b"PUT ")
+                        || out.starts_with(b"PATCH ")
+                    {
+                        if let Ok(mut g) = replay_slot.lock() {
+                            *g = None;
+                        }
+                    }
+                }
+                out
             };
             let again = |dead: super::reconnect::Dead| async move {
                 // A failed stream says nothing about the connection's other
@@ -4461,6 +4507,10 @@ where
             BridgeDown::First(handoff.first),
             stamper,
             handoff.client_eof,
+            ztlp_name.to_string(),
+            identity.clone(),
+            last_replayable_req,
+            retried_this_req,
         )
         .await;
         debug!("tunnel closed: {} (session {})", ztlp_name, session_id);
@@ -4468,11 +4518,27 @@ where
     }
 
     if !initial.is_empty() {
-        let first = match stamper.as_mut() {
+        let mut first = match stamper.as_mut() {
             Some(st) => st.feed(initial),
             None => initial.to_vec(),
         };
         if !first.is_empty() {
+            if is_replayable_http_request(&first) {
+                if let Ok(mut g) = last_replayable_req.lock() {
+                    *g = Some(first.clone());
+                }
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                if let Some(wire) =
+                    proactive_presence_header(global_presence_cache(), ztlp_name, now)
+                {
+                    if let Some(rewritten) = attach_attestation_header(&first, &wire) {
+                        first = rewritten;
+                    }
+                }
+            }
             crate::quic_transport::noise_stream::write_ztlp_frame(&mut q_send, &first)
                 .await
                 .map_err(|e| format!("failed to forward request head: {}", e))?;
@@ -4491,6 +4557,10 @@ where
         BridgeDown::Stream(q_recv),
         stamper,
         false,
+        ztlp_name.to_string(),
+        identity.clone(),
+        last_replayable_req,
+        retried_this_req,
     )
     .await;
 
@@ -4510,17 +4580,35 @@ enum BridgeDown {
 
 /// The two pumps of [`bridge_tunnel`], until both ended. `client_eof` =
 /// the client already closed its sending side and the stream was finished.
+#[allow(clippy::too_many_arguments)]
 async fn run_bridge_pumps<R, W>(
     mut local_read: R,
     mut local_write: W,
-    mut q_send: quinn::SendStream,
+    q_send: quinn::SendStream,
     down: BridgeDown,
     mut stamper: Option<super::forwarded_proto::ForwardedProtoStamper>,
     client_eof: bool,
+    ztlp_name: String,
+    identity: NodeIdentity,
+    last_replayable_req: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    retried_this_req: Arc<std::sync::atomic::AtomicBool>,
 ) where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    use super::presence_retry::{
+        attach_attestation_header, global_presence_cache, is_replayable_http_request,
+        mint_live_presence_attestation, parse_428_response_head, proactive_presence_header,
+        LIVE_PRESENCE_KEY_ID,
+    };
+    use std::sync::atomic::Ordering;
+
+    let q_send = Arc::new(tokio::sync::Mutex::new(q_send));
+    let q_send_up = q_send.clone();
+    let ztlp_name_up = ztlp_name.clone();
+    let replay_up = last_replayable_req.clone();
+    let retried_up = retried_this_req.clone();
+
     let pump_up = tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
         if client_eof {
@@ -4534,23 +4622,54 @@ async fn run_bridge_pumps<R, W>(
                     // Stamp request heads on TLS-terminated connections. The
                     // stamper may hold a partial head (empty output): that is
                     // not EOF, just read more.
-                    let out = match stamper.as_mut() {
+                    let mut out = match stamper.as_mut() {
                         Some(st) => st.feed(&buf[..n]),
                         None => buf[..n].to_vec(),
                     };
                     if out.is_empty() {
                         continue;
                     }
+                    if is_replayable_http_request(&out) {
+                        retried_up.store(false, Ordering::SeqCst);
+                        if let Ok(mut g) = replay_up.lock() {
+                            *g = Some(out.clone());
+                        }
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        if let Some(wire) =
+                            proactive_presence_header(global_presence_cache(), &ztlp_name_up, now)
+                        {
+                            if let Some(rewritten) = attach_attestation_header(&out, &wire) {
+                                out = rewritten;
+                            }
+                        }
+                    } else if out.starts_with(b"POST ")
+                        || out.starts_with(b"PUT ")
+                        || out.starts_with(b"PATCH ")
+                    {
+                        retried_up.store(false, Ordering::SeqCst);
+                        if let Ok(mut g) = replay_up.lock() {
+                            *g = None;
+                        }
+                    }
                     // A frame is capped at u16::MAX; stamping adds ~24 bytes,
                     // so split rather than fail on a full-size read.
                     let mut failed = false;
-                    for part in out.chunks(60_000) {
-                        if crate::quic_transport::noise_stream::write_ztlp_frame(&mut q_send, part)
+                    {
+                        let mut send_guard = q_send_up.lock().await;
+                        for part in out.chunks(60_000) {
+                            if crate::quic_transport::noise_stream::write_ztlp_frame(
+                                &mut send_guard,
+                                part,
+                            )
                             .await
                             .is_err()
-                        {
-                            failed = true;
-                            break;
+                            {
+                                failed = true;
+                                break;
+                            }
                         }
                     }
                     if failed {
@@ -4564,38 +4683,137 @@ async fn run_bridge_pumps<R, W>(
         if let Some(st) = stamper.as_mut() {
             let rest = st.finish();
             if !rest.is_empty() {
+                let mut send_guard = q_send_up.lock().await;
                 let _ =
-                    crate::quic_transport::noise_stream::write_ztlp_frame(&mut q_send, &rest).await;
+                    crate::quic_transport::noise_stream::write_ztlp_frame(&mut send_guard, &rest)
+                        .await;
             }
         }
-        let _ = q_send.finish();
+        let mut send_guard = q_send_up.lock().await;
+        let _ = send_guard.finish();
     });
 
     let pump_down = tokio::spawn(async move {
         use tokio::io::AsyncWriteExt;
-        let mut q_recv = match down {
-            BridgeDown::Stream(q_recv) => q_recv,
+
+        let (mut q_recv, mut pending_first): (quinn::RecvStream, Option<Vec<u8>>) = match down {
+            BridgeDown::Stream(q_recv) => (q_recv, None),
             BridgeDown::First(first) => {
                 let (q_recv, frame) = first.await;
-                let delivered = match frame {
-                    Ok(payload) => local_write.write_all(&payload).await.is_ok(),
-                    Err(_) => false,
-                };
-                if !delivered {
-                    let _ = local_write.shutdown().await;
-                    return;
-                }
-                q_recv
-            }
-        };
-        loop {
-            match crate::quic_transport::noise_stream::read_ztlp_frame(&mut q_recv).await {
-                Ok(payload) => {
-                    if local_write.write_all(&payload).await.is_err() {
-                        break;
+                match frame {
+                    Ok(payload) => (q_recv, Some(payload)),
+                    Err(_) => {
+                        let _ = local_write.shutdown().await;
+                        return;
                     }
                 }
-                Err(_) => break,
+            }
+        };
+
+        loop {
+            let payload = match pending_first.take() {
+                Some(p) => p,
+                None => {
+                    match crate::quic_transport::noise_stream::read_ztlp_frame(&mut q_recv).await {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    }
+                }
+            };
+
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+
+            let maybe_428 = if !retried_this_req.load(Ordering::SeqCst) {
+                parse_428_response_head(&payload, &ztlp_name, now)
+            } else {
+                None
+            };
+
+            if let Some(parsed) = maybe_428 {
+                let saved_req = last_replayable_req.lock().ok().and_then(|mut g| g.take());
+                if let Some(saved_req) = saved_req {
+                    retried_this_req.store(true, Ordering::SeqCst);
+                    let mut buffered_428 = payload;
+                    let mut drained_ok = true;
+                    while buffered_428.len().saturating_sub(parsed.head_end) < parsed.content_length
+                    {
+                        match crate::quic_transport::noise_stream::read_ztlp_frame(&mut q_recv)
+                            .await
+                        {
+                            Ok(more) => buffered_428.extend_from_slice(&more),
+                            Err(_) => {
+                                drained_ok = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    // Only auto-retry if the stream is cleanly aligned at the end of the 428 body.
+                    let body_len = buffered_428.len().saturating_sub(parsed.head_end);
+                    if drained_ok && body_len == parsed.content_length {
+                        let ident_clone = identity.clone();
+                        let svc_clone = ztlp_name.clone();
+                        let att_res = tokio::task::spawn_blocking(move || {
+                            mint_live_presence_attestation(&ident_clone, &svc_clone, now)
+                        })
+                        .await;
+
+                        if let Ok(Ok(att)) = att_res {
+                            let wire = att.to_wire();
+                            global_presence_cache().insert_with_policy(
+                                &ztlp_name,
+                                LIVE_PRESENCE_KEY_ID,
+                                att.clone(),
+                                att.assurance,
+                                now,
+                            );
+                            if let Some(retried_req) = attach_attestation_header(&saved_req, &wire)
+                            {
+                                let mut send_ok = true;
+                                {
+                                    let mut send_guard = q_send.lock().await;
+                                    for part in retried_req.chunks(60_000) {
+                                        if crate::quic_transport::noise_stream::write_ztlp_frame(
+                                            &mut send_guard,
+                                            part,
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
+                                            send_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if send_ok {
+                                    info!(
+                                        "HW-5: replayed {} request after hardware presence verification",
+                                        ztlp_name
+                                    );
+                                    continue;
+                                }
+                            }
+                        } else {
+                            debug!(
+                                "HW-5: hardware presence verification did not succeed for {}; forwarding 428",
+                                ztlp_name
+                            );
+                        }
+                    }
+
+                    // Presence failed/cancelled or stream misaligned: deliver complete 428 to client.
+                    if local_write.write_all(&buffered_428).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            if local_write.write_all(&payload).await.is_err() {
+                break;
             }
         }
         let _ = local_write.shutdown().await;
@@ -4652,7 +4870,17 @@ where
         relay_addr,
         deadline,
     );
-    bridge_tunnel(stream, tunnel, &[], ztlp_name, port, tls_terminated, redial).await
+    bridge_tunnel(
+        stream,
+        tunnel,
+        &[],
+        ztlp_name,
+        port,
+        tls_terminated,
+        redial,
+        identity,
+    )
+    .await
 }
 
 /// The redial for [`bridge_tunnel`]: `None` unless connections are shared.
@@ -4754,6 +4982,7 @@ where
         deadline,
     );
     let name = ztlp_name.to_string();
+    let identity_for_bridge = identity.clone();
     let identity = identity.clone();
     let bind = bind_addr.to_string();
     let ns = ns_server.to_string();
@@ -4792,6 +5021,7 @@ where
                 port,
                 tls_terminated,
                 redial,
+                &identity_for_bridge,
             )
             .await
         }

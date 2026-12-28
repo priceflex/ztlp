@@ -3,12 +3,292 @@
 // ═══════════════════════════════════════════════════════════════════════════
 
 use super::hardware_key::{
-    KeyAssurance, PresenceCache, PresenceChallenge, PresenceInspect, PresenceRetryError,
-    PresenceRetryHandler, ZtlpKeyHandle,
+    AssuranceAttestation, KeyAlgorithm, KeyAssurance, PresenceCache, PresenceChallenge,
+    PresenceInspect, PresenceRetryError, PresenceRetryHandler, ZtlpKeyHandle,
+    PRESENCE_ATTESTATION_HEADER, PRESENCE_REQUIRED_HEADER,
 };
-use std::sync::Arc;
+use crate::identity::NodeIdentity;
+use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, warn};
+
+/// Cache key identifier used by the daemon's live hardware-presence flow.
+pub const LIVE_PRESENCE_KEY_ID: &str = "live-hardware-presence";
+
+/// Maximum 428 response body size (bytes) that `pump_down` will drain in order
+/// to keep an HTTP/1.1 keep-alive stream aligned for an automatic retry.
+pub const MAX_428_DRAIN_BYTES: usize = 256 * 1024;
+
+/// Process-wide cache of verified hardware-presence attestations (default 300s
+/// grace window) shared across all connections in the agent daemon.
+pub fn global_presence_cache() -> &'static Arc<PresenceCache> {
+    static CACHE: OnceLock<Arc<PresenceCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Arc::new(PresenceCache::new()))
+}
+
+/// Look up a fresh cached presence attestation wire value for `target_service`.
+pub fn proactive_presence_header(
+    cache: &PresenceCache,
+    target_service: &str,
+    now_unix: u64,
+) -> Option<String> {
+    cache
+        .get_fresh(
+            target_service,
+            LIVE_PRESENCE_KEY_ID,
+            KeyAssurance::Tpm,
+            now_unix,
+        )
+        .map(|att| att.to_wire())
+}
+
+/// Sign a device-bound [`AssuranceAttestation`] with the tunnel's Ed25519
+/// [`NodeIdentity`] after hardware user-presence has been verified.
+pub fn sign_presence_attestation_with_identity(
+    identity: &NodeIdentity,
+    assurance: KeyAssurance,
+    target_service: &str,
+    now_unix: u64,
+) -> AssuranceAttestation {
+    use rand::RngCore;
+    let mut nonce = vec![0u8; 16];
+    rand::thread_rng().fill_bytes(&mut nonce);
+
+    let device_pubkey = identity.signing_key().verifying_key().to_bytes();
+    let timestamp_unix = now_unix as i64;
+    let payload = AssuranceAttestation::canonical_payload(
+        &device_pubkey,
+        assurance,
+        KeyAlgorithm::Ed25519,
+        timestamp_unix,
+        &nonce,
+        target_service,
+    );
+    let signature = identity.sign(&payload);
+    AssuranceAttestation {
+        device_pubkey,
+        assurance,
+        algorithm: KeyAlgorithm::Ed25519,
+        timestamp_unix,
+        nonce,
+        signature,
+        service: target_service.to_string(),
+    }
+}
+
+/// Perform a real hardware user-presence verification and mint a device-bound
+/// [`AssuranceAttestation`] for `target_service`.
+///
+/// - On macOS: exercises a Secure Enclave `.userPresence` key (`Touch ID` /
+///   Apple Watch / system password). Fails closed on any error or cancellation
+///   (never falls back to software).
+/// - On other platforms: fails closed until a platform hardware-presence
+///   signer is wired.
+pub fn mint_live_presence_attestation(
+    identity: &NodeIdentity,
+    target_service: &str,
+    now_unix: u64,
+) -> Result<AssuranceAttestation, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use super::hardware_key::SecureEnclaveHandle;
+        use rand::RngCore;
+        use std::sync::Mutex;
+
+        static SE_PRESENCE_KEY: OnceLock<Mutex<Option<SecureEnclaveHandle>>> = OnceLock::new();
+        let mutex = SE_PRESENCE_KEY.get_or_init(|| Mutex::new(None));
+        let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let handle = SecureEnclaveHandle::new_with_presence("ztlp.presence.key", true)
+                .map_err(|e| format!("Secure Enclave presence key unavailable: {e}"))?;
+            *guard = Some(handle);
+        }
+
+        let mut challenge_bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut challenge_bytes);
+
+        let handle = guard
+            .as_ref()
+            .ok_or_else(|| "Secure Enclave presence key not initialized".to_string())?;
+        // Trigger real macOS Touch ID / Watch / password sheet in hardware.
+        handle
+            .sign(&challenge_bytes)
+            .map_err(|e| format!("Secure Enclave user presence verification failed: {e}"))?;
+
+        Ok(sign_presence_attestation_with_identity(
+            identity,
+            KeyAssurance::SecureEnclave,
+            target_service,
+            now_unix,
+        ))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (identity, target_service, now_unix);
+        Err("hardware user-presence signing is not available on this platform".to_string())
+    }
+}
+
+/// Attach (or replace) `X-ZTLP-Presence-Attestation` in a raw HTTP/1.x request
+/// head (preserving any trailing bytes after `\r\n\r\n`). Returns `None` if
+/// `request` does not contain a complete HTTP header block.
+pub fn attach_attestation_header(request: &[u8], attestation_wire: &str) -> Option<Vec<u8>> {
+    let head_end = request
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)?;
+    let head = &request[..head_end - 2];
+    let mut out = Vec::with_capacity(request.len() + attestation_wire.len() + 64);
+    let mut pos = 0;
+    while pos < head.len() {
+        let line_end = head[pos..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map(|i| pos + i + 1)
+            .unwrap_or(head.len());
+        let line = &head[pos..line_end];
+        let name_end = line.iter().position(|b| *b == b':').unwrap_or(line.len());
+        let name = line[..name_end]
+            .strip_suffix(b"\r")
+            .unwrap_or(&line[..name_end]);
+        if !name.eq_ignore_ascii_case(PRESENCE_ATTESTATION_HEADER.as_bytes()) {
+            out.extend_from_slice(line);
+        }
+        pos = line_end;
+    }
+    out.extend_from_slice(
+        format!("{PRESENCE_ATTESTATION_HEADER}: {attestation_wire}\r\n\r\n").as_bytes(),
+    );
+    out.extend_from_slice(&request[head_end..]);
+    Some(out)
+}
+
+/// Returns true when `request` is a complete, bodyless, idempotent HTTP/1.x
+/// request head (`GET`, `HEAD`, `OPTIONS`, `DELETE`) that can be safely
+/// replayed on an HTTP `428` challenge.
+pub fn is_replayable_http_request(request: &[u8]) -> bool {
+    let is_safe_method = request.starts_with(b"GET ")
+        || request.starts_with(b"HEAD ")
+        || request.starts_with(b"OPTIONS ")
+        || request.starts_with(b"DELETE ");
+    if !is_safe_method {
+        return false;
+    }
+    let Some(head_end) = request
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+    else {
+        return false;
+    };
+    if request.len() > head_end {
+        return false;
+    }
+    let head_str = match std::str::from_utf8(&request[..head_end]) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    for line in head_str.split("\r\n").skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                if value.trim().parse::<usize>().unwrap_or(1) > 0 {
+                    return false;
+                }
+            }
+            if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Parsed HTTP `428 Precondition Required` presence challenge response head.
+#[derive(Debug, Clone)]
+pub struct Parsed428 {
+    /// Offset of the first response body byte (just past `\r\n\r\n`).
+    pub head_end: usize,
+    /// Exact response body length from `Content-Length`, required so we can
+    /// drain the 428 body cleanly without desynchronising HTTP/1.1 keep-alive.
+    pub content_length: usize,
+}
+
+/// Inspect a downstream frame to see whether it begins an answerable
+/// `HTTP/1.x 428` presence challenge whose body can be cleanly drained.
+pub fn parse_428_response_head(
+    frame: &[u8],
+    target_service: &str,
+    now_unix: u64,
+) -> Option<Parsed428> {
+    if !(frame.starts_with(b"HTTP/1.1 428 ") || frame.starts_with(b"HTTP/1.0 428 ")) {
+        return None;
+    }
+    let head_end = frame
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)?;
+    let head_str = std::str::from_utf8(&frame[..head_end]).ok()?;
+
+    let mut presence_header: Option<&str> = None;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut connection_close = false;
+
+    for line in head_str.split("\r\n").skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case(PRESENCE_REQUIRED_HEADER) {
+                presence_header = Some(value);
+            } else if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.parse::<usize>().ok();
+            } else if name.eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if name.eq_ignore_ascii_case("connection")
+                && value.to_ascii_lowercase().contains("close")
+            {
+                connection_close = true;
+            }
+        }
+    }
+
+    if is_chunked || connection_close {
+        return None;
+    }
+    let content_length = content_length?;
+    if content_length > MAX_428_DRAIN_BYTES {
+        return None;
+    }
+    let header_val = presence_header?;
+
+    // Validate the challenge header using the canonical PresenceChallenge parser
+    // (accepts both `1;service=...;min_assurance=...;expires=...` and
+    // `level=3; reason=presence_required`).
+    let challenge = PresenceChallenge::parse_header_with_fallback(
+        header_val,
+        None,
+        now_unix,
+        Some(target_service),
+    )
+    .ok()?;
+
+    if !challenge.service.is_empty()
+        && !target_service.is_empty()
+        && !challenge.service.eq_ignore_ascii_case(target_service)
+    {
+        return None;
+    }
+
+    Some(Parsed428 {
+        head_end,
+        content_length,
+    })
+}
 
 /// Result of attempting to forward an HTTP request with presence retry.
 #[derive(Debug)]
@@ -387,6 +667,127 @@ mod tests {
         assert!(
             rewritten_str.starts_with("GET /admin HTTP/1.1\r\n"),
             "must preserve request line: {rewritten_str}"
+        );
+    }
+
+    #[test]
+    fn test_parse_428_response_head_accepts_poc_and_canonical_formats() {
+        let now = 1_700_000_000u64;
+        let poc_428 = b"HTTP/1.1 428 Precondition Required\r\n\
+            Content-Type: text/html\r\n\
+            Content-Length: 12\r\n\
+            X-ZTLP-Presence-Required: level=3; reason=presence_required\r\n\r\n\
+            hello world!";
+        let parsed = parse_428_response_head(poc_428, "whoami.example.ztlp", now)
+            .expect("must parse simplified level=3 header");
+        assert_eq!(parsed.content_length, 12);
+        assert_eq!(&poc_428[parsed.head_end..], b"hello world!");
+
+        let canon_428 = format!(
+            "HTTP/1.1 428 Precondition Required\r\n\
+             Content-Length: 5\r\n\
+             X-ZTLP-Presence-Required: 1;service=whoami.example.ztlp;min_assurance=tpm;expires={}\r\n\r\n\
+             hello",
+            now + 60
+        );
+        let parsed2 = parse_428_response_head(canon_428.as_bytes(), "whoami.example.ztlp", now)
+            .expect("must parse canonical v1 header");
+        assert_eq!(parsed2.content_length, 5);
+
+        // Rejects mismatched service
+        assert!(
+            parse_428_response_head(canon_428.as_bytes(), "other.example.ztlp", now).is_none(),
+            "must reject 428 naming another service"
+        );
+
+        // Rejects chunked / missing Content-Length / Connection: close
+        let chunked_428 = b"HTTP/1.1 428 Precondition Required\r\n\
+            Transfer-Encoding: chunked\r\n\
+            X-ZTLP-Presence-Required: level=3; reason=presence_required\r\n\r\n";
+        assert!(parse_428_response_head(chunked_428, "whoami.example.ztlp", now).is_none());
+
+        let close_428 = b"HTTP/1.1 428 Precondition Required\r\n\
+            Content-Length: 0\r\n\
+            Connection: close\r\n\
+            X-ZTLP-Presence-Required: level=3; reason=presence_required\r\n\r\n";
+        assert!(parse_428_response_head(close_428, "whoami.example.ztlp", now).is_none());
+    }
+
+    #[test]
+    fn test_is_replayable_http_request() {
+        assert!(is_replayable_http_request(
+            b"GET /level/3 HTTP/1.1\r\nHost: whoami.example.ztlp\r\n\r\n"
+        ));
+        assert!(!is_replayable_http_request(
+            b"POST /level/3 HTTP/1.1\r\nHost: whoami.example.ztlp\r\nContent-Length: 4\r\n\r\nbody"
+        ));
+        assert!(!is_replayable_http_request(
+            b"GET /level/3 HTTP/1.1\r\nHost: whoami.example.ztlp\r\nContent-Length: 10\r\n\r\n"
+        ));
+        assert!(!is_replayable_http_request(
+            b"GET /level/3 HTTP/1.1\r\nHost: whoami.example.ztlp\r\nTransfer-Encoding: chunked\r\n\r\n"
+        ));
+    }
+
+    #[test]
+    fn test_live_presence_attestation_upgrades_gateway_to_level_3() {
+        use crate::http_injector::{inject_headers, IdentityBundle};
+        let identity = NodeIdentity::generate().unwrap();
+        let peer_pubkey = identity.signing_key().verifying_key().to_bytes();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let att = sign_presence_attestation_with_identity(
+            &identity,
+            KeyAssurance::SecureEnclave,
+            "whoami.example.ztlp",
+            now,
+        );
+        let wire = att.to_wire();
+
+        let cache = PresenceCache::new();
+        cache.insert_with_policy(
+            "whoami.example.ztlp",
+            LIVE_PRESENCE_KEY_ID,
+            att,
+            KeyAssurance::SecureEnclave,
+            now,
+        );
+        let proactive = proactive_presence_header(&cache, "whoami.example.ztlp", now + 5)
+            .expect("cached attestation must be returned proactively");
+        assert_eq!(proactive, wire);
+
+        let raw_req = b"GET /level/3 HTTP/1.1\r\nHost: whoami.example.ztlp\r\n\r\n";
+        let with_att = attach_attestation_header(raw_req, &wire).expect("attach must succeed");
+
+        let bundle = IdentityBundle {
+            owner_email: "alice.users.example.ztlp".to_string(),
+            device_name: "laptop.example.ztlp".to_string(),
+            zone: String::new(),
+            group: String::new(),
+            assurance: "hardware".to_string(),
+            pubkey_fingerprint: hex::encode(peer_pubkey),
+            crypto_suite: Some("hybrid-pq".to_string()),
+            peer_pubkey: Some(peer_pubkey),
+        };
+        let injected = inject_headers(
+            &with_att,
+            &bundle,
+            "whoami",
+            "2026-12-28T01:30:00Z",
+            b"test-secret",
+        )
+        .expect("inject_headers must succeed");
+        let injected_str = String::from_utf8(injected).unwrap();
+        assert!(
+            injected_str.contains("X-ZTLP-Assurance: hardware-presence\r\n"),
+            "gateway must upgrade hardware -> hardware-presence: {injected_str}"
+        );
+        assert!(
+            !injected_str.contains("X-ZTLP-Presence-Attestation"),
+            "gateway must strip client presence header before forwarding: {injected_str}"
         );
     }
 }

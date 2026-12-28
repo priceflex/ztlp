@@ -911,7 +911,7 @@ impl AssuranceAttestation {
     /// Canonical bytes the key signs (v4: 1-byte assurance length prefix +
     /// 1-byte algorithm length prefix + 2-byte service length prefix,
     /// self-delimiting so the wire parse is unambiguous).
-    fn canonical_payload(
+    pub(crate) fn canonical_payload(
         pubkey: &[u8; 32],
         assurance: KeyAssurance,
         algorithm: KeyAlgorithm,
@@ -4493,6 +4493,20 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// FQDN) binds the challenge; `min_assurance` is hardware presence and
 /// `expires` is `now + 60s`. `unavailable` and malformed garbage still
 /// fail closed.
+impl PresenceChallenge {
+    /// Parse an `X-ZTLP-Presence-Required` header value (+ optional JSON body)
+    /// into a [`PresenceChallenge`], binding `fallback_service` when the
+    /// simplified `level=3; reason=...` form omits `service=`.
+    pub fn parse_header_with_fallback(
+        header_value: &str,
+        body_json: Option<&str>,
+        now_unix: u64,
+        fallback_service: Option<&str>,
+    ) -> Result<Self, PresenceRetryError> {
+        parse_presence_required_header(header_value, body_json, now_unix, fallback_service)
+    }
+}
+
 fn parse_presence_required_header(
     header_value: &str,
     body_json: Option<&str>,

@@ -2532,9 +2532,10 @@ impl SecureEnclaveHandle {
                 sec1_public_key,
             }),
             Err(e) => {
-                // Step 4: on entitlement errors (-34018 or similar), fall back
-                // to the entitlement-free CryptoKit blob path.
-                if is_keychain_entitlement_error(&e) {
+                // Step 4: on Keychain entitlement / parameter / interaction
+                // failures (-34018, -50, -25308, etc.), fall back to the
+                // entitlement-free CryptoKit Secure Enclave blob path.
+                if should_fallback_to_cryptokit_blob(&e) {
                     macos_hk::create_cryptokit_blob(label, require_presence, &blob_path)
                 } else {
                     Err(e)
@@ -2658,15 +2659,27 @@ fn cryptokit_blob_path(label: &str) -> std::path::PathBuf {
     config_dir.join(format!("secure_enclave_{prefix}.key"))
 }
 
-/// Check if a HardwareKeyError is a keychain-entitlement error that should
-/// trigger the CryptoKit fallback. Matches -34018 (errSecMissingEntitlement)
-/// and any error message containing "entitlement" or "-34018".
-#[cfg(target_os = "macos")]
-fn is_keychain_entitlement_error(e: &HardwareKeyError) -> bool {
-    let msg = e.to_string();
-    msg.contains("-34018")
-        || msg.contains("errSecMissingEntitlement")
-        || msg.contains("entitlement")
+/// Check if a Keychain `HardwareKeyError` should trigger fallback to the
+/// entitlement-free CryptoKit Secure Enclave blob path (`ztlp_se_create`).
+///
+/// Matches entitlement (-34018), parameter (-50), interaction-not-allowed
+/// (-25308), and Keychain API failures (`SecItemCopyMatching` /
+/// `SecKeyCreateRandomKey`), while never masking `Unavailable` (no Secure
+/// Enclave hardware) or `UserCancelled`.
+#[cfg(any(target_os = "macos", test))]
+fn should_fallback_to_cryptokit_blob(e: &HardwareKeyError) -> bool {
+    match e {
+        HardwareKeyError::Operation(msg) => {
+            msg.contains("-34018")
+                || msg.contains("errSecMissingEntitlement")
+                || msg.contains("entitlement")
+                || msg.contains("-50")
+                || msg.contains("-25308")
+                || msg.contains("SecItemCopyMatching")
+                || msg.contains("SecKeyCreateRandomKey")
+        }
+        _ => false,
+    }
 }
 
 /// The only `unsafe` surface of the macOS hardware bridge: Security.framework
@@ -2742,12 +2755,8 @@ mod macos_hk {
 
     /// kCFStringEncodingUTF8.
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    /// kCFNumberSInt64Type.
-    const K_CF_NUMBER_SINT64: i32 = 4;
     /// kCFNumberSInt32Type.
     const K_CF_NUMBER_SINT32: i32 = 3;
-    /// kSecMatchLimitOne (the CFNumber value 1 for the kSecMatchLimit key).
-    const K_SEC_MATCH_LIMIT_ONE: i64 = 1;
     /// kCFBooleanTrue — the canonical CFBoolean object for SecItem queries
     /// (kSecReturnRef, kSecAttrIsPermanent). CFBooleanTrue is an exported
     /// symbol; we bind it directly instead of fabricating a CFNumber.
@@ -2785,6 +2794,8 @@ mod macos_hk {
     //   kSecReturnRef                 = "r_Ref"
     //   kSecUseOperationPrompt        = "u_OpPrompt"
 
+    /// kSecClass ("class").
+    const K_SEC_CLASS: &str = "class";
     /// kSecClassKey ("keys").
     const K_SEC_CLASS_KEY: &str = "keys";
     /// kSecAttrKeyType ("type").
@@ -2811,6 +2822,8 @@ mod macos_hk {
     const K_SEC_ATTR_ACCESSIBLE_AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY: &str = "cku";
     /// kSecMatchLimit ("m_Limit").
     const K_SEC_MATCH_LIMIT: &str = "m_Limit";
+    /// kSecMatchLimitOne ("m_LimitOne").
+    const K_SEC_MATCH_LIMIT_ONE: &str = "m_LimitOne";
     /// kSecReturnRef ("r_Ref") — value must be kCFBooleanTrue.
     const K_SEC_RETURN_REF: &str = "r_Ref";
     /// kSecUseOperationPrompt ("u_OpPrompt") — text shown on the Touch ID sheet.
@@ -2875,22 +2888,6 @@ mod macos_hk {
         unsafe {
             let p =
                 CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), K_CF_STRING_ENCODING_UTF8);
-            if p.is_null() {
-                None
-            } else {
-                Some(p as *mut c_void)
-            }
-        }
-    }
-
-    /// Create a CFNumber (i64). Null on failure.
-    fn cfnum_i64(v: i64) -> Option<*mut c_void> {
-        unsafe {
-            let p = CFNumberCreate(
-                std::ptr::null(),
-                K_CF_NUMBER_SINT64,
-                &v as *const i64 as *const c_void,
-            );
             if p.is_null() {
                 None
             } else {
@@ -3052,19 +3049,18 @@ mod macos_hk {
             HardwareKeyError::Unavailable("CFStringCreateWithCString failed".to_string())
         })?;
         let class_guard = CfRef::new(class_key);
-        // kSecReturnRef = kCFBooleanTrue (the exported CFBoolean, not a
-        // fabricated CFNumber — CodeRabbit MAJ[3]).
-        let return_ref = unsafe { kCFBooleanTrue };
-        let return_guard = CfRef::new(return_ref as *mut c_void);
-        let match_limit = cfnum_i64(K_SEC_MATCH_LIMIT_ONE)
-            .ok_or_else(|| HardwareKeyError::Unavailable("CFNumberCreate failed".to_string()))?;
+        // kSecReturnRef = kCFBooleanTrue (immortal singleton; do not CFRelease).
+        let return_ref = unsafe { kCFBooleanTrue as *mut c_void };
+        let match_limit = cfstr(K_SEC_MATCH_LIMIT_ONE).ok_or_else(|| {
+            HardwareKeyError::Unavailable("CFStringCreateWithCString failed".to_string())
+        })?;
         let limit_guard = CfRef::new(match_limit);
 
         // 1. Load: does a key with this label already exist?
         let query = cfdict(&[
-            (K_SEC_CLASS_KEY, class_guard.ptr()),
+            (K_SEC_CLASS, class_guard.ptr()),
             (K_SEC_ATTR_LABEL, label_guard.ptr()),
-            (K_SEC_RETURN_REF, return_guard.ptr()),
+            (K_SEC_RETURN_REF, return_ref),
             (K_SEC_MATCH_LIMIT, limit_guard.ptr()),
         ])
         .ok_or_else(|| HardwareKeyError::Unavailable("CFDictionaryCreate failed".to_string()))?;
@@ -3106,8 +3102,7 @@ mod macos_hk {
             HardwareKeyError::Unavailable("CFStringCreateWithCString failed".to_string())
         })?;
         let token_guard = CfRef::new(token_id);
-        let is_permanent = unsafe { kCFBooleanTrue };
-        let permanent_guard = CfRef::new(is_permanent as *mut c_void);
+        let is_permanent = unsafe { kCFBooleanTrue as *mut c_void };
 
         let params = cfdict(&[
             (K_SEC_ATTR_KEY_TYPE, key_type_guard.ptr()),
@@ -3115,7 +3110,7 @@ mod macos_hk {
             (K_SEC_ATTR_TOKEN_ID, token_guard.ptr()),
             (K_SEC_ATTR_ACCESS_CONTROL, access_guard.ptr()),
             (K_SEC_ATTR_LABEL, label_guard.ptr()),
-            (K_SEC_ATTR_IS_PERMANENT, permanent_guard.ptr()),
+            (K_SEC_ATTR_IS_PERMANENT, is_permanent),
         ])
         .ok_or_else(|| HardwareKeyError::Unavailable("CFDictionaryCreate failed".to_string()))?;
         let params_guard = CfRef::new(params);
@@ -8239,5 +8234,31 @@ mod tests {
 
         bundle.crypto_suite = None;
         assert!(bundle.crypto_suite.is_none());
+    }
+
+    #[test]
+    fn cryptokit_fallback_triggers_on_keychain_errors_only() {
+        // Keychain entitlement, parameter (-50), interaction (-25308), and
+        // SecItem/SecKey API failures must fall back to CryptoKit blobs.
+        for msg in [
+            "SecItemCopyMatching failed with status -50",
+            "SecKeyCreateRandomKey failed: OSStatus -34018 (errSecMissingEntitlement)",
+            "SecItemCopyMatching failed with status -25308",
+            "missing keychain entitlement",
+        ] {
+            assert!(
+                should_fallback_to_cryptokit_blob(&HardwareKeyError::Operation(msg.to_string())),
+                "expected CryptoKit fallback for: {msg}"
+            );
+        }
+
+        // Genuine absence of Secure Enclave hardware or unrelated errors must
+        // NOT fall back to CryptoKit.
+        assert!(!should_fallback_to_cryptokit_blob(
+            &HardwareKeyError::Unavailable("Secure Enclave not present".to_string())
+        ));
+        assert!(!should_fallback_to_cryptokit_blob(
+            &HardwareKeyError::Operation("corrupt blob format".to_string())
+        ));
     }
 }

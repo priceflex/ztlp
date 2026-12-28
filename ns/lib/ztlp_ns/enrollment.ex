@@ -1074,11 +1074,11 @@ defmodule ZtlpNs.Enrollment do
         else: key_data
 
     # HW-5 (v0.42+): store the device's hardware user-presence P-256 SEC1
-    # public key (65 bytes) so gateways verify Level-3 presence attestations
-    # cryptographically against hardware-backed signatures rather than the
-    # software Ed25519 signing seed.
+    # public key (65 bytes) ONLY when the device's enrolled assurance is
+    # hardware-backed and the point is a valid uncompressed NIST P-256 key.
+    # Software / device-bound enrollments never receive a presence_public_key.
     key_data =
-      if presence_pubkey,
+      if hardware_assurance?(assurance) and valid_p256_sec1_point?(presence_pubkey),
         do: Map.put(key_data, "presence_public_key", Base.encode16(presence_pubkey, case: :lower)),
         else: key_data
 
@@ -1426,6 +1426,30 @@ defmodule ZtlpNs.Enrollment do
   Fingerprint of an enrollment token's 16-byte nonce: the first 16 bytes of its SHA-256, as 32
   lowercase hex characters. Written to the enrolled device's KEY record as `enrollment_ref`.
   """
+  @hardware_assurances ~w(hardware tpm secure_enclave yubikey fido2 hardware-attested)
+
+  defp hardware_assurance?(ass) when is_binary(ass), do: ass in @hardware_assurances
+  defp hardware_assurance?(_), do: false
+
+  @p256_p 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+  @p256_b 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+
+  defp valid_p256_sec1_point?(<<0x04, x_bin::binary-size(32), y_bin::binary-size(32)>>) do
+    x = :binary.decode_unsigned(x_bin, :big)
+    y = :binary.decode_unsigned(y_bin, :big)
+
+    if x > 0 and x < @p256_p and y > 0 and y < @p256_p do
+      lhs = rem(y * y, @p256_p)
+      rhs_raw = rem(x * x * x - 3 * x + @p256_b, @p256_p)
+      rhs = if rhs_raw < 0, do: rhs_raw + @p256_p, else: rhs_raw
+      lhs == rhs
+    else
+      false
+    end
+  end
+
+  defp valid_p256_sec1_point?(_), do: false
+
   @spec enrollment_ref(binary()) :: String.t()
   def enrollment_ref(nonce) when is_binary(nonce) do
     :crypto.hash(:sha256, nonce) |> binary_part(0, 16) |> Base.encode16(case: :lower)

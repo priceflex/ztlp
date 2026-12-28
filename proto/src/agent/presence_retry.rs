@@ -175,6 +175,11 @@ pub enum OutgoingChunkKind {
     /// Body bytes, chunked/upgraded stream, or non-HTTP protocol bytes: must
     /// be forwarded verbatim without header injection.
     BodyOrPassthrough,
+    /// A partial HTTP/1.x request head (no `\r\n\r\n` yet) is currently being
+    /// forwarded across reads: callers MUST hold the replay gate and block 428
+    /// replays until the head completes so a replayed request is never spliced
+    /// mid-header.
+    IncompleteHead,
     /// A split HTTP/1.x request head just finished its `\r\n\r\n` terminator:
     /// forward verbatim (no mid-head injection), but callers MUST push a
     /// non-replayable FIFO slot (preserving `is_head`) so in-flight request
@@ -431,7 +436,7 @@ impl HttpRequestBoundaryTracker {
                 return OutgoingChunkKind::CompletedSplitHead { is_head };
             }
             self.split_head_buf = Some(buf);
-            return OutgoingChunkKind::BodyOrPassthrough;
+            return OutgoingChunkKind::IncompleteHead;
         }
         if self.chunked.is_some() {
             let consumed = self.advance_chunked(chunk);
@@ -467,10 +472,11 @@ impl HttpRequestBoundaryTracker {
             // its Content-Length / Transfer-Encoding before resuming.
             if chunk.len() > Self::MAX_SPLIT_HEAD_BYTES {
                 self.passthrough_forever = true;
+                return OutgoingChunkKind::BodyOrPassthrough;
             } else {
                 self.split_head_buf = Some(chunk.to_vec());
+                return OutgoingChunkKind::IncompleteHead;
             }
-            return OutgoingChunkKind::BodyOrPassthrough;
         };
 
         self.apply_request_head_framing(&chunk[..head_end], &chunk[head_end..]);
@@ -1466,7 +1472,7 @@ mod tests {
         let split_body = b"POST /fake HTTP/1.1\r\nHost: x\r\n\r\n";
         assert_eq!(
             tracker.observe_chunk(b"POST /split HTTP/1.1\r\nHost: whoami."),
-            OutgoingChunkKind::BodyOrPassthrough
+            OutgoingChunkKind::IncompleteHead
         );
         let split_rest = format!(
             "example.ztlp\r\nContent-Length: {}\r\n\r\n",

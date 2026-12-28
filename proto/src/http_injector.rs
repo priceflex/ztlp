@@ -466,14 +466,15 @@ fn inject_headers_internal(
 
     #[cfg(feature = "tokio-runtime")]
     if let Some(att_wire) = incoming_presence_attestation {
-        // Only allow upgrade if bundle is already hardware-backed
+        // Only allow upgrade if bundle is already hardware-backed (exclude
+        // software / device-bound levels so non-hardware devices can never
+        // obtain hardware-presence).
         let bundle_is_hardware = matches!(
             bundle.assurance.as_str(),
             "secure_enclave"
                 | "tpm"
                 | "yubikey"
                 | "fido2"
-                | "device-bound"
                 | "hardware"
                 | "hardware-attested"
                 | "hardware-presence"

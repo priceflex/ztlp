@@ -397,6 +397,9 @@ defmodule ZtlpNs.RegistrationAuth do
 
     # Assurance and key_source scrubbing only applies to KEY records
     if type == :key do
+      incoming_presence =
+        Map.get(data, "presence_public_key") || Map.get(data, :presence_public_key)
+
       data =
         data
         |> Map.delete("assurance")
@@ -411,7 +414,24 @@ defmodule ZtlpNs.RegistrationAuth do
         data = maybe_preserve_field(data, existing.data, "enrollment_ref")
         data = maybe_preserve_field(data, existing.data, "assurance")
         data = maybe_preserve_field(data, existing.data, "key_source")
-        maybe_preserve_field(data, existing.data, "presence_public_key")
+
+        case Map.get(existing.data, "presence_public_key") do
+          nil ->
+            # Authenticated one-time upgrade path for existing hardware-enrolled
+            # devices (signed check-in by the device's enrolled Ed25519 key):
+            # accept a valid P-256 SEC1 presence key ONLY when the existing
+            # record is hardware-backed and has no presence key yet. Once set,
+            # it is immutable across future check-ins.
+            if hardware_assurance?(Map.get(existing.data, "assurance")) and
+                 valid_p256_sec1_hex?(incoming_presence) do
+              Map.put(data, "presence_public_key", String.downcase(incoming_presence))
+            else
+              data
+            end
+
+          existing_pk ->
+            Map.put(data, "presence_public_key", existing_pk)
+        end
       else
         _ -> data
       end
@@ -419,6 +439,35 @@ defmodule ZtlpNs.RegistrationAuth do
       data
     end
   end
+
+  @hardware_assurances ~w(hardware tpm secure_enclave yubikey fido2 hardware-attested)
+  @p256_p 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+  @p256_b 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+
+  defp hardware_assurance?(ass) when is_binary(ass), do: ass in @hardware_assurances
+  defp hardware_assurance?(_), do: false
+
+  defp valid_p256_sec1_hex?(hex_str) when is_binary(hex_str) and byte_size(hex_str) == 130 do
+    case Base.decode16(hex_str, case: :mixed) do
+      {:ok, <<0x04, x_bin::binary-size(32), y_bin::binary-size(32)>>} ->
+        x = :binary.decode_unsigned(x_bin, :big)
+        y = :binary.decode_unsigned(y_bin, :big)
+
+        if x > 0 and x < @p256_p and y > 0 and y < @p256_p do
+          lhs = rem(y * y, @p256_p)
+          rhs_raw = rem(x * x * x - 3 * x + @p256_b, @p256_p)
+          rhs = if rhs_raw < 0, do: rhs_raw + @p256_p, else: rhs_raw
+          lhs == rhs
+        else
+          false
+        end
+
+      _ ->
+        false
+    end
+  end
+
+  defp valid_p256_sec1_hex?(_), do: false
 
   defp maybe_preserve_field(data, existing_data, field_name) do
     case Map.get(existing_data, field_name) do

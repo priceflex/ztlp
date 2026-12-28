@@ -3410,30 +3410,64 @@ async fn carry_client_connection(
                 )
                 .await
             }
-            // No TLS acceptor (tls disabled): the
-            // Detect path has nothing to wrap with —
-            // fall through to the plain path so the
-            // connection is still tunneled (plain),
-            // exactly as when TLS is unconfigured.
+            // No TLS acceptor (tls disabled): route HTTP-class ports through
+            // `handle_tcp_connection_gated` (tls_terminated=false) so plain
+            // HTTP gets the same first-byte deadline + presence-aware 428
+            // retry + proactive caching as HTTPS; non-HTTP ports use
+            // `proxy_dial_then_bridge`.
             None => {
-                proxy_dial_then_bridge(
-                    tcp_stream,
-                    &name,
-                    port,
-                    peer,
-                    peer_node_id,
-                    &identity,
-                    &bind,
-                    &ns,
-                    relay.as_deref(),
-                    tls.as_deref(),
-                    deadline,
-                    tls_mode,
-                    stall_strategy,
-                )
-                .await
+                if stall_strategy == StallCloseStrategy::Deliver504 {
+                    handle_tcp_connection_gated(
+                        tcp_stream,
+                        &name,
+                        port,
+                        peer,
+                        peer_node_id,
+                        &identity,
+                        &bind,
+                        &ns,
+                        relay.as_deref(),
+                        false,
+                        &policy,
+                        deadline,
+                    )
+                    .await
+                } else {
+                    proxy_dial_then_bridge(
+                        tcp_stream,
+                        &name,
+                        port,
+                        peer,
+                        peer_node_id,
+                        &identity,
+                        &bind,
+                        &ns,
+                        relay.as_deref(),
+                        tls.as_deref(),
+                        deadline,
+                        tls_mode,
+                        stall_strategy,
+                    )
+                    .await
+                }
             }
         }
+    } else if stall_strategy == StallCloseStrategy::Deliver504 {
+        handle_tcp_connection_gated(
+            tcp_stream,
+            &name,
+            port,
+            peer,
+            peer_node_id,
+            &identity,
+            &bind,
+            &ns,
+            relay.as_deref(),
+            false,
+            &policy,
+            deadline,
+        )
+        .await
     } else {
         proxy_dial_then_bridge(
             tcp_stream,
@@ -4470,7 +4504,8 @@ where
                                 });
                             }
                         }
-                        OutgoingChunkKind::BodyOrPassthrough => {}
+                        OutgoingChunkKind::IncompleteHead
+                        | OutgoingChunkKind::BodyOrPassthrough => {}
                     }
                 }
                 out
@@ -4573,7 +4608,7 @@ where
                         });
                     }
                 }
-                OutgoingChunkKind::BodyOrPassthrough => {}
+                OutgoingChunkKind::IncompleteHead | OutgoingChunkKind::BodyOrPassthrough => {}
             }
             crate::quic_transport::noise_stream::write_ztlp_frame(&mut q_send, &first)
                 .await
@@ -4648,6 +4683,11 @@ async fn run_bridge_pumps<R, W>(
     // checking `queue_empty` and replaying request A.
     let replay_gate = Arc::new(tokio::sync::Mutex::new(()));
     let replay_gate_up = replay_gate.clone();
+    // Set while `pump_up` has forwarded an incomplete pipelined request head
+    // (before `\r\n\r\n`) so `pump_down` declines 428 replay instead of
+    // splicing a replayed request mid-header.
+    let incomplete_head = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let incomplete_head_up = incomplete_head.clone();
 
     let q_send = Arc::new(tokio::sync::Mutex::new(q_send));
     let q_send_up = q_send.clone();
@@ -4681,6 +4721,7 @@ async fn run_bridge_pumps<R, W>(
                             replayable,
                             is_head,
                         } => {
+                            incomplete_head_up.store(false, Ordering::SeqCst);
                             retried_up.store(false, Ordering::SeqCst);
                             let entry = InflightHttpRequest {
                                 replay_bytes: if replayable { Some(out.clone()) } else { None },
@@ -4704,6 +4745,7 @@ async fn run_bridge_pumps<R, W>(
                             }
                         }
                         OutgoingChunkKind::CompletedSplitHead { is_head } => {
+                            incomplete_head_up.store(false, Ordering::SeqCst);
                             retried_up.store(false, Ordering::SeqCst);
                             if let Ok(mut q) = replay_up.lock() {
                                 q.push_back(InflightHttpRequest {
@@ -4711,6 +4753,12 @@ async fn run_bridge_pumps<R, W>(
                                     is_head,
                                 });
                             }
+                        }
+                        OutgoingChunkKind::IncompleteHead => {
+                            // Keep `gate` held while forwarding a partial
+                            // request head and mark `incomplete_head = true` so
+                            // `pump_down` cannot splice a 428 replay mid-head.
+                            incomplete_head_up.store(true, Ordering::SeqCst);
                         }
                         OutgoingChunkKind::BodyOrPassthrough => {
                             // Release the replay gate before awaiting large upload
@@ -4836,7 +4884,10 @@ async fn run_bridge_pumps<R, W>(
                         .unwrap_or_default()
                         .as_secs();
 
-                    let maybe_428 = if queue_empty && !retried_this_req.load(Ordering::SeqCst) {
+                    let maybe_428 = if queue_empty
+                        && !incomplete_head.load(Ordering::SeqCst)
+                        && !retried_this_req.load(Ordering::SeqCst)
+                    {
                         parse_428_response_head(&payload, &ztlp_name, now)
                     } else {
                         None

@@ -275,11 +275,19 @@ pub async fn enroll_with_token(
     let assurance_wire =
         crate::http_injector::normalize_assurance_wire(key_selection.assurance.as_wire_str());
     let key_source_wire = key_source_for_backend(key_selection.backend).to_string();
-    // HW-5: enroll the device's hardware user-presence P-256 public key
+    // HW-5: also enroll the device's hardware user-presence P-256 public key
     // (65-byte SEC1, macOS Secure Enclave `.userPresence`) on RECORD_KEY so
     // gateways cryptographically verify Level-3 presence proofs against
     // hardware signatures rather than the software Ed25519 signing seed.
-    let presence_pubkey = crate::agent::hardware_key::enroll_or_load_presence_public_key();
+    // Respect both `--software-key` and `ZTLP_FORCE_SOFTWARE_KEY=1` so
+    // forced-software enrollments never touch the Secure Enclave.
+    let software_only =
+        opts.force_software_key || crate::agent::hardware_key::force_software_key_env();
+    let presence_pubkey = if software_only {
+        None
+    } else {
+        crate::agent::hardware_key::enroll_or_load_presence_public_key()
+    };
     let enroll_body = build_enroll_packet_with_presence(
         &token_bin,
         pubkey_bytes,

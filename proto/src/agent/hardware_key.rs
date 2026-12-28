@@ -5566,8 +5566,15 @@ pub struct HardwareCheck {
 pub fn hardware_self_test(touch: bool) -> Vec<HardwareCheck> {
     #[cfg(target_os = "macos")]
     {
-        let silent = enclave_self_test("net.ztlp.hardware-test.silent", false, true);
-        let presence = enclave_self_test("net.ztlp.hardware-test.presence", true, touch);
+        // Per-process labels so concurrent runs never share a key file.
+        let pid = std::process::id();
+        let silent =
+            enclave_self_test(&format!("net.ztlp.hardware-test.silent.{pid}"), false, true);
+        let presence = enclave_self_test(
+            &format!("net.ztlp.hardware-test.presence.{pid}"),
+            true,
+            touch,
+        );
         vec![
             HardwareCheck {
                 name: "Level 2 (silent hardware key)",
@@ -5581,19 +5588,14 @@ pub fn hardware_self_test(touch: bool) -> Vec<HardwareCheck> {
     }
     #[cfg(target_os = "windows")]
     {
+        // Level 3 has no Windows signer yet, so there is nothing to test.
         let _ = touch;
-        vec![
-            HardwareCheck {
-                name: "Level 2 (TPM key creation)",
-                result: TpmKeyHandle::is_available()
-                    .map(|()| "TPM created a key".to_string())
-                    .map_err(|e| e.to_string()),
-            },
-            HardwareCheck {
-                name: "Level 3 (user-presence key)",
-                result: Err("not implemented on Windows".to_string()),
-            },
-        ]
+        vec![HardwareCheck {
+            name: "Level 2 (TPM key creation)",
+            result: TpmKeyHandle::is_available()
+                .map(|()| "TPM created a key".to_string())
+                .map_err(|e| e.to_string()),
+        }]
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {

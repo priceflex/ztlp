@@ -4698,6 +4698,13 @@ async fn run_bridge_pumps<R, W>(
         req_boundary.has_incomplete_head(),
     ));
     let incomplete_head_up = incomplete_head.clone();
+    // Set once request-boundary accounting enters permanent passthrough (e.g.
+    // unknown HTTP extension method, upgrade, coalesced requests) so
+    // `pump_down` declines 428 replay instead of misaligning responses.
+    let accounting_lost = Arc::new(std::sync::atomic::AtomicBool::new(
+        req_boundary.is_passthrough_forever(),
+    ));
+    let accounting_lost_up = accounting_lost.clone();
     // Cancels `pump_up` immediately when `pump_down` hits a first-response
     // deadline timeout so `tokio::join!(pump_up, pump_down)` never hangs if
     // the client keeps its sending side open after receiving the 504.
@@ -4716,9 +4723,13 @@ async fn run_bridge_pumps<R, W>(
             return;
         }
         let mut buf = vec![0u8; 65000];
+        let mut cancelled = false;
         loop {
             let read_res = tokio::select! {
-                _ = &mut cancel_up_rx => break,
+                _ = &mut cancel_up_rx => {
+                    cancelled = true;
+                    break;
+                }
                 res = local_read.read(&mut buf) => res,
             };
             match read_res {
@@ -4780,10 +4791,16 @@ async fn run_bridge_pumps<R, W>(
                             incomplete_head_up.store(true, Ordering::SeqCst);
                         }
                         OutgoingChunkKind::BodyOrPassthrough => {
+                            if req_boundary.is_passthrough_forever() {
+                                accounting_lost_up.store(true, Ordering::SeqCst);
+                            }
                             // Release the replay gate before awaiting large upload
                             // writes so `pump_down` is never blocked on body chunks.
                             drop(gate.take());
                         }
+                    }
+                    if req_boundary.is_passthrough_forever() {
+                        accounting_lost_up.store(true, Ordering::SeqCst);
                     }
                     // A frame is capped at u16::MAX; stamping adds ~24 bytes,
                     // so split rather than fail on a full-size read.
@@ -4791,13 +4808,18 @@ async fn run_bridge_pumps<R, W>(
                     {
                         let mut send_guard = q_send_up.lock().await;
                         for part in out.chunks(60_000) {
-                            if crate::quic_transport::noise_stream::write_ztlp_frame(
-                                &mut send_guard,
-                                part,
-                            )
-                            .await
-                            .is_err()
-                            {
+                            let write_res = tokio::select! {
+                                _ = &mut cancel_up_rx => {
+                                    cancelled = true;
+                                    failed = true;
+                                    break;
+                                }
+                                res = crate::quic_transport::noise_stream::write_ztlp_frame(
+                                    &mut send_guard,
+                                    part,
+                                ) => res,
+                            };
+                            if write_res.is_err() {
                                 failed = true;
                                 break;
                             }
@@ -4810,6 +4832,11 @@ async fn run_bridge_pumps<R, W>(
                 }
                 Err(_) => break,
             }
+        }
+        if cancelled {
+            let mut send_guard = q_send_up.lock().await;
+            let _ = send_guard.reset(0u32.into());
+            return;
         }
         // EOF mid-head: forward what was held instead of dropping it.
         if let Some(st) = stamper.as_mut() {
@@ -4950,6 +4977,7 @@ async fn run_bridge_pumps<R, W>(
                         .as_secs();
 
                     let maybe_428 = if queue_empty
+                        && !accounting_lost.load(Ordering::SeqCst)
                         && !incomplete_head.load(Ordering::SeqCst)
                         && !retried_this_req.load(Ordering::SeqCst)
                     {
@@ -4995,14 +5023,18 @@ async fn run_bridge_pumps<R, W>(
                         // Only auto-retry if the stream is cleanly aligned at the end of the 428 body.
                         let body_len = buffered_428.len().saturating_sub(parsed.head_end);
                         if drained_ok && body_len == expected_body_len {
+                            const PRESENCE_PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
                             let svc_clone = ztlp_name.clone();
                             let min_assurance = parsed.min_assurance;
-                            let att_res = tokio::task::spawn_blocking(move || {
-                                mint_live_presence_attestation(&svc_clone, min_assurance, now)
-                            })
+                            let att_res = tokio::time::timeout(
+                                PRESENCE_PROMPT_TIMEOUT,
+                                tokio::task::spawn_blocking(move || {
+                                    mint_live_presence_attestation(&svc_clone, min_assurance, now)
+                                }),
+                            )
                             .await;
 
-                            if let Ok(Ok(att)) = att_res {
+                            if let Ok(Ok(Ok(att))) = att_res {
                                 let wire = att.to_wire();
                                 global_presence_cache().insert_with_policy(
                                     &ztlp_name,
@@ -5249,6 +5281,9 @@ where
     let key = tracker_key(ztlp_name, port);
 
     let started = tokio::time::Instant::now();
+    let dial_abort: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let dial_abort_inner = dial_abort.clone();
     let gate_fut = run_gated(
         &mut stream,
         ztlp_name,
@@ -5256,7 +5291,7 @@ where
         global_tracker(),
         GateConfig::default(),
         move || {
-            dial_tunnel(
+            let handle = tokio::spawn(dial_tunnel(
                 name,
                 port,
                 peer_addr,
@@ -5266,13 +5301,28 @@ where
                 ns,
                 relay,
                 deadline,
-            )
+            ));
+            if let Ok(mut guard) = dial_abort_inner.lock() {
+                *guard = Some(handle.abort_handle());
+            }
+            async move {
+                handle
+                    .await
+                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                        format!("dial task join error: {e}").into()
+                    })?
+            }
         },
     );
     let outcome = match deadline {
         Some(d) => match tokio::time::timeout(d, gate_fut).await {
             Ok(outcome) => outcome,
             Err(_) => {
+                if let Ok(mut guard) = dial_abort.lock() {
+                    if let Some(abort_handle) = guard.take() {
+                        abort_handle.abort();
+                    }
+                }
                 use tokio::io::AsyncWriteExt;
                 if let Some(page) = stall_response_for_port(port, ztlp_name, Some(d)) {
                     let _ = stream.write_all(&page).await;

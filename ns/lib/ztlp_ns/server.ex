@@ -879,6 +879,7 @@ defmodule ZtlpNs.Server do
       {:error, :rate_limited} = limited ->
         cond do
           not RegistrationAuth.enrolled_refresh?(pubkey, name, type, data) -> limited
+          RegistrationAuth.pending_presence_upgrade?(name, type, data) -> :ok
           RegistrationAuth.recently_committed?(name, type) -> :unchanged_checkin
           true -> :ok
         end

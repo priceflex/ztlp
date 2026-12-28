@@ -481,6 +481,27 @@ defmodule ZtlpNs.RegistrationAuth do
   end
 
   @doc """
+  True when an existing hardware-backed `:key` record has no `presence_public_key`
+  yet and the incoming check-in carries a valid P-256 SEC1 `presence_public_key`
+  that should be persisted rather than skipped as an unchanged duplicate.
+  """
+  @spec pending_presence_upgrade?(String.t(), atom(), map()) :: boolean()
+  def pending_presence_upgrade?(name, :key, data) when is_map(data) do
+    incoming_presence =
+      Map.get(data, "presence_public_key") || Map.get(data, :presence_public_key)
+
+    with true <- valid_p256_sec1_hex?(incoming_presence),
+         {:ok, existing} <- Store.lookup(name, :key),
+         nil <- Map.get(existing.data, "presence_public_key") do
+      hardware_assurance?(Map.get(existing.data, "assurance"))
+    else
+      _ -> false
+    end
+  end
+
+  def pending_presence_upgrade?(_name, _type, _data), do: false
+
+  @doc """
   Did a write of `{name, type}` commit inside the rate-limit window? Used to
   acknowledge a duplicate check-in without rewriting: the limiter records
   attempts, not commits, so it alone cannot tell a duplicate of a committed

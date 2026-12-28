@@ -94,9 +94,8 @@ pub fn mint_live_presence_attestation(
 ) -> Result<AssuranceAttestation, String> {
     #[cfg(target_os = "macos")]
     {
-        use super::hardware_key::SecureEnclaveHandle;
+        use super::hardware_key::{shared_macos_presence_handle, SecureEnclaveHandle};
         use rand::RngCore;
-        use std::sync::Mutex;
 
         if !KeyAssurance::SecureEnclave.meets_minimum(min_assurance) {
             return Err(format!(
@@ -105,9 +104,9 @@ pub fn mint_live_presence_attestation(
             ));
         }
 
-        static SE_PRESENCE_KEY: OnceLock<Mutex<Option<SecureEnclaveHandle>>> = OnceLock::new();
-        let mutex = SE_PRESENCE_KEY.get_or_init(|| Mutex::new(None));
-        let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = shared_macos_presence_handle()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             let handle = SecureEnclaveHandle::new_with_presence("ztlp.presence.key", true)
                 .map_err(|e| format!("Secure Enclave presence key unavailable: {e}"))?;
@@ -241,6 +240,14 @@ impl HttpRequestBoundaryTracker {
     /// reads (before `\r\n\r\n`).
     pub fn has_incomplete_head(&self) -> bool {
         self.split_head_buf.is_some()
+    }
+
+    /// True once request-boundary accounting has permanently fallen back to
+    /// passthrough (e.g. unknown HTTP extension method, upgrade, coalesced
+    /// requests, or non-HTTP stream). Once true, `pump_down` must not replay
+    /// 428 responses.
+    pub fn is_passthrough_forever(&self) -> bool {
+        self.passthrough_forever
     }
 
     fn could_be_http_method_prefix(chunk: &[u8]) -> bool {

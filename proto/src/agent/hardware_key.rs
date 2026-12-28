@@ -2395,14 +2395,34 @@ pub struct SecureEnclaveHandle {
 /// Enroll (or load) this device's hardware user-presence P-256 public key
 /// (65-byte uncompressed X9.63 SEC1) for publication on the NS `RECORD_KEY`
 /// record during enrollment.
+/// Process-wide serialized Secure Enclave `.userPresence` handle on macOS so
+/// enrollment, check-in, and live Level-3 signing all share one atomic first
+/// creation and never race to overwrite the persisted CryptoKit blob.
+#[cfg(target_os = "macos")]
+pub(crate) fn shared_macos_presence_handle(
+) -> &'static std::sync::Mutex<Option<SecureEnclaveHandle>> {
+    static HANDLE: std::sync::OnceLock<std::sync::Mutex<Option<SecureEnclaveHandle>>> =
+        std::sync::OnceLock::new();
+    HANDLE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
 ///
 /// Creating the Secure Enclave key does NOT prompt Touch ID — macOS only
 /// prompts `.userPresence` when `.sign()` is later called on a Level-3 `428`.
 pub fn enroll_or_load_presence_public_key() -> Option<Vec<u8>> {
     #[cfg(target_os = "macos")]
     {
-        SecureEnclaveHandle::new_with_presence("ztlp.presence.key", true)
-            .ok()
+        let mut guard = shared_macos_presence_handle()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            match SecureEnclaveHandle::new_with_presence("ztlp.presence.key", true) {
+                Ok(h) => *guard = Some(h),
+                Err(_) => return None,
+            }
+        }
+        guard
+            .as_ref()
             .map(|h| h.sec1_public_key().to_vec())
             .filter(|b| b.len() == 65 && b[0] == 0x04)
     }

@@ -6373,9 +6373,10 @@ async fn resolve_identity_bundle(
         };
         // Enrollment stores the device's hardware user-presence P-256 SEC1
         // public key (65 bytes) on its ZTLP_KEY (`RECORD_KEY`, 0x01) record.
-        // Gateways ONLY accept hardware-signed Level-3 presence attestations
-        // verified against this enrolled hardware key — never the software
-        // Ed25519 signing seed.
+        // Verify that the KEY record's `public_key` matches the authenticated
+        // tunnel peer (`pubkey_lower`) before accepting its presence key so a
+        // concurrent name reassignment can never bind a successor's key to an
+        // existing tunnel.
         let peer_p256_sec1 = t
             .lookup
             .record(
@@ -6384,6 +6385,11 @@ async fn resolve_identity_bundle(
                 ztlp_proto::gateway_ns_verify::RECORD_KEY,
             )
             .await
+            .filter(|rec| {
+                rec.data_str("public_key")
+                    .map(|pk| pk.eq_ignore_ascii_case(&pubkey_lower))
+                    .unwrap_or(false)
+            })
             .and_then(|rec| rec.data_str("presence_public_key"))
             .and_then(|h| hex::decode(h.trim()).ok())
             .filter(|b| b.len() == 65 && b[0] == 0x04);
@@ -6431,9 +6437,15 @@ async fn resolve_identity_bundle(
     };
     let peer_p256_sec1 =
         match ns_query_raw(&device_name, &ns, ztlp_proto::gateway_ns_verify::RECORD_KEY).await {
-            Ok(Some(result)) => cbor_extract_string(&result.data_bytes, "presence_public_key")
-                .and_then(|h| hex::decode(h.trim()).ok())
-                .filter(|b| b.len() == 65 && b[0] == 0x04),
+            Ok(Some(result))
+                if cbor_extract_string(&result.data_bytes, "public_key")
+                    .map(|pk| pk.eq_ignore_ascii_case(&pubkey_lower))
+                    .unwrap_or(false) =>
+            {
+                cbor_extract_string(&result.data_bytes, "presence_public_key")
+                    .and_then(|h| hex::decode(h.trim()).ok())
+                    .filter(|b| b.len() == 65 && b[0] == 0x04)
+            }
             _ => None,
         };
     let peer_pubkey = peer_p256_sec1.as_deref().map(|sec1| {

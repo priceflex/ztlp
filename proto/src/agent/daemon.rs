@@ -4705,6 +4705,11 @@ async fn run_bridge_pumps<R, W>(
         req_boundary.is_passthrough_forever(),
     ));
     let accounting_lost_up = accounting_lost.clone();
+    // True once the QUIC send stream has been FIN'd (either via `client_eof`
+    // from `first_exchange` or at `pump_up` EOF) so `pump_down` never prompts
+    // for presence when the request can no longer be replayed on this stream.
+    let send_finished = Arc::new(std::sync::atomic::AtomicBool::new(client_eof));
+    let send_finished_up = send_finished.clone();
     // Cancels `pump_up` immediately when `pump_down` hits a first-response
     // deadline timeout so `tokio::join!(pump_up, pump_down)` never hangs if
     // the client keeps its sending side open after receiving the 504.
@@ -4724,11 +4729,19 @@ async fn run_bridge_pumps<R, W>(
         }
         let mut buf = vec![0u8; 65000];
         let mut cancelled = false;
+        let mut cancel_rx_closed = false;
         loop {
             let read_res = tokio::select! {
-                _ = &mut cancel_up_rx => {
-                    cancelled = true;
-                    break;
+                res = &mut cancel_up_rx, if !cancel_rx_closed => {
+                    if res.is_ok() {
+                        cancelled = true;
+                        break;
+                    } else {
+                        // `pump_down` exited normally on EOF; do not abort an
+                        // independent client upload.
+                        cancel_rx_closed = true;
+                        continue;
+                    }
                 }
                 res = local_read.read(&mut buf) => res,
             };
@@ -4813,10 +4826,18 @@ async fn run_bridge_pumps<R, W>(
                         let mut send_guard = q_send_up.lock().await;
                         for part in out.chunks(60_000) {
                             let write_res = tokio::select! {
-                                _ = &mut cancel_up_rx => {
-                                    cancelled = true;
-                                    failed = true;
-                                    break;
+                                res = &mut cancel_up_rx, if !cancel_rx_closed => {
+                                    if res.is_ok() {
+                                        cancelled = true;
+                                        failed = true;
+                                        break;
+                                    } else {
+                                        cancel_rx_closed = true;
+                                        crate::quic_transport::noise_stream::write_ztlp_frame(
+                                            &mut send_guard,
+                                            part,
+                                        ).await
+                                    }
                                 }
                                 res = crate::quic_transport::noise_stream::write_ztlp_frame(
                                     &mut send_guard,
@@ -4838,21 +4859,24 @@ async fn run_bridge_pumps<R, W>(
             }
         }
         if cancelled {
+            send_finished_up.store(true, Ordering::SeqCst);
             let mut send_guard = q_send_up.lock().await;
             let _ = send_guard.reset(0u32.into());
             return;
         }
-        // EOF mid-head: forward what was held instead of dropping it.
+        // Hold `replay_gate_up` across EOF flush + FIN so a 428 replay cannot
+        // land between them, and mark `send_finished` before sending FIN.
+        let _eof_gate = replay_gate_up.lock().await;
+        let mut send_guard = q_send_up.lock().await;
         if let Some(st) = stamper.as_mut() {
             let rest = st.finish();
             if !rest.is_empty() {
-                let mut send_guard = q_send_up.lock().await;
                 let _ =
                     crate::quic_transport::noise_stream::write_ztlp_frame(&mut send_guard, &rest)
                         .await;
             }
         }
-        let mut send_guard = q_send_up.lock().await;
+        send_finished_up.store(true, Ordering::SeqCst);
         let _ = send_guard.finish();
     });
 
@@ -4988,6 +5012,7 @@ async fn run_bridge_pumps<R, W>(
                         .as_secs();
 
                     let maybe_428 = if queue_empty
+                        && !send_finished.load(Ordering::SeqCst)
                         && !accounting_lost.load(Ordering::SeqCst)
                         && !incomplete_head.load(Ordering::SeqCst)
                         && !retried_this_req.load(Ordering::SeqCst)

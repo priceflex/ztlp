@@ -931,10 +931,12 @@ pub fn parse_428_response_head(
         .map(|p| p + 4)?;
     let head_str = std::str::from_utf8(&frame[..head_end]).ok()?;
 
+    let is_http_10 = frame.starts_with(b"HTTP/1.0 428 ");
     let mut presence_header: Option<&str> = None;
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
     let mut connection_close = false;
+    let mut has_keep_alive = false;
 
     for line in head_str.split("\r\n").skip(1) {
         if let Some((name, value)) = line.split_once(':') {
@@ -948,15 +950,19 @@ pub fn parse_428_response_head(
                 && value.to_ascii_lowercase().contains("chunked")
             {
                 is_chunked = true;
-            } else if name.eq_ignore_ascii_case("connection")
-                && value.to_ascii_lowercase().contains("close")
-            {
-                connection_close = true;
+            } else if name.eq_ignore_ascii_case("connection") {
+                let lower = value.to_ascii_lowercase();
+                if lower.contains("close") {
+                    connection_close = true;
+                }
+                if lower.contains("keep-alive") {
+                    has_keep_alive = true;
+                }
             }
         }
     }
 
-    if is_chunked || connection_close {
+    if is_chunked || connection_close || (is_http_10 && !has_keep_alive) {
         return None;
     }
     let content_length = content_length?;

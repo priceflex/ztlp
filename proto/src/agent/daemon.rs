@@ -4412,6 +4412,7 @@ async fn bridge_tunnel<S>(
     tls_terminated: bool,
     redial: Option<RedialFn>,
     identity: &NodeIdentity,
+    first_byte_deadline: Option<Duration>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -4556,6 +4557,8 @@ where
             stamper,
             handoff.client_eof,
             ztlp_name.to_string(),
+            port,
+            first_byte_deadline,
             identity.clone(),
             inflight_reqs,
             retried_this_req,
@@ -4629,6 +4632,8 @@ where
         stamper,
         false,
         ztlp_name.to_string(),
+        port,
+        first_byte_deadline,
         identity.clone(),
         inflight_reqs,
         retried_this_req,
@@ -4661,6 +4666,8 @@ async fn run_bridge_pumps<R, W>(
     mut stamper: Option<super::forwarded_proto::ForwardedProtoStamper>,
     client_eof: bool,
     ztlp_name: String,
+    port: u16,
+    mut first_byte_deadline: Option<Duration>,
     _identity: NodeIdentity,
     inflight_reqs: Arc<
         std::sync::Mutex<std::collections::VecDeque<super::presence_retry::InflightHttpRequest>>,
@@ -4815,7 +4822,23 @@ async fn run_bridge_pumps<R, W>(
         let (mut q_recv, mut pending_first): (quinn::RecvStream, Option<Vec<u8>>) = match down {
             BridgeDown::Stream(q_recv) => (q_recv, None),
             BridgeDown::First(first) => {
-                let (q_recv, frame) = first.await;
+                let first_res = match first_byte_deadline.take() {
+                    Some(d) => match tokio::time::timeout(d, first).await {
+                        Ok(res) => Some(res),
+                        Err(_) => {
+                            if let Some(page) = stall_response_for_port(port, &ztlp_name, Some(d)) {
+                                let _ = local_write.write_all(&page).await;
+                            }
+                            let _ = local_write.shutdown().await;
+                            return;
+                        }
+                    },
+                    None => Some(first.await),
+                };
+                let (q_recv, frame) = match first_res {
+                    Some(pair) => pair,
+                    None => return,
+                };
                 match frame {
                     Ok(payload) => (q_recv, Some(payload)),
                     Err(_) => {
@@ -4830,7 +4853,28 @@ async fn run_bridge_pumps<R, W>(
             let raw_payload = match pending_first.take() {
                 Some(p) => p,
                 None => {
-                    match crate::quic_transport::noise_stream::read_ztlp_frame(&mut q_recv).await {
+                    let read_res = match first_byte_deadline.take() {
+                        Some(d) => match tokio::time::timeout(
+                            d,
+                            crate::quic_transport::noise_stream::read_ztlp_frame(&mut q_recv),
+                        )
+                        .await
+                        {
+                            Ok(r) => r,
+                            Err(_) => {
+                                if let Some(page) =
+                                    stall_response_for_port(port, &ztlp_name, Some(d))
+                                {
+                                    let _ = local_write.write_all(&page).await;
+                                }
+                                break;
+                            }
+                        },
+                        None => {
+                            crate::quic_transport::noise_stream::read_ztlp_frame(&mut q_recv).await
+                        }
+                    };
+                    match read_res {
                         Ok(p) => p,
                         Err(_) => break,
                     }
@@ -5072,6 +5116,7 @@ where
         tls_terminated,
         redial,
         identity,
+        None,
     )
     .await
 }
@@ -5182,6 +5227,7 @@ where
     let relay = relay_addr.map(|r| r.to_string());
     let key = tracker_key(ztlp_name, port);
 
+    let started = tokio::time::Instant::now();
     let outcome = run_gated(
         &mut stream,
         ztlp_name,
@@ -5206,6 +5252,7 @@ where
 
     match outcome {
         GateOutcome::Proceed { head, tunnel } => {
+            let first_byte_deadline = deadline.map(|d| d.saturating_sub(started.elapsed()));
             bridge_tunnel(
                 stream,
                 tunnel,
@@ -5215,6 +5262,7 @@ where
                 tls_terminated,
                 redial,
                 &identity_for_bridge,
+                first_byte_deadline,
             )
             .await
         }

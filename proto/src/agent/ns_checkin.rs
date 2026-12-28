@@ -118,7 +118,9 @@ pub fn enrolled_key_data(identity: &NodeIdentity) -> Vec<u8> {
     let node_id = hex::encode(identity.node_id.as_bytes());
     let public_key = tunnel_pubkey_hex(identity);
     let signing_public_key = identity.signing_public_key_hex();
-    let presence_hex = if crate::agent::hardware_key::force_software_key_env() {
+    let software_only = identity.key_assurance.as_deref() == Some("software")
+        || crate::agent::hardware_key::force_software_key_env();
+    let presence_hex = if software_only {
         None
     } else {
         crate::agent::hardware_key::enroll_or_load_presence_public_key().map(hex::encode)

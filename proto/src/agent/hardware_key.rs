@@ -2427,7 +2427,10 @@ pub fn enroll_or_load_presence_public_key() -> Option<Vec<u8>> {
         if guard.is_none() {
             match SecureEnclaveHandle::new_with_presence("ztlp.presence.key", true) {
                 Ok(h) => *guard = Some(h),
-                Err(_) => return None,
+                Err(e) => {
+                    warn!("Level 3 presence key unavailable: {e}");
+                    return None;
+                }
             }
         }
         let pk = guard
@@ -2462,15 +2465,14 @@ impl SecureEnclaveHandle {
     /// signature pops Touch ID / the system biometric sheet.
     /// Returns `Unavailable` when Secure Enclave is not present.
     ///
-    /// Resolution order:
-    /// 1. If a persisted CryptoKit blob file exists for this label, load it
-    ///    via `ztlp_se_load_pubkey` and use the `CryptoKitBlob` backend.
-    /// 2. Otherwise, try the Keychain path (`SecKeyCreateRandomKey`).
-    /// 3. If the Keychain path fails with -34018 (`errSecMissingEntitlement`)
-    ///    or any other keychain-entitlement error, create a new Secure Enclave
-    ///    key via `ztlp_se_create`, persist the 284-byte opaque blob to
-    ///    `<ztlp_config_dir>/secure_enclave_<hash>.key` (mode 0600), and
-    ///    return the `CryptoKitBlob` handle.
+    /// Resolution order (see [`resolve_enclave_key`]):
+    /// 1. Load the persisted CryptoKit blob for this label, if there is one.
+    /// 2. Otherwise reuse an existing Keychain key with this label, so an
+    ///    already enrolled device keeps its key identity.
+    /// 3. Only when neither exists, create a new key with CryptoKit, which
+    ///    needs no Keychain entitlement.
+    /// 4. If CryptoKit creation fails, create a Keychain key. When both fail
+    ///    the error carries both reasons.
     pub fn new_with_presence(
         label: &str,
         require_presence: bool,
@@ -2497,53 +2499,40 @@ impl SecureEnclaveHandle {
             }
         }
 
-        // Step 2: if a persisted CryptoKit blob exists, load it.
-        // Only fall through to creation when the file is genuinely absent
-        // (ErrorKind::NotFound); propagate permission/corrupt-blob errors so
-        // an existing Secure Enclave key is never silently overwritten.
         let blob_path = cryptokit_blob_path(label);
-        match std::fs::read(&blob_path) {
-            Ok(blob) => {
-                let (sec1, digest) = macos_hk::load_pubkey_from_blob(&blob)?;
-                return Ok(Self {
-                    key_id: format!("secure-enclave-{}", hex::encode(&digest[..8])),
-                    require_presence,
-                    backend: SecureEnclaveBackend::CryptoKitBlob(blob),
-                    public_key_digest: digest,
-                    sec1_public_key: sec1,
-                });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(HardwareKeyError::Operation(format!(
+        let from_keychain =
+            |(sec_key, sec1_public_key, public_key_digest): (usize, Vec<u8>, [u8; 32])| Self {
+                key_id: format!("secure-enclave-{}", hex::encode(&public_key_digest[..8])),
+                require_presence,
+                backend: SecureEnclaveBackend::Keychain(sec_key),
+                public_key_digest,
+                sec1_public_key,
+            };
+        resolve_enclave_key(
+            // Only a genuinely absent file (NotFound) counts as "no blob";
+            // permission and corrupt-blob errors propagate so an existing
+            // Secure Enclave key is never silently overwritten.
+            || match std::fs::read(&blob_path) {
+                Ok(blob) => {
+                    let (sec1, digest) = macos_hk::load_pubkey_from_blob(&blob)?;
+                    Ok(Some(Self {
+                        key_id: format!("secure-enclave-{}", hex::encode(&digest[..8])),
+                        require_presence,
+                        backend: SecureEnclaveBackend::CryptoKitBlob(blob),
+                        public_key_digest: digest,
+                        sec1_public_key: sec1,
+                    }))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(HardwareKeyError::Operation(format!(
                     "failed to read Secure Enclave key blob {}: {e}",
                     blob_path.display()
-                )));
-            }
-        }
-
-        // Step 3: create the Secure Enclave P-256 key via the entitlement-free
-        // CryptoKit bridge first (`SecureEnclave.P256.Signing.PrivateKey`,
-        // persisted as a 284-byte hardware-UID-encrypted blob at `blob_path`).
-        // This avoids Keychain entitlement errors (-34018) and Keychain prompts
-        // on CLI/helper binaries without keychain-access-groups entitlements.
-        match macos_hk::create_cryptokit_blob(label, require_presence, &blob_path) {
-            Ok(handle) => Ok(handle),
-            Err(cryptokit_err) => {
-                // Step 4: fall back to the legacy Keychain path only if
-                // CryptoKit creation itself failed.
-                match macos_hk::create_or_load_key(label, require_presence) {
-                    Ok((sec_key, sec1_public_key, public_key_digest)) => Ok(Self {
-                        key_id: format!("secure-enclave-{}", hex::encode(&public_key_digest[..8])),
-                        require_presence,
-                        backend: SecureEnclaveBackend::Keychain(sec_key),
-                        public_key_digest,
-                        sec1_public_key,
-                    }),
-                    Err(_) => Err(cryptokit_err),
-                }
-            }
-        }
+                ))),
+            },
+            || macos_hk::load_keychain_key(label).map(|k| k.map(from_keychain)),
+            || macos_hk::create_cryptokit_blob(label, require_presence, &blob_path),
+            || macos_hk::create_keychain_key(label, require_presence).map(from_keychain),
+        )
     }
 
     /// Create (or load) a Secure Enclave P-256 key WITHOUT forcing a per-signature
@@ -2646,6 +2635,51 @@ impl Drop for SecureEnclaveHandle {
             }
         }
     }
+}
+
+/// `errSecItemNotFound`: no Keychain key with this label.
+#[cfg(any(target_os = "macos", test))]
+const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+/// `errSecMissingEntitlement`: this binary may not use Keychain-held keys, so
+/// it cannot have created one either.
+#[cfg(any(target_os = "macos", test))]
+const ERR_SEC_MISSING_ENTITLEMENT: i32 = -34018;
+
+/// Whether a failed Keychain lookup proves there is no key to preserve.
+///
+/// Any other status (locked Keychain, interaction not allowed, ...) leaves the
+/// question open, so the caller must fail instead of creating a second key.
+#[cfg(any(target_os = "macos", test))]
+fn keychain_status_means_no_key(status: i32) -> bool {
+    matches!(status, ERR_SEC_ITEM_NOT_FOUND | ERR_SEC_MISSING_ENTITLEMENT)
+}
+
+/// Pick the Secure Enclave key for a label: existing keys always win over
+/// creation, and creation prefers CryptoKit. Kept free of platform calls so the
+/// ordering is testable everywhere.
+#[cfg(any(target_os = "macos", test))]
+fn resolve_enclave_key<T>(
+    load_blob: impl FnOnce() -> Result<Option<T>, HardwareKeyError>,
+    load_keychain: impl FnOnce() -> Result<Option<T>, HardwareKeyError>,
+    create_cryptokit: impl FnOnce() -> Result<T, HardwareKeyError>,
+    create_keychain: impl FnOnce() -> Result<T, HardwareKeyError>,
+) -> Result<T, HardwareKeyError> {
+    if let Some(key) = load_blob()? {
+        return Ok(key);
+    }
+    if let Some(key) = load_keychain()? {
+        return Ok(key);
+    }
+    let cryptokit_err = match create_cryptokit() {
+        Ok(key) => return Ok(key),
+        Err(e) => e,
+    };
+    warn!("CryptoKit Secure Enclave key creation failed ({cryptokit_err}); trying the Keychain");
+    create_keychain().map_err(|keychain_err| {
+        HardwareKeyError::Operation(format!(
+            "Secure Enclave key creation failed: CryptoKit: {cryptokit_err}; Keychain: {keychain_err}"
+        ))
+    })
 }
 
 /// Derive the CryptoKit blob file path for a label.
@@ -2751,7 +2785,6 @@ mod macos_hk {
     /// errSecSuccess.
     const ERR_SEC_SUCCESS: i32 = 0;
     /// errSecItemNotFound.
-    const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
     //
     // Security.framework attribute / option keys (CodeRabbit MAJ[3]).
     // The values below are the EXACT CFString values Apple's
@@ -3003,23 +3036,16 @@ mod macos_hk {
         Ok(ac)
     }
 
-    /// Create (or load) the Secure Enclave P-256 key for `label`.
+    /// Look up an existing Keychain key by label (`SecItemCopyMatching`).
     ///
-    // Load path: SecItemCopyMatching on (class=key, label) with
-    // kSecReturnRef. Create path: SecKeyCreateRandomKey with
-    // kSecAttrTokenIDSecureEnclave, 256-bit EC, the access control from
-    // [`build_access_control`], and the same label so the item persists.
-    //
-    // Returns `(sec_key_token, sha256_of_der_spki)`. The token is a raw
-    // pointer stored as usize — the caller's [`super::SecureEnclaveHandle`]
-    // owns it and releases it through [`release_cf`] on drop.
-    pub fn create_or_load_key(
+    /// `Ok(None)` means there is provably no key to preserve. Every other
+    /// failure is an error. The returned token is a +1 retained `SecKeyRef`
+    /// stored as usize, owned by the caller's [`super::SecureEnclaveHandle`]
+    /// and released through [`release_cf`].
+    #[allow(clippy::type_complexity)]
+    pub fn load_keychain_key(
         label: &str,
-        require_presence: bool,
-    ) -> Result<(usize, Vec<u8>, [u8; 32]), HardwareKeyError> {
-        let access = build_access_control(require_presence)?;
-        let access_guard = CfRef::new(access);
-
+    ) -> Result<Option<(usize, Vec<u8>, [u8; 32])>, HardwareKeyError> {
         let label_str = cfstr(label).ok_or_else(|| {
             HardwareKeyError::Unavailable("CFStringCreateWithCString failed".to_string())
         })?;
@@ -3035,7 +3061,6 @@ mod macos_hk {
         })?;
         let limit_guard = CfRef::new(match_limit);
 
-        // 1. Load: does a key with this label already exist?
         let query = cfdict(&[
             (K_SEC_CLASS, class_guard.ptr()),
             (K_SEC_ATTR_LABEL, label_guard.ptr()),
@@ -3052,15 +3077,30 @@ mod macos_hk {
             // Existing Secure Enclave key: SecItemCopyMatching returns a
             // +1 retained SecKeyRef we now own.
             let (sec1, digest) = public_key_digest_of(result as *mut c_void)?;
-            return Ok((result as *mut c_void as usize, sec1, digest));
+            return Ok(Some((result as *mut c_void as usize, sec1, digest)));
         }
-        if status != ERR_SEC_ITEM_NOT_FOUND {
-            return Err(HardwareKeyError::Operation(format!(
-                "SecItemCopyMatching failed with status {status}"
-            )));
+        if super::keychain_status_means_no_key(status) {
+            return Ok(None);
         }
+        Err(HardwareKeyError::Operation(format!(
+            "SecItemCopyMatching failed with status {status}"
+        )))
+    }
 
-        // 2. Create: P-256 (kSecAttrKeyTypeECSECPrimeRandom, 256 bits)
+    /// Create a permanent Secure Enclave key in the Keychain
+    /// (`SecKeyCreateRandomKey`). Token ownership as in [`load_keychain_key`].
+    pub fn create_keychain_key(
+        label: &str,
+        require_presence: bool,
+    ) -> Result<(usize, Vec<u8>, [u8; 32]), HardwareKeyError> {
+        let access = build_access_control(require_presence)?;
+        let access_guard = CfRef::new(access);
+        let label_str = cfstr(label).ok_or_else(|| {
+            HardwareKeyError::Unavailable("CFStringCreateWithCString failed".to_string())
+        })?;
+        let label_guard = CfRef::new(label_str);
+
+        // P-256 (kSecAttrKeyTypeECSECPrimeRandom, 256 bits)
         //    pinned to the Secure Enclave token, labelled `label`, with
         //    the access control built above.
         //
@@ -5510,6 +5550,107 @@ impl HardwareKeyProvisioner for SystemHardwareKeyProvisioner {
             }
         }
     }
+}
+
+/// One line of [`hardware_self_test`] output.
+#[derive(Debug)]
+pub struct HardwareCheck {
+    /// What was exercised.
+    pub name: &'static str,
+    /// Detail on success, the real failure reason otherwise.
+    pub result: Result<String, String>,
+}
+
+/// Exercise this machine's hardware keys with throwaway keys, never the
+/// enrolled ones. `touch` also signs with the user-presence key, which prompts.
+pub fn hardware_self_test(touch: bool) -> Vec<HardwareCheck> {
+    #[cfg(target_os = "macos")]
+    {
+        let silent = enclave_self_test("net.ztlp.hardware-test.silent", false, true);
+        let presence = enclave_self_test("net.ztlp.hardware-test.presence", true, touch);
+        vec![
+            HardwareCheck {
+                name: "Level 2 (silent hardware key)",
+                result: silent.map_err(|e| e.to_string()),
+            },
+            HardwareCheck {
+                name: "Level 3 (user-presence key)",
+                result: presence.map_err(|e| e.to_string()),
+            },
+        ]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = touch;
+        vec![
+            HardwareCheck {
+                name: "Level 2 (TPM key creation)",
+                result: TpmKeyHandle::is_available()
+                    .map(|()| "TPM created a key".to_string())
+                    .map_err(|e| e.to_string()),
+            },
+            HardwareCheck {
+                name: "Level 3 (user-presence key)",
+                result: Err("not implemented on Windows".to_string()),
+            },
+        ]
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = touch;
+        vec![HardwareCheck {
+            name: "Hardware keys",
+            result: Err("not supported on this platform".to_string()),
+        }]
+    }
+}
+
+/// Create, reload and optionally sign with a throwaway Secure Enclave key,
+/// verifying the proof exactly as a gateway would.
+#[cfg(target_os = "macos")]
+fn enclave_self_test(
+    label: &str,
+    require_presence: bool,
+    sign: bool,
+) -> Result<String, HardwareKeyError> {
+    let run = || {
+        let created = SecureEnclaveHandle::new_with_presence(label, require_presence)?;
+        let handle = SecureEnclaveHandle::new_with_presence(label, require_presence)?;
+        if handle.sec1_public_key() != created.sec1_public_key() {
+            return Err(HardwareKeyError::Operation(
+                "reloading returned a different key".to_string(),
+            ));
+        }
+        let backend = match handle.backend {
+            SecureEnclaveBackend::CryptoKitBlob(_) => "CryptoKit",
+            SecureEnclaveBackend::Keychain(_) => "Keychain (test key left behind)",
+        };
+        if !sign {
+            return Ok(format!(
+                "{backend}: created and reloaded; signing not tested"
+            ));
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let service = "hardware-test";
+        let proof =
+            AssuranceAttestation::mint_for_service(&handle, now as i64, vec![7; 16], service)?;
+        verify_presence_attestation_with_p256_key(
+            &proof,
+            Some(&handle.public_key()),
+            Some(handle.sec1_public_key()),
+            service,
+            now,
+            300,
+        )
+        .map_err(|e| HardwareKeyError::Operation(format!("signature did not verify: {e:?}")))?;
+        Ok(format!("{backend}: created, reloaded, signed and verified"))
+    };
+    let result = run();
+    let _ = std::fs::remove_file(cryptokit_blob_path(label));
+    result
 }
 
 /// Persistent key label / name used for the enrollment hardware key on
@@ -8213,5 +8354,64 @@ mod tests {
 
         bundle.crypto_suite = None;
         assert!(bundle.crypto_suite.is_none());
+    }
+
+    fn no_key() -> Result<Option<&'static str>, HardwareKeyError> {
+        Ok(None)
+    }
+    fn must_not_create() -> Result<&'static str, HardwareKeyError> {
+        panic!("must not create a key")
+    }
+
+    #[test]
+    fn enclave_keychain_only_install_keeps_its_key() {
+        let key = resolve_enclave_key(
+            no_key,
+            || Ok(Some("keychain")),
+            must_not_create,
+            must_not_create,
+        );
+        assert_eq!(key.unwrap(), "keychain");
+    }
+
+    #[test]
+    fn enclave_blob_wins_and_new_keys_use_cryptokit() {
+        let blob = resolve_enclave_key(
+            || Ok(Some("blob")),
+            || panic!("must not query the Keychain"),
+            must_not_create,
+            must_not_create,
+        );
+        assert_eq!(blob.unwrap(), "blob");
+        let new = resolve_enclave_key(no_key, no_key, || Ok("cryptokit"), must_not_create);
+        assert_eq!(new.unwrap(), "cryptokit");
+    }
+
+    #[test]
+    fn enclave_inconclusive_lookup_never_creates() {
+        let locked = || Err::<Option<&str>, _>(HardwareKeyError::Operation("status -25308".into()));
+        assert!(resolve_enclave_key(no_key, locked, must_not_create, must_not_create).is_err());
+        assert!(resolve_enclave_key(locked, no_key, must_not_create, must_not_create).is_err());
+        assert!(keychain_status_means_no_key(-25300));
+        assert!(keychain_status_means_no_key(-34018));
+        for status in [-25308, -25293, -50, 0] {
+            assert!(!keychain_status_means_no_key(status), "{status}");
+        }
+    }
+
+    #[test]
+    fn enclave_double_failure_reports_both_reasons() {
+        let err = resolve_enclave_key::<&str>(
+            no_key,
+            no_key,
+            || Err(HardwareKeyError::Operation("ck-reason".into())),
+            || Err(HardwareKeyError::Operation("kc-reason".into())),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("ck-reason") && err.contains("kc-reason"),
+            "{err}"
+        );
     }
 }

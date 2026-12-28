@@ -1109,6 +1109,14 @@ enum AgentCommands {
     #[command(name = "machine-status")]
     MachineStatus,
 
+    /// Test this machine's hardware keys using throwaway keys
+    #[command(name = "hardware-test")]
+    HardwareTest {
+        /// Also sign with the user-presence key (prompts for Touch ID)
+        #[arg(long)]
+        touch: bool,
+    },
+
     /// Stop the running agent daemon
     #[command(after_help = "EXAMPLES:\n  ztlp agent stop")]
     Stop,
@@ -15363,6 +15371,25 @@ async fn cmd_agent_start(
     ztlp_proto::agent::run_agent_lifecycle(config_path.as_deref(), foreground).await
 }
 
+/// `ztlp agent hardware-test`: exits non-zero when any check fails.
+fn cmd_agent_hardware_test(touch: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let checks = ztlp_proto::agent::hardware_key::hardware_self_test(touch);
+    let mut failed = false;
+    for check in &checks {
+        match &check.result {
+            Ok(detail) => println!("PASS  {}: {detail}", check.name),
+            Err(why) => {
+                failed = true;
+                println!("FAIL  {}: {why}", check.name);
+            }
+        }
+    }
+    if failed {
+        return Err("hardware test failed".into());
+    }
+    Ok(())
+}
+
 /// `ztlp agent stop` — Stop the running agent daemon.
 async fn cmd_agent_stop() -> Result<(), Box<dyn std::error::Error>> {
     use ztlp_proto::agent::config::AgentConfig;
@@ -17411,6 +17438,7 @@ format. Use only while upgrading peers."
             AgentCommands::MachineSetup { boot } => cmd_agent_machine(true, *boot),
             AgentCommands::MachineTeardown => cmd_agent_machine(false, false),
             AgentCommands::MachineStatus => cmd_agent_machine_status(),
+            AgentCommands::HardwareTest { touch } => cmd_agent_hardware_test(*touch),
             AgentCommands::Stop => cmd_agent_stop().await,
             AgentCommands::Status => cmd_agent_status().await,
             AgentCommands::Dns => cmd_agent_dns().await,

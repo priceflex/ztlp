@@ -1109,6 +1109,15 @@ enum AgentCommands {
     #[command(name = "machine-status")]
     MachineStatus,
 
+    /// Test this machine's hardware keys using throwaway keys (macOS, Windows)
+    #[command(name = "hardware-test")]
+    HardwareTest {
+        /// Also sign with the user-presence key (prompts for Touch ID; macOS
+        /// only, reported as a failure on Windows)
+        #[arg(long)]
+        touch: bool,
+    },
+
     /// Stop the running agent daemon
     #[command(after_help = "EXAMPLES:\n  ztlp agent stop")]
     Stop,
@@ -15363,6 +15372,28 @@ async fn cmd_agent_start(
     ztlp_proto::agent::run_agent_lifecycle(config_path.as_deref(), foreground).await
 }
 
+/// `ztlp agent hardware-test`: exits non-zero when any check fails.
+fn cmd_agent_hardware_test(touch: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if !cfg!(any(target_os = "macos", target_os = "windows")) {
+        return Err("hardware-test is only available on macOS and Windows".into());
+    }
+    let checks = ztlp_proto::agent::hardware_key::hardware_self_test(touch);
+    let mut failed = false;
+    for check in &checks {
+        match &check.result {
+            Ok(detail) => println!("PASS  {}: {detail}", check.name),
+            Err(why) => {
+                failed = true;
+                println!("FAIL  {}: {why}", check.name);
+            }
+        }
+    }
+    if failed {
+        return Err("hardware test failed".into());
+    }
+    Ok(())
+}
+
 /// `ztlp agent stop` — Stop the running agent daemon.
 async fn cmd_agent_stop() -> Result<(), Box<dyn std::error::Error>> {
     use ztlp_proto::agent::config::AgentConfig;
@@ -17411,6 +17442,7 @@ format. Use only while upgrading peers."
             AgentCommands::MachineSetup { boot } => cmd_agent_machine(true, *boot),
             AgentCommands::MachineTeardown => cmd_agent_machine(false, false),
             AgentCommands::MachineStatus => cmd_agent_machine_status(),
+            AgentCommands::HardwareTest { touch } => cmd_agent_hardware_test(*touch),
             AgentCommands::Stop => cmd_agent_stop().await,
             AgentCommands::Status => cmd_agent_status().await,
             AgentCommands::Dns => cmd_agent_dns().await,
@@ -19302,7 +19334,9 @@ mod tests {
     fn enrollment_token_secret_ends_up_in_a_loadable_agent_toml() {
         use ztlp_proto::agent::config::AgentConfig;
         use ztlp_proto::enrollment::EnrollmentToken;
-        let relay_secret = "Qk7mP2xV9nL4wT8cR3hB6yZ1dF5gJ0sA9eU2iO7pK4tN3vX8";
+        // Built, not literal: the secret scan reads files in chunks and can cut
+        // a literal in half, which then misses its allowlist entry.
+        let relay_secret = "secret-".repeat(7);
         let token = EnrollmentToken::create_with_relay_secret(
             "trs.ztlp",
             "198.51.100.7:23096",
@@ -19311,7 +19345,7 @@ mod tests {
             1,
             u64::MAX,
             &[7u8; 32],
-            Some(relay_secret),
+            Some(&relay_secret),
         );
         let parsed = EnrollmentToken::from_base64url(&token.to_uri()).unwrap();
 

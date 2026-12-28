@@ -2659,6 +2659,24 @@ fn cryptokit_blob_path(label: &str) -> std::path::PathBuf {
     config_dir.join(format!("secure_enclave_{prefix}.key"))
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn contains_os_status(msg: &str, code: i32) -> bool {
+    let needle = code.to_string();
+    let bytes = msg.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = msg[start..].find(&needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let prev_ok = idx == 0 || !bytes[idx - 1].is_ascii_digit();
+        let next_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
 /// Check if a Keychain `HardwareKeyError` should trigger fallback to the
 /// entitlement-free CryptoKit Secure Enclave blob path (`ztlp_se_create`).
 ///
@@ -2671,11 +2689,10 @@ fn cryptokit_blob_path(label: &str) -> std::path::PathBuf {
 fn should_fallback_to_cryptokit_blob(e: &HardwareKeyError) -> bool {
     match e {
         HardwareKeyError::Operation(msg) => {
-            msg.contains("-34018")
+            contains_os_status(msg, -34018)
                 || msg.contains("errSecMissingEntitlement")
                 || msg.contains("entitlement")
-                || msg.contains("status -50")
-                || msg.contains("OSStatus -50")
+                || contains_os_status(msg, -50)
                 || msg.contains("errSecParam")
         }
         _ => false,
@@ -8242,6 +8259,7 @@ mod tests {
         // to the entitlement-free CryptoKit Secure Enclave blob path.
         for msg in [
             "SecItemCopyMatching failed with status -50",
+            "SecKeyCreateRandomKey failed: CFError code -50: invalid parameter",
             "SecKeyCreateRandomKey failed: OSStatus -34018 (errSecMissingEntitlement)",
             "missing keychain entitlement",
         ] {
@@ -8251,12 +8269,14 @@ mod tests {
             );
         }
 
-        // Transient Keychain lock (-25308), generic lookup failures, genuine
-        // absence of Secure Enclave hardware, and unrelated errors must NOT
-        // fall back (never silently replace an existing Keychain key).
+        // Transient Keychain lock (-25308), generic lookup failures, unrelated
+        // numeric codes (-500), genuine absence of Secure Enclave hardware,
+        // and unrelated errors must NOT fall back (never silently replace an
+        // existing Keychain key).
         for err in [
             HardwareKeyError::Operation("SecItemCopyMatching failed with status -25308".into()),
             HardwareKeyError::Operation("SecItemCopyMatching failed with status -25293".into()),
+            HardwareKeyError::Operation("SecItemCopyMatching failed with status -500".into()),
             HardwareKeyError::Unavailable("Secure Enclave not present".into()),
             HardwareKeyError::Operation("corrupt blob format".into()),
         ] {

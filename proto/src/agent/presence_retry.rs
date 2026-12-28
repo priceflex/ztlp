@@ -1680,6 +1680,30 @@ mod tests {
             "gateway must strip client presence header before forwarding: {injected_str}"
         );
 
+        // Unattested hardware ("device-bound") upgrades with its enrolled
+        // P-256 key, and never without one.
+        let mut bound = bundle.clone();
+        bound.assurance = "device-bound".to_string();
+        let assurance_of = |b: &IdentityBundle| {
+            let out = inject_headers(
+                &with_att,
+                b,
+                "whoami",
+                "2026-12-28T01:30:00Z",
+                b"test-secret",
+            )
+            .unwrap();
+            let out = String::from_utf8(out).unwrap();
+            let line = out.lines().find(|l| l.starts_with("X-ZTLP-Assurance: "));
+            line.unwrap().to_string()
+        };
+        assert_eq!(assurance_of(&bound), "X-ZTLP-Assurance: hardware-presence");
+        bound.peer_p256_sec1 = None;
+        assert_eq!(assurance_of(&bound), "X-ZTLP-Assurance: device-bound");
+        bound.peer_p256_sec1 = bundle.peer_p256_sec1.clone();
+        bound.assurance = "software".to_string();
+        assert_eq!(assurance_of(&bound), "X-ZTLP-Assurance: software");
+
         // A Level-2 client attempting to self-sign with its software Ed25519
         // identity seed MUST be rejected when `peer_p256_sec1` is enrolled.
         let sw_identity = NodeIdentity::generate().unwrap();

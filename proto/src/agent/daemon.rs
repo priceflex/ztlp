@@ -3410,30 +3410,64 @@ async fn carry_client_connection(
                 )
                 .await
             }
-            // No TLS acceptor (tls disabled): the
-            // Detect path has nothing to wrap with —
-            // fall through to the plain path so the
-            // connection is still tunneled (plain),
-            // exactly as when TLS is unconfigured.
+            // No TLS acceptor (tls disabled): route HTTP-class ports through
+            // `handle_tcp_connection_gated` (tls_terminated=false) so plain
+            // HTTP gets the same first-byte deadline + presence-aware 428
+            // retry + proactive caching as HTTPS; non-HTTP ports use
+            // `proxy_dial_then_bridge`.
             None => {
-                proxy_dial_then_bridge(
-                    tcp_stream,
-                    &name,
-                    port,
-                    peer,
-                    peer_node_id,
-                    &identity,
-                    &bind,
-                    &ns,
-                    relay.as_deref(),
-                    tls.as_deref(),
-                    deadline,
-                    tls_mode,
-                    stall_strategy,
-                )
-                .await
+                if stall_strategy == StallCloseStrategy::Deliver504 {
+                    handle_tcp_connection_gated(
+                        tcp_stream,
+                        &name,
+                        port,
+                        peer,
+                        peer_node_id,
+                        &identity,
+                        &bind,
+                        &ns,
+                        relay.as_deref(),
+                        false,
+                        &policy,
+                        deadline,
+                    )
+                    .await
+                } else {
+                    proxy_dial_then_bridge(
+                        tcp_stream,
+                        &name,
+                        port,
+                        peer,
+                        peer_node_id,
+                        &identity,
+                        &bind,
+                        &ns,
+                        relay.as_deref(),
+                        tls.as_deref(),
+                        deadline,
+                        tls_mode,
+                        stall_strategy,
+                    )
+                    .await
+                }
             }
         }
+    } else if stall_strategy == StallCloseStrategy::Deliver504 {
+        handle_tcp_connection_gated(
+            tcp_stream,
+            &name,
+            port,
+            peer,
+            peer_node_id,
+            &identity,
+            &bind,
+            &ns,
+            relay.as_deref(),
+            false,
+            &policy,
+            deadline,
+        )
+        .await
     } else {
         proxy_dial_then_bridge(
             tcp_stream,
@@ -4368,6 +4402,7 @@ where
 /// stream is on a connection that already existed, the first exchange is
 /// watched (`reconnect::first_exchange`) and the request is carried on a
 /// connection from `redial` if that one turns out to be dead.
+#[allow(clippy::too_many_arguments)]
 async fn bridge_tunnel<S>(
     stream: S,
     tunnel: DialedTunnel,
@@ -4376,10 +4411,17 @@ async fn bridge_tunnel<S>(
     port: u16,
     tls_terminated: bool,
     redial: Option<RedialFn>,
+    identity: &NodeIdentity,
+    first_byte_deadline: Option<Duration>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    use super::presence_retry::{
+        attach_attestation_header, global_presence_cache, proactive_presence_header,
+        HttpRequestBoundaryTracker, InflightHttpRequest, OutgoingChunkKind,
+    };
+
     let DialedTunnel {
         _conn,
         mut q_send,
@@ -4388,6 +4430,15 @@ where
         reused,
         _keep,
     } = tunnel;
+
+    // FIFO queue of in-flight HTTP requests on this connection, preserving
+    // `is_head` even on non-replayable/replayed entries so response-body
+    // framing stays exact.
+    let inflight_reqs: Arc<std::sync::Mutex<std::collections::VecDeque<InflightHttpRequest>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let retried_this_req: Arc<std::sync::atomic::AtomicBool> =
+        Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut req_boundary = HttpRequestBoundaryTracker::new();
 
     // The splash gate may already have read the first request head; it must
     // be stamped like everything after it.
@@ -4409,12 +4460,56 @@ where
             cap: super::reconnect::REPLAY_CAP,
             eof_ends: false,
         };
+        let ztlp_name_for_stamp = ztlp_name.to_string();
+        let replay_queue = inflight_reqs.clone();
         let outcome = {
-            let mut stamp = |chunk: Option<&[u8]>| match (stamper.as_mut(), chunk) {
-                (Some(st), Some(bytes)) => st.feed(bytes),
-                (Some(st), None) => st.finish(),
-                (None, Some(bytes)) => bytes.to_vec(),
-                (None, None) => Vec::new(),
+            let mut stamp = |chunk: Option<&[u8]>| {
+                let mut out = match (stamper.as_mut(), chunk) {
+                    (Some(st), Some(bytes)) => st.feed(bytes),
+                    (Some(st), None) => st.finish(),
+                    (None, Some(bytes)) => bytes.to_vec(),
+                    (None, None) => Vec::new(),
+                };
+                if !out.is_empty() {
+                    match req_boundary.observe_chunk(&out) {
+                        OutgoingChunkKind::RequestHead {
+                            replayable,
+                            is_head,
+                        } => {
+                            let entry = InflightHttpRequest {
+                                replay_bytes: if replayable { Some(out.clone()) } else { None },
+                                is_head,
+                            };
+                            if let Ok(mut q) = replay_queue.lock() {
+                                q.push_back(entry);
+                            }
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            if let Some(wire) = proactive_presence_header(
+                                global_presence_cache(),
+                                &ztlp_name_for_stamp,
+                                now,
+                            ) {
+                                if let Some(rewritten) = attach_attestation_header(&out, &wire) {
+                                    out = rewritten;
+                                }
+                            }
+                        }
+                        OutgoingChunkKind::CompletedSplitHead { is_head } => {
+                            if let Ok(mut q) = replay_queue.lock() {
+                                q.push_back(InflightHttpRequest {
+                                    replay_bytes: None,
+                                    is_head,
+                                });
+                            }
+                        }
+                        OutgoingChunkKind::IncompleteHead
+                        | OutgoingChunkKind::BodyOrPassthrough => {}
+                    }
+                }
+                out
             };
             let again = |dead: super::reconnect::Dead| async move {
                 // A failed stream says nothing about the connection's other
@@ -4461,6 +4556,13 @@ where
             BridgeDown::First(handoff.first),
             stamper,
             handoff.client_eof,
+            ztlp_name.to_string(),
+            port,
+            first_byte_deadline,
+            identity.clone(),
+            inflight_reqs,
+            retried_this_req,
+            req_boundary,
         )
         .await;
         debug!("tunnel closed: {} (session {})", ztlp_name, session_id);
@@ -4468,11 +4570,49 @@ where
     }
 
     if !initial.is_empty() {
-        let first = match stamper.as_mut() {
+        let mut first = match stamper.as_mut() {
             Some(st) => st.feed(initial),
             None => initial.to_vec(),
         };
         if !first.is_empty() {
+            match req_boundary.observe_chunk(&first) {
+                OutgoingChunkKind::RequestHead {
+                    replayable,
+                    is_head,
+                } => {
+                    let entry = InflightHttpRequest {
+                        replay_bytes: if replayable {
+                            Some(first.clone())
+                        } else {
+                            None
+                        },
+                        is_head,
+                    };
+                    if let Ok(mut q) = inflight_reqs.lock() {
+                        q.push_back(entry);
+                    }
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    if let Some(wire) =
+                        proactive_presence_header(global_presence_cache(), ztlp_name, now)
+                    {
+                        if let Some(rewritten) = attach_attestation_header(&first, &wire) {
+                            first = rewritten;
+                        }
+                    }
+                }
+                OutgoingChunkKind::CompletedSplitHead { is_head } => {
+                    if let Ok(mut q) = inflight_reqs.lock() {
+                        q.push_back(InflightHttpRequest {
+                            replay_bytes: None,
+                            is_head,
+                        });
+                    }
+                }
+                OutgoingChunkKind::IncompleteHead | OutgoingChunkKind::BodyOrPassthrough => {}
+            }
             crate::quic_transport::noise_stream::write_ztlp_frame(&mut q_send, &first)
                 .await
                 .map_err(|e| format!("failed to forward request head: {}", e))?;
@@ -4491,6 +4631,13 @@ where
         BridgeDown::Stream(q_recv),
         stamper,
         false,
+        ztlp_name.to_string(),
+        port,
+        first_byte_deadline,
+        identity.clone(),
+        inflight_reqs,
+        retried_this_req,
+        req_boundary,
     )
     .await;
 
@@ -4510,49 +4657,200 @@ enum BridgeDown {
 
 /// The two pumps of [`bridge_tunnel`], until both ended. `client_eof` =
 /// the client already closed its sending side and the stream was finished.
+#[allow(clippy::too_many_arguments)]
 async fn run_bridge_pumps<R, W>(
     mut local_read: R,
     mut local_write: W,
-    mut q_send: quinn::SendStream,
+    q_send: quinn::SendStream,
     down: BridgeDown,
     mut stamper: Option<super::forwarded_proto::ForwardedProtoStamper>,
     client_eof: bool,
+    ztlp_name: String,
+    port: u16,
+    mut first_byte_deadline: Option<Duration>,
+    _identity: NodeIdentity,
+    inflight_reqs: Arc<
+        std::sync::Mutex<std::collections::VecDeque<super::presence_retry::InflightHttpRequest>>,
+    >,
+    retried_this_req: Arc<std::sync::atomic::AtomicBool>,
+    mut req_boundary: super::presence_retry::HttpRequestBoundaryTracker,
 ) where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    use super::presence_retry::{
+        attach_attestation_header, global_presence_cache, mint_live_presence_attestation,
+        parse_428_response_head, proactive_presence_header, HttpResponseBoundaryTracker,
+        IncomingResponseKind, InflightHttpRequest, OutgoingChunkKind, LIVE_PRESENCE_KEY_ID,
+    };
+    use std::sync::atomic::Ordering;
+
+    // Serializes new upstream request admission against an in-progress 428
+    // replay so a pipelined request B can never sneak onto the wire between
+    // checking `queue_empty` and replaying request A.
+    let replay_gate = Arc::new(tokio::sync::Mutex::new(()));
+    let replay_gate_up = replay_gate.clone();
+    // Set while `pump_up` has forwarded an incomplete pipelined request head
+    // (before `\r\n\r\n`) so `pump_down` declines 428 replay instead of
+    // splicing a replayed request mid-header. Initialize from `req_boundary`
+    // so an incomplete head forwarded during `first_exchange` is preserved.
+    let incomplete_head = Arc::new(std::sync::atomic::AtomicBool::new(
+        req_boundary.has_incomplete_head(),
+    ));
+    let incomplete_head_up = incomplete_head.clone();
+    // Set once request-boundary accounting enters permanent passthrough (e.g.
+    // unknown HTTP extension method, upgrade, coalesced requests) so
+    // `pump_down` declines 428 replay instead of misaligning responses.
+    let accounting_lost = Arc::new(std::sync::atomic::AtomicBool::new(
+        req_boundary.is_passthrough_forever(),
+    ));
+    let accounting_lost_up = accounting_lost.clone();
+    // True once the QUIC send stream has been FIN'd (either via `client_eof`
+    // from `first_exchange` or at `pump_up` EOF) so `pump_down` never prompts
+    // for presence when the request can no longer be replayed on this stream.
+    let send_finished = Arc::new(std::sync::atomic::AtomicBool::new(client_eof));
+    let send_finished_up = send_finished.clone();
+    // Cancels `pump_up` immediately when `pump_down` hits a first-response
+    // deadline timeout so `tokio::join!(pump_up, pump_down)` never hangs if
+    // the client keeps its sending side open after receiving the 504.
+    let (cancel_up_tx, mut cancel_up_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut cancel_up_tx = Some(cancel_up_tx);
+
+    let q_send = Arc::new(tokio::sync::Mutex::new(q_send));
+    let q_send_up = q_send.clone();
+    let ztlp_name_up = ztlp_name.clone();
+    let replay_up = inflight_reqs.clone();
+    let retried_up = retried_this_req.clone();
+
     let pump_up = tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
         if client_eof {
             return;
         }
         let mut buf = vec![0u8; 65000];
+        let mut cancelled = false;
+        let mut cancel_rx_closed = false;
         loop {
-            match local_read.read(&mut buf).await {
+            let read_res = tokio::select! {
+                res = &mut cancel_up_rx, if !cancel_rx_closed => {
+                    if res.is_ok() {
+                        cancelled = true;
+                        break;
+                    } else {
+                        // `pump_down` exited normally on EOF; do not abort an
+                        // independent client upload.
+                        cancel_rx_closed = true;
+                        continue;
+                    }
+                }
+                res = local_read.read(&mut buf) => res,
+            };
+            match read_res {
                 Ok(0) => break,
                 Ok(n) => {
                     // Stamp request heads on TLS-terminated connections. The
                     // stamper may hold a partial head (empty output): that is
                     // not EOF, just read more.
-                    let out = match stamper.as_mut() {
+                    let mut out = match stamper.as_mut() {
                         Some(st) => st.feed(&buf[..n]),
                         None => buf[..n].to_vec(),
                     };
                     if out.is_empty() {
                         continue;
                     }
+                    let mut gate = Some(replay_gate_up.lock().await);
+                    match req_boundary.observe_chunk(&out) {
+                        OutgoingChunkKind::RequestHead {
+                            replayable,
+                            is_head,
+                        } => {
+                            incomplete_head_up.store(false, Ordering::SeqCst);
+                            retried_up.store(false, Ordering::SeqCst);
+                            if !accounting_lost_up.load(Ordering::SeqCst) {
+                                let entry = InflightHttpRequest {
+                                    replay_bytes: if replayable { Some(out.clone()) } else { None },
+                                    is_head,
+                                };
+                                if let Ok(mut q) = replay_up.lock() {
+                                    q.push_back(entry);
+                                }
+                            }
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            if let Some(wire) = proactive_presence_header(
+                                global_presence_cache(),
+                                &ztlp_name_up,
+                                now,
+                            ) {
+                                if let Some(rewritten) = attach_attestation_header(&out, &wire) {
+                                    out = rewritten;
+                                }
+                            }
+                        }
+                        OutgoingChunkKind::CompletedSplitHead { is_head } => {
+                            incomplete_head_up.store(false, Ordering::SeqCst);
+                            retried_up.store(false, Ordering::SeqCst);
+                            if !accounting_lost_up.load(Ordering::SeqCst) {
+                                if let Ok(mut q) = replay_up.lock() {
+                                    q.push_back(InflightHttpRequest {
+                                        replay_bytes: None,
+                                        is_head,
+                                    });
+                                }
+                            }
+                        }
+                        OutgoingChunkKind::IncompleteHead => {
+                            // Keep `gate` held while forwarding a partial
+                            // request head and mark `incomplete_head = true` so
+                            // `pump_down` cannot splice a 428 replay mid-head.
+                            incomplete_head_up.store(true, Ordering::SeqCst);
+                        }
+                        OutgoingChunkKind::BodyOrPassthrough => {
+                            if req_boundary.is_passthrough_forever() {
+                                accounting_lost_up.store(true, Ordering::SeqCst);
+                            }
+                            // Release the replay gate before awaiting large upload
+                            // writes so `pump_down` is never blocked on body chunks.
+                            drop(gate.take());
+                        }
+                    }
+                    if req_boundary.is_passthrough_forever() {
+                        accounting_lost_up.store(true, Ordering::SeqCst);
+                    }
                     // A frame is capped at u16::MAX; stamping adds ~24 bytes,
                     // so split rather than fail on a full-size read.
                     let mut failed = false;
-                    for part in out.chunks(60_000) {
-                        if crate::quic_transport::noise_stream::write_ztlp_frame(&mut q_send, part)
-                            .await
-                            .is_err()
-                        {
-                            failed = true;
-                            break;
+                    {
+                        let mut send_guard = q_send_up.lock().await;
+                        for part in out.chunks(60_000) {
+                            let write_res = tokio::select! {
+                                res = &mut cancel_up_rx, if !cancel_rx_closed => {
+                                    if res.is_ok() {
+                                        cancelled = true;
+                                        failed = true;
+                                        break;
+                                    } else {
+                                        cancel_rx_closed = true;
+                                        crate::quic_transport::noise_stream::write_ztlp_frame(
+                                            &mut send_guard,
+                                            part,
+                                        ).await
+                                    }
+                                }
+                                res = crate::quic_transport::noise_stream::write_ztlp_frame(
+                                    &mut send_guard,
+                                    part,
+                                ) => res,
+                            };
+                            if write_res.is_err() {
+                                failed = true;
+                                break;
+                            }
                         }
                     }
+                    drop(gate);
                     if failed {
                         break;
                     }
@@ -4560,43 +4858,289 @@ async fn run_bridge_pumps<R, W>(
                 Err(_) => break,
             }
         }
-        // EOF mid-head: forward what was held instead of dropping it.
+        if cancelled {
+            send_finished_up.store(true, Ordering::SeqCst);
+            let mut send_guard = q_send_up.lock().await;
+            let _ = send_guard.reset(0u32.into());
+            return;
+        }
+        // Hold `replay_gate_up` across EOF flush + FIN so a 428 replay cannot
+        // land between them, and mark `send_finished` before sending FIN.
+        let _eof_gate = replay_gate_up.lock().await;
+        let mut send_guard = q_send_up.lock().await;
         if let Some(st) = stamper.as_mut() {
             let rest = st.finish();
             if !rest.is_empty() {
                 let _ =
-                    crate::quic_transport::noise_stream::write_ztlp_frame(&mut q_send, &rest).await;
+                    crate::quic_transport::noise_stream::write_ztlp_frame(&mut send_guard, &rest)
+                        .await;
             }
         }
-        let _ = q_send.finish();
+        send_finished_up.store(true, Ordering::SeqCst);
+        let _ = send_guard.finish();
     });
 
     let pump_down = tokio::spawn(async move {
         use tokio::io::AsyncWriteExt;
-        let mut q_recv = match down {
-            BridgeDown::Stream(q_recv) => q_recv,
+
+        const DRAIN_428_TIMEOUT: Duration = Duration::from_secs(5);
+        let mut resp_boundary = HttpResponseBoundaryTracker::new();
+
+        let (mut q_recv, mut pending_first): (quinn::RecvStream, Option<Vec<u8>>) = match down {
+            BridgeDown::Stream(q_recv) => (q_recv, None),
             BridgeDown::First(first) => {
-                let (q_recv, frame) = first.await;
-                let delivered = match frame {
-                    Ok(payload) => local_write.write_all(&payload).await.is_ok(),
-                    Err(_) => false,
+                let first_res = match first_byte_deadline.take() {
+                    Some(d) => match tokio::time::timeout(d, first).await {
+                        Ok(res) => Some(res),
+                        Err(_) => {
+                            if let Some(page) = stall_response_for_port(port, &ztlp_name, Some(d)) {
+                                let _ = local_write.write_all(&page).await;
+                            }
+                            let _ = local_write.shutdown().await;
+                            if let Some(tx) = cancel_up_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            return;
+                        }
+                    },
+                    None => Some(first.await),
                 };
-                if !delivered {
-                    let _ = local_write.shutdown().await;
-                    return;
+                let (q_recv, frame) = match first_res {
+                    Some(pair) => pair,
+                    None => return,
+                };
+                match frame {
+                    Ok(payload) => (q_recv, Some(payload)),
+                    Err(_) => {
+                        let _ = local_write.shutdown().await;
+                        if let Some(tx) = cancel_up_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        return;
+                    }
                 }
-                q_recv
             }
         };
+
         loop {
-            match crate::quic_transport::noise_stream::read_ztlp_frame(&mut q_recv).await {
-                Ok(payload) => {
+            let raw_payload = match pending_first.take() {
+                Some(p) => p,
+                None => {
+                    let read_res = match first_byte_deadline.take() {
+                        Some(d) => match tokio::time::timeout(
+                            d,
+                            crate::quic_transport::noise_stream::read_ztlp_frame(&mut q_recv),
+                        )
+                        .await
+                        {
+                            Ok(r) => r,
+                            Err(_) => {
+                                if let Some(page) =
+                                    stall_response_for_port(port, &ztlp_name, Some(d))
+                                {
+                                    let _ = local_write.write_all(&page).await;
+                                }
+                                if let Some(tx) = cancel_up_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                                break;
+                            }
+                        },
+                        None => {
+                            crate::quic_transport::noise_stream::read_ztlp_frame(&mut q_recv).await
+                        }
+                    };
+                    match read_res {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    }
+                }
+            };
+
+            let front_is_head = inflight_reqs
+                .lock()
+                .ok()
+                .and_then(|q| q.front().map(|entry| entry.is_head))
+                .unwrap_or(false);
+
+            let (resp_kind, assembled) = resp_boundary.observe_frame(&raw_payload, front_is_head);
+            if resp_boundary.is_passthrough_forever()
+                && !accounting_lost.swap(true, Ordering::SeqCst)
+            {
+                if let Ok(mut q) = inflight_reqs.lock() {
+                    q.clear();
+                }
+            }
+            let payload = match assembled {
+                Some(v) if v.is_empty() => continue,
+                Some(v) => v,
+                None => raw_payload,
+            };
+
+            match resp_kind {
+                IncomingResponseKind::BodyOrPassthrough => {
+                    if local_write.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                IncomingResponseKind::Non428ResponseHead => {
+                    if let Ok(mut q) = inflight_reqs.lock() {
+                        q.pop_front();
+                    }
+                    if local_write.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                IncomingResponseKind::Challenge428Head => {
+                    // Hold `replay_gate` across FIFO check -> presence -> replay
+                    // write so `pump_up` cannot admit a pipelined request B while
+                    // we decide whether to replay request A.
+                    let _gate = replay_gate.lock().await;
+                    let (saved_req, queue_empty) = match inflight_reqs.lock() {
+                        Ok(mut q) => {
+                            let req = q.pop_front().and_then(|e| e.replay_bytes);
+                            (req, q.is_empty())
+                        }
+                        Err(_) => (None, false),
+                    };
+
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+
+                    let maybe_428 = if queue_empty
+                        && !send_finished.load(Ordering::SeqCst)
+                        && !accounting_lost.load(Ordering::SeqCst)
+                        && !incomplete_head.load(Ordering::SeqCst)
+                        && !retried_this_req.load(Ordering::SeqCst)
+                    {
+                        parse_428_response_head(&payload, &ztlp_name, now)
+                    } else {
+                        None
+                    };
+
+                    if let (Some(parsed), Some(saved_req)) = (maybe_428, saved_req) {
+                        retried_this_req.store(true, Ordering::SeqCst);
+                        // RFC 9110 §9.3.2: responses to HEAD never carry a body even
+                        // when Content-Length is non-zero.
+                        let expected_body_len = if saved_req.starts_with(b"HEAD ") {
+                            0
+                        } else {
+                            parsed.content_length
+                        };
+                        let mut buffered_428 = payload;
+                        let mut drained_ok = true;
+                        let drain_deadline = tokio::time::Instant::now() + DRAIN_428_TIMEOUT;
+                        while buffered_428.len().saturating_sub(parsed.head_end) < expected_body_len
+                        {
+                            let remaining_time = drain_deadline
+                                .saturating_duration_since(tokio::time::Instant::now());
+                            if remaining_time.is_zero() {
+                                drained_ok = false;
+                                break;
+                            }
+                            match tokio::time::timeout(
+                                remaining_time,
+                                crate::quic_transport::noise_stream::read_ztlp_frame(&mut q_recv),
+                            )
+                            .await
+                            {
+                                Ok(Ok(more)) => buffered_428.extend_from_slice(&more),
+                                Ok(Err(_)) | Err(_) => {
+                                    drained_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+
+                        // Only auto-retry if the stream is cleanly aligned at the end of the 428 body.
+                        let body_len = buffered_428.len().saturating_sub(parsed.head_end);
+                        if drained_ok && body_len == expected_body_len {
+                            const PRESENCE_PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
+                            let svc_clone = ztlp_name.clone();
+                            let min_assurance = parsed.min_assurance;
+                            let att_res = tokio::time::timeout(
+                                PRESENCE_PROMPT_TIMEOUT,
+                                tokio::task::spawn_blocking(move || {
+                                    mint_live_presence_attestation(&svc_clone, min_assurance, now)
+                                }),
+                            )
+                            .await;
+
+                            if let Ok(Ok(Ok(att))) = att_res {
+                                let wire = att.to_wire();
+                                global_presence_cache().insert_with_policy(
+                                    &ztlp_name,
+                                    LIVE_PRESENCE_KEY_ID,
+                                    att.clone(),
+                                    att.assurance,
+                                    now,
+                                );
+                                if let Some(retried_req) =
+                                    attach_attestation_header(&saved_req, &wire)
+                                {
+                                    let mut send_ok = true;
+                                    {
+                                        let mut send_guard = q_send.lock().await;
+                                        for part in retried_req.chunks(60_000) {
+                                            if crate::quic_transport::noise_stream::write_ztlp_frame(
+                                                &mut send_guard,
+                                                part,
+                                            )
+                                            .await
+                                            .is_err()
+                                            {
+                                                send_ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if send_ok {
+                                        resp_boundary.reset_after_drained_428();
+                                        if let Ok(mut q) = inflight_reqs.lock() {
+                                            q.push_front(InflightHttpRequest {
+                                                replay_bytes: None,
+                                                is_head: saved_req.starts_with(b"HEAD "),
+                                            });
+                                        }
+                                        info!(
+                                            "HW-5: replayed {} request after hardware presence verification",
+                                            ztlp_name
+                                        );
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                debug!(
+                                    "HW-5: hardware presence verification did not succeed for {}; forwarding 428",
+                                    ztlp_name
+                                );
+                            }
+                        }
+
+                        // Deliver buffered 428 to client. If the drain timed out
+                        // or errored, stop the stream so we never leave a
+                        // desynchronized keep-alive connection open.
+                        let _ = local_write.write_all(&buffered_428).await;
+                        if !drained_ok || body_len != expected_body_len {
+                            break;
+                        }
+                        resp_boundary.reset_after_drained_428();
+                        continue;
+                    }
+
                     if local_write.write_all(&payload).await.is_err() {
                         break;
                     }
                 }
-                Err(_) => break,
             }
+        }
+        // Flush any buffered split response prefix before closing on EOF.
+        if let Some(prefix) = resp_boundary.take_pending_prefix() {
+            let _ = local_write.write_all(&prefix).await;
         }
         let _ = local_write.shutdown().await;
     });
@@ -4652,7 +5196,18 @@ where
         relay_addr,
         deadline,
     );
-    bridge_tunnel(stream, tunnel, &[], ztlp_name, port, tls_terminated, redial).await
+    bridge_tunnel(
+        stream,
+        tunnel,
+        &[],
+        ztlp_name,
+        port,
+        tls_terminated,
+        redial,
+        identity,
+        None,
+    )
+    .await
 }
 
 /// The redial for [`bridge_tunnel`]: `None` unless connections are shared.
@@ -4754,20 +5309,25 @@ where
         deadline,
     );
     let name = ztlp_name.to_string();
+    let identity_for_bridge = identity.clone();
     let identity = identity.clone();
     let bind = bind_addr.to_string();
     let ns = ns_server.to_string();
     let relay = relay_addr.map(|r| r.to_string());
     let key = tracker_key(ztlp_name, port);
 
-    let outcome = run_gated(
+    let started = tokio::time::Instant::now();
+    let dial_abort: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let dial_abort_inner = dial_abort.clone();
+    let gate_fut = run_gated(
         &mut stream,
         ztlp_name,
         &key,
         global_tracker(),
         GateConfig::default(),
         move || {
-            dial_tunnel(
+            let handle = tokio::spawn(dial_tunnel(
                 name,
                 port,
                 peer_addr,
@@ -4777,13 +5337,46 @@ where
                 ns,
                 relay,
                 deadline,
-            )
+            ));
+            if let Ok(mut guard) = dial_abort_inner.lock() {
+                *guard = Some(handle.abort_handle());
+            }
+            async move {
+                handle
+                    .await
+                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                        format!("dial task join error: {e}").into()
+                    })?
+            }
         },
-    )
-    .await;
+    );
+    let outcome = match deadline {
+        Some(d) => match tokio::time::timeout(d, gate_fut).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                if let Ok(mut guard) = dial_abort.lock() {
+                    if let Some(abort_handle) = guard.take() {
+                        abort_handle.abort();
+                    }
+                }
+                use tokio::io::AsyncWriteExt;
+                if let Some(page) = stall_response_for_port(port, ztlp_name, Some(d)) {
+                    let _ = stream.write_all(&page).await;
+                    let _ = stream.shutdown().await;
+                }
+                return Err(format!(
+                    "accept-to-first-byte deadline ({:?}) expired for {} (port {})",
+                    d, ztlp_name, port
+                )
+                .into());
+            }
+        },
+        None => gate_fut.await,
+    };
 
     match outcome {
         GateOutcome::Proceed { head, tunnel } => {
+            let first_byte_deadline = deadline.map(|d| d.saturating_sub(started.elapsed()));
             bridge_tunnel(
                 stream,
                 tunnel,
@@ -4792,10 +5385,19 @@ where
                 port,
                 tls_terminated,
                 redial,
+                &identity_for_bridge,
+                first_byte_deadline,
             )
             .await
         }
-        GateOutcome::DialFailed { error, .. } => Err(error),
+        GateOutcome::DialFailed { error, .. } => {
+            use tokio::io::AsyncWriteExt;
+            if let Some(page) = stall_response_for_port(port, ztlp_name, deadline) {
+                let _ = stream.write_all(&page).await;
+                let _ = stream.shutdown().await;
+            }
+            Err(error)
+        }
         GateOutcome::DialAborted { .. } => Err("tunnel dial task aborted".into()),
         GateOutcome::Served(what) => {
             debug!(

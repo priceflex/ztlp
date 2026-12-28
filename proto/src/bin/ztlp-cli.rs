@@ -6371,6 +6371,33 @@ async fn resolve_identity_bundle(
             ),
             None => (String::new(), String::new(), "unknown".to_string()),
         };
+        // Enrollment stores the device's hardware user-presence P-256 SEC1
+        // public key (65 bytes) on its ZTLP_KEY (`RECORD_KEY`, 0x01) record.
+        // Verify that the KEY record's `public_key` matches the authenticated
+        // tunnel peer (`pubkey_lower`) before accepting its presence key so a
+        // concurrent name reassignment can never bind a successor's key to an
+        // existing tunnel.
+        let peer_p256_sec1 = t
+            .lookup
+            .record(
+                t.addr,
+                &device_name,
+                ztlp_proto::gateway_ns_verify::RECORD_KEY,
+            )
+            .await
+            .filter(|rec| {
+                rec.data_str("public_key")
+                    .map(|pk| pk.eq_ignore_ascii_case(&pubkey_lower))
+                    .unwrap_or(false)
+            })
+            .and_then(|rec| rec.data_str("presence_public_key"))
+            .and_then(|h| hex::decode(h.trim()).ok())
+            .filter(|b| b.len() == 65 && b[0] == 0x04);
+        let peer_pubkey = peer_p256_sec1.as_deref().map(|sec1| {
+            use sha2::{Digest, Sha256};
+            let d: [u8; 32] = Sha256::digest(sec1).into();
+            d
+        });
         // PR #195 review fix OTH[11]: normalize the assurance to the
         // canonical wire vocabulary BEFORE the bundle is built (and before
         // the eight-field HMAC signature is computed downstream). A device
@@ -6379,9 +6406,6 @@ async fn resolve_identity_bundle(
         let assurance = ztlp_proto::http_injector::normalize_assurance_wire(&assurance);
         let resolver = UdpNsResolver::with_trust(&ns, Some(t));
         let group = policy.matched_group_for(&owner, audience, &resolver).await;
-        let peer_pubkey = hex::decode(&pubkey_lower)
-            .ok()
-            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
         return ztlp_proto::http_injector::IdentityBundle {
             owner_email: if owner.is_empty() {
                 admin_map.get(&pubkey_lower).cloned().unwrap_or_default()
@@ -6395,6 +6419,7 @@ async fn resolve_identity_bundle(
             pubkey_fingerprint: fingerprint,
             crypto_suite: Some(crypto_suite_wire_name(crypto_suite).to_string()),
             peer_pubkey,
+            peer_p256_sec1,
         };
     }
     let (owner, zone, assurance) = match ns_query_raw(&device_name, &ns, 0x10).await {
@@ -6410,6 +6435,24 @@ async fn resolve_identity_bundle(
         }
         _ => (String::new(), String::new(), "unknown".to_string()),
     };
+    let peer_p256_sec1 =
+        match ns_query_raw(&device_name, &ns, ztlp_proto::gateway_ns_verify::RECORD_KEY).await {
+            Ok(Some(result))
+                if cbor_extract_string(&result.data_bytes, "public_key")
+                    .map(|pk| pk.eq_ignore_ascii_case(&pubkey_lower))
+                    .unwrap_or(false) =>
+            {
+                cbor_extract_string(&result.data_bytes, "presence_public_key")
+                    .and_then(|h| hex::decode(h.trim()).ok())
+                    .filter(|b| b.len() == 65 && b[0] == 0x04)
+            }
+            _ => None,
+        };
+    let peer_pubkey = peer_p256_sec1.as_deref().map(|sec1| {
+        use sha2::{Digest, Sha256};
+        let d: [u8; 32] = Sha256::digest(sec1).into();
+        d
+    });
     // PR #195 review fix OTH[11]: normalize the assurance to the canonical
     // wire vocabulary (same as the trust branch above) so every production
     // bundle carries one clean assurance spelling into the eight-field HMAC.
@@ -6421,9 +6464,6 @@ async fn resolve_identity_bundle(
     let resolver = UdpNsResolver::new(&ns);
     let group = policy.matched_group_for(&owner, audience, &resolver).await;
 
-    let peer_pubkey = hex::decode(&pubkey_lower)
-        .ok()
-        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
     ztlp_proto::http_injector::IdentityBundle {
         owner_email: if owner.is_empty() {
             admin_map.get(&pubkey_lower).cloned().unwrap_or_default()
@@ -6437,6 +6477,7 @@ async fn resolve_identity_bundle(
         pubkey_fingerprint: fingerprint,
         crypto_suite: Some(crypto_suite_wire_name(crypto_suite).to_string()),
         peer_pubkey,
+        peer_p256_sec1,
     }
 }
 

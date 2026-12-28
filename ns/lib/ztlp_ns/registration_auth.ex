@@ -388,8 +388,10 @@ defmodule ZtlpNs.RegistrationAuth do
   record's `enrollment_ref`, `assurance`, and `key_source`; the registrant never sends them, so without this a
   refresh would erase them. A record rewritten for a different key gets none.
   """
-  @spec scrub_enrollment_ref(String.t(), atom(), map()) :: map()
-  def scrub_enrollment_ref(name, type, data) do
+  @spec scrub_enrollment_ref(String.t(), atom(), map(), keyword()) :: map()
+  def scrub_enrollment_ref(name, type, data, opts \\ []) do
+    enrolled_refresh? = Keyword.get(opts, :enrolled_refresh?, false)
+
     data =
       data
       |> Map.delete("enrollment_ref")
@@ -397,18 +399,43 @@ defmodule ZtlpNs.RegistrationAuth do
 
     # Assurance and key_source scrubbing only applies to KEY records
     if type == :key do
+      incoming_presence =
+        Map.get(data, "presence_public_key") || Map.get(data, :presence_public_key)
+
       data =
         data
         |> Map.delete("assurance")
         |> Map.delete(:assurance)
         |> Map.delete("key_source")
         |> Map.delete(:key_source)
+        |> Map.delete("presence_public_key")
+        |> Map.delete(:presence_public_key)
 
       with {:ok, existing} <- Store.lookup(name, :key),
            true <- same_field?(existing.data, data, "public_key") do
         data = maybe_preserve_field(data, existing.data, "enrollment_ref")
         data = maybe_preserve_field(data, existing.data, "assurance")
-        maybe_preserve_field(data, existing.data, "key_source")
+        data = maybe_preserve_field(data, existing.data, "key_source")
+
+        case Map.get(existing.data, "presence_public_key") do
+          nil ->
+            # Authenticated one-time upgrade path for existing hardware-enrolled
+            # devices: ONLY allow installing the first presence_public_key when
+            # the request was authenticated by the device's own enrolled Ed25519
+            # signing key (`enrolled_refresh?: true`), the existing record is
+            # hardware-backed, and the point lies on NIST P-256. Never allow
+            # unsigned callers or zone registrars to bind a device's first key.
+            if enrolled_refresh? and
+                 hardware_assurance?(Map.get(existing.data, "assurance")) and
+                 valid_p256_sec1_hex?(incoming_presence) do
+              Map.put(data, "presence_public_key", String.downcase(incoming_presence))
+            else
+              data
+            end
+
+          existing_pk ->
+            Map.put(data, "presence_public_key", existing_pk)
+        end
       else
         _ -> data
       end
@@ -417,12 +444,62 @@ defmodule ZtlpNs.RegistrationAuth do
     end
   end
 
+  @hardware_assurances ~w(hardware tpm secure_enclave yubikey fido2 hardware-attested)
+  @p256_p 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+  @p256_b 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+
+  defp hardware_assurance?(ass) when is_binary(ass), do: ass in @hardware_assurances
+  defp hardware_assurance?(_), do: false
+
+  defp valid_p256_sec1_hex?(hex_str) when is_binary(hex_str) and byte_size(hex_str) == 130 do
+    case Base.decode16(hex_str, case: :mixed) do
+      {:ok, <<0x04, x_bin::binary-size(32), y_bin::binary-size(32)>>} ->
+        x = :binary.decode_unsigned(x_bin, :big)
+        y = :binary.decode_unsigned(y_bin, :big)
+
+        if x > 0 and x < @p256_p and y > 0 and y < @p256_p do
+          lhs = rem(y * y, @p256_p)
+          rhs_raw = rem(x * x * x - 3 * x + @p256_b, @p256_p)
+          rhs = if rhs_raw < 0, do: rhs_raw + @p256_p, else: rhs_raw
+          lhs == rhs
+        else
+          false
+        end
+
+      _ ->
+        false
+    end
+  end
+
+  defp valid_p256_sec1_hex?(_), do: false
+
   defp maybe_preserve_field(data, existing_data, field_name) do
     case Map.get(existing_data, field_name) do
       nil -> data
       value -> Map.put(data, field_name, value)
     end
   end
+
+  @doc """
+  True when an existing hardware-backed `:key` record has no `presence_public_key`
+  yet and the incoming check-in carries a valid P-256 SEC1 `presence_public_key`
+  that should be persisted rather than skipped as an unchanged duplicate.
+  """
+  @spec pending_presence_upgrade?(String.t(), atom(), map()) :: boolean()
+  def pending_presence_upgrade?(name, :key, data) when is_map(data) do
+    incoming_presence =
+      Map.get(data, "presence_public_key") || Map.get(data, :presence_public_key)
+
+    with true <- valid_p256_sec1_hex?(incoming_presence),
+         {:ok, existing} <- Store.lookup(name, :key),
+         nil <- Map.get(existing.data, "presence_public_key") do
+      hardware_assurance?(Map.get(existing.data, "assurance"))
+    else
+      _ -> false
+    end
+  end
+
+  def pending_presence_upgrade?(_name, _type, _data), do: false
 
   @doc """
   Did a write of `{name, type}` commit inside the rate-limit window? Used to

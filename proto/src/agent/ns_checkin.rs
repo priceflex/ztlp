@@ -109,16 +109,32 @@ pub fn tunnel_pubkey_hex(identity: &NodeIdentity) -> String {
 }
 
 /// CBOR data of the enrolled KEY record, as the ENROLL path stored it.
+///
+/// On hardware-capable devices (when software-only override is not active),
+/// also attaches `presence_public_key` (65-byte SEC1 P-256 hex) so existing
+/// hardware-enrolled devices upgrade smoothly on their next signed check-in
+/// (the NS accepts it once when absent and keeps it immutable thereafter).
 pub fn enrolled_key_data(identity: &NodeIdentity) -> Vec<u8> {
     let node_id = hex::encode(identity.node_id.as_bytes());
     let public_key = tunnel_pubkey_hex(identity);
     let signing_public_key = identity.signing_public_key_hex();
-    cbor_text_map(&[
+    let software_only = identity.key_assurance.as_deref() == Some("software")
+        || crate::agent::hardware_key::force_software_key_env();
+    let presence_hex = if software_only {
+        None
+    } else {
+        crate::agent::hardware_key::enroll_or_load_presence_public_key().map(hex::encode)
+    };
+    let mut pairs: Vec<(&str, &str)> = vec![
         ("algorithm", "Ed25519"),
         ("node_id", &node_id),
         ("public_key", &public_key),
         ("signing_public_key", &signing_public_key),
-    ])
+    ];
+    if let Some(ref ph) = presence_hex {
+        pairs.push(("presence_public_key", ph.as_str()));
+    }
+    cbor_text_map(&pairs)
 }
 
 /// Signed (v2) KEY registration for `name`, the check-in packet:

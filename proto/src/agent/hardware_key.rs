@@ -911,7 +911,7 @@ impl AssuranceAttestation {
     /// Canonical bytes the key signs (v4: 1-byte assurance length prefix +
     /// 1-byte algorithm length prefix + 2-byte service length prefix,
     /// self-delimiting so the wire parse is unambiguous).
-    fn canonical_payload(
+    pub(crate) fn canonical_payload(
         pubkey: &[u8; 32],
         assurance: KeyAssurance,
         algorithm: KeyAlgorithm,
@@ -2384,11 +2384,63 @@ pub struct SecureEnclaveHandle {
     /// Backend variant: either a persistent Keychain SecKeyRef or an
     /// entitlement-free CryptoKit `dataRepresentation` blob.
     backend: SecureEnclaveBackend,
-    /// SHA-256 of the DER SubjectPublicKeyInfo of the enclave key (32 bytes).
-    /// The attestation protocol pins Ed25519 keys; the Secure Enclave signs
-    /// P-256, so the "public key" this handle presents is a stable digest of
-    /// the real P-256 public key — honest binding material, never zeros.
+    /// SHA-256 of the enclave key's X9.63 SEC1 public key (32 bytes).
     public_key_digest: [u8; 32],
+    /// Raw uncompressed X9.63 SEC1 P-256 public key bytes (65 bytes:
+    /// `0x04 || X || Y`) enrolled with NS so gateways verify Level-3 hardware
+    /// presence signatures directly.
+    sec1_public_key: Vec<u8>,
+}
+
+/// Enroll (or load) this device's hardware user-presence P-256 public key
+/// (65-byte uncompressed X9.63 SEC1) for publication on the NS `RECORD_KEY`
+/// record during enrollment.
+/// Process-wide serialized Secure Enclave `.userPresence` handle on macOS so
+/// enrollment, check-in, and live Level-3 signing all share one atomic first
+/// creation and never race to overwrite the persisted CryptoKit blob.
+#[cfg(target_os = "macos")]
+pub(crate) fn shared_macos_presence_handle(
+) -> &'static std::sync::Mutex<Option<SecureEnclaveHandle>> {
+    static HANDLE: std::sync::OnceLock<std::sync::Mutex<Option<SecureEnclaveHandle>>> =
+        std::sync::OnceLock::new();
+    HANDLE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn cached_macos_presence_pubkey() -> &'static std::sync::OnceLock<Vec<u8>> {
+    static PUBKEY: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    &PUBKEY
+}
+
+///
+/// Creating the Secure Enclave key does NOT prompt Touch ID — macOS only
+/// prompts `.userPresence` when `.sign()` is later called on a Level-3 `428`.
+pub fn enroll_or_load_presence_public_key() -> Option<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    {
+        // Fast path: once initialized, return the immutable 65-byte SEC1
+        // public key without ever acquiring the interactive signing mutex.
+        if let Some(pk) = cached_macos_presence_pubkey().get() {
+            return Some(pk.clone());
+        }
+        let mut guard = shared_macos_presence_handle().try_lock().ok()?;
+        if guard.is_none() {
+            match SecureEnclaveHandle::new_with_presence("ztlp.presence.key", true) {
+                Ok(h) => *guard = Some(h),
+                Err(_) => return None,
+            }
+        }
+        let pk = guard
+            .as_ref()
+            .map(|h| h.sec1_public_key().to_vec())
+            .filter(|b| b.len() == 65 && b[0] == 0x04)?;
+        let _ = cached_macos_presence_pubkey().set(pk.clone());
+        Some(pk)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 /// Which backing store holds the Secure Enclave private key.
@@ -2452,12 +2504,13 @@ impl SecureEnclaveHandle {
         let blob_path = cryptokit_blob_path(label);
         match std::fs::read(&blob_path) {
             Ok(blob) => {
-                let digest = macos_hk::load_pubkey_from_blob(&blob)?;
+                let (sec1, digest) = macos_hk::load_pubkey_from_blob(&blob)?;
                 return Ok(Self {
                     key_id: format!("secure-enclave-{}", hex::encode(&digest[..8])),
                     require_presence,
                     backend: SecureEnclaveBackend::CryptoKitBlob(blob),
                     public_key_digest: digest,
+                    sec1_public_key: sec1,
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -2471,11 +2524,12 @@ impl SecureEnclaveHandle {
 
         // Step 3: try the Keychain path first.
         match macos_hk::create_or_load_key(label, require_presence) {
-            Ok((sec_key, public_key_digest)) => Ok(Self {
+            Ok((sec_key, sec1_public_key, public_key_digest)) => Ok(Self {
                 key_id: format!("secure-enclave-{}", hex::encode(&public_key_digest[..8])),
                 require_presence,
                 backend: SecureEnclaveBackend::Keychain(sec_key),
                 public_key_digest,
+                sec1_public_key,
             }),
             Err(e) => {
                 // Step 4: on entitlement errors (-34018 or similar), fall back
@@ -2501,6 +2555,11 @@ impl SecureEnclaveHandle {
     /// on macOS Secure Enclave keys).
     pub fn requires_user_presence(&self) -> bool {
         self.require_presence
+    }
+
+    /// Raw uncompressed X9.63 SEC1 P-256 public key bytes (65 bytes).
+    pub fn sec1_public_key(&self) -> &[u8] {
+        &self.sec1_public_key
     }
 
     /// Sign a 32-byte digest via the backing store.
@@ -2981,7 +3040,7 @@ mod macos_hk {
     pub fn create_or_load_key(
         label: &str,
         require_presence: bool,
-    ) -> Result<(usize, [u8; 32]), HardwareKeyError> {
+    ) -> Result<(usize, Vec<u8>, [u8; 32]), HardwareKeyError> {
         let access = build_access_control(require_presence)?;
         let access_guard = CfRef::new(access);
 
@@ -3017,8 +3076,8 @@ mod macos_hk {
         if status == ERR_SEC_SUCCESS && !result.is_null() {
             // Existing Secure Enclave key: SecItemCopyMatching returns a
             // +1 retained SecKeyRef we now own.
-            let digest = public_key_digest_of(result as *mut c_void)?;
-            return Ok((result as *mut c_void as usize, digest));
+            let (sec1, digest) = public_key_digest_of(result as *mut c_void)?;
+            return Ok((result as *mut c_void as usize, sec1, digest));
         }
         if status != ERR_SEC_ITEM_NOT_FOUND {
             return Err(HardwareKeyError::Operation(format!(
@@ -3075,13 +3134,13 @@ mod macos_hk {
                 "SecKeyCreateRandomKey returned no key (Secure Enclave unavailable?)".to_string(),
             ));
         }
-        let digest = public_key_digest_of(key)?;
-        Ok((key as usize, digest))
+        let (sec1, digest) = public_key_digest_of(key)?;
+        Ok((key as usize, sec1, digest))
     }
 
-    /// SHA-256 of the key's DER SubjectPublicKeyInfo via
+    /// Return `(x963_sec1_bytes, sha256_digest)` via
     /// `SecKeyCopyPublicKey` + `SecKeyCopyExternalRepresentation`.
-    fn public_key_digest_of(key: *mut c_void) -> Result<[u8; 32], HardwareKeyError> {
+    fn public_key_digest_of(key: *mut c_void) -> Result<(Vec<u8>, [u8; 32]), HardwareKeyError> {
         use sha2::{Digest, Sha256};
         let pub_key = unsafe { SecKeyCopyPublicKey(key) };
         if pub_key.is_null() {
@@ -3117,7 +3176,8 @@ mod macos_hk {
             ));
         }
         let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-        Ok(Sha256::digest(bytes).into())
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        Ok((bytes.to_vec(), digest))
     }
 
     /// Sign a 32-byte digest with the enclave key (token = SecKeyRef as
@@ -3391,6 +3451,8 @@ mod macos_hk {
             ));
         };
 
+        let sec1 = pub_key[..pub_len as usize].to_vec();
+
         // Ensure parent directory (~/.ztlp) exists before writing temp blob.
         if let Some(parent) = blob_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -3437,13 +3499,13 @@ mod macos_hk {
             require_presence,
             backend: super::SecureEnclaveBackend::CryptoKitBlob(blob),
             public_key_digest: digest,
+            sec1_public_key: sec1,
         })
     }
 
     /// Load the public key from a persisted CryptoKit blob via
-    /// `ztlp_se_load_pubkey` and return the SHA-256 digest of the X9.63
-    /// public key (matching `public_key_digest_of` for the Keychain path).
-    pub fn load_pubkey_from_blob(blob: &[u8]) -> Result<[u8; 32], HardwareKeyError> {
+    /// `ztlp_se_load_pubkey` and return `(sec1_bytes, sha256_digest)`.
+    pub fn load_pubkey_from_blob(blob: &[u8]) -> Result<(Vec<u8>, [u8; 32]), HardwareKeyError> {
         let mut pub_key = vec![0u8; X963_PUBKEY_MAX];
         let mut pub_len: i32 = 0;
 
@@ -3461,13 +3523,15 @@ mod macos_hk {
                 "ztlp_se_load_pubkey failed with code {rc}"
             )));
         }
-        if pub_len <= 0 {
+        if pub_len <= 0 || (pub_len as usize) > X963_PUBKEY_MAX {
             return Err(HardwareKeyError::Operation(
-                "ztlp_se_load_pubkey returned no public key".to_string(),
+                "ztlp_se_load_pubkey returned invalid public key length".to_string(),
             ));
         }
+        let sec1 = pub_key[..pub_len as usize].to_vec();
         use sha2::{Digest, Sha256};
-        Ok(Sha256::digest(&pub_key[..pub_len as usize]).into())
+        let digest: [u8; 32] = Sha256::digest(&sec1).into();
+        Ok((sec1, digest))
     }
 
     /// Sign a 32-byte digest with a CryptoKit blob via `ztlp_se_sign`.
@@ -4493,6 +4557,20 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// FQDN) binds the challenge; `min_assurance` is hardware presence and
 /// `expires` is `now + 60s`. `unavailable` and malformed garbage still
 /// fail closed.
+impl PresenceChallenge {
+    /// Parse an `X-ZTLP-Presence-Required` header value (+ optional JSON body)
+    /// into a [`PresenceChallenge`], binding `fallback_service` when the
+    /// simplified `level=3; reason=...` form omits `service=`.
+    pub fn parse_header_with_fallback(
+        header_value: &str,
+        body_json: Option<&str>,
+        now_unix: u64,
+        fallback_service: Option<&str>,
+    ) -> Result<Self, PresenceRetryError> {
+        parse_presence_required_header(header_value, body_json, now_unix, fallback_service)
+    }
+}
+
 fn parse_presence_required_header(
     header_value: &str,
     body_json: Option<&str>,

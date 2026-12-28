@@ -269,6 +269,10 @@ pub struct IdentityBundle {
     /// ECDSA P-256 signature verified against this key (rejecting software
     /// Ed25519 self-signed claims).
     pub peer_p256_sec1: Option<Vec<u8>>,
+    /// Operator opt-in: let a `device-bound` device (hardware claimed at
+    /// enrollment but not attested) reach `hardware-presence` with a proof that
+    /// verifies under its enrolled P-256 key. Off by default.
+    pub accept_unattested_presence: bool,
 }
 
 /// HW-6: Map any assurance spelling a device record may carry onto the
@@ -466,12 +470,10 @@ fn inject_headers_internal(
 
     #[cfg(feature = "tokio-runtime")]
     if let Some(att_wire) = incoming_presence_attestation {
-        // Only allow upgrade if bundle is already hardware-backed, so
-        // non-hardware devices can never obtain hardware-presence.
-        // "device-bound" is what the admin panel records for unattested
-        // hardware. It qualifies only with an enrolled P-256 presence key,
-        // which the NS stores for hardware enrollments alone; the proof below
-        // must then verify under that key.
+        // Only allow upgrade if bundle is already hardware-backed (exclude
+        // software so non-hardware devices can never obtain
+        // hardware-presence). Unattested "device-bound" hardware needs the
+        // operator's opt-in and an enrolled P-256 key to verify against.
         let bundle_is_hardware = matches!(
             bundle.assurance.as_str(),
             "secure_enclave"
@@ -482,6 +484,7 @@ fn inject_headers_internal(
                 | "hardware-attested"
                 | "hardware-presence"
         ) || (bundle.assurance == "device-bound"
+            && bundle.accept_unattested_presence
             && bundle.peer_p256_sec1.is_some());
 
         if bundle_is_hardware {
@@ -777,16 +780,6 @@ impl RequestInjector {
             channel,
         };
         (injector, observer)
-    }
-
-    /// Whether the next byte starts a new request head.
-    pub fn at_request_start(&self) -> bool {
-        matches!(self.state, InjectorState::Headers) && self.buf.is_empty()
-    }
-
-    /// Use `bundle` for request heads completed from now on.
-    pub fn set_bundle(&mut self, bundle: IdentityBundle) {
-        self.bundle = bundle;
     }
 
     fn fail(&mut self, err: InjectError) -> Result<Vec<u8>, InjectError> {
@@ -1713,6 +1706,7 @@ mod tests {
             crypto_suite: None,
             peer_pubkey: None,
             peer_p256_sec1: None,
+            accept_unattested_presence: false,
         }
     }
 
@@ -2941,6 +2935,7 @@ mod tests {
             crypto_suite: None,
             peer_pubkey: None,
             peer_p256_sec1: None,
+            accept_unattested_presence: false,
         };
         let raw_req = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
         let audience = "svc.test.ztlp";
@@ -2969,6 +2964,7 @@ mod tests {
             crypto_suite: None,
             peer_pubkey: None,
             peer_p256_sec1: None,
+            accept_unattested_presence: false,
         };
         let raw_req = b"POST /api HTTP/1.1\r\nHost: api.home.ztlp\r\nContent-Length: 0\r\n\r\n";
         let out = inject_headers(
@@ -2997,6 +2993,7 @@ mod tests {
             crypto_suite: None,
             peer_pubkey: None,
             peer_p256_sec1: None,
+            accept_unattested_presence: false,
         };
         // Client forges X-ZTLP-Assurance: tpm (or any value).
         let raw_req = b"GET /admin HTTP/1.1\r\n\
@@ -3036,6 +3033,7 @@ mod tests {
             crypto_suite: None,
             peer_pubkey: None,
             peer_p256_sec1: None,
+            accept_unattested_presence: false,
         };
         let raw_req = b"GET / HTTP/1.1\r\n\
                         Host: svc.corp.ztlp\r\n\
@@ -3071,6 +3069,7 @@ mod tests {
             crypto_suite: None,
             peer_pubkey: None,
             peer_p256_sec1: None,
+            accept_unattested_presence: false,
         };
         let raw_req = b"GET / HTTP/1.1\r\nHost: legacy.ztlp\r\n\r\n";
         let out = inject_headers(
@@ -3149,6 +3148,7 @@ mod tests {
             crypto_suite: None,
             peer_pubkey: None,
             peer_p256_sec1: None,
+            accept_unattested_presence: false,
         };
         normalize_bundle_assurance(&mut bundle);
         assert_eq!(bundle.assurance, "tpm");
@@ -3172,6 +3172,7 @@ mod tests {
             crypto_suite: None,
             peer_pubkey: None,
             peer_p256_sec1: None,
+            accept_unattested_presence: false,
         };
         normalize_bundle_assurance(&mut bundle);
         assert_eq!(bundle.assurance, "secure_enclave");
@@ -3232,6 +3233,7 @@ mod tests {
             crypto_suite: None,
             peer_pubkey: None,
             peer_p256_sec1: None,
+            accept_unattested_presence: false,
         };
         let raw_req = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
         let audience = "h";
@@ -3463,19 +3465,6 @@ mod tests {
         );
         // Signature must be valid over the upgraded value
         assert!(s.contains("X-ZTLP-Signature: "), "must have signature: {s}");
-    }
-
-    #[test]
-    fn at_request_start_only_between_requests() {
-        let ts = "2026-05-20T12:00:00Z";
-        let mut inj = RequestInjector::new(test_bundle("a@example.com"), "svc", b"k");
-        assert!(inj.at_request_start());
-        inj.feed(b"POST / HTTP/1.1\r\nHost: x\r\n", ts).unwrap();
-        assert!(!inj.at_request_start(), "partial head");
-        inj.feed(b"Content-Length: 4\r\n\r\nab", ts).unwrap();
-        assert!(!inj.at_request_start(), "mid-body");
-        inj.feed(b"cd", ts).unwrap();
-        assert!(inj.at_request_start());
     }
 
     #[test]

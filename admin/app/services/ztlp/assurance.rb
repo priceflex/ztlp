@@ -20,6 +20,9 @@ module Ztlp
       "yubikey" => 4,
       "fido2" => 4,
       "hardware" => 4,  # coarse legacy
+      # A gateway's user-presence proof. It shows control of the enrolled key,
+      # not that the key is in attested hardware, so it stays at device-bound.
+      "hardware-presence" => 3,
       "unknown" => 1
     }.freeze
 

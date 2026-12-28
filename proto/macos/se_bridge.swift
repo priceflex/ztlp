@@ -19,6 +19,12 @@ private let kZtlpSeBadArgs: Int32 = -1
 private let kZtlpSeBufferTooSmall: Int32 = -2
 private let kZtlpSeCryptoKitFailed: Int32 = -3
 
+/// Whether this Mac has a usable Secure Enclave (Apple Silicon or T2).
+@_cdecl("ztlp_se_available")
+public func ztlp_se_available() -> Bool {
+    SecureEnclave.isAvailable
+}
+
 /// Create a new Secure Enclave P-256 signing key.
 ///
 /// `require_presence` = false uses SecAccessControlCreateWithFlags with

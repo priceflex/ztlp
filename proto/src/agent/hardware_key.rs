@@ -530,27 +530,7 @@ impl SecureEnclaveKeyHandle {
     /// Returns `Unavailable` when Secure Enclave is not present (Intel Macs
     /// without T2, VMs, etc.).
     pub fn new(label: &str) -> Result<Self, HardwareKeyError> {
-        // Apple Silicon always has Secure Enclave; T2 Intel Macs do too.
-        let output = Command::new("sysctl")
-            .args(["-n", "hw.optional.arm64"])
-            .output()
-            .map_err(|e| HardwareKeyError::Unavailable(format!("sysctl unavailable: {e}")))?;
-        let is_arm =
-            output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "1";
-        if !is_arm {
-            // Fall through to T2 check; VMs fail both.
-            let sp = Command::new("system_profiler")
-                .arg("SPiBridgeDataType")
-                .output()
-                .map_err(|e| {
-                    HardwareKeyError::Unavailable(format!("system_profiler unavailable: {e}"))
-                })?;
-            if !sp.status.success() || !String::from_utf8_lossy(&sp.stdout).contains("Apple T2") {
-                return Err(HardwareKeyError::Unavailable(
-                    "Secure Enclave not present on this machine".to_string(),
-                ));
-            }
-        }
+        macos_hk::require_secure_enclave()?;
         Ok(Self {
             key_id: format!("secure-enclave-{}", label),
         })
@@ -2477,27 +2457,7 @@ impl SecureEnclaveHandle {
         label: &str,
         require_presence: bool,
     ) -> Result<Self, HardwareKeyError> {
-        // Step 1: detect Secure Enclave presence.
-        // Apple Silicon always has it; T2 Intel Macs do too. VMs fail both.
-        let output = Command::new("sysctl")
-            .args(["-n", "hw.optional.arm64"])
-            .output()
-            .map_err(|e| HardwareKeyError::Unavailable(format!("sysctl unavailable: {e}")))?;
-        let is_arm =
-            output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "1";
-        if !is_arm {
-            let sp = Command::new("system_profiler")
-                .arg("SPiBridgeDataType")
-                .output()
-                .map_err(|e| {
-                    HardwareKeyError::Unavailable(format!("system_profiler unavailable: {e}"))
-                })?;
-            if !sp.status.success() || !String::from_utf8_lossy(&sp.stdout).contains("Apple T2") {
-                return Err(HardwareKeyError::Unavailable(
-                    "Secure Enclave not present on this machine".to_string(),
-                ));
-            }
-        }
+        macos_hk::require_secure_enclave()?;
 
         let blob_path = cryptokit_blob_path(label);
         let from_keychain =
@@ -3381,6 +3341,8 @@ mod macos_hk {
 
     #[link(name = "ztlp_se_bridge", kind = "static")]
     extern "C" {
+        fn ztlp_se_available() -> bool;
+
         fn ztlp_se_create(
             require_presence: bool,
             blob_out: *mut u8,
@@ -3408,6 +3370,26 @@ mod macos_hk {
             sig_cap: i32,
             sig_len_out: *mut i32,
         ) -> i32;
+    }
+
+    /// Whether this Mac has a Secure Enclave, asked of CryptoKit directly.
+    ///
+    /// Never shell out for this: the desktop app starts the agent without a
+    /// `PATH`, so helpers in `/usr/sbin` are not found and enrollment would
+    /// silently fall back to a software key.
+    pub fn secure_enclave_available() -> bool {
+        unsafe { ztlp_se_available() }
+    }
+
+    /// [`secure_enclave_available`] as a `Result`.
+    pub fn require_secure_enclave() -> Result<(), HardwareKeyError> {
+        if secure_enclave_available() {
+            Ok(())
+        } else {
+            Err(HardwareKeyError::Unavailable(
+                "Secure Enclave not present on this machine".to_string(),
+            ))
+        }
     }
 
     /// Maximum expected size of a CryptoKit Secure Enclave dataRepresentation
@@ -5042,45 +5024,16 @@ fn detect_tpm() -> Option<HardwareKey> {
 fn detect_secure_enclave() -> Option<HardwareKey> {
     debug!("Checking for Secure Enclave...");
 
-    // On Apple Silicon, the Secure Enclave is always available
-    let output = Command::new("sysctl")
-        .args(["-n", "hw.optional.arm64"])
-        .output()
-        .ok()?;
-
-    if output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if stdout == "1" {
-            info!("Apple Secure Enclave detected (Apple Silicon)");
-            return Some(HardwareKey {
-                source: KeySource::SecureEnclave,
-                description: "Apple Secure Enclave".to_string(),
-                serial: None,
-                firmware_version: None,
-            });
-        }
+    if !macos_hk::secure_enclave_available() {
+        return None;
     }
-
-    // Intel Macs with T2 chip also have Secure Enclave
-    let output = Command::new("system_profiler")
-        .args(["SPiBridgeDataType"])
-        .output()
-        .ok()?;
-
-    if output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if stdout.contains("Apple T2") {
-            info!("Apple Secure Enclave detected (T2 chip)");
-            return Some(HardwareKey {
-                source: KeySource::SecureEnclave,
-                description: "Apple Secure Enclave (T2)".to_string(),
-                serial: None,
-                firmware_version: None,
-            });
-        }
-    }
-
-    None
+    info!("Apple Secure Enclave detected");
+    Some(HardwareKey {
+        source: KeySource::SecureEnclave,
+        description: "Apple Secure Enclave".to_string(),
+        serial: None,
+        firmware_version: None,
+    })
 }
 
 /// Check if a hardware provider is actually usable for signing.
@@ -5564,6 +5517,21 @@ pub struct HardwareCheck {
 /// Exercise this machine's hardware keys with throwaway keys, never the
 /// enrolled ones. `touch` also signs with the user-presence key, which prompts.
 pub fn hardware_self_test(touch: bool) -> Vec<HardwareCheck> {
+    let selection = select_enrollment_key(false);
+    let mut checks = vec![HardwareCheck {
+        name: "Enrollment picks hardware",
+        result: if selection.hardware_available {
+            Ok(selection.reason)
+        } else {
+            Err(selection.reason)
+        },
+    }];
+    checks.extend(platform_self_test(touch));
+    checks
+}
+
+/// The platform part of [`hardware_self_test`].
+fn platform_self_test(touch: bool) -> Vec<HardwareCheck> {
     #[cfg(target_os = "macos")]
     {
         // Per-process labels so concurrent runs never share a key file.

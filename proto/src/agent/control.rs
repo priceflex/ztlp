@@ -990,6 +990,21 @@ pub fn resolve_enroll_exec_path(current_exe: &std::path::Path) -> std::path::Pat
     }
 }
 
+/// Lines of `ztlp setup` output that explain a fallback to a software key.
+fn software_fallback_lines(output: &str) -> impl Iterator<Item = String> + '_ {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            l.contains("[software]")
+                || l.contains("No hardware security device")
+                || l.contains("provisioning failed")
+                || l.contains("signing proof failed")
+                || l.contains("presence key unavailable")
+        })
+        .map(str::to_string)
+}
+
 /// `"enroll"` control command: have the daemon enroll ITSELF (its own
 /// identity, under its own HOME) by re-execing `ztlp setup --token-file ...
 /// --yes` via its own already-running binary. SEC-69 (CR-60): the token
@@ -1079,6 +1094,13 @@ async fn cmd_enroll(cmd: &ControlCommand) -> ControlResponse {
     match output {
         Ok(out) if out.status.success() => {
             let mut stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            // Enrollment succeeds on a software key too, so say why here:
+            // the child's own output is not logged anywhere else.
+            for line in software_fallback_lines(&stdout).chain(software_fallback_lines(
+                &String::from_utf8_lossy(&out.stderr),
+            )) {
+                warn!("enroll: {line}");
+            }
             // B4(b): `ztlp setup` never runs ca-init, so a daemon enrolled
             // this way came up with TLS disabled (Safari cert warning).
             // Provision the local CA + system trust right here, in the same
@@ -2858,5 +2880,13 @@ mod tests {
             assert!(SETUP_PROBE_TTL >= Duration::from_secs(2));
             assert!(SETUP_PROBE_TTL <= Duration::from_secs(10));
         }
+    }
+
+    #[test]
+    fn software_fallback_is_reported_and_hardware_is_quiet() {
+        let sw = "  Generating identity...\n  Identity: Software (encrypted at rest, Level 1) [software]\n    No hardware security device found\n";
+        assert_eq!(software_fallback_lines(sw).count(), 2);
+        let hw = "  Identity: Hardware-backed (macOS Secure Enclave, Level 2) [secure_enclave]\n";
+        assert_eq!(software_fallback_lines(hw).count(), 0);
     }
 }

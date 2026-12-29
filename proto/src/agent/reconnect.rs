@@ -299,15 +299,21 @@ pub(crate) fn is_safe_to_replay(raw: &[u8]) -> bool {
     if !SAFE_METHODS.iter().any(|m| raw.starts_with(m)) {
         return false;
     }
-    let header_end = raw
+    // Take the EARLIEST header terminator across CRLF and LF so mixed-ending
+    // pipelines like `GET /\nHost: x\n\nPOST /pay\r\n...\r\n\r\n` cannot hide
+    // a second request behind a later `\r\n\r\n`.
+    let crlf_end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .map(|i| (i, i + 4))
-        .or_else(|| {
-            raw.windows(2)
-                .position(|w| w == b"\n\n")
-                .map(|i| (i, i + 2))
-        });
+        .map(|i| (i, i + 4));
+    let lf_end = raw
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .map(|i| (i, i + 2));
+    let header_end = match (crlf_end, lf_end) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (a, b) => a.or(b),
+    };
     let (headers_slice, trailing) = match header_end {
         Some((h_end, body_start)) => (&raw[..h_end], &raw[body_start..]),
         None => (raw, &[][..]),
@@ -318,18 +324,19 @@ pub(crate) fn is_safe_to_replay(raw: &[u8]) -> bool {
         return false;
     }
     // Reject requests that declare a body via Transfer-Encoding or non-zero
-    // Content-Length.
-    if let Ok(text) = std::str::from_utf8(headers_slice) {
-        for line in text.lines().skip(1) {
-            if let Some((name, val)) = line.split_once(':') {
-                let name = name.trim();
-                let val = val.trim();
-                if name.eq_ignore_ascii_case("transfer-encoding") {
-                    return false;
-                }
-                if name.eq_ignore_ascii_case("content-length") && val != "0" {
-                    return false;
-                }
+    // Content-Length, and fail closed if the head is not valid UTF-8.
+    let Ok(text) = std::str::from_utf8(headers_slice) else {
+        return false;
+    };
+    for line in text.lines().skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            let name = name.trim();
+            let val = val.trim();
+            if name.eq_ignore_ascii_case("transfer-encoding") {
+                return false;
+            }
+            if name.eq_ignore_ascii_case("content-length") && val != "0" {
+                return false;
             }
         }
     }
@@ -388,17 +395,13 @@ where
     // 16 KiB at a time is plenty for a request head; the steady-state
     // pumps use their own larger buffer afterwards.
     let mut buf = vec![0u8; 16 * 1024];
-    // Accumulate raw client bytes before `transform` runs (bounded to cfg.cap)
-    // so replay safety sees complete split-read prefixes and any pipelined
-    // follow-up requests.
-    let mut raw_forwarded: Vec<u8> = Vec::new();
+    // Accumulate raw client bytes before `transform` runs using a ReplayBuffer
+    // so these bytes are charged against GLOBAL_REPLAY_BUDGET and released on
+    // handoff.
+    let mut raw_forwarded = ReplayBuffer::new(cfg.cap);
     let mut raw_overflowed = false;
-    if !initial.is_empty() {
-        if initial.len() <= cfg.cap {
-            raw_forwarded.extend_from_slice(initial);
-        } else {
-            raw_overflowed = true;
-        }
+    if !initial.is_empty() && !raw_forwarded.record(initial) {
+        raw_overflowed = true;
     }
     let mut pending: Vec<u8> = if initial.is_empty() {
         Vec::new()
@@ -503,7 +506,7 @@ where
                     // The gateway is there; the backend is just slow.
                     break None;
                 }
-                if raw_overflowed || !is_safe_to_replay(&raw_forwarded) {
+                if raw_overflowed || !is_safe_to_replay(raw_forwarded.bytes()) {
                     // Missing acknowledgments do not prove the gateway never
                     // received the request; never replay non-idempotent traffic.
                     break None;
@@ -516,9 +519,7 @@ where
             n = client.read(&mut buf), if !client_eof => {
                 match n {
                     Ok(n) if n > 0 => {
-                        if !raw_overflowed && raw_forwarded.len().saturating_add(n) <= cfg.cap {
-                            raw_forwarded.extend_from_slice(&buf[..n]);
-                        } else {
+                        if !raw_overflowed && !raw_forwarded.record(&buf[..n]) {
                             raw_overflowed = true;
                         }
                         pending = transform(Some(&buf[..n]));
@@ -542,6 +543,8 @@ where
     };
     drop(buf);
 
+    let raw_safe = !raw_overflowed && is_safe_to_replay(raw_forwarded.bytes());
+    raw_forwarded.release();
     let Some(dead) = dead else {
         replay.release();
         if client_eof && !finished {
@@ -565,7 +568,7 @@ where
     // If bytes were already forwarded on the failed leg, only redial and replay
     // when the complete forwarded payload is a single safe, bodyless HTTP
     // request. Retries before any bytes were sent remain unrestricted.
-    if !replay.bytes().is_empty() && (raw_overflowed || !is_safe_to_replay(&raw_forwarded)) {
+    if !replay.bytes().is_empty() && !raw_safe {
         return Err(ExchangeEnd::RedialFailed(format!(
             "refusing to replay non-idempotent request after leg failure: {}",
             dead.reason
@@ -1804,6 +1807,14 @@ mod tests {
         ));
         assert!(!is_safe_to_replay(
             b"GET / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+        ));
+        // Mixed LF/CRLF pipeline must be rejected.
+        assert!(!is_safe_to_replay(
+            b"GET / HTTP/1.1\nHost: x\n\nPOST /pay HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"
+        ));
+        // Non-UTF-8 request head must fail closed.
+        assert!(!is_safe_to_replay(
+            b"GET / HTTP/1.1\r\nX-Bad: \xff\r\nContent-Length: 5\r\n\r\n"
         ));
     }
 

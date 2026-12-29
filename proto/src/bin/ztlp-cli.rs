@@ -7572,7 +7572,6 @@ async fn cmd_listen(
                         // and backend DNS resolution into the per-stream task so
                         // slow lookups never stall sibling streams on a shared
                         // QUIC connection.
-                        let conn_handle = conn.inner.clone();
                         let policy_handle = stream_policy.clone();
                         let ns_server_handle = stream_ns_server.clone();
                         let ns_trust_handle = stream_ns_trust.clone();
@@ -7629,8 +7628,8 @@ async fn cmd_listen(
                                     admitted_identity,
                                     aud
                                 );
-                                conn_handle
-                                    .close(quinn::VarInt::from_u32(0x5a01), b"ztlp policy denied");
+                                let _ = q_send.reset(quinn::VarInt::from_u32(0x5a01));
+                                let _ = q_recv.stop(quinn::VarInt::from_u32(0x5a01));
                                 return;
                             }
 

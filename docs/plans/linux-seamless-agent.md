@@ -77,7 +77,7 @@ ProtectHome=yes
 # /etc/resolv.conf may be a symlink to /run/systemd/resolve/resolv.conf;
 # list both the file and its target so ProtectSystem=strict does not block
 # fallback DNS writes (§2.3).
-ReadWritePaths=/run/ztlp /etc/systemd/resolved.conf.d /etc/resolv.conf /run/systemd/resolve
+ReadWritePaths=/run/ztlp -/etc/systemd/resolved.conf.d /etc/resolv.conf -/run/systemd/resolve
 RuntimeDirectory=ztlp
 StateDirectory=ztlp
 PrivateTmp=yes

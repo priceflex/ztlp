@@ -45,14 +45,8 @@ defmodule ZtlpRelay.MixProject do
   end
 
   defp deps do
-    # REL-2: the test-only `ztlp_ns` sibling dep normally resolves at
-    # `../ns` (repo layout). Test containers that mount only `relay/` at
-    # `/app` cannot see `../ns`, so fall back to a vendored copy under
-    # `deps/ztlp_ns` (gitignored) when the sibling is absent.
-    ns_path = if File.dir?(Path.join(__DIR__, "../ns")), do: "../ns", else: "deps/ztlp_ns"
-
     [
-      {:ztlp_ns, path: ns_path, only: :test, runtime: false}
+      {:ztlp_ns, path: "../ns", only: :test, runtime: false}
     ]
   end
 

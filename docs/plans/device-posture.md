@@ -41,6 +41,13 @@ Level 1 and TPM / Secure Enclave keys to Level 2
 `docs/architecture/tls-termination.md` (software = Level 2) is the TLS-plan
 proposal, not the current implementation; the implementation wins here.
 
+**Current Level 4 state:** today `hardware_key.rs` maps a YubiKey to Level 4
+by key type only (PIV applet present), but does **not** verify manufacturer
+attestation. Full attestation (YubiKey PIV certificate chain, TPM EK,
+Secure Enclave attestation) requires the HW-10..HW-14 work stream and is
+not yet implemented — until then, Level 4 means "hardware key type match",
+not "cryptographically proven manufacturer attestation".
+
 There is no "Level 5". A perfectly-postured laptop is still Level 2 if it
 enrolled with a hardware key without presence gating; a Level-4 YubiKey on an
 unpatched, unlocked, unencrypted machine is still Level 4 with bad posture.
@@ -172,7 +179,7 @@ root (Linux root daemon) — otherwise `unknown`.
 
 | Check id | What it reads | Command / API | Privileges | N/A rule |
 |---|---|---|---|---|
-| `login_password_set` | Logging-in user's account has a password hash (not blank, not auto-login) | Determine the active graphical/logind session UID first (see Linux notes below). If a human user UID is found, use `getent shadow "$target_user"` (root daemon) or `passwd -S "$target_user"` (user agent, same account); second field `P` = set, `NP`/`LP` = not set. If no human user can be identified, return `unknown`. | `passwd -S` on own/target account: none; root daemon: `getent shadow` | `unknown` if no human user identified or if neither readable |
+| `login_password_set` | Logging-in user's account has a password hash (not blank, not auto-login) | Determine the active graphical/logind session UID first (see Linux notes below). If a human user UID is found, use separate parsers per source: **`passwd -S "$target_user"`** (user agent) outputs status codes in field 2: `P` = password set, `NP` = no password, `L` = locked. **`getent shadow "$target_user"`** (root daemon) outputs colon-separated fields where field 2 is the hash: empty = no password set, `!` or `*` = locked, `$...` (e.g. `$6$`, `$y$`) = password set. If no human user can be identified, return `unknown`. | `passwd -S` on own/target account: none; root daemon: `getent shadow` | `unknown` if no human user identified or if neither readable |
 | `screen_lock_idle_secs` | Desktop idle lock timeout (GNOME/KDE) | GNOME: `gsettings get org.gnome.desktop.screensaver lock-delay` + `lock-enabled` + `idle-delay` (seconds); KDE: `kreadconfig6 --file kscreenlockerrc --group Daemon` → `Timeout` (seconds) and `Lock` (bool) | none (user session bus / user config) | `unknown` when no display manager / headless / non-GNOME-KDE (report `unknown`, never `fail`) |
 | `password_on_wake` | Lock on resume | GNOME: `gsettings get org.gnome.desktop.screensaver lock-enabled` == true; KDE: `kscreenlockerrc` `Lock=true` | none | same N/A as above |
 | `full_disk_encryption` | LUKS on the root (or home) block device | find root source: `findmnt -no SOURCE /` → `/dev/mapper/<name>` alone does NOT prove encryption (an unencrypted LVM logical volume also lives there). Require a crypt layer in the backing chain: `lsblk -no TYPE,MOUNTPOINT` on the root device must show a `crypt` entry above the mounted block device, or `/sys/block/dm-*/dm/uuid` must start with `CRYPT-LUKS`. Only report `pass` when a crypt layer is proven; otherwise `unknown` (never assume encryption). | unprivileged: `findmnt` + `lsblk` (world-readable); `cryptsetup status <dev>` when already root (LUKS2 header read) | `unknown` if no crypt layer found in the backing chain, or if root is on zfs/btrfs-subvolume-only or `lsblk` lacks FSTYPE info |
@@ -405,11 +412,19 @@ posture blob per device; gateway reads it with the same NS lookup it uses
 for the other bundle fields). **Replay protection:** NS must enforce a
 monotonic ordering rule on posture writes — reject a check-in if its signed
 `checked_at` timestamp is older than the currently stored posture blob's
-`checked_at`. Without this guard, a captured healthy report replayed after
-a newer failed report would silently overwrite the failure with stale
-`pass` data for up to `posture_max_age_secs` (default 24h). POS-3 must add
-a golden test that submits healthy → failed → replayed-healthy and asserts
-the stored posture stays failed. Sanitization reuses the existing
+`checked_at`, and also reject future-dated reports (`checked_at > server_now
++ 300s`) to bound clock skew. Without this guard, a captured healthy report
+replayed after a newer failed report would silently overwrite the failure
+with stale `pass` data for up to `posture_max_age_secs` (default 24h).
+
+**Clock-skew recovery:** if a clock-ahead report was already stored (agent
+clock runs fast, server rejects subsequent corrected reports), NS falls back
+to `server_received_at` for freshness/ordering when `checked_at` is
+untrusted, or accepts a monotonic per-device sequence number so corrected
+clocks aren't permanently rejected. Admin reset (manual posture blob clear)
+is the escape hatch. POS-3 must add a golden test that submits healthy →
+failed → replayed-healthy and asserts the stored posture stays failed.
+Sanitization reuses the existing
 `sanitize_header_value` (CR/LF/NUL rejection) that `X-ZTLP-Crypto-Suite`
 already passes through.
 

@@ -883,20 +883,25 @@ mod decide_cert_tests {
 
     #[test]
     fn a_pin_is_never_visible_half_written() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let dir = tempfile::tempdir().unwrap();
         let pin = dir.path().join("gw.pin");
         persist_tofu_pin(&pin, FP).unwrap();
         let stop = AtomicBool::new(false);
-        // The writer runs until every read is done, so they always overlap, and
-        // nothing here panics before the writer is stopped.
+        let writes = AtomicUsize::new(0);
+        // Wait for at least one write before reading, and keep writing until
+        // every read finishes, so reads and writes always overlap.
         let (bad_read, written) = std::thread::scope(|scope| {
             let writer = scope.spawn(|| {
                 while !stop.load(Ordering::Relaxed) {
                     persist_tofu_pin(&pin, FP)?;
+                    writes.fetch_add(1, Ordering::Release);
                 }
                 Ok::<_, std::io::Error>(())
             });
+            while writes.load(Ordering::Acquire) == 0 {
+                std::thread::yield_now();
+            }
             let bad_read = (0..20_000)
                 .map(|_| std::fs::read_to_string(&pin))
                 .find(|seen| !matches!(seen, Ok(text) if text == FP));
@@ -904,6 +909,7 @@ mod decide_cert_tests {
             (bad_read, writer.join())
         });
         written.unwrap().unwrap();
+        assert!(writes.load(Ordering::Acquire) >= 1);
         assert!(bad_read.is_none(), "unfinished pin: {bad_read:?}");
         let files = std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(files, 1, "temporary files must not be left behind");
@@ -963,17 +969,21 @@ mod decide_cert_tests {
                 .collect();
             jobs.into_iter().map(|j| j.join().unwrap()).collect()
         });
-        let written = outcomes
-            .iter()
-            .filter(|o| matches!(o, FirstPinOutcome::Written))
-            .count();
-        assert_eq!(written, 1, "exactly one publisher must win: {outcomes:?}");
         let on_disk = std::fs::read_to_string(&pin).unwrap();
+        let mut written = 0;
+        let mut saw_winner = 0;
         for o in &outcomes {
-            if let FirstPinOutcome::Existing(w) = o {
-                assert_eq!(w, &on_disk);
+            match o {
+                FirstPinOutcome::Written => written += 1,
+                FirstPinOutcome::Existing(w) => {
+                    assert_eq!(w, &on_disk);
+                    saw_winner += 1;
+                }
+                other => panic!("unexpected outcome for concurrent publisher: {other:?}"),
             }
         }
+        assert_eq!(written, 1, "exactly one publisher must win: {outcomes:?}");
+        assert_eq!(saw_winner, 7, "all seven losers must observe the winner");
     }
 
     #[test]

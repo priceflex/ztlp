@@ -74,7 +74,10 @@ RestartSec=5
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/run/ztlp /etc/systemd/resolved.conf.d
+# /etc/resolv.conf may be a symlink to /run/systemd/resolve/resolv.conf;
+# list both the file and its target so ProtectSystem=strict does not block
+# fallback DNS writes (§2.3).
+ReadWritePaths=/run/ztlp /etc/systemd/resolved.conf.d /etc/resolv.conf /run/systemd/resolve
 RuntimeDirectory=ztlp
 StateDirectory=ztlp
 PrivateTmp=yes
@@ -100,6 +103,8 @@ WantedBy=multi-user.target
 2. **Mint leaf certs:** Accept `MINT <fqsn>` requests. Validate the FQSN (must be a valid `.ztlp` hostname, no wildcards, no path traversal). **Authorize the request against root-owned enrollment metadata:** before minting, the helper checks the requested FQSN against `/etc/ztlp/enrollment/<uid>/allowed-fqsns` (root:root, 0644). Only the helper (running as root) may write these files; a user agent cannot modify them. Mint a short-lived leaf cert + key signed by the intermediate CA (held in the helper's memory or loaded from `/etc/ztlp/ca/intermediate.key.enc`). Return the PEM over the socket. The intermediate key NEVER leaves the helper process.
 
 3. **DNS stub:** Bind UDP `127.0.0.53:5353` and run the ZTLP DNS resolver (answers A/AAAA/CNAME for `*.zone.ztlp` from the NS). On resolving a name, the helper allocates a VIP, queries the NS for the SVC record, and writes the allocation to `/run/ztlp/vip-map/<fqsn>` (root-owned). The helper then sends a `LISTEN_REQUEST` message over `/run/ztlp/helper.sock` to the authenticated user agent (matched by the ZTLP identity in the enrollment record). The agent receives the VIP + peer info, starts a TCP proxy listener on that VIP:port, and sends a `LISTEN_ACK` back. Only after the ACK does the helper return the DNS answer with the allocated VIP.
+
+   **Multi-user DNS model:** LNX-2 targets the single-active-enrolled-user workstation model (matching macOS). Per-user VIP/DNS isolation is implemented by: (a) running a per-user DNS stub on a unique port when multiple enrolled users are detected, or (b) mapping queries to the single active desktop user's UID via `/run/ztlp/vip-map/<fqsn>` metadata. When multi-user isolation is enabled, the helper resolves the requester UID via `SO_PEERCRED` (socket peer), cgroup (login session), or policy metadata and refuses conflicting claims with `ERR vip_owned_by_another_user`. The helper's DNS stub is system-wide (systemd-resolved), but the VIP allocation map is UID-scoped; the helper writes `(VIP, port, UID)` to `/run/ztlp/vip-map/<fqsn>` and validates ownership before returning the DNS answer. This prevents User B from claiming a VIP already held by User A. If a second user enrolls on the same machine, the helper detects multiple enrollment records under `/etc/ztlp/enrollment/<uid>/` and switches to per-user DNS isolation mode (each user gets a dedicated DNS stub or a UID-aware resolver policy).
 
 4. **Split-DNS config:** At startup, write `/etc/systemd/resolved.conf.d/ztlp.conf`:
 
@@ -257,7 +262,14 @@ If systemd-resolved is not present (rare on modern distros), the helper falls ba
 3. **Bind port 53:** The helper starts a UDP/TCP listener on `127.0.0.1:53` (requires `CAP_NET_BIND_SERVICE` or `AUTH_CAP_DNS`). The forwarder answers `.ztlp` queries from its own resolver (same logic as the 5353 stub) and forwards all other queries to the upstream nameservers listed later in `/etc/resolv.conf`.
 4. **No reload needed:** `/etc/resolv.conf` is read on every query.
 
-**Security:** The helper's write permission to `/etc/resolv.conf` is granted by the installation step (runs as root). On systems where `/etc/resolv.conf` is a symlink to `/run/systemd/resolve/resolv.conf`, the helper writes to the target and creates a static copy; the install step ensures the file exists and is writable before the helper starts.
+**Security:** The helper's write permission to `/etc/resolv.conf` is granted by the systemd unit's `ReadWritePaths=` directive (runs as root). The unit includes:
+
+```ini
+[Service]
+ReadWritePaths=/etc/resolv.conf /etc/systemd/resolved.conf.d
+```
+
+If `/etc/resolv.conf` is a symlink (e.g., to `/run/systemd/resolve/resolv.conf`), the helper writes to the symlink target and creates a static copy. The install step ensures `/etc/systemd/resolved.conf.d` exists and is writable before the helper starts (via `mkdir -p /etc/systemd/resolved.conf.d`). The `ProtectSystem=strict` sandbox is configured to allow writes to these paths.
 
 ### 2.4 macOS `/etc/resolver/` (for reference)
 
@@ -321,7 +333,7 @@ Paste your enrollment token (or ztlp://enroll/... URI):
 2. **Parse token:** Extract NS address, zone, relay secret, NS key (if present).
 3. **Generate identity:** Call `enroll_with_token` (existing `enroll.rs` logic). Write `~/.ztlp/identity.json` (0600), `~/.ztlp/config.toml`, `~/.ztlp/agent.toml`.
 4. **Register with NS:** Send the enrollment packet (0x07 plaintext or 0x26 encrypted, depending on token flags). Receive the KEY + SVC records.
-5. **Provision the helper CA:** Run `sudo ztlp-helper ca-provision` (called by `ztlp enroll` during the `sudo` step). This generates the root + intermediate CA keys under `/etc/ztlp/ca/` (root:root, 0600), exports the root cert to `/etc/ztlp/ca/root.pem`, and writes the enrollment record `/etc/ztlp/enrollment/<uid>/allowed-fqsns` (root:root, 0644) listing the FQSNs the user may mint.
+5. **Provision the helper CA:** Run `sudo ztlp-helper ca-provision` (called by `ztlp enroll` during the `sudo` step). This command is **idempotent**: it first checks if `/etc/ztlp/ca/root.pem` exists and is valid (parseable PEM, not expired); if so, it reuses the existing CA and skips key generation. Otherwise, it generates the root + intermediate CA keys under `/etc/ztlp/ca/` (root:root, 0600), exports the root cert to `/etc/ztlp/ca/root.pem`, and writes the enrollment record `/etc/ztlp/enrollment/<uid>/allowed-fqsns` (root:root, 0644) listing the FQSNs the user may mint. Subsequent `ztlp enroll` invocations for different users will reuse the machine-wide root CA and only create per-user enrollment records.
 6. **Install helper service:** Run `sudo systemctl enable --now ztlp-helper.service`. This requires `sudo` — prompt once. The helper loads the intermediate key from `/etc/ztlp/ca/intermediate.key.enc` (or holds it in memory).
 7. **Configure split-DNS:** The helper writes `/etc/systemd/resolved.conf.d/ztlp.conf` at startup (see §2.2). No additional user action needed.
 8. **Install HTTPS CA:** Install the root CA cert (generated in step 5) into:
@@ -384,8 +396,8 @@ Host *.zone.ztlp
 5. **Agent loads the key + cert into `ssh-agent`:** The agent generates an ephemeral Ed25519 keypair (`ssh-keygen -t ed25519 -f /tmp/ztlp-ssh-key-<serial> -N ""`) and includes its public key in the 0x2A request. The NS signs that public key and returns the cert. The agent loads both into the user's `ssh-agent` (see §4.4 for socket discovery):
 
    ```bash
-   ssh-add /tmp/ztlp-ssh-key-<serial>           # loads the private key
-   ssh-add /tmp/ztlp-ssh-cert-<serial>-cert.pub # loads the matching cert
+   ssh-add /tmp/ztlp-ssh-key-<serial>             # loads the private key
+   ssh-add /tmp/ztlp-ssh-key-<serial>-cert.pub   # loads the matching cert (OpenSSH convention)
    ```
 
    If `ssh-agent` is not running, the agent starts one on `/run/user/<uid>/ztlp/ssh-agent.sock` (deterministic path, see §4.4).
@@ -474,12 +486,14 @@ end
    if [ ! -S /run/user/$(id -u)/ztlp/ssh-agent.sock ]; then
      eval "$(ssh-agent -a /run/user/$(id -u)/ztlp/ssh-agent.sock)"
    fi
+   # Export SSH_AUTH_SOCK unconditionally (whether starting fresh or reusing)
+   export SSH_AUTH_SOCK="/run/user/$(id -u)/ztlp/ssh-agent.sock"
    # Load the key pair as one identity
    ssh-add /tmp/ztlp-ssh-key-<serial>
-   ssh-add /tmp/ztlp-ssh-cert-<serial>-cert.pub
+   ssh-add /tmp/ztlp-ssh-key-<serial>-cert.pub
    ```
 
-   The user's `~/.ssh/config` sets `IdentityAgent /run/user/%r/ztlp/ssh-agent.sock` (or the shell exports `SSH_AUTH_SOCK` from the deterministic path). This ensures `ssh` discovers the agent **before** it connects.
+   The user's `~/.ssh/config` block (written during `ztlp enroll`) sets `IdentityAgent` using the literal local numeric UID (e.g., `IdentityAgent /run/user/1000/ztlp/ssh-agent.sock`) or OpenSSH's `${XDG_RUNTIME_DIR}` expansion (e.g., `IdentityAgent ${XDG_RUNTIME_DIR}/ztlp/ssh-agent.sock`). **Never use `%r`** — `%r` is the remote login name in OpenSSH config, not the local UID. This ensures `ssh` discovers the agent **before** it connects.
 
 4. **Pipe the connection:** Once the cert is loaded, pipe the TCP connection through the ZTLP tunnel.
 

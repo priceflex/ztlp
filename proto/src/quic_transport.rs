@@ -466,21 +466,18 @@ fn persist_tofu_pin(path: &std::path::Path, fingerprint: &str) -> Result<(), std
         std::fs::create_dir_all(parent)?;
     }
     let lock_path = path.with_file_name(".pin.lock");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    let _lock = loop {
-        match PinFileLock::try_acquire(&lock_path) {
-            Ok(lock) => break lock,
-            Err(PinLockError::Contended) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            Err(PinLockError::Contended) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("timed out waiting for pin lock {}", lock_path.display()),
-                ));
-            }
-            Err(PinLockError::OpenFailed(e)) => return Err(e),
+    // Non-blocking lock so best-effort trusted-pin refreshes never stall the
+    // synchronous rustls verifier thread (or a single-threaded runtime) while
+    // still serializing with `persist_first_pin`.
+    let _lock = match PinFileLock::try_acquire(&lock_path) {
+        Ok(lock) => lock,
+        Err(PinLockError::Contended) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!("pin lock {} is busy", lock_path.display()),
+            ));
         }
+        Err(PinLockError::OpenFailed(e)) => return Err(e),
     };
     publish_pin(path, fingerprint, |tmp| std::fs::rename(tmp, path))
 }

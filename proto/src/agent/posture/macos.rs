@@ -79,10 +79,13 @@ pub fn collect_login_password_set() -> CheckResult {
 pub fn collect_screen_lock_idle_secs(policy: &PosturePolicy) -> CheckResult {
     // pmset -g custom to get displaysleep
     // Output format: entries like " displaysleep 10" (whitespace-separated, minutes)
+    // Parse ALL profiles (Battery + AC) and evaluate each one separately
     if let Ok(output) = Command::new("pmset").args(["-g", "custom"]).output() {
         if output.status.success() {
             if let Ok(stdout) = String::from_utf8(output.stdout) {
-                // Look for "displaysleep" entries, parse minutes after whitespace
+                // Collect ALL displaysleep entries across all profiles
+                let mut parsed_profiles: Vec<u64> = Vec::new();
+
                 for line in stdout.lines() {
                     if line.contains("displaysleep") {
                         // Parse whitespace-separated: "displaysleep <minutes>"
@@ -91,25 +94,52 @@ pub fn collect_screen_lock_idle_secs(policy: &PosturePolicy) -> CheckResult {
                             if let Ok(minutes) = parts[1].parse::<u64>() {
                                 // Convert minutes to seconds
                                 let secs = minutes * 60;
-                                // Evaluate against policy
-                                let status = super::evaluate_idle_lock_timeout(
-                                    Some(secs),
-                                    policy.max_idle_lock_secs,
-                                );
-                                let observed = match status {
-                                    CheckStatus::Pass => format!("displaysleep {minutes}min ({secs}s) meets policy"),
-                                    CheckStatus::Fail => format!("displaysleep {minutes}min ({secs}s) exceeds policy max {}s", policy.max_idle_lock_secs),
-                                    _ => format!("displaysleep {minutes}min ({secs}s)"),
-                                };
-                                return CheckResult {
-                                    name: "screen_lock_idle_secs".to_string(),
-                                    status,
-                                    observed: Some(observed),
-                                    remediation: None,
-                                };
+                                parsed_profiles.push(secs);
                             }
                         }
                     }
+                }
+
+                // If we parsed at least one profile, evaluate ALL of them
+                if !parsed_profiles.is_empty() {
+                    let mut all_pass = true;
+                    let mut any_fail = false;
+                    let mut observed_parts: Vec<String> = Vec::new();
+
+                    for secs in &parsed_profiles {
+                        let status = super::evaluate_idle_lock_timeout(
+                            Some(*secs),
+                            policy.max_idle_lock_secs,
+                        );
+                        match status {
+                            CheckStatus::Pass => {
+                                observed_parts.push(format!("displaysleep {secs}s meets policy"));
+                            }
+                            CheckStatus::Fail => {
+                                any_fail = true;
+                                observed_parts.push(format!(
+                                    "displaysleep {secs}s exceeds policy max {}s",
+                                    policy.max_idle_lock_secs
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // Fail if ANY profile fails; pass only if ALL pass and at least one parsed
+                    let final_status = if any_fail {
+                        CheckStatus::Fail
+                    } else {
+                        CheckStatus::Pass
+                    };
+
+                    let observed = observed_parts.join("; ");
+                    return CheckResult {
+                        name: "screen_lock_idle_secs".to_string(),
+                        status: final_status,
+                        observed: Some(observed),
+                        remediation: None,
+                    };
                 }
             }
         }

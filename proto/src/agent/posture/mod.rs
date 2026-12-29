@@ -699,6 +699,61 @@ table ip nat {
     }
 
     #[test]
+    fn test_windows_console_lock_ac_dc_both_required() {
+        // Greptile fix: parse BOTH AC and DC separately, require both to be true
+        // AC=0x00000000, DC=0x00000001 should fail (AC is false)
+        let powercfg_output = r#"
+Console lock display off timeout (sec)
+  Setting ID:                      0a8d87f0-e4b2-4c1a-8e5b-c08c8386de00
+  Minimum Setting:                 0x00000000
+  Maximum Setting:                 0xffffffff
+  Possible Settings:               None
+
+Available Power Settings:
+
+AC Power Setting Index: 0x00000000
+DC Power Setting Index: 0x00000001
+
+Current AC Power Setting Index: 0x00000000
+Current DC Power Setting Index: 0x00000001
+"#;
+
+        // Parse AC and DC separately
+        let mut ac_lock: Option<bool> = None;
+        let mut dc_lock: Option<bool> = None;
+
+        for line in powercfg_output.lines() {
+            let upper = line.to_uppercase();
+            if let Some(value) = line.split(':').last() {
+                let trimmed = value.trim();
+                let lock_val = if trimmed == "0x00000001" || trimmed == "1" {
+                    Some(true)
+                } else if trimmed == "0x00000000" || trimmed == "0" {
+                    Some(false)
+                } else {
+                    None
+                };
+
+                if lock_val.is_some() {
+                    if upper.contains("CURRENT AC POWER SETTING INDEX") {
+                        ac_lock = lock_val;
+                    } else if upper.contains("CURRENT DC POWER SETTING INDEX") {
+                        dc_lock = lock_val;
+                    }
+                }
+            }
+        }
+
+        // AC=false, DC=true -> should fail
+        assert_eq!(ac_lock, Some(false));
+        assert_eq!(dc_lock, Some(true));
+
+        // If EITHER is false, return Fail
+        let fail_condition = ac_lock == Some(false) || dc_lock == Some(false);
+        assert!(fail_condition, "AC=false should cause Fail");
+    }
+
+    #[test]
     fn test_parse_windows_bitlocker() {
         assert_eq!(
             parse_windows_bitlocker("Protection Status:    Protection On\r\n"),

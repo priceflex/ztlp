@@ -195,6 +195,27 @@ pub fn collect_login_password_set() -> CheckResult {
     }
 }
 
+/// Detect the active desktop environment.
+/// Returns Some("gnome") or Some("kde") or None.
+pub fn detect_desktop_environment() -> Option<&'static str> {
+    // Check XDG_CURRENT_DESKTOP and DESKTOP_SESSION env vars
+    let de_env = std::env::var("XDG_CURRENT_DESKTOP")
+        .or_else(|_| std::env::var("DESKTOP_SESSION"))
+        .ok();
+
+    if let Some(env) = de_env {
+        let lower = env.to_lowercase();
+        if lower.contains("gnome") {
+            return Some("gnome");
+        }
+        if lower.contains("kde") || lower.contains("plasma") {
+            return Some("kde");
+        }
+    }
+
+    None
+}
+
 /// Collect the `screen_lock_idle_secs` check.
 pub fn collect_screen_lock_idle_secs(policy: &PosturePolicy) -> CheckResult {
     // Check if there's an active graphical session.
@@ -208,107 +229,118 @@ pub fn collect_screen_lock_idle_secs(policy: &PosturePolicy) -> CheckResult {
         };
     }
 
-    // Try GNOME first: gsettings get org.gnome.desktop.session idle-delay
-    if let Ok(output) = Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.session", "idle-delay"])
-        .output()
-    {
-        if output.status.success() {
-            if let Ok(stdout) = String::from_utf8(output.stdout) {
-                // Output is like "uint32 300" or just "300"
-                let parsed = stdout
-                    .trim()
-                    .trim_start_matches("uint32 ")
-                    .trim()
-                    .parse::<u64>();
-                if let Ok(idle_secs) = parsed {
-                    // Check if lock is enabled
-                    let lock_enabled = Command::new("gsettings")
-                        .args(["get", "org.gnome.desktop.screensaver", "lock-enabled"])
-                        .output()
-                        .ok()
-                        .and_then(|o| String::from_utf8(o.stdout).ok())
-                        .map(|s| s.trim().contains("true"))
-                        .unwrap_or(false);
+    // Detect desktop environment BEFORE reading settings to avoid false rejects
+    let de = detect_desktop_environment();
 
-                    if lock_enabled {
-                        // Evaluate against policy
-                        let status = super::evaluate_idle_lock_timeout(
-                            Some(idle_secs),
-                            policy.max_idle_lock_secs,
-                        );
-                        let observed = match status {
-                            CheckStatus::Pass => {
-                                format!("GNOME idle-delay {idle_secs}s, lock enabled")
-                            }
-                            CheckStatus::Fail => format!(
-                                "GNOME idle-delay {idle_secs}s exceeds policy max {}s",
-                                policy.max_idle_lock_secs
-                            ),
-                            _ => format!("GNOME idle-delay {idle_secs}s, lock enabled"),
-                        };
-                        return CheckResult {
-                            name: "screen_lock_idle_secs".to_string(),
-                            status,
-                            observed: Some(observed),
-                            remediation: None,
-                        };
+    // Try GNOME if detected or if no DE detected (fallback)
+    if de == Some("gnome") || de.is_none() {
+        // gsettings get org.gnome.desktop.session idle-delay
+        if let Ok(output) = Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.session", "idle-delay"])
+            .output()
+        {
+            if output.status.success() {
+                if let Ok(stdout) = String::from_utf8(output.stdout) {
+                    // Output is like "uint32 300" or just "300"
+                    let parsed = stdout
+                        .trim()
+                        .trim_start_matches("uint32 ")
+                        .trim()
+                        .parse::<u64>();
+                    if let Ok(idle_secs) = parsed {
+                        // Check if lock is enabled
+                        let lock_enabled = Command::new("gsettings")
+                            .args(["get", "org.gnome.desktop.screensaver", "lock-enabled"])
+                            .output()
+                            .ok()
+                            .and_then(|o| String::from_utf8(o.stdout).ok())
+                            .map(|s| s.trim().contains("true"))
+                            .unwrap_or(false);
+
+                        if lock_enabled {
+                            // Evaluate against policy
+                            let status = super::evaluate_idle_lock_timeout(
+                                Some(idle_secs),
+                                policy.max_idle_lock_secs,
+                            );
+                            let observed = match status {
+                                CheckStatus::Pass => {
+                                    format!("GNOME idle-delay {idle_secs}s, lock enabled")
+                                }
+                                CheckStatus::Fail => format!(
+                                    "GNOME idle-delay {idle_secs}s exceeds policy max {}s",
+                                    policy.max_idle_lock_secs
+                                ),
+                                _ => format!("GNOME idle-delay {idle_secs}s, lock enabled"),
+                            };
+                            return CheckResult {
+                                name: "screen_lock_idle_secs".to_string(),
+                                status,
+                                observed: Some(observed),
+                                remediation: None,
+                            };
+                        }
                     }
                 }
             }
         }
     }
 
-    // Try KDE: kreadconfig6 --file kscreenlockerrc --group Daemon --key Timeout
-    if let Ok(output) = Command::new("kreadconfig6")
-        .args([
-            "--file",
-            "kscreenlockerrc",
-            "--group",
-            "Daemon",
-            "--key",
-            "Timeout",
-        ])
-        .output()
-    {
-        if output.status.success() {
-            if let Ok(stdout) = String::from_utf8(output.stdout) {
-                if let Ok(idle_secs) = stdout.trim().parse::<u64>() {
-                    let lock_enabled = Command::new("kreadconfig6")
-                        .args([
-                            "--file",
-                            "kscreenlockerrc",
-                            "--group",
-                            "Daemon",
-                            "--key",
-                            "Lock",
-                        ])
-                        .output()
-                        .ok()
-                        .and_then(|o| String::from_utf8(o.stdout).ok())
-                        .map(|s| s.trim().to_lowercase() == "true")
-                        .unwrap_or(false);
+    // Try KDE if detected or if no DE detected (fallback)
+    if de == Some("kde") || de.is_none() {
+        // kreadconfig6 --file kscreenlockerrc --group Daemon --key Timeout
+        if let Ok(output) = Command::new("kreadconfig6")
+            .args([
+                "--file",
+                "kscreenlockerrc",
+                "--group",
+                "Daemon",
+                "--key",
+                "Timeout",
+            ])
+            .output()
+        {
+            if output.status.success() {
+                if let Ok(stdout) = String::from_utf8(output.stdout) {
+                    if let Ok(idle_secs) = stdout.trim().parse::<u64>() {
+                        let lock_enabled = Command::new("kreadconfig6")
+                            .args([
+                                "--file",
+                                "kscreenlockerrc",
+                                "--group",
+                                "Daemon",
+                                "--key",
+                                "Lock",
+                            ])
+                            .output()
+                            .ok()
+                            .and_then(|o| String::from_utf8(o.stdout).ok())
+                            .map(|s| s.trim().to_lowercase() == "true")
+                            .unwrap_or(false);
 
-                    if lock_enabled {
-                        // Evaluate against policy
-                        let status = super::evaluate_idle_lock_timeout(
-                            Some(idle_secs),
-                            policy.max_idle_lock_secs,
-                        );
-                        let observed = match status {
-                            CheckStatus::Pass => format!("KDE Timeout {idle_secs}s, Lock enabled"),
-                            CheckStatus::Fail => format!(
-                                "KDE Timeout {idle_secs}s exceeds policy max {}s",
-                                policy.max_idle_lock_secs
-                            ),
-                            _ => format!("KDE Timeout {idle_secs}s, Lock enabled"),
-                        };
-                        return CheckResult {
-                            name: "screen_lock_idle_secs".to_string(),
-                            status,
-                            observed: Some(observed),
-                            remediation: None,
-                        };
+                        if lock_enabled {
+                            // Evaluate against policy
+                            let status = super::evaluate_idle_lock_timeout(
+                                Some(idle_secs),
+                                policy.max_idle_lock_secs,
+                            );
+                            let observed = match status {
+                                CheckStatus::Pass => {
+                                    format!("KDE Timeout {idle_secs}s, Lock enabled")
+                                }
+                                CheckStatus::Fail => format!(
+                                    "KDE Timeout {idle_secs}s exceeds policy max {}s",
+                                    policy.max_idle_lock_secs
+                                ),
+                                _ => format!("KDE Timeout {idle_secs}s, Lock enabled"),
+                            };
+                            return CheckResult {
+                                name: "screen_lock_idle_secs".to_string(),
+                                status,
+                                observed: Some(observed),
+                                remediation: None,
+                            };
+                        }
                     }
                 }
             }
@@ -335,66 +367,75 @@ pub fn collect_password_on_wake() -> CheckResult {
         };
     }
 
-    // GNOME: lock-enabled
-    if let Ok(output) = Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.screensaver", "lock-enabled"])
-        .output()
-    {
-        if output.status.success() {
-            if let Ok(stdout) = String::from_utf8(output.stdout) {
-                let trimmed = stdout.trim();
-                if trimmed.contains("true") {
-                    return CheckResult {
-                        name: "password_on_wake".to_string(),
-                        status: CheckStatus::Pass,
-                        observed: Some("GNOME lock-enabled is true".to_string()),
-                        remediation: None,
-                    };
-                } else if trimmed.contains("false") {
-                    return CheckResult {
-                        name: "password_on_wake".to_string(),
-                        status: CheckStatus::Fail,
-                        observed: Some("GNOME lock-enabled is false".to_string()),
-                        remediation: Some(
-                            "Enable screen lock on resume in GNOME settings".to_string(),
-                        ),
-                    };
+    // Detect desktop environment BEFORE reading settings to avoid false rejects
+    let de = detect_desktop_environment();
+
+    // Try GNOME if detected or if no DE detected (fallback)
+    if de == Some("gnome") || de.is_none() {
+        // gsettings get org.gnome.desktop.screensaver lock-enabled
+        if let Ok(output) = Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.screensaver", "lock-enabled"])
+            .output()
+        {
+            if output.status.success() {
+                if let Ok(stdout) = String::from_utf8(output.stdout) {
+                    let trimmed = stdout.trim();
+                    if trimmed.contains("true") {
+                        return CheckResult {
+                            name: "password_on_wake".to_string(),
+                            status: CheckStatus::Pass,
+                            observed: Some("GNOME lock-enabled is true".to_string()),
+                            remediation: None,
+                        };
+                    } else if trimmed.contains("false") {
+                        return CheckResult {
+                            name: "password_on_wake".to_string(),
+                            status: CheckStatus::Fail,
+                            observed: Some("GNOME lock-enabled is false".to_string()),
+                            remediation: Some(
+                                "Enable screen lock on resume in GNOME settings".to_string(),
+                            ),
+                        };
+                    }
                 }
             }
         }
     }
 
-    // KDE: Lock=true/false
-    if let Ok(output) = Command::new("kreadconfig6")
-        .args([
-            "--file",
-            "kscreenlockerrc",
-            "--group",
-            "Daemon",
-            "--key",
-            "Lock",
-        ])
-        .output()
-    {
-        if output.status.success() {
-            if let Ok(stdout) = String::from_utf8(output.stdout) {
-                let val = stdout.trim().to_lowercase();
-                if val == "true" {
-                    return CheckResult {
-                        name: "password_on_wake".to_string(),
-                        status: CheckStatus::Pass,
-                        observed: Some("KDE Lock=true".to_string()),
-                        remediation: None,
-                    };
-                } else if val == "false" {
-                    return CheckResult {
-                        name: "password_on_wake".to_string(),
-                        status: CheckStatus::Fail,
-                        observed: Some("KDE Lock=false".to_string()),
-                        remediation: Some(
-                            "Enable screen lock on resume in KDE settings".to_string(),
-                        ),
-                    };
+    // Try KDE if detected or if no DE detected (fallback)
+    if de == Some("kde") || de.is_none() {
+        // kreadconfig6 --file kscreenlockerrc --group Daemon --key Lock
+        if let Ok(output) = Command::new("kreadconfig6")
+            .args([
+                "--file",
+                "kscreenlockerrc",
+                "--group",
+                "Daemon",
+                "--key",
+                "Lock",
+            ])
+            .output()
+        {
+            if output.status.success() {
+                if let Ok(stdout) = String::from_utf8(output.stdout) {
+                    let val = stdout.trim().to_lowercase();
+                    if val == "true" {
+                        return CheckResult {
+                            name: "password_on_wake".to_string(),
+                            status: CheckStatus::Pass,
+                            observed: Some("KDE Lock=true".to_string()),
+                            remediation: None,
+                        };
+                    } else if val == "false" {
+                        return CheckResult {
+                            name: "password_on_wake".to_string(),
+                            status: CheckStatus::Fail,
+                            observed: Some("KDE Lock=false".to_string()),
+                            remediation: Some(
+                                "Enable screen lock on resume in KDE settings".to_string(),
+                            ),
+                        };
+                    }
                 }
             }
         }
@@ -456,13 +497,15 @@ pub fn collect_full_disk_encryption() -> CheckResult {
     }
 
     // Fallback: trace the root device tree via lsblk -s (only ancestors of root, not all disks)
+    // Use ONLY the TYPE column to avoid false matches on volume names like "unencrypted-root"
     if let Ok(output) = Command::new("lsblk")
-        .args(["-no", "TYPE,UUID,NAME", "-s", &root_source])
+        .args(["-no", "TYPE", "-s", &root_source])
         .output()
     {
         if output.status.success() {
             if let Ok(stdout) = String::from_utf8(output.stdout) {
-                if stdout.contains("crypt") {
+                // Check if ANY line has exactly "crypt" as the TYPE (trimmed)
+                if stdout.lines().any(|line| line.trim() == "crypt") {
                     return CheckResult {
                         name: "full_disk_encryption".to_string(),
                         status: CheckStatus::Pass,
@@ -544,44 +587,88 @@ pub fn collect_host_firewall() -> CheckResult {
 
 /// Collect the `os_updates_current` check.
 pub fn collect_os_updates() -> CheckResult {
+    // Try systemctl to check for known updaters
+    // If systemctl is missing or fails to run, return Unknown (not Fail)
+    let systemctl_available = Command::new("systemctl").arg("--version").output().is_ok();
+
+    if !systemctl_available {
+        return CheckResult {
+            name: "os_updates_current".to_string(),
+            status: CheckStatus::Unknown,
+            observed: Some("systemctl not available; cannot check auto-update status".to_string()),
+            remediation: None,
+        };
+    }
+
     // Check for unattended-upgrades (Debian/Ubuntu)
-    let mut auto_update_enabled = false;
+    let mut unattended_upgrades_state: Option<String> = None;
     if let Ok(output) = Command::new("systemctl")
         .args(["is-enabled", "unattended-upgrades"])
         .output()
     {
         if output.status.success() {
             if let Ok(stdout) = String::from_utf8(output.stdout) {
-                if stdout.trim() == "enabled" {
-                    auto_update_enabled = true;
+                let trimmed = stdout.trim().to_string();
+                if trimmed == "enabled" || trimmed == "disabled" || trimmed == "static" {
+                    unattended_upgrades_state = Some(trimmed);
                 }
             }
         }
     }
 
     // Check for dnf-automatic (RPM)
-    if !auto_update_enabled {
-        if let Ok(output) = Command::new("systemctl")
-            .args(["is-enabled", "dnf-automatic.timer"])
-            .output()
-        {
-            if output.status.success() {
-                if let Ok(stdout) = String::from_utf8(output.stdout) {
-                    if stdout.trim() == "enabled" {
-                        auto_update_enabled = true;
-                    }
+    let mut dnf_automatic_state: Option<String> = None;
+    if let Ok(output) = Command::new("systemctl")
+        .args(["is-enabled", "dnf-automatic.timer"])
+        .output()
+    {
+        if output.status.success() {
+            if let Ok(stdout) = String::from_utf8(output.stdout) {
+                let trimmed = stdout.trim().to_string();
+                if trimmed == "enabled" || trimmed == "disabled" || trimmed == "static" {
+                    dnf_automatic_state = Some(trimmed);
                 }
             }
         }
     }
 
-    if !auto_update_enabled {
+    // If neither updater is installed/readable, return Unknown (not Fail)
+    if unattended_upgrades_state.is_none() && dnf_automatic_state.is_none() {
         return CheckResult {
             name: "os_updates_current".to_string(),
-            status: CheckStatus::Fail,
-            observed: Some("no auto-update mechanism enabled".to_string()),
-            remediation: Some("Enable unattended-upgrades or dnf-automatic".to_string()),
+            status: CheckStatus::Unknown,
+            observed: Some("no known auto-update mechanism found".to_string()),
+            remediation: None,
         };
+    }
+
+    // Check if any updater is explicitly enabled
+    let auto_update_enabled = unattended_upgrades_state.as_deref() == Some("enabled")
+        || dnf_automatic_state.as_deref() == Some("enabled");
+
+    // If explicitly disabled, return Fail
+    if !auto_update_enabled {
+        let all_known_disabled = (unattended_upgrades_state.is_none()
+            || unattended_upgrades_state.as_deref() == Some("disabled"))
+            && (dnf_automatic_state.is_none()
+                || dnf_automatic_state.as_deref() == Some("disabled"));
+
+        if all_known_disabled {
+            return CheckResult {
+                name: "os_updates_current".to_string(),
+                status: CheckStatus::Fail,
+                observed: Some("no auto-update mechanism enabled".to_string()),
+                remediation: Some("Enable unattended-upgrades or dnf-automatic".to_string()),
+            };
+        } else {
+            // Partial state or indeterminate
+            return CheckResult {
+                name: "os_updates_current".to_string(),
+                status: CheckStatus::Unknown,
+                observed: Some("auto-update mechanism state indeterminate".to_string()),
+                remediation: None,
+            };
+        }
     }
 
     // Check recent update stamp freshness (auto-updates enabled but stale = Fail)

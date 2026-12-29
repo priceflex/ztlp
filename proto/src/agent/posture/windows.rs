@@ -41,7 +41,7 @@ pub fn collect_login_password_set() -> CheckResult {
     }
 
     // Get current username from `whoami` (more reliable than USERNAME env var)
-    // Output format: DOMAIN\username
+    // Output format: DOMAIN\username (or just username for local accounts)
     let whoami_output = match Command::new("whoami").output() {
         Ok(o) => o,
         Err(_) => {
@@ -75,8 +75,46 @@ pub fn collect_login_password_set() -> CheckResult {
         };
     }
 
+    // Parse DOMAIN\username — split on backslash to get domain and user
+    let (domain, username) = if let Some(pos) = whoami_str.find('\\') {
+        let (d, u) = whoami_str.split_at(pos);
+        (d.to_string(), u[1..].to_string()) // skip the backslash
+    } else {
+        (String::new(), whoami_str.clone())
+    };
+
+    if username.is_empty() {
+        return CheckResult {
+            name: "login_password_set".to_string(),
+            status: CheckStatus::Unknown,
+            observed: Some("could not extract username from whoami".to_string()),
+            remediation: None,
+        };
+    }
+
+    // Check if domain matches local machine (case-insensitive)
+    // If domain is empty or matches COMPUTERNAME, use `net user <user>` (local)
+    // Otherwise, use `net user <user> /domain` (domain-joined)
+    let is_local = domain.is_empty()
+        || std::env::var("COMPUTERNAME")
+            .ok()
+            .and_then(|cn| {
+                if cn.eq_ignore_ascii_case(&domain) {
+                    Some(())
+                } else {
+                    None
+                }
+            })
+            .is_some();
+
     // Check net user output for "Password required"
-    if let Ok(output) = Command::new("net").args(["user", &whoami_str]).output() {
+    let net_args = if is_local {
+        vec!["user", &username]
+    } else {
+        vec!["user", &username, "/domain"]
+    };
+
+    if let Ok(output) = Command::new("net").args(&net_args).output() {
         if output.status.success() {
             if let Ok(stdout) = String::from_utf8(output.stdout) {
                 let status = super::win_parsers::parse_windows_net_user_password_required(&stdout);
@@ -231,25 +269,32 @@ pub fn collect_password_on_wake() -> CheckResult {
     // Check 2: powercfg /q SCHEME_CURRENT SUB_NONE CONSOLELOCK
     // This is the sleep-resume password requirement
     // AC/DC Current Power Setting Index: 0x00000001 = password required, 0x00000000 = not required
-    let mut console_lock: Option<bool> = None;
+    let mut ac_lock: Option<bool> = None;
+    let mut dc_lock: Option<bool> = None;
     if let Ok(output) = Command::new("powercfg")
         .args(["/q", "SCHEME_CURRENT", "SUB_NONE", "CONSOLELOCK"])
         .output()
     {
         if output.status.success() {
             if let Ok(stdout) = String::from_utf8(output.stdout) {
-                // Look for "Current AC Power Setting Index" or "Current DC Power Setting Index"
+                // Look for "Current AC Power Setting Index" and "Current DC Power Setting Index" separately
                 for line in stdout.lines() {
                     let upper = line.to_uppercase();
-                    if upper.contains("CURRENT AC POWER SETTING INDEX")
-                        || upper.contains("CURRENT DC POWER SETTING INDEX")
-                    {
-                        if let Some(value) = line.split(':').last() {
-                            let trimmed = value.trim();
-                            if trimmed == "0x00000001" || trimmed == "1" {
-                                console_lock = Some(true);
-                            } else if trimmed == "0x00000000" || trimmed == "0" {
-                                console_lock = Some(false);
+                    if let Some(value) = line.split(':').last() {
+                        let trimmed = value.trim();
+                        let lock_val = if trimmed == "0x00000001" || trimmed == "1" {
+                            Some(true)
+                        } else if trimmed == "0x00000000" || trimmed == "0" {
+                            Some(false)
+                        } else {
+                            None
+                        };
+
+                        if lock_val.is_some() {
+                            if upper.contains("CURRENT AC POWER SETTING INDEX") {
+                                ac_lock = lock_val;
+                            } else if upper.contains("CURRENT DC POWER SETTING INDEX") {
+                                dc_lock = lock_val;
                             }
                         }
                     }
@@ -259,20 +304,19 @@ pub fn collect_password_on_wake() -> CheckResult {
     }
 
     // Determine the final status:
-    // If BOTH are explicitly false -> Fail
-    // If EITHER is explicitly true -> Pass
+    // Require BOTH AC and DC to be explicitly true to pass
+    // If EITHER AC or DC is explicitly false -> Fail
     // Otherwise -> Unknown
-    match (screensaver_secure, console_lock) {
-        (Some(false), Some(false)) => CheckResult {
+    match (screensaver_secure, ac_lock, dc_lock) {
+        (Some(false), _, _) | (_, Some(false), _) | (_, _, Some(false)) => CheckResult {
             name: "password_on_wake".to_string(),
             status: CheckStatus::Fail,
             observed: Some(
-                "Password not required on wake (screen saver and sleep-resume both disabled)"
-                    .to_string(),
+                "Password not required on wake (screen saver or sleep-resume disabled)".to_string(),
             ),
             remediation: Some("Enable password requirement on resume from sleep".to_string()),
         },
-        (Some(true), _) | (_, Some(true)) => CheckResult {
+        (Some(true), Some(true), Some(true)) => CheckResult {
             name: "password_on_wake".to_string(),
             status: CheckStatus::Pass,
             observed: Some("Password required on wake".to_string()),

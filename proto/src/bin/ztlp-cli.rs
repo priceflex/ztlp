@@ -309,10 +309,9 @@ enum Commands {
 
         /// Relay address to route through (host:port)
         ///
-        /// **Deprecated (removed in 0.36):** routing through relays is
-        /// handled by the default QUIC path (CLIENT_ROUTE via NS). This
-        /// flag only enables the legacy raw-UDP tunnel path, which emits
-        /// a deprecation warning at connect time.
+        /// Use together with `--ns-server` to route over QUIC via
+        /// CLIENT_ROUTE. Passing `--relay` without `--ns-server` invokes
+        /// the retired legacy raw-UDP path and is rejected.
         #[arg(short, long)]
         relay: Option<String>,
 
@@ -322,17 +321,15 @@ enum Commands {
 
         /// NS server address for name resolution (host:port)
         ///
-        /// **Note:** setting `--ns-server` auto-enables multi-candidate mode, which forces the QUIC path even when `--transport udp` is passed. To use the legacy raw-UDP path with `--ns-server`, add `--no-multi-candidate`.
+        /// Resolves the target via the Name Server and connects over the
+        /// default QUIC transport (multi-candidate mode).
         #[arg(long)]
         ns_server: Option<String>,
-        /// Transport to use: `quic` (default, recommended) or `udp`
-        /// (legacy raw-UDP tunnel, deprecated — removed in 0.36).
+        /// Transport to use: `quic` (default). `udp` (legacy raw-UDP tunnel)
+        /// has been retired and is rejected with an error.
         ///
-        /// QUIC is the default and "just works" out of the box: it handles
-        /// NAT'd peers via NS candidate resolution and relay routing via
-        /// CLIENT_ROUTE. `--transport udp` forces the legacy raw-UDP path
-        /// (equivalent to `--relay`/`--punch`/`--nat-assist`/`--relay-pool`)
-        /// and emits a deprecation warning at connect time.
+        /// QUIC handles NAT'd peers via NS candidate resolution and relay
+        /// routing via CLIENT_ROUTE.
         #[arg(long, default_value = "quic")]
         transport: String,
 
@@ -448,19 +445,15 @@ enum Commands {
         /// leave on.
         ///
         /// **v0.32.3 default flip:** when `--ns-server` is set, this flag
-        /// auto-enables (the legacy `--punch` UDP path is broken against
-        /// v0.32.x relays and fails with "Invalid argument (os error 22)").
-        /// Use `--no-multi-candidate` to opt out for debugging.
+        /// auto-enables (the legacy raw-UDP path has been retired).
         #[arg(long, hide = true, conflicts_with = "no_multi_candidate")]
         multi_candidate: bool,
 
         /// Opt out of the v0.32.3 multi-candidate auto-flip.
         ///
-        /// When `--ns-server` is set, `--multi-candidate` auto-enables to
-        /// route the connect through the QUIC path that works against
-        /// v0.32.x relays. This flag is the explicit escape hatch for users
-        /// who specifically want the legacy `--punch` UDP path (typically
-        /// for debugging or against a pre-v0.32 relay).
+        /// Hidden compatibility flag; disabling multi-candidate mode when
+        /// legacy raw-UDP flags are active is rejected because the legacy
+        /// raw-UDP path has been retired.
         #[arg(long, hide = true, conflicts_with = "multi_candidate")]
         no_multi_candidate: bool,
 
@@ -3816,6 +3809,29 @@ pub fn compute_reconnect_delay(attempt: u32, base_ms: u64) -> Duration {
     Duration::from_millis(final_ms)
 }
 
+/// Return an error when `ztlp connect` would enter the retired legacy raw-UDP
+/// tunnel path. Its congestion controller was replaced by a stub in v0.35 whose
+/// window overflows after the first ACK, stalling transfers.
+fn legacy_raw_udp_retired_error(
+    transport: &str,
+    multi_candidate: bool,
+    relay_set: bool,
+    punch_enabled: bool,
+    nat_assist: bool,
+    relay_pool_enabled: bool,
+) -> Option<String> {
+    let explicit_udp = transport.eq_ignore_ascii_case("udp");
+    let legacy_flags =
+        !multi_candidate && (relay_set || punch_enabled || nat_assist || relay_pool_enabled);
+    if !explicit_udp && !legacy_flags {
+        return None;
+    }
+    Some(
+        "the legacy raw-UDP tunnel path has been retired (transfers stall after the first reply).          Use the default QUIC transport instead: drop --transport udp / --punch / --nat-assist /          --relay-pool, or pass --ns-server <host:port> when using --relay."
+            .to_string(),
+    )
+}
+
 async fn cmd_connect(
     _quic: bool,
     target: &str,
@@ -3870,12 +3886,17 @@ async fn cmd_connect(
     // v0.30 production relay, so silently dropping a multi-candidate user
     // into legacy was the exact bug A1 fixes. The QUIC path now contains
     // the M6 dial logic; `--multi-candidate` is the canonical opt-in.
-    let want_legacy_path = !multi_candidate
-        && (relay.is_some()
-            || punch_enabled
-            || nat_assist
-            || relay_pool_enabled
-            || transport.eq_ignore_ascii_case("udp"));
+    if let Some(err) = legacy_raw_udp_retired_error(
+        transport,
+        multi_candidate,
+        relay.is_some(),
+        punch_enabled,
+        nat_assist,
+        relay_pool_enabled,
+    ) {
+        return Err(err.into());
+    }
+    let want_legacy_path = false;
 
     // PQ-5: build the crypto Engine for the resolved suite so the selected
     // suite (allowed/minimum/preferred) is available wherever the transport
@@ -16828,7 +16849,19 @@ format. Use only while upgrading peers."
                 );
             }
 
-            if !use_supervisor {
+            // Reject retired legacy raw-UDP flags before entering the
+            // auto-reconnect supervisor loop so `ztlp connect --transport udp`
+            // fails fast instead of retrying forever.
+            if let Some(err) = legacy_raw_udp_retired_error(
+                &transport,
+                multi_candidate_active,
+                relay.is_some(),
+                punch_active,
+                *nat_assist,
+                relay_pool_active,
+            ) {
+                Err(err.into())
+            } else if !use_supervisor {
                 cmd_connect(
                     *quic,
                     target,
@@ -22878,5 +22911,22 @@ mod tests {
         assert!(parse(&[&[inject, accept], &key[..]].concat()).unwrap());
         assert!(parse(&[&[accept], &key[..]].concat()).is_err());
         assert!(parse(&[inject, accept]).is_err(), "needs a pinned NS key");
+    }
+
+    #[test]
+    fn legacy_raw_udp_flags_are_rejected_while_quic_paths_work() {
+        assert!(legacy_raw_udp_retired_error("quic", false, false, false, false, false).is_none());
+        assert!(legacy_raw_udp_retired_error("quic", true, true, true, false, true).is_none());
+        for args in [
+            ("udp", false, false, false, false, false),
+            ("udp", true, false, false, false, false),
+            ("quic", false, true, false, false, false),
+            ("quic", false, false, true, false, false),
+            ("quic", false, false, false, true, false),
+            ("quic", false, false, false, false, true),
+        ] {
+            let err = legacy_raw_udp_retired_error(args.0, args.1, args.2, args.3, args.4, args.5);
+            assert!(err.is_some(), "expected legacy rejection for {args:?}");
+        }
     }
 }

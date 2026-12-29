@@ -44,7 +44,8 @@ fn put_and_patch_with_complete_bodies_are_replayable_on_428() {
 #[test]
 fn incomplete_oversized_chunked_pipelined_or_conflicting_cl_post_is_rejected() {
     // 1. Incomplete body (declared 20 bytes, only 5 present)
-    let incomplete = b"POST /api HTTP/1.1\r\nHost: app.example.ztlp\r\nContent-Length: 20\r\n\r\nhello";
+    let incomplete =
+        b"POST /api HTTP/1.1\r\nHost: app.example.ztlp\r\nContent-Length: 20\r\n\r\nhello";
     assert!(!is_replayable_http_request(incomplete));
 
     // 2. Pipelined trailing request after Content-Length body

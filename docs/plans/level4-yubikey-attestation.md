@@ -384,7 +384,11 @@ IPv6 MTU floor.
            gen_tcp for metrics; a dedicated `attestation_port` config, default
            disabled, is added in HW-11). Framing = 4-byte length prefix + body,
            cap 64 KiB (LargeRecordFraming shape), authenticated by the upload
-           token (single-use, 120 s TTL, bound to node_id + enrollment nonce).
+           token (single-use, 120 s TTL, bound to node_id + enrollment nonce) and
+           encrypted in transit: the payload MUST be wrapped in the same
+           Noise/TLS channel used for 0x26 enrollment, or encrypted with the NS
+           public key (matching 0x26's envelope encryption), never sent as
+           plaintext TCP.
 
    step 3: NS verifies (HW-10 verifier), writes attestation fields onto the
            KEY record, flips attestation_verified = true, and the agent's next
@@ -413,7 +417,13 @@ IPv6 MTU floor.
      attestation block **without re-running `0x07` ENROLL**.
    - Lost success replies after step 1 are handled by a pre-step liveness probe:
      if the agent detects the record exists (e.g., signed check-in returns
-     `enrolled_refresh?`), it skips ENROLL and moves directly to step 2.
+     `enrolled_refresh?`), it skips ENROLL and moves directly to step 2. On
+     step 1 success, the agent MUST immediately persist the relay/gateway/
+     NS-trust configuration returned in the enrollment response before
+     attempting step 2 — this config is committed as soon as step 1 succeeds,
+     so step 2's 0x28 retry only upgrades the attestation fields on the
+     already-saved config (no re-run of enrollment or config-fetch via
+     check-in needed).
    - Repeated step 2 failures print a loud warning (same UX contract as the
      relay-secret warnings in `enroll.rs`); enrollment NEVER fails because
      attestation transport failed — the honest-assurance rule (`effective_assurance`)

@@ -43,8 +43,8 @@ pub fn parse_reg_query_value(line: &str) -> Option<&str> {
 /// ```
 ///
 /// Returns:
-/// - `CheckStatus::Pass` if `Password required` is `Yes`
-/// - `CheckStatus::Fail` if `Password required` is `No`
+/// - `CheckStatus::Pass` if `Password required` is `Yes` (account has real password)
+/// - `CheckStatus::Unknown` if `Password required` is `No` (policy flag, not proof of blank password)
 /// - `CheckStatus::Unknown` if the line is not present or value is unexpected
 pub fn parse_windows_net_user_password_required(output: &str) -> CheckStatus {
     for line in output.lines() {
@@ -54,7 +54,9 @@ pub fn parse_windows_net_user_password_required(output: &str) -> CheckStatus {
             if line_upper.contains("YES") {
                 return CheckStatus::Pass;
             } else if line_upper.contains("NO") {
-                return CheckStatus::Fail;
+                // "Password required: No" means blank password is ALLOWED, not that one doesn't exist.
+                // Return Unknown to avoid false-failing a user who has a real password.
+                return CheckStatus::Unknown;
             }
         }
     }

@@ -76,21 +76,35 @@ pub fn collect_login_password_set() -> CheckResult {
 }
 
 /// Collect the `screen_lock_idle_secs` check.
-pub fn collect_screen_lock_idle_secs(_policy: &PosturePolicy) -> CheckResult {
+pub fn collect_screen_lock_idle_secs(policy: &PosturePolicy) -> CheckResult {
     // pmset -g custom to get displaysleep
+    // Output format: entries like " displaysleep 10" (whitespace-separated, minutes)
     if let Ok(output) = Command::new("pmset").args(["-g", "custom"]).output() {
         if output.status.success() {
             if let Ok(stdout) = String::from_utf8(output.stdout) {
-                // Look for "displaysleep" line
+                // Look for "displaysleep" entries, parse minutes after whitespace
                 for line in stdout.lines() {
                     if line.contains("displaysleep") {
-                        // Parse the number after the colon
-                        if let Some(secs_str) = line.split(':').nth(1) {
-                            if let Ok(secs) = secs_str.trim().parse::<u64>() {
+                        // Parse whitespace-separated: "displaysleep <minutes>"
+                        let parts: Vec<&str> = line.split_whitespace().collect();
+                        if parts.len() >= 2 {
+                            if let Ok(minutes) = parts[1].parse::<u64>() {
+                                // Convert minutes to seconds
+                                let secs = minutes * 60;
+                                // Evaluate against policy
+                                let status = super::evaluate_idle_lock_timeout(
+                                    Some(secs),
+                                    policy.max_idle_lock_secs,
+                                );
+                                let observed = match status {
+                                    CheckStatus::Pass => format!("displaysleep {minutes}min ({secs}s) meets policy"),
+                                    CheckStatus::Fail => format!("displaysleep {minutes}min ({secs}s) exceeds policy max {}s", policy.max_idle_lock_secs),
+                                    _ => format!("displaysleep {minutes}min ({secs}s)"),
+                                };
                                 return CheckResult {
                                     name: "screen_lock_idle_secs".to_string(),
-                                    status: CheckStatus::Pass,
-                                    observed: Some(format!("displaysleep {secs}s")),
+                                    status,
+                                    observed: Some(observed),
                                     remediation: None,
                                 };
                             }
@@ -108,11 +122,26 @@ pub fn collect_screen_lock_idle_secs(_policy: &PosturePolicy) -> CheckResult {
     {
         if output.status.success() {
             if let Ok(stdout) = String::from_utf8(output.stdout) {
-                if let Ok(secs) = stdout.trim().parse::<u64>() {
+                if let Ok(idle_secs) = stdout.trim().parse::<u64>() {
+                    // Evaluate against policy
+                    let status = super::evaluate_idle_lock_timeout(
+                        Some(idle_secs),
+                        policy.max_idle_lock_secs,
+                    );
+                    let observed = match status {
+                        CheckStatus::Pass => {
+                            format!("screensaver idleTime {idle_secs}s meets policy")
+                        }
+                        CheckStatus::Fail => format!(
+                            "screensaver idleTime {idle_secs}s exceeds policy max {}s",
+                            policy.max_idle_lock_secs
+                        ),
+                        _ => format!("screensaver idleTime {idle_secs}s"),
+                    };
                     return CheckResult {
                         name: "screen_lock_idle_secs".to_string(),
-                        status: CheckStatus::Pass,
-                        observed: Some(format!("screensaver idleTime {secs}s")),
+                        status,
+                        observed: Some(observed),
                         remediation: None,
                     };
                 }
@@ -137,12 +166,22 @@ pub fn collect_password_on_wake() -> CheckResult {
     {
         if output.status.success() {
             if let Ok(stdout) = String::from_utf8(output.stdout) {
-                if stdout.trim() == "1" {
+                let trimmed = stdout.trim();
+                if trimmed == "1" {
                     return CheckResult {
                         name: "password_on_wake".to_string(),
                         status: CheckStatus::Pass,
                         observed: Some("askForPassword=1".to_string()),
                         remediation: None,
+                    };
+                } else if trimmed == "0" {
+                    return CheckResult {
+                        name: "password_on_wake".to_string(),
+                        status: CheckStatus::Fail,
+                        observed: Some("askForPassword=0".to_string()),
+                        remediation: Some(
+                            "Enable 'Require password' in System Preferences".to_string(),
+                        ),
                     };
                 }
             }
@@ -183,23 +222,18 @@ pub fn collect_full_disk_encryption() -> CheckResult {
 /// Collect the `host_firewall_enabled` check.
 pub fn collect_host_firewall() -> CheckResult {
     // /usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate
+    // Real output: "Firewall is enabled. (State = 1)." or "Firewall is disabled. (State = 0)."
     if let Ok(output) = Command::new("/usr/libexec/ApplicationFirewall/socketfilterfw")
         .arg("--getglobalstate")
         .output()
     {
         if let Ok(stdout) = String::from_utf8(output.stdout) {
-            if stdout.contains("State: On") {
+            let status = super::parse_macos_firewall(&stdout);
+            if status != CheckStatus::Unknown {
                 return CheckResult {
                     name: "host_firewall_enabled".to_string(),
-                    status: CheckStatus::Pass,
-                    observed: Some("Application Firewall is on".to_string()),
-                    remediation: None,
-                };
-            } else if stdout.contains("State: Off") {
-                return CheckResult {
-                    name: "host_firewall_enabled".to_string(),
-                    status: CheckStatus::Fail,
-                    observed: Some("Application Firewall is off".to_string()),
+                    status,
+                    observed: Some("Application Firewall state checked".to_string()),
                     remediation: None,
                 };
             }
@@ -216,19 +250,38 @@ pub fn collect_host_firewall() -> CheckResult {
 
 /// Collect the `os_updates_current` check.
 pub fn collect_os_updates() -> CheckResult {
-    // defaults read /Library/Preferences/com.apple.SoftwareUpdate
+    // Read the specific key: defaults read /Library/Preferences/com.apple.SoftwareUpdate AutomaticCheckEnabled
+    // This returns just the value "1" or "0", not a whole dictionary
     if let Ok(output) = Command::new("defaults")
-        .args(["read", "/Library/Preferences/com.apple.SoftwareUpdate"])
+        .args([
+            "read",
+            "/Library/Preferences/com.apple.SoftwareUpdate",
+            "AutomaticCheckEnabled",
+        ])
         .output()
     {
-        if let Ok(stdout) = String::from_utf8(output.stdout) {
-            if stdout.contains("AutomaticCheckEnabled") && stdout.contains("1") {
-                return CheckResult {
-                    name: "os_updates_current".to_string(),
-                    status: CheckStatus::Pass,
-                    observed: Some("automatic updates enabled".to_string()),
-                    remediation: None,
-                };
+        if output.status.success() {
+            if let Ok(stdout) = String::from_utf8(output.stdout) {
+                let value = stdout.trim();
+                if value == "1" {
+                    return CheckResult {
+                        name: "os_updates_current".to_string(),
+                        status: CheckStatus::Pass,
+                        observed: Some("AutomaticCheckEnabled=1".to_string()),
+                        remediation: None,
+                    };
+                } else if value == "0" {
+                    return CheckResult {
+                        name: "os_updates_current".to_string(),
+                        status: CheckStatus::Fail,
+                        observed: Some(
+                            "AutomaticCheckEnabled=0 (update checks disabled)".to_string(),
+                        ),
+                        remediation: Some(
+                            "Enable automatic update checks in System Preferences".to_string(),
+                        ),
+                    };
+                }
             }
         }
     }

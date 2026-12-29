@@ -21,15 +21,16 @@ pub fn is_root() -> bool {
 /// Returns `None` if no unique human user can be identified.
 pub fn get_active_human_uid() -> Option<u32> {
     // Try loginctl list-sessions to find active human user.
+    // Output format: SESSION UID USER SEAT -c <n> (columns: 0=SESSION, 1=UID, 2=USER, ...)
     if let Ok(output) = Command::new("loginctl").arg("list-sessions").output() {
         if output.status.success() {
             if let Ok(stdout) = String::from_utf8(output.stdout) {
                 // Look for UID >= 1000 and not root/nobody
                 for line in stdout.lines() {
-                    // Parse output like: "  1  2  bob  1000  seat0  tty2  ..."
                     let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts.len() >= 4 {
-                        if let Ok(uid) = parts[3].parse::<u32>() {
+                    // UID is at index 1 (not 3)
+                    if parts.len() >= 2 {
+                        if let Ok(uid) = parts[1].parse::<u32>() {
                             if uid >= 1000 {
                                 return Some(uid);
                             }
@@ -71,20 +72,59 @@ pub fn uid_to_username(uid: u32) -> Option<String> {
     None
 }
 
-/// Check if there's an active graphical session.
+/// Check if there's an active graphical (local desktop) session.
+///
+/// An SSH-only session must return `false` so that screen-lock checks
+/// return `NotApplicable` instead of `Unknown`.
 pub fn has_graphical_session() -> bool {
-    // Check if there's an active graphical session via loginctl.
+    // Check DISPLAY or WAYLAND_DISPLAY env vars (fast path for current process)
+    if std::env::var("WAYLAND_DISPLAY").is_ok() || std::env::var("DISPLAY").is_ok() {
+        return true;
+    }
+
+    // Inspect loginctl sessions for local Type=x11/wayland, Active=yes, Remote=no
     if let Ok(output) = Command::new("loginctl").arg("list-sessions").output() {
         if output.status.success() {
             if let Ok(stdout) = String::from_utf8(output.stdout) {
-                // If there are sessions, assume graphical (simplified check).
-                return !stdout.trim().is_empty();
+                for line in stdout.lines() {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.is_empty() {
+                        continue;
+                    }
+                    // First column is session ID
+                    let session_id = parts[0];
+                    // Query session properties: Type, Active, Remote
+                    if let Ok(prop_out) = Command::new("loginctl")
+                        .args([
+                            "show-session",
+                            session_id,
+                            "-p",
+                            "Type",
+                            "-p",
+                            "Active",
+                            "-p",
+                            "Remote",
+                        ])
+                        .output()
+                    {
+                        if let Ok(props) = String::from_utf8(prop_out.stdout) {
+                            let is_graphical =
+                                props.contains("Type=x11") || props.contains("Type=wayland");
+                            let is_active = props.contains("Active=yes");
+                            let is_remote = props.contains("Remote=yes");
+                            if is_graphical && is_active && !is_remote {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                // Had sessions but none were graphical+active+local
+                return false;
             }
         }
     }
 
-    // Fallback: check if DISPLAY or WAYLAND_DISPLAY is set.
-    std::env::var("DISPLAY").is_ok() || std::env::var("WAYLAND_DISPLAY").is_ok()
+    false
 }
 
 /// Collect the `login_password_set` check.
@@ -156,7 +196,7 @@ pub fn collect_login_password_set() -> CheckResult {
 }
 
 /// Collect the `screen_lock_idle_secs` check.
-pub fn collect_screen_lock_idle_secs(_policy: &PosturePolicy) -> CheckResult {
+pub fn collect_screen_lock_idle_secs(policy: &PosturePolicy) -> CheckResult {
     // Check if there's an active graphical session.
     // If no display manager, return NotApplicable (headless server).
     if !has_graphical_session() {
@@ -168,9 +208,9 @@ pub fn collect_screen_lock_idle_secs(_policy: &PosturePolicy) -> CheckResult {
         };
     }
 
-    // Try GNOME first: gsettings get org.gnome.desktop.screensaver idle-delay
+    // Try GNOME first: gsettings get org.gnome.desktop.session idle-delay
     if let Ok(output) = Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.screensaver", "idle-delay"])
+        .args(["get", "org.gnome.desktop.session", "idle-delay"])
         .output()
     {
         if output.status.success() {
@@ -181,7 +221,7 @@ pub fn collect_screen_lock_idle_secs(_policy: &PosturePolicy) -> CheckResult {
                     .trim_start_matches("uint32 ")
                     .trim()
                     .parse::<u64>();
-                if let Ok(secs) = parsed {
+                if let Ok(idle_secs) = parsed {
                     // Check if lock is enabled
                     let lock_enabled = Command::new("gsettings")
                         .args(["get", "org.gnome.desktop.screensaver", "lock-enabled"])
@@ -192,10 +232,25 @@ pub fn collect_screen_lock_idle_secs(_policy: &PosturePolicy) -> CheckResult {
                         .unwrap_or(false);
 
                     if lock_enabled {
+                        // Evaluate against policy
+                        let status = super::evaluate_idle_lock_timeout(
+                            Some(idle_secs),
+                            policy.max_idle_lock_secs,
+                        );
+                        let observed = match status {
+                            CheckStatus::Pass => {
+                                format!("GNOME idle-delay {idle_secs}s, lock enabled")
+                            }
+                            CheckStatus::Fail => format!(
+                                "GNOME idle-delay {idle_secs}s exceeds policy max {}s",
+                                policy.max_idle_lock_secs
+                            ),
+                            _ => format!("GNOME idle-delay {idle_secs}s, lock enabled"),
+                        };
                         return CheckResult {
                             name: "screen_lock_idle_secs".to_string(),
-                            status: CheckStatus::Pass,
-                            observed: Some(format!("GNOME idle-delay {secs}s, lock enabled")),
+                            status,
+                            observed: Some(observed),
                             remediation: None,
                         };
                     }
@@ -218,7 +273,7 @@ pub fn collect_screen_lock_idle_secs(_policy: &PosturePolicy) -> CheckResult {
     {
         if output.status.success() {
             if let Ok(stdout) = String::from_utf8(output.stdout) {
-                if let Ok(secs) = stdout.trim().parse::<u64>() {
+                if let Ok(idle_secs) = stdout.trim().parse::<u64>() {
                     let lock_enabled = Command::new("kreadconfig6")
                         .args([
                             "--file",
@@ -235,10 +290,23 @@ pub fn collect_screen_lock_idle_secs(_policy: &PosturePolicy) -> CheckResult {
                         .unwrap_or(false);
 
                     if lock_enabled {
+                        // Evaluate against policy
+                        let status = super::evaluate_idle_lock_timeout(
+                            Some(idle_secs),
+                            policy.max_idle_lock_secs,
+                        );
+                        let observed = match status {
+                            CheckStatus::Pass => format!("KDE Timeout {idle_secs}s, Lock enabled"),
+                            CheckStatus::Fail => format!(
+                                "KDE Timeout {idle_secs}s exceeds policy max {}s",
+                                policy.max_idle_lock_secs
+                            ),
+                            _ => format!("KDE Timeout {idle_secs}s, Lock enabled"),
+                        };
                         return CheckResult {
                             name: "screen_lock_idle_secs".to_string(),
-                            status: CheckStatus::Pass,
-                            observed: Some(format!("KDE Timeout {secs}s, Lock enabled")),
+                            status,
+                            observed: Some(observed),
                             remediation: None,
                         };
                     }
@@ -274,19 +342,29 @@ pub fn collect_password_on_wake() -> CheckResult {
     {
         if output.status.success() {
             if let Ok(stdout) = String::from_utf8(output.stdout) {
-                if stdout.trim().contains("true") {
+                let trimmed = stdout.trim();
+                if trimmed.contains("true") {
                     return CheckResult {
                         name: "password_on_wake".to_string(),
                         status: CheckStatus::Pass,
                         observed: Some("GNOME lock-enabled is true".to_string()),
                         remediation: None,
                     };
+                } else if trimmed.contains("false") {
+                    return CheckResult {
+                        name: "password_on_wake".to_string(),
+                        status: CheckStatus::Fail,
+                        observed: Some("GNOME lock-enabled is false".to_string()),
+                        remediation: Some(
+                            "Enable screen lock on resume in GNOME settings".to_string(),
+                        ),
+                    };
                 }
             }
         }
     }
 
-    // KDE: Lock=true
+    // KDE: Lock=true/false
     if let Ok(output) = Command::new("kreadconfig6")
         .args([
             "--file",
@@ -300,12 +378,22 @@ pub fn collect_password_on_wake() -> CheckResult {
     {
         if output.status.success() {
             if let Ok(stdout) = String::from_utf8(output.stdout) {
-                if stdout.trim().to_lowercase() == "true" {
+                let val = stdout.trim().to_lowercase();
+                if val == "true" {
                     return CheckResult {
                         name: "password_on_wake".to_string(),
                         status: CheckStatus::Pass,
                         observed: Some("KDE Lock=true".to_string()),
                         remediation: None,
+                    };
+                } else if val == "false" {
+                    return CheckResult {
+                        name: "password_on_wake".to_string(),
+                        status: CheckStatus::Fail,
+                        observed: Some("KDE Lock=false".to_string()),
+                        remediation: Some(
+                            "Enable screen lock on resume in KDE settings".to_string(),
+                        ),
                     };
                 }
             }
@@ -367,15 +455,18 @@ pub fn collect_full_disk_encryption() -> CheckResult {
         }
     }
 
-    // Fallback: lsblk -no TYPE,MOUNTPOINT on the root device to check for crypt.
-    if let Ok(output) = Command::new("lsblk").args(["-no", "TYPE"]).output() {
+    // Fallback: trace the root device tree via lsblk -s (only ancestors of root, not all disks)
+    if let Ok(output) = Command::new("lsblk")
+        .args(["-no", "TYPE,UUID,NAME", "-s", &root_source])
+        .output()
+    {
         if output.status.success() {
             if let Ok(stdout) = String::from_utf8(output.stdout) {
                 if stdout.contains("crypt") {
                     return CheckResult {
                         name: "full_disk_encryption".to_string(),
                         status: CheckStatus::Pass,
-                        observed: Some("crypt layer detected in block device tree".to_string()),
+                        observed: Some("crypt layer on root device path detected".to_string()),
                         remediation: None,
                     };
                 }
@@ -429,11 +520,12 @@ pub fn collect_host_firewall() -> CheckResult {
         if let Ok(output) = Command::new("nft").args(["list", "ruleset"]).output() {
             if output.status.success() {
                 if let Ok(stdout) = String::from_utf8(output.stdout) {
-                    if stdout.contains("filter") || stdout.contains("chain") {
+                    let nft_status = super::parse_linux_nftables_ruleset(&stdout);
+                    if nft_status != CheckStatus::Unknown {
                         return CheckResult {
                             name: "host_firewall_enabled".to_string(),
-                            status: CheckStatus::Pass,
-                            observed: Some("nftables ruleset contains filter rules".to_string()),
+                            status: nft_status,
+                            observed: Some("nftables ruleset checked".to_string()),
                             remediation: None,
                         };
                     }
@@ -453,6 +545,7 @@ pub fn collect_host_firewall() -> CheckResult {
 /// Collect the `os_updates_current` check.
 pub fn collect_os_updates() -> CheckResult {
     // Check for unattended-upgrades (Debian/Ubuntu)
+    let mut auto_update_enabled = false;
     if let Ok(output) = Command::new("systemctl")
         .args(["is-enabled", "unattended-upgrades"])
         .output()
@@ -460,41 +553,85 @@ pub fn collect_os_updates() -> CheckResult {
         if output.status.success() {
             if let Ok(stdout) = String::from_utf8(output.stdout) {
                 if stdout.trim() == "enabled" {
-                    return CheckResult {
-                        name: "os_updates_current".to_string(),
-                        status: CheckStatus::Pass,
-                        observed: Some("unattended-upgrades is enabled".to_string()),
-                        remediation: None,
-                    };
+                    auto_update_enabled = true;
                 }
             }
         }
     }
 
     // Check for dnf-automatic (RPM)
-    if let Ok(output) = Command::new("systemctl")
-        .args(["is-enabled", "dnf-automatic.timer"])
-        .output()
-    {
-        if output.status.success() {
-            if let Ok(stdout) = String::from_utf8(output.stdout) {
-                if stdout.trim() == "enabled" {
-                    return CheckResult {
-                        name: "os_updates_current".to_string(),
-                        status: CheckStatus::Pass,
-                        observed: Some("dnf-automatic.timer is enabled".to_string()),
-                        remediation: None,
-                    };
+    if !auto_update_enabled {
+        if let Ok(output) = Command::new("systemctl")
+            .args(["is-enabled", "dnf-automatic.timer"])
+            .output()
+        {
+            if output.status.success() {
+                if let Ok(stdout) = String::from_utf8(output.stdout) {
+                    if stdout.trim() == "enabled" {
+                        auto_update_enabled = true;
+                    }
                 }
             }
         }
     }
 
-    CheckResult {
-        name: "os_updates_current".to_string(),
-        status: CheckStatus::Unknown,
-        observed: Some("no auto-update mechanism detected".to_string()),
-        remediation: None,
+    if !auto_update_enabled {
+        return CheckResult {
+            name: "os_updates_current".to_string(),
+            status: CheckStatus::Fail,
+            observed: Some("no auto-update mechanism enabled".to_string()),
+            remediation: Some("Enable unattended-upgrades or dnf-automatic".to_string()),
+        };
+    }
+
+    // Check recent update stamp freshness (auto-updates enabled but stale = Fail)
+    // Check /var/lib/apt/periodic/update-success-stamp (Debian/Ubuntu)
+    let mut update_recent = None;
+    let stamp_path = std::path::Path::new("/var/lib/apt/periodic/update-success-stamp");
+    if let Ok(metadata) = std::fs::metadata(stamp_path) {
+        if let Ok(modified) = metadata.modified() {
+            if let Ok(elapsed) = modified.elapsed() {
+                // 30 days = 2_592_000 seconds
+                update_recent = Some(elapsed.as_secs() <= 2_592_000);
+            }
+        }
+    }
+
+    // Fallback: check /var/lib/apt/lists or /var/cache/dnf mtime
+    if update_recent.is_none() {
+        let alt_paths = ["/var/lib/apt/lists", "/var/cache/dnf"];
+        for alt in &alt_paths {
+            let p = std::path::Path::new(alt);
+            if let Ok(metadata) = std::fs::metadata(p) {
+                if let Ok(modified) = metadata.modified() {
+                    if let Ok(elapsed) = modified.elapsed() {
+                        update_recent = Some(elapsed.as_secs() <= 2_592_000);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    match update_recent {
+        Some(true) => CheckResult {
+            name: "os_updates_current".to_string(),
+            status: CheckStatus::Pass,
+            observed: Some("auto-updates enabled and recent update stamp found".to_string()),
+            remediation: None,
+        },
+        Some(false) => CheckResult {
+            name: "os_updates_current".to_string(),
+            status: CheckStatus::Fail,
+            observed: Some("auto-updates enabled but no successful update in >30 days".to_string()),
+            remediation: Some("Investigate update failures or run manual update".to_string()),
+        },
+        None => CheckResult {
+            name: "os_updates_current".to_string(),
+            status: CheckStatus::Unknown,
+            observed: Some("auto-updates enabled but update stamp unreadable".to_string()),
+            remediation: None,
+        },
     }
 }
 

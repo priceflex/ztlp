@@ -18,19 +18,21 @@ pub fn collect_login_password_set() -> CheckResult {
         ])
         .output()
     {
-        if let Ok(stdout) = String::from_utf8(output.stdout) {
-            for line in stdout.lines() {
-                if line.contains("AutoAdminLogon") {
-                    if let Some(value) = super::win_parsers::parse_reg_query_value(line) {
-                        if value.trim() == "1" {
-                            return CheckResult {
-                                name: "login_password_set".to_string(),
-                                status: CheckStatus::Fail,
-                                observed: Some("Windows auto-logon is enabled".to_string()),
-                                remediation: Some(
-                                    "Disable auto-logon and set a user password".to_string(),
-                                ),
-                            };
+        if output.status.success() {
+            if let Ok(stdout) = String::from_utf8(output.stdout) {
+                for line in stdout.lines() {
+                    if line.contains("AutoAdminLogon") {
+                        if let Some(value) = super::win_parsers::parse_reg_query_value(line) {
+                            if value.trim() == "1" {
+                                return CheckResult {
+                                    name: "login_password_set".to_string(),
+                                    status: CheckStatus::Fail,
+                                    observed: Some("Windows auto-logon is enabled".to_string()),
+                                    remediation: Some(
+                                        "Disable auto-logon and set a user password".to_string(),
+                                    ),
+                                };
+                            }
                         }
                     }
                 }
@@ -38,35 +40,61 @@ pub fn collect_login_password_set() -> CheckResult {
         }
     }
 
-    // Get current username from environment
-    let username = match std::env::var("USERNAME") {
-        Ok(u) => u,
+    // Get current username from `whoami` (more reliable than USERNAME env var)
+    // Output format: DOMAIN\username
+    let whoami_output = match Command::new("whoami").output() {
+        Ok(o) => o,
         Err(_) => {
             return CheckResult {
                 name: "login_password_set".to_string(),
                 status: CheckStatus::Unknown,
-                observed: Some("USERNAME environment variable not set".to_string()),
+                observed: Some("could not execute whoami".to_string()),
                 remediation: None,
             };
         }
     };
 
-    // Check net user output for "Password required"
-    if let Ok(output) = Command::new("net").args(["user", &username]).output() {
-        if let Ok(stdout) = String::from_utf8(output.stdout) {
-            let status = super::win_parsers::parse_windows_net_user_password_required(&stdout);
-            let observed = match status {
-                CheckStatus::Pass => "Password is required for user account",
-                CheckStatus::Fail => "No password required (blank password allowed)",
-                CheckStatus::Unknown => "Could not determine password requirement",
-                CheckStatus::NotApplicable => "Password check not applicable",
-            };
+    let whoami_str = match String::from_utf8(whoami_output.stdout) {
+        Ok(s) => s.trim().to_string(),
+        Err(_) => {
             return CheckResult {
                 name: "login_password_set".to_string(),
-                status,
-                observed: Some(observed.to_string()),
+                status: CheckStatus::Unknown,
+                observed: Some("could not parse whoami output".to_string()),
                 remediation: None,
             };
+        }
+    };
+
+    if whoami_str.is_empty() {
+        return CheckResult {
+            name: "login_password_set".to_string(),
+            status: CheckStatus::Unknown,
+            observed: Some("whoami returned empty output".to_string()),
+            remediation: None,
+        };
+    }
+
+    // Check net user output for "Password required"
+    if let Ok(output) = Command::new("net").args(["user", &whoami_str]).output() {
+        if output.status.success() {
+            if let Ok(stdout) = String::from_utf8(output.stdout) {
+                let status = super::win_parsers::parse_windows_net_user_password_required(&stdout);
+                let observed = match status {
+                    CheckStatus::Pass => "Password is required for user account".to_string(),
+                    CheckStatus::Fail => {
+                        "Password not required (blank password allowed)".to_string()
+                    }
+                    CheckStatus::Unknown => "Could not determine password requirement".to_string(),
+                    CheckStatus::NotApplicable => "Password check not applicable".to_string(),
+                };
+                return CheckResult {
+                    name: "login_password_set".to_string(),
+                    status,
+                    observed: Some(observed),
+                    remediation: None,
+                };
+            }
         }
     }
 
@@ -172,7 +200,8 @@ pub fn collect_screen_lock_idle_secs(policy: &PosturePolicy) -> CheckResult {
 
 /// Collect the `password_on_wake` check.
 pub fn collect_password_on_wake() -> CheckResult {
-    // Check ScreenSaverIsSecure from HKCU\Control Panel\Desktop
+    // Check 1: ScreenSaverIsSecure from HKCU\Control Panel\Desktop
+    let mut screensaver_secure: Option<bool> = None;
     if let Ok(output) = Command::new("reg")
         .args([
             "query",
@@ -182,30 +211,16 @@ pub fn collect_password_on_wake() -> CheckResult {
         ])
         .output()
     {
-        if let Ok(stdout) = String::from_utf8(output.stdout) {
-            for line in stdout.lines() {
-                if line.contains("ScreenSaverIsSecure") {
-                    if let Some(value) = super::win_parsers::parse_reg_query_value(line) {
-                        match value.trim() {
-                            "1" => {
-                                return CheckResult {
-                                    name: "password_on_wake".to_string(),
-                                    status: CheckStatus::Pass,
-                                    observed: Some("Password required on wake".to_string()),
-                                    remediation: None,
-                                };
+        if output.status.success() {
+            if let Ok(stdout) = String::from_utf8(output.stdout) {
+                for line in stdout.lines() {
+                    if line.contains("ScreenSaverIsSecure") {
+                        if let Some(value) = super::win_parsers::parse_reg_query_value(line) {
+                            match value.trim() {
+                                "1" => screensaver_secure = Some(true),
+                                "0" => screensaver_secure = Some(false),
+                                _ => {}
                             }
-                            "0" => {
-                                return CheckResult {
-                                    name: "password_on_wake".to_string(),
-                                    status: CheckStatus::Fail,
-                                    observed: Some("Password not required on wake".to_string()),
-                                    remediation: Some(
-                                        "Enable screen saver lock on resume".to_string(),
-                                    ),
-                                };
-                            }
-                            _ => {}
                         }
                     }
                 }
@@ -213,11 +228,62 @@ pub fn collect_password_on_wake() -> CheckResult {
         }
     }
 
-    CheckResult {
-        name: "password_on_wake".to_string(),
-        status: CheckStatus::Unknown,
-        observed: Some("Windows wake lock check requires registry read".to_string()),
-        remediation: None,
+    // Check 2: powercfg /q SCHEME_CURRENT SUB_NONE CONSOLELOCK
+    // This is the sleep-resume password requirement
+    // AC/DC Current Power Setting Index: 0x00000001 = password required, 0x00000000 = not required
+    let mut console_lock: Option<bool> = None;
+    if let Ok(output) = Command::new("powercfg")
+        .args(["/q", "SCHEME_CURRENT", "SUB_NONE", "CONSOLELOCK"])
+        .output()
+    {
+        if output.status.success() {
+            if let Ok(stdout) = String::from_utf8(output.stdout) {
+                // Look for "Current AC Power Setting Index" or "Current DC Power Setting Index"
+                for line in stdout.lines() {
+                    let upper = line.to_uppercase();
+                    if upper.contains("CURRENT AC POWER SETTING INDEX")
+                        || upper.contains("CURRENT DC POWER SETTING INDEX")
+                    {
+                        if let Some(value) = line.split(':').last() {
+                            let trimmed = value.trim();
+                            if trimmed == "0x00000001" || trimmed == "1" {
+                                console_lock = Some(true);
+                            } else if trimmed == "0x00000000" || trimmed == "0" {
+                                console_lock = Some(false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Determine the final status:
+    // If BOTH are explicitly false -> Fail
+    // If EITHER is explicitly true -> Pass
+    // Otherwise -> Unknown
+    match (screensaver_secure, console_lock) {
+        (Some(false), Some(false)) => CheckResult {
+            name: "password_on_wake".to_string(),
+            status: CheckStatus::Fail,
+            observed: Some(
+                "Password not required on wake (screen saver and sleep-resume both disabled)"
+                    .to_string(),
+            ),
+            remediation: Some("Enable password requirement on resume from sleep".to_string()),
+        },
+        (Some(true), _) | (_, Some(true)) => CheckResult {
+            name: "password_on_wake".to_string(),
+            status: CheckStatus::Pass,
+            observed: Some("Password required on wake".to_string()),
+            remediation: None,
+        },
+        _ => CheckResult {
+            name: "password_on_wake".to_string(),
+            status: CheckStatus::Unknown,
+            observed: Some("Windows wake lock check requires registry read".to_string()),
+            remediation: None,
+        },
     }
 }
 
@@ -288,34 +354,37 @@ pub fn collect_os_updates() -> CheckResult {
         ])
         .output()
     {
-        if let Ok(stdout) = String::from_utf8(output.stdout) {
-            for line in stdout.lines() {
-                if line.contains("NoAutoUpdate") {
-                    if let Some(value) = super::win_parsers::parse_reg_query_value(line) {
-                        match value.trim() {
-                            "0x1" => {
-                                return CheckResult {
-                                    name: "os_updates_current".to_string(),
-                                    status: CheckStatus::Fail,
-                                    observed: Some(
-                                        "Automatic updates disabled by policy".to_string(),
-                                    ),
-                                    remediation: Some(
-                                        "Enable automatic Windows updates".to_string(),
-                                    ),
-                                };
+        if output.status.success() {
+            if let Ok(stdout) = String::from_utf8(output.stdout) {
+                for line in stdout.lines() {
+                    if line.contains("NoAutoUpdate") {
+                        if let Some(value) = super::win_parsers::parse_reg_query_value(line) {
+                            match value.trim() {
+                                "0x1" => {
+                                    return CheckResult {
+                                        name: "os_updates_current".to_string(),
+                                        status: CheckStatus::Fail,
+                                        observed: Some(
+                                            "Automatic updates disabled by policy".to_string(),
+                                        ),
+                                        remediation: Some(
+                                            "Enable automatic Windows updates".to_string(),
+                                        ),
+                                    };
+                                }
+                                "0x0" => {
+                                    return CheckResult {
+                                        name: "os_updates_current".to_string(),
+                                        status: CheckStatus::Pass,
+                                        observed: Some(
+                                            "Windows Update automatic updates enabled by policy"
+                                                .to_string(),
+                                        ),
+                                        remediation: None,
+                                    };
+                                }
+                                _ => {}
                             }
-                            "0x0" => {
-                                return CheckResult {
-                                    name: "os_updates_current".to_string(),
-                                    status: CheckStatus::Pass,
-                                    observed: Some(
-                                        "Windows Update automatic updates enabled".to_string(),
-                                    ),
-                                    remediation: None,
-                                };
-                            }
-                            _ => {}
                         }
                     }
                 }
@@ -323,12 +392,59 @@ pub fn collect_os_updates() -> CheckResult {
         }
     }
 
-    // If key/value absent or not explicitly set, assume updates are enabled by default
-    CheckResult {
-        name: "os_updates_current".to_string(),
-        status: CheckStatus::Pass,
-        observed: Some("Windows Update automatic updates enabled".to_string()),
-        remediation: None,
+    // If reg query succeeded but NoAutoUpdate was not found, the parent key exists and
+    // the value is absent = Windows default (automatic updates enabled). Return Pass.
+    // But if reg query failed entirely (not Ok, or non-success status), return Unknown.
+    match Command::new("reg")
+        .args([
+            "query",
+            "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU",
+        ])
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            // Parent key exists, NoAutoUpdate not set = Windows default (enabled)
+            CheckResult {
+                name: "os_updates_current".to_string(),
+                status: CheckStatus::Pass,
+                observed: Some("Windows Update automatic updates enabled (default)".to_string()),
+                remediation: None,
+            }
+        }
+        Ok(output) => {
+            // reg query returned non-success: key might not exist or access denied
+            let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+            if stderr.contains("unable to find") || stderr.contains("was unable to find") {
+                // Key/value absent = Windows default (enabled)
+                CheckResult {
+                    name: "os_updates_current".to_string(),
+                    status: CheckStatus::Pass,
+                    observed: Some(
+                        "Windows Update automatic updates enabled (policy key absent)".to_string(),
+                    ),
+                    remediation: None,
+                }
+            } else {
+                // Access denied or other error
+                CheckResult {
+                    name: "os_updates_current".to_string(),
+                    status: CheckStatus::Unknown,
+                    observed: Some(
+                        "could not read Windows Update policy (access denied or error)".to_string(),
+                    ),
+                    remediation: None,
+                }
+            }
+        }
+        Err(_) => {
+            // reg command failed to start
+            CheckResult {
+                name: "os_updates_current".to_string(),
+                status: CheckStatus::Unknown,
+                observed: Some("could not execute reg query".to_string()),
+                remediation: None,
+            }
+        }
     }
 }
 
@@ -429,10 +545,10 @@ pub fn collect_platform_tamper() -> CheckResult {
         };
     }
 
-    // Pass if UAC and RTP are enabled (and Secure Boot is enabled or not explicitly disabled)
+    // Pass if UAC, Defender RTP, AND Secure Boot are all explicitly enabled
     let uac_ok = uac_enabled == Some(true);
     let defender_ok = defender_rtp_enabled == Some(true);
-    let secure_boot_ok = secure_boot_enabled == Some(true) || secure_boot_enabled.is_none();
+    let secure_boot_ok = secure_boot_enabled == Some(true);
 
     if uac_ok && defender_ok && secure_boot_ok {
         return CheckResult {

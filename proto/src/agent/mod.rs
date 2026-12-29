@@ -65,6 +65,11 @@ pub mod peruser;
 // Admin Panel Phase 3B (spec §11): signed agent policy pull — verification
 // of the panel's zone-authority signature and application to AgentConfig.
 pub mod policy_pull;
+/// POS-2: Cross-platform device posture collector (Windows, macOS, Linux).
+/// Implements the 7-check hygiene catalog from docs/plans/device-posture.md
+/// with zero prompts (no UAC/Keychain/polkit), compact JSON output, and
+/// pure parsers for unit testing on all platforms.
+pub mod posture;
 pub mod presence_retry;
 pub mod proxy;
 pub(crate) mod reconnect;

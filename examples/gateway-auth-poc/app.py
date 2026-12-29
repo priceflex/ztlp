@@ -447,7 +447,7 @@ def render(headers):
         # B-7: clarify empty X-ZTLP-Group in table without altering wire signature
         if name == "X-ZTLP-Group" and val == "":
             rows.append(f"<tr><td class='k'>{html.escape(name)}</td>"
-                        f"<td class='v'>(empty — matched direct/wildcard rule)</td></tr>")
+                        f"<td class='v'>(none — no group rule matched)</td></tr>")
         else:
             rows.append(f"<tr><td class='k'>{html.escape(name)}</td>"
                         f"<td class='v'>{html.escape(val)}</td></tr>")
@@ -495,7 +495,7 @@ def render(headers):
     <div class="who">Authenticated as <b>{html.escape(h('X-ZTLP-Admin-Email'))}</b>
       &middot; device: <b>{html.escape(h('X-ZTLP-Device-Name'))}</b>
       &middot; zone: <b>{html.escape(h('X-ZTLP-Zone'))}</b>
-      &middot; group: <b>{html.escape(h('X-ZTLP-Group')) if h('X-ZTLP-Group') else '(none — direct/wildcard rule)'}</b>
+      &middot; group: <b>{html.escape(h('X-ZTLP-Group')) if h('X-ZTLP-Group') else '(none — no group rule matched)'}</b>
       &middot; assurance: <b>{html.escape(h('X-ZTLP-Assurance'))}</b></div>
   </div>
 

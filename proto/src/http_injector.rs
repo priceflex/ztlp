@@ -32,8 +32,9 @@ pub fn derive_zone_from_device_name(record_zone: Option<&str>, device_name: &str
     let name = device_name.trim();
     match name.split_once('.') {
         Some((label, rest)) if !label.is_empty() => {
-            // Validate: rest must contain `.`, not start/end with `.`, no empty labels
-            if rest.contains('.')
+            // Validate: rest must be non-empty, not start/end with `.`, no empty labels
+            // (supports both multi-label zones like `example.ztlp` and single-label zones like `ztlp`).
+            if !rest.is_empty()
                 && !rest.starts_with('.')
                 && !rest.ends_with('.')
                 && !rest.split('.').any(|s| s.is_empty())

@@ -33,11 +33,11 @@ fn derives_multi_label_subzone_from_device_name() {
 }
 
 #[test]
-fn malformed_or_single_label_device_name_returns_empty() {
+fn derives_single_label_zone_and_rejects_malformed_device_names() {
+    assert_eq!(derive_zone_from_device_name(None, "laptop.ztlp"), "ztlp");
     assert_eq!(derive_zone_from_device_name(None, "localhost"), "");
     assert_eq!(derive_zone_from_device_name(None, ".example.ztlp"), "");
     assert_eq!(derive_zone_from_device_name(None, "laptop."), "");
-    assert_eq!(derive_zone_from_device_name(None, "laptop.single"), "");
     assert_eq!(
         derive_zone_from_device_name(None, "laptop.example.ztlp."),
         ""

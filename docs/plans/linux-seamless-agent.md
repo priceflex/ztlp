@@ -1,8 +1,8 @@
 # LNX-1: Linux Privilege and DNS Architecture — Parity with macOS port_broker and seamless SSH
 
-**Status:** DESIGN AGREED 2026-12-29  
-**Author:** Hermes (research for LNX-1 card)  
-**Scope:** Linux desktop/laptop agent privilege model, split-DNS integration, 1-step enrollment, and seamless SSH CA architecture. Parity with macOS `port_broker.rs` and Windows per-user agent design.  
+**Status:** DESIGN AGREED 2026-12-29
+**Author:** Hermes (research for LNX-1 card)
+**Scope:** Linux desktop/laptop agent privilege model, split-DNS integration, 1-step enrollment, and seamless SSH CA architecture. Parity with macOS `port_broker.rs` and Windows per-user agent design.
 **Base:** v0.42.x, commit `5ff553cc` on `origin/main`
 
 ---
@@ -368,7 +368,7 @@ Host *.zone.ztlp
      - ZTLP user name (verified by the NS via the KEY record)
      - Requested principals (e.g., "alice", "group:developers")
      - TTL (e.g., 600 seconds)
-   
+
    NS → Agent: SSH_CERT_RESPONSE (0x2B)
      - OpenSSH user cert (format v01, signed by the ZTLP SSH CA)
      - Valid after/before timestamps
@@ -408,15 +408,15 @@ defmodule ZtlpNs.SshCa do
   def mint_user_cert(zone, username, principals, ttl_seconds) do
     # Load the SSH CA private key (encrypted at rest)
     {:ok, ca_key} = load_ssh_ca_key()
-    
+
     # Generate a random serial
     serial = :rand.uniform(0xFFFFFFFF)
-    
+
     # Validity window
     now = DateTime.utc_now()
     valid_after = now
     valid_before = DateTime.add(now, ttl_seconds, :second)
-    
+
     # Create the cert (OpenSSH format v01)
     cert = :ssh.sign_user_cert(
       ca_key,
@@ -431,7 +431,7 @@ defmodule ZtlpNs.SshCa do
         reserve: <<0, 0, 0, 0, 0, 0, 0, 1>> # permit-ptype-allow-all
       }
     )
-    
+
     {:ok, cert}
   end
 end

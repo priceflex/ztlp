@@ -417,14 +417,19 @@ monotonic ordering rule on posture writes — reject a check-in if its signed
 replayed after a newer failed report would silently overwrite the failure
 with stale `pass` data for up to `posture_max_age_secs` (default 24h).
 
-**Clock-skew recovery:** if a clock-ahead report was already stored (agent
-clock runs fast, server rejects subsequent corrected reports), NS falls back
-to `server_received_at` for freshness/ordering when `checked_at` is
-untrusted, or accepts a monotonic per-device sequence number so corrected
-clocks aren't permanently rejected. Admin reset (manual posture blob clear)
-is the escape hatch. POS-3 must add a golden test that submits healthy →
-failed → replayed-healthy and asserts the stored posture stays failed.
-Sanitization reuses the existing
+**Clock-skew recovery:** never fall back to `server_received_at` for
+ordering (arrival time cannot distinguish a replayed older report from a
+newer one). Instead, every signed posture check-in carries a monotonic
+per-device `posture_seq` counter (strictly increasing, persisted by the
+agent) alongside `checked_at`: NS enforces `posture_seq > stored_seq` AND
+`checked_at <= server_now + 300s`, and uses `server_received_at` ONLY for
+staleness/freshness expiry (`server_now - server_received_at > posture_max_age_secs`).
+That way a clock correction never blocks newer reports (`posture_seq` still
+advances) and a replayed older healthy report can never overwrite a newer
+failure. Admin reset (manual posture blob clear) remains the escape hatch if
+an agent's local counter is wiped. POS-3 must add a golden test that submits
+healthy → failed → replayed-healthy and asserts the stored posture stays
+failed. Sanitization reuses the existing
 `sanitize_header_value` (CR/LF/NUL rejection) that `X-ZTLP-Crypto-Suite`
 already passes through.
 

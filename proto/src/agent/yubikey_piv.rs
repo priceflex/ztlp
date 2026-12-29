@@ -10,8 +10,9 @@
 //!
 //! Handles ISO-7816-4 chaining (SW1=0x61) and BER-TLV parsing for responses.
 
-use p256::{ecdsa::Signature, elliptic_curve::sec1::Sec1Point, NistP256};
+use p256::{ecdsa::Signature, PublicKey as P256PublicKey};
 use std::fmt;
+use zeroize::Zeroizing;
 
 /// PIV key slots per NIST SP 800-73
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,16 +198,16 @@ impl<T: PivTransport> YubiKeyPivDriver<T> {
             ));
         }
 
-        // Pad to 8 bytes with 0xFF
-        let mut padded = pin_bytes.to_vec();
-        while padded.len() < 8 {
-            padded.push(0xFF);
-        }
+        // Pad to 8 bytes with 0xFF in zeroizing fixed-size buffers so temporary
+        // PIN copies are wiped on drop (including on transmit error).
+        let mut padded = Zeroizing::new([0xFFu8; 8]);
+        padded[..pin_bytes.len()].copy_from_slice(pin_bytes);
 
         // VERIFY PIN APDU: 00 20 00 80 08 <8 bytes>
-        let mut apdu = vec![0x00, 0x20, 0x00, 0x80, 0x08];
-        apdu.extend_from_slice(&padded);
-        self.transmit_chained(&apdu)?;
+        let mut apdu = Zeroizing::new([0u8; 13]);
+        apdu[..5].copy_from_slice(&[0x00, 0x20, 0x00, 0x80, 0x08]);
+        apdu[5..].copy_from_slice(&*padded);
+        self.transmit_chained(&*apdu)?;
         Ok(())
     }
 
@@ -310,8 +311,8 @@ impl<T: PivTransport> YubiKeyPivDriver<T> {
             ));
         }
 
-        // Validate P-256 curve point
-        let _encoded = Sec1Point::<NistP256>::from_bytes(point)
+        // Validate P-256 curve membership (rejects off-curve points such as 04 || 00*64)
+        let _pubkey = P256PublicKey::from_sec1_bytes(point)
             .map_err(|e| PivError::InvalidResponse(format!("invalid P-256 point: {}", e)))?;
 
         Ok(point.to_vec())

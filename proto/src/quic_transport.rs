@@ -623,10 +623,16 @@ fn persist_first_pin_with_timeout(
             Err(PinLockError::OpenFailed(e)) => {
                 // Re-read the pin before deciding so a concurrently published
                 // mismatch is never bypassed; only degrade to best-effort
-                // `WriteFailed` when the directory itself is unwritable.
+                // `WriteFailed` when the lock file does not exist and the
+                // directory itself is unwritable. An existing inaccessible lock
+                // file (e.g. root-owned) fails closed.
+                let lock_missing = matches!(
+                    std::fs::symlink_metadata(&lock_path),
+                    Err(m) if m.kind() == std::io::ErrorKind::NotFound
+                );
                 match read_pin(path) {
                     Ok(Some(existing)) => return FirstPinOutcome::Existing(existing),
-                    Ok(None) if is_unwritable_dir_error(&e) => {
+                    Ok(None) if lock_missing && is_unwritable_dir_error(&e) => {
                         return FirstPinOutcome::WriteFailed;
                     }
                     Ok(None) => {

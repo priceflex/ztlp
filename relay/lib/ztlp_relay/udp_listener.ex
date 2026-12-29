@@ -1179,38 +1179,101 @@ defmodule ZtlpRelay.UdpListener do
   # Wire format (after 0x5A 0x37 0x0B magic+type already stripped):
   #   [16 node_id][1 svc_len][svc_len service][8 timestamp][32 hmac]
   #
+  # REL-2 nonce-bearing variant (8 extra bytes between timestamp and hmac):
+  #   [16 node_id][1 svc_len][svc_len service][8 timestamp][8 nonce][32 hmac]
+  #
   # The HMAC scheme mirrors GATEWAY_REGISTER so the same shared secret in
   # `Config.registration_secret/0` covers both frames. In dev mode (nil
   # secret), the HMAC field is ignored and routing is accepted unverified.
-  defp handle_client_route(
-         <<node_id::binary-size(16), svc_len::8, rest::binary>>,
-         sender,
-         _state
-       )
-       when svc_len > 0 and svc_len <= 63 do
-    case rest do
-      <<service_name::binary-size(svc_len), timestamp::64-signed, hmac::binary-size(32)>> ->
-        process_client_route(sender, node_id, service_name, timestamp, hmac)
 
-      _ ->
+  @doc """
+  Parse a CLIENT_ROUTE V1 frame body (magic `0x5A 0x37` and type `0x0B`
+  already stripped) into `{:ok, map}` or `:error`.
+
+  Accepts BOTH the legacy shape
+
+      [node_id(16) | svc_len(1) | service(svc_len) | timestamp(8) | hmac(32)]
+
+  and the REL-2 nonce-bearing shape
+
+      [node_id(16) | svc_len(1) | service(svc_len) | timestamp(8) | nonce(8) | hmac(32)]
+
+  Returns `{:ok, %{node_id: binary, service_name: binary, timestamp:
+  integer, nonce: binary | nil, hmac: binary}}`. Any other trailing length
+  (including a nonce-length field that is neither absent nor exactly 8
+  bytes) or an out-of-range `svc_len` (must be 1..63) is rejected with
+  `:error`.
+  """
+  def parse_client_route_v1(
+    <<node_id::binary-size(16), svc_len::8, service_name::binary-size(svc_len),
+      timestamp::64-signed, hmac::binary-size(32)>>
+  )
+  when svc_len > 0 and svc_len <= 63 do
+    {:ok,
+     %{
+       node_id: node_id,
+       service_name: service_name,
+       timestamp: timestamp,
+       nonce: nil,
+       hmac: hmac
+     }}
+  end
+
+  def parse_client_route_v1(
+    <<node_id::binary-size(16), svc_len::8, service_name::binary-size(svc_len),
+      timestamp::64-signed, nonce::binary-size(8), hmac::binary-size(32)>>
+  )
+  when svc_len > 0 and svc_len <= 63 do
+    {:ok,
+     %{
+       node_id: node_id,
+       service_name: service_name,
+       timestamp: timestamp,
+       nonce: nonce,
+       hmac: hmac
+     }}
+  end
+
+  def parse_client_route_v1(_data), do: :error
+
+  defp handle_client_route(data, sender, state) do
+    case parse_client_route_v1(data) do
+      {:ok, parsed} ->
+        process_client_route(
+          sender,
+          parsed.node_id,
+          parsed.service_name,
+          parsed.timestamp,
+          parsed.hmac,
+          parsed.nonce
+        )
+
+      :error ->
         Logger.warning(
-          "[UdpListener] CLIENT_ROUTE from #{inspect(sender)} rejected: malformed payload"
+          "[UdpListener] CLIENT_ROUTE from #{inspect(sender)} rejected: malformed payload " <>
+            "(svc_len out of range 1..63, trailing length not 0 or 8-byte nonce, or body short)"
         )
     end
+
+    _ = state
   end
 
-  defp handle_client_route(_data, sender, _state) do
-    Logger.warning(
-      "[UdpListener] CLIENT_ROUTE from #{inspect(sender)} rejected: malformed header (svc_len out of range)"
-    )
-  end
-
-  defp process_client_route(sender, node_id, service_name, timestamp, hmac) do
+  defp process_client_route(sender, node_id, service_name, timestamp, hmac, nonce) do
     zone_id = derive_zone_from_service(service_name)
 
+    # REL-2: when the frame carries a per-request nonce, it is part of the
+    # signed material (matches the Rust client's
+    # `build_client_route_packet_with_nonce`). Legacy frames sign without it.
     signed =
-      <<0x0B, node_id::binary, byte_size(service_name)::8, service_name::binary,
-        timestamp::64-signed>>
+      case nonce do
+        nil ->
+          <<0x0B, node_id::binary, byte_size(service_name)::8, service_name::binary,
+            timestamp::64-signed>>
+
+        nonce ->
+          <<0x0B, node_id::binary, byte_size(service_name)::8, service_name::binary,
+            timestamp::64-signed, nonce::binary-size(8)>>
+      end
 
     case ZtlpRelay.HmacSecrets.verify_with_policy(zone_id, signed, hmac) do
       {:ok, class} when class in [:primary, :grace, :legacy] ->
@@ -1696,6 +1759,25 @@ defmodule ZtlpRelay.UdpListener do
             signed_data =
               <<0x0F, zone_len::8, zone_id::binary, node_id::binary, svc_len::8,
                 service_name::binary, timestamp::64-signed>>
+
+            process_client_route_v2(
+              sender,
+              zone_id,
+              node_id,
+              service_name,
+              timestamp,
+              signed_data,
+              hmac
+            )
+
+          # REL-2 nonce-bearing V2 frame: 8-byte nonce between timestamp and
+          # hmac; the nonce is part of the signed material (mirrors the Rust
+          # client's build_client_route_packet_with_nonce).
+          <<service_name::binary-size(svc_len), timestamp::64-signed, nonce::binary-size(8),
+            hmac::binary-size(32)>> ->
+            signed_data =
+              <<0x0F, zone_len::8, zone_id::binary, node_id::binary, svc_len::8,
+                service_name::binary, timestamp::64-signed, nonce::binary-size(8)>>
 
             process_client_route_v2(
               sender,

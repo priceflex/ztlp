@@ -467,35 +467,38 @@ fn persist_tofu_pin(path: &std::path::Path, fingerprint: &str) -> Result<(), std
 
 /// Like [`persist_tofu_pin`], but never replaces a pin another process wrote
 /// first: returns that pin instead. A blank file is filled in.
+///
+/// Serialized across processes via a fixed-name `.pin.lock` file in the pin
+/// directory so blank-pin recovery and filesystems without hard links preserve
+/// the single-winner guarantee without risking `ENAMETOOLONG` on long pin names.
 fn persist_first_pin(
     path: &std::path::Path,
     fingerprint: &str,
 ) -> Result<Option<String>, std::io::Error> {
-    let mut winner = None;
-    publish_pin(path, fingerprint, |tmp| {
-        // Unlike a rename, linking fails when the name is already taken.
-        let mut linked = std::fs::hard_link(tmp, path);
-        if matches!(&linked, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists) {
-            winner = read_pin(path)?;
-            if winner.is_some() {
-                return Ok(());
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock_path = path.with_file_name(".pin.lock");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let _lock = loop {
+        match crate::identity_store::IdentityFileLock::acquire(&lock_path) {
+            Ok(lock) => break lock,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            std::fs::remove_file(path)?;
-            linked = std::fs::hard_link(tmp, path);
+            Err(e) => {
+                return Err(std::io::Error::other(format!(
+                    "could not acquire pin lock {}: {e}",
+                    lock_path.display()
+                )));
+            }
         }
-        match linked {
-            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
-                // This filesystem has no hard links.
-                std::fs::rename(tmp, path)
-            }
-            Err(_) => {
-                winner = read_pin(path)?;
-                Ok(())
-            }
-            Ok(()) => Ok(()),
-        }
-    })?;
-    Ok(winner)
+    };
+    if let Some(existing) = read_pin(path)? {
+        return Ok(Some(existing));
+    }
+    publish_pin(path, fingerprint, |tmp| std::fs::rename(tmp, path))?;
+    Ok(None)
 }
 
 /// Write a complete pin to a temporary file and let `publish` put it at `path`.
@@ -816,7 +819,11 @@ mod decide_cert_tests {
             Some(FP)
         );
         assert_eq!(std::fs::read_to_string(&pin).unwrap(), FP);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let leftover_tmp = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmp, "temporary files must not be left behind");
     }
 
     #[test]
@@ -1412,7 +1419,7 @@ pub mod tokio_endpoint {
                     // Persist BEFORE warning, so `first_use_pinned_now` is only
                     // reported once the write actually succeeded. Certificate
                     // acceptance is unchanged: a failed write still accepts.
-                    let write_ok = if write_pin {
+                    let (effective_write_pin, write_ok) = if write_pin {
                         // `write_pin` means "no pin yet", which an unreadable
                         // pin does not prove.
                         if let Some(e) = pin_error {
@@ -1426,19 +1433,23 @@ pub mod tokio_endpoint {
                             Ok(Some(winner)) if winner != fingerprint => {
                                 return Err(pin_mismatch(&winner));
                             }
-                            written => written.is_ok(),
+                            // Another process already published the same pin;
+                            // this connection did not write it.
+                            Ok(Some(_)) => (false, true),
+                            Ok(None) => (true, true),
+                            Err(_) => (true, false),
                         }
                     } else {
                         // Not writing a pin; nothing to confirm.
-                        true
+                        (false, true)
                     };
                     if !ns_backed {
                         warn_tofu_fallback(
-                            tofu_fallback_reason(write_pin, write_ok),
+                            tofu_fallback_reason(effective_write_pin, write_ok),
                             // `pin_written` is true ONLY when the pin file was
                             // actually written (an existing-pin match writes
                             // nothing — CodeRabbit PR #165 line 1207).
-                            tofu_pin_written(write_pin, write_ok),
+                            tofu_pin_written(effective_write_pin, write_ok),
                         );
                     }
                     Ok(())
@@ -2993,8 +3004,10 @@ pub mod tokio_endpoint {
             loopback_dial(&server, pin_dir.clone()).await.unwrap();
             let pinned = std::fs::read_dir(&pin_dir)
                 .unwrap()
-                .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
-                .next()
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| p.extension().and_then(|ext| ext.to_str()) == Some("pin"))
+                .map(|p| std::fs::read_to_string(p).unwrap())
                 .unwrap();
             let (certs, _) = load_or_generate_self_signed_in(&cert_dir);
             assert_eq!(pinned.trim(), cert_sha256_hex(certs[0].as_ref()));

@@ -38,6 +38,9 @@ fn malformed_or_single_label_device_name_returns_empty() {
     assert_eq!(derive_zone_from_device_name(None, ".example.ztlp"), "");
     assert_eq!(derive_zone_from_device_name(None, "laptop."), "");
     assert_eq!(derive_zone_from_device_name(None, "laptop.single"), "");
-    assert_eq!(derive_zone_from_device_name(None, "laptop.example.ztlp."), "");
+    assert_eq!(
+        derive_zone_from_device_name(None, "laptop.example.ztlp."),
+        ""
+    );
     assert_eq!(derive_zone_from_device_name(None, ""), "");
 }

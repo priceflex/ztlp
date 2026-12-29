@@ -899,7 +899,7 @@ mod decide_cert_tests {
                 }
                 Ok::<_, std::io::Error>(())
             });
-            while writes.load(Ordering::Acquire) == 0 {
+            while writes.load(Ordering::Acquire) == 0 && !writer.is_finished() {
                 std::thread::yield_now();
             }
             let bad_read = (0..20_000)
@@ -1478,10 +1478,6 @@ pub mod tokio_endpoint {
                 tofu_pin_written, trusted_fp_fallback_reason, trusted_fp_pin_written, CertDecision,
                 CertReject, FirstPinOutcome,
             };
-            // One check at a time, so simultaneous first uses cannot each pin a
-            // different certificate.
-            static PIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let _guard = PIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let fingerprint = Self::fingerprint(cert);
             let path = self.pin_path();
             let (pinned, pin_error) = match read_pin(&path) {

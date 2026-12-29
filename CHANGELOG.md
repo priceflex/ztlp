@@ -10,7 +10,7 @@
   - New `ztlp listen --accept-unattested-presence`, off by default, lets a device with unattested hardware (`device-bound`), such as a Mac, answer that request. It is reported as `device-bound-presence`: the enrolled key signed the request, but the hardware and the touch are the device's claim, not proven. Requires `--http-inject-headers` and `--ns-key`.
   - Upgrade note: teach a backend the `device-bound-presence` value before turning the flag on. One that does not know it may treat the device as unknown.
   - The admin panel ranks presence values as `device-bound`, so they never satisfy a `hardware` minimum.
-- **`X-ZTLP-Crypto-Suite` header (PR #237):** gateways report the crypto suite they are configured for. It is not the negotiated suite: a `hybrid-pq` gateway sends `hybrid-pq` even when a tunnel fell back to classic. For display only, not signed.
+- **`X-ZTLP-Crypto-Suite` header (PR #237):** gateways send `classic` or `hybrid-pq` based on their configuration, not on what the tunnel negotiated. `hybrid-pq` covers both the `hybrid-pq` and `hybrid-pq-only` settings, and a `hybrid-pq` gateway sends it even when a tunnel fell back to classic. For display only, not signed.
 - **Known issue:** a tunnel opened in the first moments after enrollment can report `unknown` assurance until it closes. Restart the app if it persists.
 
 ## v0.42.0 — 2026-12-27

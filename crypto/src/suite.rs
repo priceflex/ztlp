@@ -27,6 +27,17 @@ impl SuiteId {
     pub fn step(self) -> u8 {
         self.0 as u8
     }
+
+    /// PQ-8: the display-only wire name for `X-ZTLP-Crypto-Suite` — the name
+    /// a peer reports for the suite the handshake ACTUALLY negotiated, not
+    /// the one the responder's configuration requested.
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::DEFAULT_CLASSIC => "classic",
+            Self::DEFAULT_HYBRID_KEX => "hybrid-pq",
+            _ => "hybrid-pq",
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]

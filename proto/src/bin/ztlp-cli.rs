@@ -6364,7 +6364,7 @@ async fn resolve_identity_bundle(
     policy: &PolicyEngine,
     audience: &str,
     trust: Option<NsTrust>,
-    crypto_suite: &CryptoSuiteConfig,
+    negotiated_suite: ztlp_proto::pq_transport::SuiteId,
 ) -> ztlp_proto::http_injector::IdentityBundle {
     let pubkey_lower = pubkey_hex.to_lowercase();
     let fingerprint = pubkey_lower.chars().take(16).collect::<String>();
@@ -6468,7 +6468,7 @@ async fn resolve_identity_bundle(
             group: group.unwrap_or_default(),
             assurance,
             pubkey_fingerprint: fingerprint,
-            crypto_suite: Some(crypto_suite_wire_name(crypto_suite).to_string()),
+            crypto_suite: Some(negotiated_suite.wire_name().to_string()),
             peer_pubkey,
             peer_p256_sec1,
             accept_unattested_presence: false,
@@ -6530,21 +6530,10 @@ async fn resolve_identity_bundle(
         group: group.unwrap_or_default(),
         assurance,
         pubkey_fingerprint: fingerprint,
-        crypto_suite: Some(crypto_suite_wire_name(crypto_suite).to_string()),
+        crypto_suite: Some(negotiated_suite.wire_name().to_string()),
         peer_pubkey,
         peer_p256_sec1,
         accept_unattested_presence: false,
-    }
-}
-
-/// Map a [`CryptoSuiteConfig`] to its display-only wire name for
-/// `X-ZTLP-Crypto-Suite`. The negotiated suite is not yet exposed by the
-/// handshake result, so we use the configured responder suite.
-fn crypto_suite_wire_name(cfg: &CryptoSuiteConfig) -> &'static str {
-    match cfg {
-        CryptoSuiteConfig::Classic => "classic",
-        CryptoSuiteConfig::HybridPq => "hybrid-pq",
-        CryptoSuiteConfig::HybridPqOnly => "hybrid-pq",
     }
 }
 
@@ -7410,7 +7399,7 @@ async fn cmd_listen(
         // byte-identical (no PQ preamble is read or written).
         let crypto_suite_clone = crypto_suite.clone();
         tokio::spawn(async move {
-            let (_session, service_hash_bytes, tunnel_peer_pubkey) =
+            let (_session, service_hash_bytes, tunnel_peer_pubkey, negotiated_suite) =
                 match ztlp_proto::quic_transport::noise_stream::run_responder_handshake_with_suite(
                     &conn,
                     &identity_clone,
@@ -7424,7 +7413,10 @@ async fn cmd_listen(
                             "Responder handshake success (peer pubkey: {})",
                             res.2.as_deref().unwrap_or("unknown")
                         );
-                        (res.0.session, res.1, res.2)
+                        // PQ-8: carry the ACTUALLY negotiated suite (not the
+                        // configured responder default) into the identity
+                        // bundle's X-ZTLP-Crypto-Suite label.
+                        (res.0.session, res.1, res.2, res.0.negotiated_suite)
                     }
                     Err(e) => {
                         // A single failed handshake (timeout, malformed Noise,
@@ -7575,7 +7567,7 @@ async fn cmd_listen(
                     &policy_snapshot,
                     &audience,
                     ns_trust.clone(),
-                    &crypto_suite_clone,
+                    negotiated_suite,
                 )
                 .await;
                 bundle.accept_unattested_presence = accept_unattested_presence;

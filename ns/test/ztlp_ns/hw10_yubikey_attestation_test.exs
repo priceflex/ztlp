@@ -198,11 +198,10 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
 
     # 1. Signed directly by trusted root + matching Yubico PIV Attestation CN -> accepted as :hardware
     res_ok =
-      Attestation.verify("yubikey", %{
+      Attestation.verify_with_trusted_roots("yubikey", %{
         cert_chain: [c.leaf_der, c.intermediate_der],
-        public_key: c.leaf_ec_point,
-        trusted_roots: [c.root_der]
-      })
+        public_key: c.leaf_ec_point
+      }, [c.root_der])
 
     assert res_ok.level == :hardware
     assert res_ok.attestation_verified == true
@@ -220,11 +219,10 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
     # 3. Non-Yubico CN omitting BasicConstraints -> rejected even when signed by trusted root
     c_other_cn = build_chain(pin_policy: 1, touch_policy: 2, intermediate_cn: "Generic Intermediate CA", intermediate_no_bc: true)
     res_bad_cn =
-      Attestation.verify("yubikey", %{
+      Attestation.verify_with_trusted_roots("yubikey", %{
         cert_chain: [c_other_cn.leaf_der, c_other_cn.intermediate_der],
-        public_key: c_other_cn.leaf_ec_point,
-        trusted_roots: [c_other_cn.root_der]
-      })
+        public_key: c_other_cn.leaf_ec_point
+      }, [c_other_cn.root_der])
 
     assert res_bad_cn.level == :device_bound
     assert res_bad_cn.attestation_verified == false
@@ -236,11 +234,10 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
     c = build_chain(pin_policy: 1, touch_policy: 2, intermediate_cn: "Yubico PIV Attestation A 1", intermediate_ca_false: true)
 
     res =
-      Attestation.verify("yubikey", %{
+      Attestation.verify_with_trusted_roots("yubikey", %{
         cert_chain: [c.leaf_der, c.intermediate_der],
-        public_key: c.leaf_ec_point,
-        trusted_roots: [c.root_der]
-      })
+        public_key: c.leaf_ec_point
+      }, [c.root_der])
 
     assert res.level == :device_bound
     assert res.attestation_verified == false
@@ -249,11 +246,10 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
   test "valid YubiKey PIV chain with touch=always and matching pubkey verifies as :hardware" do
     c = build_chain(pin_policy: 1, touch_policy: 2)
     res =
-      Attestation.verify("yubikey", %{
+      Attestation.verify_with_trusted_roots("yubikey", %{
         cert_chain: [c.leaf_der, c.intermediate_der],
-        public_key: c.leaf_ec_point,
-        trusted_roots: [c.root_der]
-      })
+        public_key: c.leaf_ec_point
+      }, [c.root_der])
 
     assert res.level == :hardware
     assert res.attestation_verified == true
@@ -263,11 +259,10 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
     c = build_chain(pin_policy: 1, touch_policy: 2)
     other = build_chain(pin_policy: 1, touch_policy: 2)
     res =
-      Attestation.verify("yubikey", %{
+      Attestation.verify_with_trusted_roots("yubikey", %{
         cert_chain: [c.leaf_der, c.intermediate_der],
-        public_key: c.leaf_ec_point,
-        trusted_roots: [other.root_der]
-      })
+        public_key: c.leaf_ec_point
+      }, [other.root_der])
 
     assert res.level == :device_bound
     assert res.attestation_verified == false
@@ -277,11 +272,10 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
     c = build_chain(pin_policy: 1, touch_policy: 2)
     wrong_key = <<4, 1::size(512)>>
     res =
-      Attestation.verify("yubikey", %{
+      Attestation.verify_with_trusted_roots("yubikey", %{
         cert_chain: [c.leaf_der, c.intermediate_der],
-        public_key: wrong_key,
-        trusted_roots: [c.root_der]
-      })
+        public_key: wrong_key
+      }, [c.root_der])
 
     assert res.level == :device_bound
     assert res.attestation_verified == false
@@ -289,6 +283,63 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
 
   test "touch=never policy downgrades to :device_bound" do
     c = build_chain(pin_policy: 1, touch_policy: 1)
+    res =
+      Attestation.verify_with_trusted_roots("yubikey", %{
+        cert_chain: [c.leaf_der, c.intermediate_der],
+        public_key: c.leaf_ec_point
+      }, [c.root_der])
+
+    assert res.level == :device_bound
+    assert res.attestation_verified == false
+  end
+
+  test "D-5 require_pin: true rejects pin=never and accepts pin=once + touch=always" do
+    c_no_pin = build_chain(pin_policy: 1, touch_policy: 2)
+    res_no_pin =
+      Attestation.verify_with_trusted_roots("yubikey", %{
+        cert_chain: [c_no_pin.leaf_der, c_no_pin.intermediate_der],
+        public_key: c_no_pin.leaf_ec_point,
+        require_pin: true
+      }, [c_no_pin.root_der])
+
+    assert res_no_pin.level == :device_bound
+    assert res_no_pin.attestation_verified == false
+
+    c_with_pin = build_chain(pin_policy: 2, touch_policy: 2)
+    res_with_pin =
+      Attestation.verify_with_trusted_roots("yubikey", %{
+        cert_chain: [c_with_pin.leaf_der, c_with_pin.intermediate_der],
+        public_key: c_with_pin.leaf_ec_point,
+        require_pin: true
+      }, [c_with_pin.root_der])
+
+    assert res_with_pin.level == :hardware
+    assert res_with_pin.attestation_verified == true
+  end
+
+  test "expired leaf cert and truncated chain downgrade to :device_bound" do
+    c_exp = build_chain(pin_policy: 1, touch_policy: 2, expired: true)
+    res_exp =
+      Attestation.verify_with_trusted_roots("yubikey", %{
+        cert_chain: [c_exp.leaf_der, c_exp.intermediate_der],
+        public_key: c_exp.leaf_ec_point
+      }, [c_exp.root_der])
+
+    assert res_exp.level == :device_bound
+    assert res_exp.attestation_verified == false
+
+    c_ok = build_chain(pin_policy: 1, touch_policy: 2)
+    res_trunc =
+      Attestation.verify_with_trusted_roots("yubikey", %{
+        cert_chain: [c_ok.leaf_der],
+        public_key: c_ok.leaf_ec_point
+      }, [c_ok.root_der])
+
+    assert res_trunc.level == :device_bound
+    assert res_trunc.attestation_verified == false
+  end
+  test "public verify/2 ignores caller-supplied trusted_roots (no CWE-345 trust override)" do
+    c = build_chain(pin_policy: 1, touch_policy: 2)
     res =
       Attestation.verify("yubikey", %{
         cert_chain: [c.leaf_der, c.intermediate_der],
@@ -300,53 +351,21 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
     assert res.attestation_verified == false
   end
 
-  test "D-5 require_pin: true rejects pin=never and accepts pin=once + touch=always" do
-    c_no_pin = build_chain(pin_policy: 1, touch_policy: 2)
-    res_no_pin =
-      Attestation.verify("yubikey", %{
-        cert_chain: [c_no_pin.leaf_der, c_no_pin.intermediate_der],
-        public_key: c_no_pin.leaf_ec_point,
-        trusted_roots: [c_no_pin.root_der],
-        require_pin: true
-      })
+  test "non-boolean require_pin fails closed without raising BadBooleanError" do
+    c = build_chain(pin_policy: 1, touch_policy: 2)
+    res =
+      Attestation.verify_with_trusted_roots(
+        "yubikey",
+        %{
+          cert_chain: [c.leaf_der, c.intermediate_der],
+          public_key: c.leaf_ec_point,
+          require_pin: nil
+        },
+        [c.root_der]
+      )
 
-    assert res_no_pin.level == :device_bound
-    assert res_no_pin.attestation_verified == false
-
-    c_with_pin = build_chain(pin_policy: 2, touch_policy: 2)
-    res_with_pin =
-      Attestation.verify("yubikey", %{
-        cert_chain: [c_with_pin.leaf_der, c_with_pin.intermediate_der],
-        public_key: c_with_pin.leaf_ec_point,
-        trusted_roots: [c_with_pin.root_der],
-        require_pin: true
-      })
-
-    assert res_with_pin.level == :hardware
-    assert res_with_pin.attestation_verified == true
+    assert res.level == :device_bound
+    assert res.attestation_verified == false
   end
 
-  test "expired leaf cert and truncated chain downgrade to :device_bound" do
-    c_exp = build_chain(pin_policy: 1, touch_policy: 2, expired: true)
-    res_exp =
-      Attestation.verify("yubikey", %{
-        cert_chain: [c_exp.leaf_der, c_exp.intermediate_der],
-        public_key: c_exp.leaf_ec_point,
-        trusted_roots: [c_exp.root_der]
-      })
-
-    assert res_exp.level == :device_bound
-    assert res_exp.attestation_verified == false
-
-    c_ok = build_chain(pin_policy: 1, touch_policy: 2)
-    res_trunc =
-      Attestation.verify("yubikey", %{
-        cert_chain: [c_ok.leaf_der],
-        public_key: c_ok.leaf_ec_point,
-        trusted_roots: [c_ok.root_der]
-      })
-
-    assert res_trunc.level == :device_bound
-    assert res_trunc.attestation_verified == false
-  end
 end

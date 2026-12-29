@@ -261,15 +261,35 @@ defmodule ZtlpNs.Attestation do
 
   # ── Internal: Attestation Verification ─────────────────────────────
 
-  defp verify_yubikey_attestation(%{cert_chain: certs, public_key: claimed_pubkey} = attestation)
+  defp verify_yubikey_attestation(%{cert_chain: certs, public_key: _claimed_pubkey} = attestation)
        when is_list(certs) and length(certs) >= 2 do
+    # Public verify/2 ALWAYS uses pinned Yubico PIV Root CAs (never caller-supplied roots).
+    verify_yubikey_attestation_with_roots(attestation, yubico_piv_root_certs())
+  end
+
+  defp verify_yubikey_attestation(_), do: false
+
+  @doc false
+  def verify_with_trusted_roots("yubikey", attestation, trusted_roots)
+      when is_map(attestation) and is_list(trusted_roots) do
+    if verify_yubikey_attestation_with_roots(attestation, trusted_roots) do
+      %{level: :hardware, attestation_verified: true}
+    else
+      %{level: :device_bound, attestation_verified: false}
+    end
+  end
+
+  defp verify_yubikey_attestation_with_roots(
+         %{cert_chain: certs, public_key: claimed_pubkey} = attestation,
+         trusted_roots
+       )
+       when is_list(certs) and length(certs) >= 2 and is_list(trusted_roots) do
     # Fail-closed X.509 YubiKey PIV attestation verification:
     # 1. Decode and validate all certificates (validity, CA/leaf BasicConstraints)
     # 2. Verify chain signatures up to a trusted Yubico PIV Root CA
     # 3. Verify leaf public key matches the enrolled presence public key
     # 4. Enforce Yubico PIV touch/PIN policy OID (1.3.6.1.4.1.41482.3.8)
     [leaf_der | rest_certs] = certs
-    trusted_roots = Map.get(attestation, :trusted_roots) || yubico_piv_root_certs()
     require_pin = Map.get(attestation, :require_pin, false)
 
     with {:ok, leaf} <- decode_cert(leaf_der),
@@ -289,7 +309,7 @@ defmodule ZtlpNs.Attestation do
     end
   end
 
-  defp verify_yubikey_attestation(_), do: false
+  defp verify_yubikey_attestation_with_roots(_, _), do: false
 
   defp verify_tpm_attestation(%{cert_chain: certs} = _attestation)
        when is_list(certs) and length(certs) > 0 do
@@ -846,6 +866,10 @@ defmodule ZtlpNs.Attestation do
   end
 
   # Extract and verify Yubico PIV touch/PIN policy.
+  defp verify_yubikey_piv_policy(_leaf, require_pin) when not is_boolean(require_pin) do
+    {:error, :invalid_require_pin_option}
+  end
+
   defp verify_yubikey_piv_policy(leaf, require_pin) do
     case find_extension(leaf, @oid_pin_touch_policy) do
       {:ok, value} ->

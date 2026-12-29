@@ -75,6 +75,8 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/run/ztlp /etc/systemd/resolved.conf.d
+RuntimeDirectory=ztlp
+StateDirectory=ztlp
 PrivateTmp=yes
 ProtectKernelTunables=yes
 
@@ -95,9 +97,9 @@ WantedBy=multi-user.target
    - If free or owned by the same UID, bind the listener, hand over the fd via `SCM_RIGHTS`, and wait for the agent's ACK.
    - Promote the claim from `Pending` to `Active` once the ACK arrives.
 
-2. **Mint leaf certs:** Accept `MINT <fqsn>` requests. Validate the FQSN (must be a valid `.ztlp` hostname, no wildcards, no path traversal). Mint a short-lived leaf cert + key signed by the intermediate CA (held in the helper's memory or loaded from `/etc/ztlp/ca/intermediate.key.enc`). Return the PEM over the socket. The intermediate key NEVER leaves the helper process.
+2. **Mint leaf certs:** Accept `MINT <fqsn>` requests. Validate the FQSN (must be a valid `.ztlp` hostname, no wildcards, no path traversal). **Authorize the request against root-owned enrollment metadata:** before minting, the helper checks the requested FQSN against `/etc/ztlp/enrollment/<uid>/allowed-fqsns` (root:root, 0644). Only the helper (running as root) may write these files; a user agent cannot modify them. Mint a short-lived leaf cert + key signed by the intermediate CA (held in the helper's memory or loaded from `/etc/ztlp/ca/intermediate.key.enc`). Return the PEM over the socket. The intermediate key NEVER leaves the helper process.
 
-3. **DNS stub:** Bind UDP `127.0.0.53:5353` and run the ZTLP DNS resolver (answers A/AAAA/CNAME for `*.zone.ztlp` from the NS). The resolver is stateless — it queries the NS on cache miss and caches for the record TTL.
+3. **DNS stub:** Bind UDP `127.0.0.53:5353` and run the ZTLP DNS resolver (answers A/AAAA/CNAME for `*.zone.ztlp` from the NS). On resolving a name, the helper allocates a VIP, queries the NS for the SVC record, and writes the allocation to `/run/ztlp/vip-map/<fqsn>` (root-owned). The helper then sends a `LISTEN_REQUEST` message over `/run/ztlp/helper.sock` to the authenticated user agent (matched by the ZTLP identity in the enrollment record). The agent receives the VIP + peer info, starts a TCP proxy listener on that VIP:port, and sends a `LISTEN_ACK` back. Only after the ACK does the helper return the DNS answer with the allocated VIP.
 
 4. **Split-DNS config:** At startup, write `/etc/systemd/resolved.conf.d/ztlp.conf`:
 
@@ -139,7 +141,9 @@ RestartSec=5
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=%h/.ztlp /run/user/%i/ztlp
+ReadWritePaths=%h/.ztlp
+RuntimeDirectory=ztlp
+StateDirectory=ztlp
 PrivateTmp=yes
 
 [Install]
@@ -246,13 +250,14 @@ The `ztlp-helper` service (root) writes the DNS drop-in at startup:
 
 ### 2.3 Fallback: `/etc/resolv.conf` (non-systemd-resolved systems)
 
-If systemd-resolved is not present (rare on modern distros), the helper falls back to `/etc/resolv.conf`:
+If systemd-resolved is not present (rare on modern distros), the helper falls back to a local DNS forwarder on port 53:
 
-1. **Read `/etc/resolv.conf`:** Check if it already contains a `nameserver 127.0.0.53` line with a `# ZTLP agent DNS` comment.
-2. **Append:** If not, append `nameserver 127.0.0.53` + the comment.
-3. **No reload needed:** `/etc/resolv.conf` is read on every query.
+1. **Read `/etc/resolv.conf`:** Check if it already contains a `nameserver 127.0.0.1` line with a `# ZTLP agent DNS` comment.
+2. **Prepend:** If not present, prepend `nameserver 127.0.0.1` + the comment (so the helper forwarder is tried first).
+3. **Bind port 53:** The helper starts a UDP/TCP listener on `127.0.0.1:53` (requires `CAP_NET_BIND_SERVICE` or `AUTH_CAP_DNS`). The forwarder answers `.ztlp` queries from its own resolver (same logic as the 5353 stub) and forwards all other queries to the upstream nameservers listed later in `/etc/resolv.conf`.
+4. **No reload needed:** `/etc/resolv.conf` is read on every query.
 
-**Limitation:** This is system-wide — all DNS queries go to `127.0.0.53`, not just `~ztlp`. The agent's resolver must forward non-ZTLP queries upstream (already implemented in `dns.rs`).
+**Security:** The helper's write permission to `/etc/resolv.conf` is granted by the installation step (runs as root). On systems where `/etc/resolv.conf` is a symlink to `/run/systemd/resolve/resolv.conf`, the helper writes to the target and creates a static copy; the install step ensures the file exists and is writable before the helper starts.
 
 ### 2.4 macOS `/etc/resolver/` (for reference)
 
@@ -307,8 +312,7 @@ Paste your enrollment token (or ztlp://enroll/... URI):
   ✓ Tunnel: dial successful (relay fallback)
   ✓ HTTPS: https://workstation-1.example.ztlp reachable
 
-✓ Enrollment complete. Start the agent with:
-  systemctl --user start ztlp-agent@$(id -u).service
+✓ Enrollment complete. The agent is already running.
 ```
 
 **Steps:**
@@ -317,12 +321,14 @@ Paste your enrollment token (or ztlp://enroll/... URI):
 2. **Parse token:** Extract NS address, zone, relay secret, NS key (if present).
 3. **Generate identity:** Call `enroll_with_token` (existing `enroll.rs` logic). Write `~/.ztlp/identity.json` (0600), `~/.ztlp/config.toml`, `~/.ztlp/agent.toml`.
 4. **Register with NS:** Send the enrollment packet (0x07 plaintext or 0x26 encrypted, depending on token flags). Receive the KEY + SVC records.
-5. **Install helper service:** Run `sudo systemctl enable --now ztlp-helper.service`. This requires `sudo` — prompt once.
-6. **Configure split-DNS:** The helper writes `/etc/systemd/resolved.conf.d/ztlp.conf` at startup (see §2.2). No additional user action needed.
-7. **Install HTTPS CA:** The agent generates a local CA (root + intermediate, name-constrained to `.ztlp`) in `~/.ztlp/ca/`. Install the root cert into:
+5. **Provision the helper CA:** Run `sudo ztlp-helper ca-provision` (called by `ztlp enroll` during the `sudo` step). This generates the root + intermediate CA keys under `/etc/ztlp/ca/` (root:root, 0600), exports the root cert to `/etc/ztlp/ca/root.pem`, and writes the enrollment record `/etc/ztlp/enrollment/<uid>/allowed-fqsns` (root:root, 0644) listing the FQSNs the user may mint.
+6. **Install helper service:** Run `sudo systemctl enable --now ztlp-helper.service`. This requires `sudo` — prompt once. The helper loads the intermediate key from `/etc/ztlp/ca/intermediate.key.enc` (or holds it in memory).
+7. **Configure split-DNS:** The helper writes `/etc/systemd/resolved.conf.d/ztlp.conf` at startup (see §2.2). No additional user action needed.
+8. **Install HTTPS CA:** Install the root CA cert (generated in step 5) into:
    - **System trust store:** Copy to `/usr/local/share/ca-certificates/ztlp-root-ca.crt` + run `sudo update-ca-certificates`.
-   - **NSS trust store (Firefox):** Run `certutil -d sql:$HOME/.pki/nssdb -A -t "C,," -n "ZTLP Root CA" -i ~/.ztlp/ca/root.pem`.
-8. **Verify connectivity:** Query the NS for the device's own SVC record, dial the tunnel, resolve a test name, and curl an HTTPS endpoint.
+   - **NSS trust store (Firefox):** Run `certutil -d sql:$HOME/.pki/nssdb -A -t "C,," -n "ZTLP Root CA" -i /etc/ztlp/ca/root.pem`.
+9. **Start the user agent:** Run `systemctl --user start ztlp-agent@$(id -u).service`. The agent connects to the helper, loads the identity, and dials the tunnel.
+10. **Verify connectivity:** Query the NS for the device's own SVC record, dial the tunnel, resolve a test name, and curl an HTTPS endpoint.
 
 **Error handling:**
 
@@ -366,17 +372,25 @@ Host *.zone.ztlp
    ```
    Agent → NS: SSH_CERT_REQUEST (0x2A)
      - ZTLP user name (verified by the NS via the KEY record)
+     - Client public key (Ed25519, generated ephemeral per-session by the agent)
      - Requested principals (e.g., "alice", "group:developers")
      - TTL (e.g., 600 seconds)
 
    NS → Agent: SSH_CERT_RESPONSE (0x2B)
-     - OpenSSH user cert (format v01, signed by the ZTLP SSH CA)
+     - OpenSSH user cert (format v01, signed by the ZTLP SSH CA, certifying the client public key)
      - Valid after/before timestamps
    ```
 
-5. **Agent loads the cert into `ssh-agent`:** The agent runs `ssh-add <(echo "<cert>")` or writes the cert to a temp file and runs `ssh-add /tmp/ztlp-ssh-cert-<serial>`. The cert is loaded into the user's `ssh-agent` (if running) or a per-user agent is started.
+5. **Agent loads the key + cert into `ssh-agent`:** The agent generates an ephemeral Ed25519 keypair (`ssh-keygen -t ed25519 -f /tmp/ztlp-ssh-key-<serial> -N ""`) and includes its public key in the 0x2A request. The NS signs that public key and returns the cert. The agent loads both into the user's `ssh-agent` (see §4.4 for socket discovery):
 
-6. **SSH uses the cert:** The user runs `ssh user@host.zone.ztlp`. OpenSSH picks up the cert from `ssh-agent` automatically (no `-i` flag needed). The target server trusts the ZTLP SSH CA via `TrustedUserCAKeys /etc/ztlp/ssh_ca.pub` and enforces principals via `AuthorizedPrincipalsFile /etc/ztlp/authorized_principals %u`.
+   ```bash
+   ssh-add /tmp/ztlp-ssh-key-<serial>           # loads the private key
+   ssh-add /tmp/ztlp-ssh-cert-<serial>-cert.pub # loads the matching cert
+   ```
+
+   If `ssh-agent` is not running, the agent starts one on `/run/user/<uid>/ztlp/ssh-agent.sock` (deterministic path, see §4.4).
+
+6. **SSH uses the cert:** The user runs `ssh user@host.zone.ztlp`. OpenSSH picks up the cert from `ssh-agent` automatically (no `-i` flag needed). The target server trusts the ZTLP SSH CA via `TrustedUserCAKeys /etc/ztlp/ssh_ca.pub` and enforces principals via `AuthorizedPrincipalsFile /etc/ztlp/authorized_principals/%u`.
 
 7. **Cert expiry:** The cert is short-lived (5-15 min). The agent re-requests a new cert before expiry (or on-demand for each connection). The NS revokes the old cert (by serial) when a new one is minted.
 
@@ -439,7 +453,7 @@ end
 
 **Wire protocol:**
 
-- **0x2A SSH_CERT_REQUEST:** `[zone, username, ttl_seconds, principals_list]`
+- **0x2A SSH_CERT_REQUEST:** `[zone, username, ttl_seconds, principals_list, client_public_key]`
 - **0x2B SSH_CERT_RESPONSE:** `[cert_pem, serial, valid_after, valid_before]`
 
 **Authentication:** The request must come from an authenticated ZTLP tunnel (the NS knows the peer's NodeID from the handshake). The NS looks up the KEY record to verify the peer's ZTLP user name, then mints the cert with that user's principals.
@@ -453,8 +467,19 @@ end
 1. **Detect SSH connections:** When the agent's TCP proxy accepts a connection to a VIP on port 22, it knows this is an SSH connection (the first bytes will be `SSH-2.0-...`).
 
 2. **Request a cert:** Before piping the first byte, request an SSH cert from the NS (0x2A packet). The NS returns the cert.
+3. **Load the key + cert into `ssh-agent`:** The agent starts (or reuses) a per-user `ssh-agent` on the deterministic socket `/run/user/<uid>/ztlp/ssh-agent.sock` **before** the user runs `ssh`. It loads both the ephemeral private key and the signed certificate:
 
-3. **Load the cert into `ssh-agent`:** Run `ssh-add` with the cert. If `ssh-agent` is not running, start a per-user agent (or use the system agent if available).
+   ```bash
+   # Ensure the agent is running on the deterministic socket
+   if [ ! -S /run/user/$(id -u)/ztlp/ssh-agent.sock ]; then
+     eval "$(ssh-agent -a /run/user/$(id -u)/ztlp/ssh-agent.sock)"
+   fi
+   # Load the key pair as one identity
+   ssh-add /tmp/ztlp-ssh-key-<serial>
+   ssh-add /tmp/ztlp-ssh-cert-<serial>-cert.pub
+   ```
+
+   The user's `~/.ssh/config` sets `IdentityAgent /run/user/%r/ztlp/ssh-agent.sock` (or the shell exports `SSH_AUTH_SOCK` from the deterministic path). This ensures `ssh` discovers the agent **before** it connects.
 
 4. **Pipe the connection:** Once the cert is loaded, pipe the TCP connection through the ZTLP tunnel.
 
@@ -478,10 +503,10 @@ The agent updates `latest-cert.pub` (symlink to the newest cert) before each con
 TrustedUserCAKeys /etc/ztlp/ssh_ca.pub
 
 # Enforce principals (optional, for fine-grained access control)
-AuthorizedPrincipalsFile /etc/ztlp/authorized_principals %u
+AuthorizedPrincipalsFile /etc/ztlp/authorized_principals/%u
 ```
 
-**File:** `/etc/ztlp/authorized_principals` (one principal per line, per user)
+**File:** `/etc/ztlp/authorized_principals/<username>` (one file per user, one principal per line)
 
 ```
 # For user alice

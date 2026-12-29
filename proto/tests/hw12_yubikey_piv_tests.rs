@@ -1,5 +1,4 @@
 use p256::ecdsa::{signature::hazmat::PrehashSigner, SigningKey, VerifyingKey};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use ztlp_proto::agent::yubikey_piv::{
@@ -143,14 +142,14 @@ fn general_authenticate_signs_p256_digest_and_verifies_raw_rs() {
         der_ecdsa_to_raw_rs(der_bytes).expect("der_ecdsa_to_raw_rs"),
         raw_rs
     );
-    let _ = verifying_key.to_encoded_point(false);
+    let _ = verifying_key.to_sec1_point(false);
 }
 
 #[test]
 fn generate_key_encodes_pin_and_touch_policies_and_sw_6982_fails_closed() {
     let sk = SigningKey::from_slice(&[0x11u8; 32]).expect("test key");
     let vk = VerifyingKey::from(&sk);
-    let point = vk.to_encoded_point(false);
+    let point = vk.to_sec1_point(false);
     let x = point.x().expect("x");
     let y = point.y().expect("y");
 

@@ -1,5 +1,5 @@
 //! HW-12: Native YubiKey PIV APDU driver with P-256 signing + attestation extraction.
-//! 
+//!
 //! Implements the PIV applet commands per YubiKey documentation:
 //! - SELECT PIV applet (AID A000000308)
 //! - GET VERSION / SERIAL
@@ -10,11 +10,7 @@
 //!
 //! Handles ISO-7816-4 chaining (SW1=0x61) and BER-TLV parsing for responses.
 
-use p256::{
-    ecdsa::Signature,
-    elliptic_curve::sec1::EncodedPoint,
-    NistP256,
-};
+use p256::{ecdsa::Signature, elliptic_curve::sec1::Sec1Point, NistP256};
 use std::fmt;
 
 /// PIV key slots per NIST SP 800-73
@@ -107,6 +103,7 @@ impl<T: PivTransport> YubiKeyPivDriver<T> {
     /// Transmit APDU with ISO-7816-4 chaining (SW1=0x61) and status word parsing
     fn transmit_chained(&mut self, apdu: &[u8]) -> Result<Vec<u8>, PivError> {
         let mut resp = self.transport.transmit(apdu)?;
+        let mut acc = Vec::new();
         let mut chunks = 0;
         const MAX_CHUNKS: usize = 64;
 
@@ -120,15 +117,15 @@ impl<T: PivTransport> YubiKeyPivDriver<T> {
             let sw1 = resp[resp.len() - 2];
             let sw2 = resp[resp.len() - 1];
             let sw = (sw1 as u16) << 8 | sw2 as u16;
+            let data = &resp[..resp.len() - 2];
 
             match sw1 {
-                0x90 => {
-                    // Success
-                    resp.truncate(resp.len() - 2);
-                    return Ok(resp);
+                0x90 if sw2 == 0x00 => {
+                    acc.extend_from_slice(data);
+                    return Ok(acc);
                 }
                 0x61 => {
-                    // Chaining: GET RESPONSE for sw2 bytes
+                    acc.extend_from_slice(data);
                     if chunks >= MAX_CHUNKS {
                         return Err(PivError::Transport(
                             "too many response chunks (infinite loop guard)".to_string(),
@@ -192,9 +189,7 @@ impl<T: PivTransport> YubiKeyPivDriver<T> {
     pub fn verify_pin(&mut self, pin: &str) -> Result<(), PivError> {
         let pin_bytes = pin.as_bytes();
         if pin_bytes.len() < 6 || pin_bytes.len() > 8 {
-            return Err(PivError::InvalidPin(
-                "PIN must be 6-8 bytes".to_string(),
-            ));
+            return Err(PivError::InvalidPin("PIN must be 6-8 bytes".to_string()));
         }
         if !pin_bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
             return Err(PivError::InvalidPin(
@@ -275,7 +270,7 @@ impl<T: PivTransport> YubiKeyPivDriver<T> {
         }
 
         // Validate P-256 curve point
-        let _encoded = EncodedPoint::<NistP256>::from_bytes(point)
+        let _encoded = Sec1Point::<NistP256>::from_bytes(point)
             .map_err(|e| PivError::InvalidResponse(format!("invalid P-256 point: {}", e)))?;
 
         Ok(point.to_vec())

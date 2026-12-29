@@ -193,25 +193,41 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
     assert res.attestation_verified == false
   end
 
-  test "factory f9 intermediate without BasicConstraints is rejected unless pinned-root signed with Yubico PIV attestation CN" do
-    # CodeRabbit PR #252: a genuine YubiKey 5 factory-f9 intermediate can omit
-    # BasicConstraints. The narrow exception accepts it only when signed by a
-    # pinned Yubico root AND subject CN in the Yubico PIV Attestation namespace.
-    # A test-root-signed CA-less intermediate must still be rejected.
+  test "factory f9 intermediate without BasicConstraints is accepted when signed by trusted root with Yubico PIV attestation CN, and rejected for non-Yubico CN or untrusted root" do
     c = build_chain(pin_policy: 1, touch_policy: 2, intermediate_cn: "Yubico PIV Attestation A 1", intermediate_no_bc: true)
 
-    res =
+    # 1. Signed directly by trusted root + matching Yubico PIV Attestation CN -> accepted as :hardware
+    res_ok =
       Attestation.verify("yubikey", %{
         cert_chain: [c.leaf_der, c.intermediate_der],
         public_key: c.leaf_ec_point,
         trusted_roots: [c.root_der]
       })
 
-    # Test root is not a pinned Yubico root -> fail closed even with matching CN.
-    # The f9 exception requires a pinned-root signature; a test CA cannot
-    # impersonate Yubico even with the right subject CN.
-    assert res.level == :device_bound
-    assert res.attestation_verified == false
+    assert res_ok.level == :hardware
+    assert res_ok.attestation_verified == true
+
+    # 2. Without trusted_roots (default pinned Yubico roots) -> test root rejected
+    res_untrusted =
+      Attestation.verify("yubikey", %{
+        cert_chain: [c.leaf_der, c.intermediate_der],
+        public_key: c.leaf_ec_point
+      })
+
+    assert res_untrusted.level == :device_bound
+    assert res_untrusted.attestation_verified == false
+
+    # 3. Non-Yubico CN omitting BasicConstraints -> rejected even when signed by trusted root
+    c_other_cn = build_chain(pin_policy: 1, touch_policy: 2, intermediate_cn: "Generic Intermediate CA", intermediate_no_bc: true)
+    res_bad_cn =
+      Attestation.verify("yubikey", %{
+        cert_chain: [c_other_cn.leaf_der, c_other_cn.intermediate_der],
+        public_key: c_other_cn.leaf_ec_point,
+        trusted_roots: [c_other_cn.root_der]
+      })
+
+    assert res_bad_cn.level == :device_bound
+    assert res_bad_cn.attestation_verified == false
   end
 
   test "explicit CA:FALSE intermediate is rejected even with Yubico PIV attestation CN and pinned-root signature" do

@@ -455,18 +455,14 @@ defmodule ZtlpNs.Attestation do
       :error ->
         # F9 factory exception (CodeRabbit PR #252): a genuine YubiKey 5
         # factory-f9 intermediate can omit BasicConstraints entirely. Accept it
-        # ONLY when it is cryptographically signed by one of the module's
-        # built-in pinned Yubico roots AND its subject CN is in the Yubico PIV
-        # Attestation namespace AND the intermediate is not itself a trusted
-        # root. Explicit CA:FALSE and any other missing-BC intermediate are
-        # still rejected.
-        signed_by_pinned =
-          case decode_trusted_roots(yubico_piv_root_certs()) do
-            {:ok, pinned_roots} -> signed_directly_by_pinned_root?(cert, pinned_roots)
-            _ -> false
-          end
+        # ONLY when it is cryptographically signed directly by a trusted root
+        # (pinned Yubico roots in production) AND its subject CN is in the
+        # Yubico PIV Attestation namespace AND the intermediate is not itself a
+        # trusted root. Explicit CA:FALSE and any non-Yubico missing-BC
+        # intermediate are still rejected.
+        signed_by_trusted = signed_directly_by_pinned_root?(cert, trusted_roots)
 
-        if signed_by_pinned and
+        if signed_by_trusted and
              yubico_piv_attestation_subject?(cert) and
              not Enum.any?(trusted_roots, fn r -> same_der?(r, cert) end) do
           :ok

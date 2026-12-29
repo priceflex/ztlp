@@ -14,6 +14,40 @@ use crate::agent::hardware_key::{
 // Create alias for HMAC-SHA256
 type HmacSha256 = Hmac<Sha256>;
 
+/// Derive zone from device_name when NS DEVICE record omits zone.
+///
+/// Splits on first `.`, returns the zone portion if the device name has
+/// valid multi-label structure (label + rest with no empty segments).
+/// Returns empty string on malformed or single-label names.
+pub fn derive_zone_from_device_name(record_zone: Option<&str>, device_name: &str) -> String {
+    // If record_zone is Some(z) with non-empty trimmed value, use it.
+    if let Some(z) = record_zone {
+        let trimmed = z.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+
+    // Otherwise derive from device_name: split on first `.`
+    let name = device_name.trim();
+    match name.split_once('.') {
+        Some((label, rest)) if !label.is_empty() => {
+            // Validate: rest must be non-empty, not start/end with `.`, no empty labels
+            // (supports both multi-label zones like `example.ztlp` and single-label zones like `ztlp`).
+            if !rest.is_empty()
+                && !rest.starts_with('.')
+                && !rest.ends_with('.')
+                && !rest.split('.').any(|s| s.is_empty())
+            {
+                return rest.to_string();
+            }
+        }
+        _ => {}
+    }
+
+    String::new()
+}
+
 /// Maximum number of HTTP headers accepted per request.
 /// Requests exceeding this cap fail closed rather than passing through unstripped.
 pub const MAX_HEADERS: usize = 256;

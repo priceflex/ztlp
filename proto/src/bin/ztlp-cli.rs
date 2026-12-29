@@ -6418,6 +6418,10 @@ async fn resolve_identity_bundle(
             ),
             None => (String::new(), String::new(), "unknown".to_string()),
         };
+        // B-7: derive zone from device_name when NS DEVICE record omits it.
+        let zone_resolved =
+            ztlp_proto::http_injector::derive_zone_from_device_name(Some(&zone), &device_name);
+
         // Enrollment stores the device's hardware user-presence P-256 SEC1
         // public key (65 bytes) on its ZTLP_KEY (`RECORD_KEY`, 0x01) record.
         // Verify that the KEY record's `public_key` matches the authenticated
@@ -6460,7 +6464,7 @@ async fn resolve_identity_bundle(
                 owner
             },
             device_name,
-            zone,
+            zone: zone_resolved,
             group: group.unwrap_or_default(),
             assurance,
             pubkey_fingerprint: fingerprint,
@@ -6483,6 +6487,9 @@ async fn resolve_identity_bundle(
         }
         _ => (String::new(), String::new(), "unknown".to_string()),
     };
+    // B-7: derive zone from device_name when NS DEVICE record omits it.
+    let zone_resolved =
+        ztlp_proto::http_injector::derive_zone_from_device_name(Some(&zone), &device_name);
     let peer_p256_sec1 =
         match ns_query_raw(&device_name, &ns, ztlp_proto::gateway_ns_verify::RECORD_KEY).await {
             Ok(Some(result))
@@ -6519,7 +6526,7 @@ async fn resolve_identity_bundle(
             owner
         },
         device_name,
-        zone,
+        zone: zone_resolved,
         group: group.unwrap_or_default(),
         assurance,
         pubkey_fingerprint: fingerprint,

@@ -1600,7 +1600,11 @@ mod tests {
             // certificate that no longer matches.
             let mut rewritten = 0;
             for entry in std::fs::read_dir(pins.path()).unwrap() {
-                std::fs::write(entry.unwrap().path(), "00".repeat(32)).unwrap();
+                let p = entry.unwrap().path();
+                if p.extension().and_then(|e| e.to_str()) != Some("pin") {
+                    continue;
+                }
+                std::fs::write(p, "00".repeat(32)).unwrap();
                 rewritten += 1;
             }
             assert_eq!(rewritten, 1, "exactly one pin for the one candidate");
@@ -1758,6 +1762,7 @@ mod tests {
             let pin_files: Vec<_> = std::fs::read_dir(pins.path())
                 .unwrap()
                 .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("pin"))
                 .collect();
             assert_eq!(pin_files.len(), 1);
             std::fs::write(&pin_files[0], &stale).unwrap();
@@ -1808,7 +1813,22 @@ mod tests {
 
             // The name server vouches for the certificate now: the pin is
             // retired, not rewritten.
-            assert_eq!(std::fs::read_dir(pins.path()).unwrap().count(), 0);
+            let remaining_pins = std::fs::read_dir(pins.path())
+                .unwrap()
+                .filter(|e| {
+                    e.as_ref()
+                        .ok()
+                        .and_then(|d| {
+                            d.path()
+                                .extension()
+                                .and_then(|x| x.to_str())
+                                .map(str::to_owned)
+                        })
+                        .as_deref()
+                        == Some("pin")
+                })
+                .count();
+            assert_eq!(remaining_pins, 0);
 
             // Control, last because the test listener stops accepting after a
             // refused handshake: without knowing the certificate, a stale pin

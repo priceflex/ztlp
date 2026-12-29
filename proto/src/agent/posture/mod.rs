@@ -31,6 +31,10 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
+// Cross-platform Windows parsers (always compiled so Linux CI can test them)
+mod win_parsers;
+pub use win_parsers::*;
+
 /// Result of a single posture check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -248,10 +252,11 @@ pub fn parse_linux_shadow_entry(entry: &str) -> CheckStatus {
 /// Returns `Unknown` otherwise.
 pub fn parse_linux_firewall(output: &str) -> CheckStatus {
     let lower = output.to_lowercase();
-    if lower.contains("status: active") || lower.contains("running") {
-        CheckStatus::Pass
-    } else if lower.contains("status: inactive") || lower.contains("not running") {
+    // Check negative conditions FIRST to avoid "not running" matching "running"
+    if lower.contains("status: inactive") || lower.contains("not running") {
         CheckStatus::Fail
+    } else if lower.contains("status: active") || lower.contains("running") {
+        CheckStatus::Pass
     } else {
         CheckStatus::Unknown
     }
@@ -386,6 +391,63 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_reg_query_value() {
+        assert_eq!(
+            parse_reg_query_value("    ScreenSaveTimeOut    REG_SZ    900"),
+            Some("900")
+        );
+        assert_eq!(
+            parse_reg_query_value("    AutoAdminLogon    REG_SZ    1"),
+            Some("1")
+        );
+        assert_eq!(
+            parse_reg_query_value("    EnableLUA    REG_DWORD    0x1"),
+            Some("0x1")
+        );
+        // No value (malformed line)
+        assert_eq!(parse_reg_query_value("    BadLine"), None);
+        assert_eq!(parse_reg_query_value(""), None);
+    }
+
+    #[test]
+    fn test_parse_windows_net_user_password_required() {
+        let output = "User name\\\nPassword required    Yes\\\n";
+        assert_eq!(
+            parse_windows_net_user_password_required(output),
+            CheckStatus::Pass
+        );
+
+        let output2 = "User name\\\nPassword required    No\\\n";
+        assert_eq!(
+            parse_windows_net_user_password_required(output2),
+            CheckStatus::Fail
+        );
+
+        // No line found
+        assert_eq!(
+            parse_windows_net_user_password_required("User name\\\n"),
+            CheckStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn test_parse_windows_firewall() {
+        let output = "State                                 ON\n";
+        assert_eq!(parse_windows_firewall(output), CheckStatus::Pass);
+
+        let output2 = "State                                OFF\n";
+        assert_eq!(parse_windows_firewall(output2), CheckStatus::Fail);
+
+        // Multiple profiles, at least one OFF -> Fail
+        let output3 =
+            "State                                 ON\nState                                OFF\n";
+        assert_eq!(parse_windows_firewall(output3), CheckStatus::Fail);
+
+        // No State line
+        assert_eq!(parse_windows_firewall(""), CheckStatus::Unknown);
+    }
 
     #[test]
     fn test_parse_linux_luks_root() {

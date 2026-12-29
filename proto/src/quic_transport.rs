@@ -573,7 +573,20 @@ impl Drop for PinFileLock {
 /// first: returns [`FirstPinOutcome::Existing`] instead. A blank file is filled
 /// in. Serialized across processes via `<pin_dir>/.pin.lock`.
 fn persist_first_pin(path: &std::path::Path, fingerprint: &str) -> FirstPinOutcome {
-    persist_first_pin_with_timeout(path, fingerprint, std::time::Duration::from_secs(2))
+    // A competing publisher only holds `.pin.lock` for one temp-file write +
+    // rename (~1 ms). Keep the retry budget short so the synchronous rustls
+    // verifier thread never stalls for seconds under contention.
+    persist_first_pin_with_timeout(path, fingerprint, std::time::Duration::from_millis(250))
+}
+
+fn is_unwritable_dir_error(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+    ) || matches!(
+        e.raw_os_error(),
+        Some(libc::EROFS) | Some(libc::EACCES) | Some(libc::EPERM)
+    )
 }
 
 fn persist_first_pin_with_timeout(
@@ -582,8 +595,15 @@ fn persist_first_pin_with_timeout(
     timeout: std::time::Duration,
 ) -> FirstPinOutcome {
     if let Some(parent) = path.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
-            return FirstPinOutcome::WriteFailed;
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return if is_unwritable_dir_error(&e) {
+                FirstPinOutcome::WriteFailed
+            } else {
+                FirstPinOutcome::Unverifiable(format!(
+                    "cannot create pin directory {}: {e}",
+                    parent.display()
+                ))
+            };
         }
     }
     let lock_path = path.with_file_name(".pin.lock");
@@ -592,7 +612,7 @@ fn persist_first_pin_with_timeout(
         match PinFileLock::try_acquire(&lock_path) {
             Ok(lock) => break lock,
             Err(PinLockError::Contended) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
             Err(PinLockError::Contended) => {
                 return FirstPinOutcome::Unverifiable(format!(
@@ -600,8 +620,29 @@ fn persist_first_pin_with_timeout(
                     lock_path.display()
                 ));
             }
-            Err(PinLockError::OpenFailed(_)) => {
-                return FirstPinOutcome::WriteFailed;
+            Err(PinLockError::OpenFailed(e)) => {
+                // Re-read the pin before deciding so a concurrently published
+                // mismatch is never bypassed; only degrade to best-effort
+                // `WriteFailed` when the directory itself is unwritable.
+                match read_pin(path) {
+                    Ok(Some(existing)) => return FirstPinOutcome::Existing(existing),
+                    Ok(None) if is_unwritable_dir_error(&e) => {
+                        return FirstPinOutcome::WriteFailed;
+                    }
+                    Ok(None) => {
+                        return FirstPinOutcome::Unverifiable(format!(
+                            "cannot open pin lock {}: {e}",
+                            lock_path.display()
+                        ));
+                    }
+                    Err(read_err) => {
+                        return FirstPinOutcome::Unverifiable(format!(
+                            "cannot open pin lock {} ({e}) or read pin {}: {read_err}",
+                            lock_path.display(),
+                            path.display()
+                        ));
+                    }
+                }
             }
         }
     };

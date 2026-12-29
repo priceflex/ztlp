@@ -364,12 +364,12 @@ Host *.zone.ztlp
 4. **Agent requests a cert:** Before the SSH connection, the agent requests a cert from the NS over the ZTLP tunnel:
 
    ```
-   Agent → NS: SSH_CERT_REQUEST (0x28)
+   Agent → NS: SSH_CERT_REQUEST (0x2A)
      - ZTLP user name (verified by the NS via the KEY record)
      - Requested principals (e.g., "alice", "group:developers")
      - TTL (e.g., 600 seconds)
    
-   NS → Agent: SSH_CERT_RESPONSE (0x29)
+   NS → Agent: SSH_CERT_RESPONSE (0x2B)
      - OpenSSH user cert (format v01, signed by the ZTLP SSH CA)
      - Valid after/before timestamps
    ```
@@ -390,7 +390,7 @@ Host *.zone.ztlp
 
 2. **Publish the CA cert:** Create a `ZTLP_CA` record (type `:ca`) with the SSH CA public key (OpenSSH cert format). The record name is `<zone>.ssh-ca`.
 
-3. **Mint user certs:** On request (0x28 packet), validate the requester's ZTLP identity (KEY record), extract their user name + authorized groups, and mint an OpenSSH user cert with:
+3. **Mint user certs:** On request (0x2A packet), validate the requester's ZTLP identity (KEY record), extract their user name + authorized groups, and mint an OpenSSH user cert with:
    - **Serial:** Monotonic counter (per-zone).
    - **Key ID:** `<zone>:<username>`.
    - **Principals:** `[username, "group:<group1>", "group:<group2>", ...]` (from the USER + GROUP records).
@@ -439,8 +439,8 @@ end
 
 **Wire protocol:**
 
-- **0x28 SSH_CERT_REQUEST:** `[zone, username, ttl_seconds, principals_list]`
-- **0x29 SSH_CERT_RESPONSE:** `[cert_pem, serial, valid_after, valid_before]`
+- **0x2A SSH_CERT_REQUEST:** `[zone, username, ttl_seconds, principals_list]`
+- **0x2B SSH_CERT_RESPONSE:** `[cert_pem, serial, valid_after, valid_before]`
 
 **Authentication:** The request must come from an authenticated ZTLP tunnel (the NS knows the peer's NodeID from the handshake). The NS looks up the KEY record to verify the peer's ZTLP user name, then mints the cert with that user's principals.
 
@@ -452,7 +452,7 @@ end
 
 1. **Detect SSH connections:** When the agent's TCP proxy accepts a connection to a VIP on port 22, it knows this is an SSH connection (the first bytes will be `SSH-2.0-...`).
 
-2. **Request a cert:** Before piping the first byte, request an SSH cert from the NS (0x28 packet). The NS returns the cert.
+2. **Request a cert:** Before piping the first byte, request an SSH cert from the NS (0x2A packet). The NS returns the cert.
 
 3. **Load the cert into `ssh-agent`:** Run `ssh-add` with the cert. If `ssh-agent` is not running, start a per-user agent (or use the system agent if available).
 
@@ -527,7 +527,7 @@ group:developers
 | `proto/src/agent/daemon.rs` | Add `--helper-socket` flag; connect to the helper for VIP binds instead of binding directly. |
 | `proto/src/agent/dns_setup.rs` | Move `generate_systemd_unit` to `generate_helper_unit` (root helper, not per-user agent). |
 | `proto/src/agent/linux_daemon.rs` | Retire token-sharing logic (no longer needed — each user owns their own token). |
-| `ns/lib/ztlp_ns/server.ex` | Add 0x28/0x29 handlers for SSH cert requests/responses. |
+| `ns/lib/ztlp_ns/server.ex` | Add 0x2A/0x2B handlers for SSH cert requests/responses. |
 | `ns/lib/ztlp_ns/record.ex` | Add `:ssh_ca` record type (or reuse `:ca` with a subtype flag). |
 
 ### 5.3 Deleted Files
@@ -577,7 +577,7 @@ group:developers
 3. **LNX-2c:** Write `ztlp-helper.service` + `ztlp-agent@.service` systemd units.
 4. **LNX-3:** Implement `ztlp enroll` subcommand (one-step enrollment). Refactor `enroll.rs` to install the CA into the system trust store.
 5. **LNX-4a:** Implement `ns/lib/ztlp_ns/ssh_ca.ex` (generate SSH CA keypair, mint user certs).
-6. **LNX-4b:** Add 0x28/0x29 wire protocol handlers to `ns/lib/ztlp_ns/server.ex`.
+6. **LNX-4b:** Add 0x2A/0x2B wire protocol handlers to `ns/lib/ztlp_ns/server.ex`.
 7. **LNX-4c:** Implement `proto/src/agent/ssh_cert.rs` (detect SSH, request cert, load into `ssh-agent`).
 8. **LNX-4d:** Write the Chef cookbook to install the SSH CA public key on target servers.
 

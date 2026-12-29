@@ -145,6 +145,33 @@ fn tunnel_conn_cache() -> &'static super::conn_cache::ConnCache<TunnelKey, Conne
     CACHE.get_or_init(super::conn_cache::ConnCache::new)
 }
 
+/// Whether a cached shared tunnel for `ztlp_name` is still authorized by both
+/// its own connection-time delegation expiry and the current trust store.
+fn cached_tunnel_grant_valid(ztlp_name: &str, tunnel: &ConnectedTunnel) -> bool {
+    match super::ns_trust::load_cached() {
+        Ok(store) => {
+            if !store.strict_for_configured(ztlp_name) {
+                return true;
+            }
+            if let Some(exp) = tunnel.grant_expires_at {
+                if super::ns_trust::now_unix() >= exp {
+                    return false;
+                }
+            }
+            if !grant_backing_store_is_live(&store, ztlp_name) {
+                return false;
+            }
+            cert_cache()
+                .read()
+                .ok()
+                .and_then(|g| g.get(&ztlp_name.to_ascii_lowercase()).cloned())
+                .map_or(true, |e| !cached_cert_expired(&e))
+        }
+        // A broken trust file must fail closed and force a fresh check.
+        Err(_) => false,
+    }
+}
+
 fn tunnel_is_open(t: &ConnectedTunnel) -> bool {
     t.conn.inner.close_reason().is_none()
 }
@@ -158,6 +185,53 @@ fn forget_shared_tunnel(ztlp_name: &str, port: u16) {
         info!(
             "shared tunnel for {} (port {}) dropped after a failure; next request redials",
             ztlp_name, port
+        );
+    }
+}
+
+/// True when a stream error string reflects the gateway's per-stream policy /
+/// identity-binding denial reset code (`0x5a01` == `23041`). The connection is
+/// removed from the shared cache without closing it so healthy sibling streams
+/// finish undisturbed while the next request dials with fresh admission.
+fn is_policy_denied_stream_reset(reason: &str) -> bool {
+    const PATTERNS: [&str; 2] = [
+        "stream reset by peer: error 23041",
+        "sending stopped by peer: error 23041",
+    ];
+    PATTERNS.iter().any(|pat| {
+        let mut rest = reason;
+        while let Some(pos) = rest.find(pat) {
+            let after = &rest[pos + pat.len()..];
+            if !after.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                return true;
+            }
+            rest = after;
+        }
+        false
+    })
+}
+
+/// Evict `tunnel` from the shared cache without closing it, awaiting the slot
+/// lock so concurrent `get_or_dial` callers cannot cause eviction to be skipped.
+async fn evict_shared_tunnel_if_same(
+    ztlp_name: &str,
+    port: u16,
+    tunnel: &crate::quic_transport::tokio_endpoint::QuicConnection,
+    reason: &str,
+) {
+    if !reuse_connections() {
+        return;
+    }
+    let id = tunnel.inner.stable_id();
+    let dropped = tunnel_conn_cache()
+        .invalidate_if_async(&tunnel_key(ztlp_name, port), |c| {
+            c.conn.inner.stable_id() == id
+        })
+        .await;
+    if dropped {
+        info!(
+            "shared tunnel for {} (port {}) evicted ({}); next request redials",
+            ztlp_name, port, reason
         );
     }
 }
@@ -496,8 +570,20 @@ fn cert_cache(
 /// PR #205 fix #2: stamp the cached expectation with the minimum expiry of
 /// all LIVE covering grants (the backing authorization). The dial path
 /// re-checks this expiry before reusing a strict cached expectation.
-pub(crate) fn set_peer_cert(ztlp_name: &str, expect: &crate::quic_transport::CertExpectation) {
-    set_peer_cert_with_store(ztlp_name, expect, &super::ns_trust::load_cached().ok());
+pub(crate) fn set_peer_cert(
+    ztlp_name: &str,
+    expect: &crate::quic_transport::CertExpectation,
+) -> Option<u64> {
+    match super::ns_trust::load_cached() {
+        Ok(store) => set_peer_cert_with_store(ztlp_name, expect, &Some(store)),
+        // A broken trust-store read must never be treated as a non-expiring
+        // home grant on a shared connection; return `Some(0)` (expired) so
+        // cache reuse fails closed and forces fresh validation.
+        Err(_) => {
+            set_peer_cert_with_store(ztlp_name, expect, &None);
+            Some(0)
+        }
+    }
 }
 
 /// PR #205 fix #2: [`set_peer_cert`] with an explicit trust store (tests).
@@ -507,7 +593,7 @@ fn set_peer_cert_with_store(
     ztlp_name: &str,
     expect: &crate::quic_transport::CertExpectation,
     store: &Option<super::ns_trust::NsTrustStore>,
-) {
+) -> Option<u64> {
     let grant_expiry = store
         .as_ref()
         .and_then(|s| grant_expiry_for_name(s, ztlp_name));
@@ -520,6 +606,7 @@ fn set_peer_cert_with_store(
             },
         );
     }
+    grant_expiry
 }
 
 fn forget_peer_cert(ztlp_name: &str) {
@@ -3881,10 +3968,16 @@ async fn proxy_dial_phase(
             cap: super::reconnect::REPLAY_CAP,
             eof_ends: true,
         };
+        let err_conn = dead_conn.clone();
         let redial = |dead: super::reconnect::Dead| async move {
             // A failed stream says nothing about the connection's other
-            // streams: only a closed or silent connection is dropped.
-            if dead.silent || dead_conn.inner.close_reason().is_some() {
+            // streams: only a closed, silent, or policy-denied (0x5a01)
+            // connection is evicted from the cache. Only a silent connection
+            // is closed; policy-denied eviction leaves healthy sibling streams
+            // undisturbed while forcing the next request to re-admit.
+            if is_policy_denied_stream_reset(&dead.reason) {
+                evict_shared_tunnel_if_same(ztlp_name, port, &dead_conn, &dead.reason).await;
+            } else if dead.silent || dead_conn.inner.close_reason().is_some() {
                 drop_shared_tunnel_if_same(ztlp_name, port, &dead_conn, dead.silent, &dead.reason);
             }
             drop(dead_conn);
@@ -3913,7 +4006,12 @@ async fn proxy_dial_phase(
         };
         return match first_exchange(&mut client_read, &mut unchanged, &[], leg, cfg, redial).await {
             Err(ExchangeEnd::ClientClosed) => Ok(DialOutcome::ClientClosedBeforeFirstByte),
-            Err(ExchangeEnd::RedialFailed(e)) => Err(e.into()),
+            Err(ExchangeEnd::RedialFailed(e)) => {
+                if is_policy_denied_stream_reset(&e) {
+                    evict_shared_tunnel_if_same(ztlp_name, port, &err_conn, &e).await;
+                }
+                Err(e.into())
+            }
             Ok(handoff) => {
                 if handoff.replayed {
                     info!(
@@ -3939,6 +4037,9 @@ async fn proxy_dial_phase(
                         keep: handoff.keep,
                     }),
                     Err(e) => {
+                        if !handoff.replayed && is_policy_denied_stream_reset(&e) {
+                            evict_shared_tunnel_if_same(ztlp_name, port, &err_conn, &e).await;
+                        }
                         warn!("[DIAL] tunnel read error before the first byte: {}", e);
                         Ok(DialOutcome::ClientClosedBeforeFirstByte)
                     }
@@ -4511,10 +4612,16 @@ where
                 }
                 out
             };
+            let err_conn = dead_conn.clone();
             let again = |dead: super::reconnect::Dead| async move {
                 // A failed stream says nothing about the connection's other
-                // streams: only a closed or silent connection is dropped.
-                if dead.silent || dead_conn.inner.close_reason().is_some() {
+                // streams: only a closed, silent, or policy-denied (0x5a01)
+                // connection is evicted from the cache. Only a silent
+                // connection is closed; policy-denied eviction leaves healthy
+                // sibling streams undisturbed.
+                if is_policy_denied_stream_reset(&dead.reason) {
+                    evict_shared_tunnel_if_same(ztlp_name, port, &dead_conn, &dead.reason).await;
+                } else if dead.silent || dead_conn.inner.close_reason().is_some() {
                     drop_shared_tunnel_if_same(
                         ztlp_name,
                         port,
@@ -4532,7 +4639,14 @@ where
                     keep: (t._conn, t._keep, t.session_id),
                 })
             };
-            first_exchange(&mut local_read, &mut stamp, initial, leg, cfg, again).await
+            let outcome =
+                first_exchange(&mut local_read, &mut stamp, initial, leg, cfg, again).await;
+            if let Err(ExchangeEnd::RedialFailed(ref e)) = outcome {
+                if is_policy_denied_stream_reset(e) {
+                    evict_shared_tunnel_if_same(ztlp_name, port, &err_conn, e).await;
+                }
+            }
+            outcome
         };
         let handoff = match outcome {
             Ok(h) => h,
@@ -4548,12 +4662,28 @@ where
                 ztlp_name, port
             );
         }
-        let (_conn, _keep, session_id) = handoff.keep;
+        let (handoff_conn, _keep, session_id) = handoff.keep;
+        let first_wrapped: super::reconnect::FirstFrame<quinn::RecvStream> = if handoff.replayed {
+            handoff.first
+        } else {
+            let evict_conn = handoff_conn.clone();
+            let evict_name = ztlp_name.to_string();
+            let raw_first = handoff.first;
+            Box::pin(async move {
+                let (recv, res) = raw_first.await;
+                if let Err(ref e) = res {
+                    if is_policy_denied_stream_reset(e) {
+                        evict_shared_tunnel_if_same(&evict_name, port, &evict_conn, e).await;
+                    }
+                }
+                (recv, res)
+            })
+        };
         run_bridge_pumps(
             local_read,
             local_write,
             handoff.send,
-            BridgeDown::First(handoff.first),
+            BridgeDown::First(first_wrapped),
             stamper,
             handoff.client_eof,
             ztlp_name.to_string(),
@@ -6906,6 +7036,11 @@ struct ConnectedTunnel {
     addr: SocketAddr,
     /// Set on a connection that lives in the shared cache.
     shared: Option<Arc<SharedInfo>>,
+    /// Authorizing trust-grant expiry (Unix seconds) observed when this
+    /// connection was established, if any. Checked on cache reuse so this
+    /// connection cannot outlive its authorizing delegation even if a newer
+    /// delegation is later resolved for the same name.
+    grant_expires_at: Option<u64>,
 }
 
 /// What the agent keeps about a shared connection besides the connection.
@@ -6951,10 +7086,10 @@ pub struct TunnelKeep {
 /// `handle_tcp_connection_bridged` (plain path), which previously carried
 /// two copies of the single-address dial.
 ///
-/// With `[tunnel] reuse_connections` on, the connection is shared: one per
-/// (name, port), dialed by the first request (concurrent first requests
-/// wait for that one dial) and reused while it is open; the caller opens
-/// its own stream on it. Off (the default), every call dials.
+/// With `[tunnel] reuse_connections` on (the default), the connection is
+/// shared: one per (name, port), dialed by the first request (concurrent
+/// first requests wait for that one dial) and reused while it is open; the
+/// caller opens its own stream on it. When set to `false`, every call dials.
 ///
 /// In that mode the dial itself is retried with a short backoff until the
 /// caller's deadline (the network may be away for a moment), inside the
@@ -7047,7 +7182,7 @@ async fn connect_tunnel_opts(
         .get_or_dial(
             &tunnel_key(ztlp_name, port),
             |t| {
-                if !tunnel_is_open(t) {
+                if !tunnel_is_open(t) || !cached_tunnel_grant_valid(ztlp_name, t) {
                     return false;
                 }
                 // Marked as in use under the slot's lock, so the idle
@@ -7214,32 +7349,37 @@ async fn connect_tunnel_fresh(
     // `grant_backing_store_is_live` true after the delegate expired, so the
     // liveness check alone cannot bound reuse. The stamped `grant_expiry`
     // is re-validated on every strict cache hit: expired → discard + fresh.
-    let (strict, cached_cert) = match super::ns_trust::load_cached() {
+    let cached_entry = cert_cache()
+        .read()
+        .ok()
+        .and_then(|g| g.get(&ztlp_name.to_ascii_lowercase()).cloned());
+    let (strict, cached_cert, cached_grant_expiry) = match super::ns_trust::load_cached() {
         Ok(store) => {
             let strict = store.strict_for_configured(ztlp_name);
-            let cert = cached_peer_cert(ztlp_name);
             // Drop a cached expectation that a live grant no longer backs
             // OR whose stamped backing-grant expiry has passed.
-            let cert = if strict && matches!(cert, Some(ref c) if c.strict) {
+            let entry = if strict && matches!(cached_entry, Some(ref e) if e.expect.strict) {
                 let backing_live = grant_backing_store_is_live(&store, ztlp_name);
-                let stamped_expiry_ok = cert_cache()
-                    .read()
-                    .ok()
-                    .and_then(|g| g.get(&ztlp_name.to_ascii_lowercase()).cloned())
-                    .map_or(true, |e| !cached_cert_expired(&e));
+                let stamped_expiry_ok = cached_entry
+                    .as_ref()
+                    .map_or(true, |e| !cached_cert_expired(e));
                 if backing_live && stamped_expiry_ok {
-                    cert
+                    cached_entry
                 } else {
                     forget_peer_cert(ztlp_name);
                     None
                 }
             } else {
-                cert
+                cached_entry
             };
-            (strict, cert)
+            let expiry = entry.as_ref().and_then(|e| e.grant_expiry);
+            (strict, entry.map(|e| e.expect), expiry)
         }
         // A broken trust file must not silently downgrade to legacy.
-        Err(_) => (true, cached_peer_cert(ztlp_name)),
+        Err(_) => {
+            let expiry = cached_entry.as_ref().and_then(|e| e.grant_expiry);
+            (true, cached_entry.map(|e| e.expect), expiry)
+        }
     };
     let cached = candidates_for_dial(peer_addr, &cached_peer_candidates(ztlp_name));
     // After a network change the cached view is from the other network
@@ -7247,13 +7387,18 @@ async fn connect_tunnel_fresh(
     let from_cache = !cached.is_empty()
         && cache_hit_usable(cached_cert.as_ref(), strict)
         && cached_route_is_current(ztlp_name);
-    let (candidates, resolved_node_id, expect) = if from_cache {
-        (cached, peer_node_id, cached_cert.unwrap_or_default())
+    let (candidates, resolved_node_id, expect, grant_expires_at) = if from_cache {
+        (
+            cached,
+            peer_node_id,
+            cached_cert.unwrap_or_default(),
+            cached_grant_expiry,
+        )
     } else {
         let r = proxy::ns_resolve(ztlp_name, ns_server).await?;
         set_peer_candidates(ztlp_name, &r.candidates);
-        set_peer_cert(ztlp_name, &r.cert);
-        (r.candidates, r.node_id, r.cert)
+        let grant_expiry = set_peer_cert(ztlp_name, &r.cert);
+        (r.candidates, r.node_id, r.cert, grant_expiry)
     };
 
     match walk_dial_plan(
@@ -7262,6 +7407,7 @@ async fn connect_tunnel_fresh(
         &candidates,
         resolved_node_id,
         &expect,
+        grant_expires_at,
         identity,
         bind_addr,
         relay_addr,
@@ -7282,13 +7428,14 @@ async fn connect_tunnel_fresh(
             crate::ns_cache::evict(&crate::ns_cache::default_dir(), ztlp_name, 2);
             let r = proxy::ns_resolve(ztlp_name, ns_server).await?;
             set_peer_candidates(ztlp_name, &r.candidates);
-            set_peer_cert(ztlp_name, &r.cert);
+            let grant_expiry = set_peer_cert(ztlp_name, &r.cert);
             walk_dial_plan(
                 ztlp_name,
                 port,
                 &r.candidates,
                 r.node_id,
                 &r.cert,
+                grant_expiry,
                 identity,
                 bind_addr,
                 relay_addr,
@@ -7309,6 +7456,7 @@ async fn walk_dial_plan(
     candidates: &[SocketAddr],
     resolved_node_id: Option<NodeId>,
     expect: &crate::quic_transport::CertExpectation,
+    grant_expires_at: Option<u64>,
     identity: &NodeIdentity,
     bind_addr: &str,
     relay_addr: Option<&str>,
@@ -7353,6 +7501,7 @@ async fn walk_dial_plan(
         bind_addr,
         expect,
         n,
+        grant_expires_at,
     };
 
     // Shared-connection mode with a relay behind the direct candidates:
@@ -7429,6 +7578,8 @@ struct AttemptContext<'a> {
     expect: &'a crate::quic_transport::CertExpectation,
     /// Number of attempts in the plan (for the log lines).
     n: usize,
+    /// Authorizing trust-grant expiry paired with `expect` at resolution time.
+    grant_expires_at: Option<u64>,
 }
 
 /// How long one attempt may take.
@@ -7494,6 +7645,7 @@ async fn run_dial_attempt(
                 via: attempt.via,
                 addr: attempt.addr,
                 shared: None,
+                grant_expires_at: ctx.grant_expires_at,
             })
         }
         Err(e) => {

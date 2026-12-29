@@ -1,5 +1,5 @@
 //! Reconnect logic for the shared-connection mode (`[tunnel]
-//! reuse_connections`, which the `mobile` profile turns on).
+//! reuse_connections`, enabled by default on both desktop and mobile).
 //!
 //! A phone changes network under a running agent. The shared QUIC
 //! connection to a gateway then points at a path that no longer exists,
@@ -20,8 +20,8 @@
 //! * [`ChangeSignal`]: coalesces a burst of "the network changed" calls.
 //! * [`UseState`] / [`Lease`]: is anybody using a shared connection.
 //!
-//! Nothing here runs when connections are not shared (the desktop
-//! default): every caller checks the mode first.
+//! Nothing here runs when `[tunnel] reuse_connections = false`: every
+//! caller checks the mode first.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -283,6 +283,66 @@ async fn send_chunks<S: FrameSend>(send: &mut S, bytes: &[u8]) -> Result<(), Str
     Ok(())
 }
 
+/// True only when `raw` represents at most a single bodyless, safe HTTP
+/// request (`GET`, `HEAD`, `OPTIONS`, `TRACE`) with no pipelined second
+/// request and no request body.
+///
+/// Checked against the complete accumulated raw client bytes forwarded so far:
+/// - Handles split TCP reads (e.g. `b"G"` then `b"ET /..."` — incomplete
+///   prefixes are never permanently rejected before enough bytes arrive).
+/// - Rejects pipelined requests (`GET ...\r\n\r\nPOST ...`) because bytes
+///   after the header terminator are refused.
+/// - Rejects requests declaring a non-zero `Content-Length` or
+///   `Transfer-Encoding`.
+pub(crate) fn is_safe_to_replay(raw: &[u8]) -> bool {
+    const SAFE_METHODS: [&[u8]; 4] = [b"GET ", b"HEAD ", b"OPTIONS ", b"TRACE "];
+    if !SAFE_METHODS.iter().any(|m| raw.starts_with(m)) {
+        return false;
+    }
+    // Take the EARLIEST header terminator across CRLF and LF so mixed-ending
+    // pipelines like `GET /\nHost: x\n\nPOST /pay\r\n...\r\n\r\n` cannot hide
+    // a second request behind a later `\r\n\r\n`.
+    let crlf_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| (i, i + 4));
+    let lf_end = raw
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .map(|i| (i, i + 2));
+    let header_end = match (crlf_end, lf_end) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (a, b) => a.or(b),
+    };
+    let (headers_slice, trailing) = match header_end {
+        Some((h_end, body_start)) => (&raw[..h_end], &raw[body_start..]),
+        None => (raw, &[][..]),
+    };
+    // Any bytes after the first request's header terminator may be a body or a
+    // pipelined non-idempotent request (e.g. GET followed by POST).
+    if !trailing.is_empty() {
+        return false;
+    }
+    // Reject requests that declare a body via Transfer-Encoding or non-zero
+    // Content-Length, and fail closed if the head is not valid UTF-8.
+    let Ok(text) = std::str::from_utf8(headers_slice) else {
+        return false;
+    };
+    for line in text.lines().skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            let name = name.trim();
+            let val = val.trim();
+            if name.eq_ignore_ascii_case("transfer-encoding") {
+                return false;
+            }
+            if name.eq_ignore_ascii_case("content-length") && val != "0" {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Carry the start of a client request on a REUSED shared connection.
 ///
 /// Client bytes are read, passed through `transform` (`None` = the client
@@ -335,6 +395,14 @@ where
     // 16 KiB at a time is plenty for a request head; the steady-state
     // pumps use their own larger buffer afterwards.
     let mut buf = vec![0u8; 16 * 1024];
+    // Accumulate raw client bytes before `transform` runs using a ReplayBuffer
+    // so these bytes are charged against GLOBAL_REPLAY_BUDGET and released on
+    // handoff.
+    let mut raw_forwarded = ReplayBuffer::new(cfg.cap);
+    let mut raw_overflowed = false;
+    if !initial.is_empty() && !raw_forwarded.record(initial) {
+        raw_overflowed = true;
+    }
     let mut pending: Vec<u8> = if initial.is_empty() {
         Vec::new()
     } else {
@@ -438,6 +506,11 @@ where
                     // The gateway is there; the backend is just slow.
                     break None;
                 }
+                if raw_overflowed || !is_safe_to_replay(raw_forwarded.bytes()) {
+                    // Missing acknowledgments do not prove the gateway never
+                    // received the request; never replay non-idempotent traffic.
+                    break None;
+                }
                 break Some(Dead {
                     reason: format!("no answer within {:?}", cfg.window),
                     silent: true,
@@ -445,7 +518,12 @@ where
             }
             n = client.read(&mut buf), if !client_eof => {
                 match n {
-                    Ok(n) if n > 0 => pending = transform(Some(&buf[..n])),
+                    Ok(n) if n > 0 => {
+                        if !raw_overflowed && !raw_forwarded.record(&buf[..n]) {
+                            raw_overflowed = true;
+                        }
+                        pending = transform(Some(&buf[..n]));
+                    }
                     _ => {
                         // Before anything was forwarded the client asked
                         // for nothing: the plain path ends here. After its
@@ -465,6 +543,8 @@ where
     };
     drop(buf);
 
+    let raw_safe = !raw_overflowed && is_safe_to_replay(raw_forwarded.bytes());
+    raw_forwarded.release();
     let Some(dead) = dead else {
         replay.release();
         if client_eof && !finished {
@@ -484,6 +564,16 @@ where
     drop(first);
     drop(send);
     drop(keep);
+
+    // If bytes were already forwarded on the failed leg, only redial and replay
+    // when the complete forwarded payload is a single safe, bodyless HTTP
+    // request. Retries before any bytes were sent remain unrestricted.
+    if !replay.bytes().is_empty() && !raw_safe {
+        return Err(ExchangeEnd::RedialFailed(format!(
+            "refusing to replay non-idempotent request after leg failure: {}",
+            dead.reason
+        )));
+    }
     let fresh = redial(dead).await.map_err(ExchangeEnd::RedialFailed)?;
     let Leg {
         mut send,
@@ -1693,5 +1783,108 @@ mod tests {
         let idle = u.idle_for(Instant::now()).unwrap();
         assert!(idle < Duration::from_secs(1), "{idle:?}");
         assert!(u.idle_for(Instant::now() + MOBILE_IDLE_CLOSE).unwrap() >= MOBILE_IDLE_CLOSE);
+    }
+
+    #[test]
+    fn only_safe_http_methods_are_replayable_on_silence() {
+        assert!(is_safe_to_replay(b"GET / HTTP/1.1\r\n"));
+        assert!(is_safe_to_replay(b"HEAD /up HTTP/1.1\r\n"));
+        assert!(is_safe_to_replay(b"OPTIONS /api HTTP/1.1\r\n"));
+        assert!(is_safe_to_replay(b"TRACE / HTTP/1.1\r\n"));
+        assert!(!is_safe_to_replay(b"POST /transfer HTTP/1.1\r\n"));
+        assert!(!is_safe_to_replay(b"PUT /item HTTP/1.1\r\n"));
+        assert!(!is_safe_to_replay(b"PATCH /item HTTP/1.1\r\n"));
+        assert!(!is_safe_to_replay(b"DELETE /item HTTP/1.1\r\n"));
+        assert!(!is_safe_to_replay(b"SSH-2.0-OpenSSH\r\n"));
+        assert!(!is_safe_to_replay(b""));
+        // Pipelined GET followed by POST must not be replayed.
+        assert!(!is_safe_to_replay(
+            b"GET / HTTP/1.1\r\nHost: x\r\n\r\nPOST /pay HTTP/1.1\r\nHost: x\r\n\r\n"
+        ));
+        // Request with Content-Length > 0 or Transfer-Encoding must not be replayed.
+        assert!(!is_safe_to_replay(
+            b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n"
+        ));
+        assert!(!is_safe_to_replay(
+            b"GET / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+        ));
+        // Mixed LF/CRLF pipeline must be rejected.
+        assert!(!is_safe_to_replay(
+            b"GET / HTTP/1.1\nHost: x\n\nPOST /pay HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"
+        ));
+        // Non-UTF-8 request head must fail closed.
+        assert!(!is_safe_to_replay(
+            b"GET / HTTP/1.1\r\nX-Bad: \xff\r\nContent-Length: 5\r\n\r\n"
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_split_read_get_still_recovers_on_silence() {
+        let (dead, _dead_far) = leg("dead");
+        let (fresh, mut fresh_far) = leg("fresh");
+        let (mut client, mut agent_side) = tokio::io::duplex(4096);
+        let mut t = |c: Option<&[u8]>| c.map(|b| b.to_vec()).unwrap_or_default();
+        let writer = tokio::spawn(async move {
+            client.write_all(b"G").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            client
+                .write_all(b"ET /split HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .unwrap();
+            client
+        });
+        let h = first_exchange(&mut agent_side, &mut t, &[], dead, cfg(), |_| async {
+            Ok(fresh)
+        })
+        .await
+        .ok()
+        .unwrap();
+        let _client = writer.await.unwrap();
+        assert!(h.replayed, "split-read GET must still recover on silence");
+        assert_eq!(
+            drain(&mut fresh_far),
+            b"GET /split HTTP/1.1\r\nHost: x\r\n\r\n"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_broken_leg_after_forwarding_post_does_not_replay() {
+        let (dead, dead_far) = leg("dead");
+        let (mut client, mut agent_side) = tokio::io::duplex(4096);
+        let post = b"POST /transfer HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nok";
+        client.write_all(post).await.unwrap();
+        // Inject a recv error after the POST is forwarded so the error branch
+        // runs before the liveness timer fires.
+        let closer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = dead_far.answer.send(Err("connection lost".to_string()));
+        });
+        let mut t = |c: Option<&[u8]>| c.map(|b| b.to_vec()).unwrap_or_default();
+        let res = first_exchange(&mut agent_side, &mut t, &[], dead, cfg(), |_| async {
+            panic!("must not redial/replay a POST after recv error");
+        })
+        .await;
+        closer.await.unwrap();
+        assert!(
+            res.is_err(),
+            "POST on a broken leg must fail instead of replaying"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_non_idempotent_request_is_not_replayed() {
+        let (dead, mut dead_far) = leg("dead");
+        let (mut client, mut agent_side) = tokio::io::duplex(4096);
+        let post = b"POST /transfer HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nok";
+        client.write_all(post).await.unwrap();
+        let mut t = |c: Option<&[u8]>| c.map(|b| b.to_vec()).unwrap_or_default();
+        let h = first_exchange(&mut agent_side, &mut t, &[], dead, cfg(), |_| async {
+            panic!("must not redial/replay a POST on silence");
+        })
+        .await
+        .ok()
+        .unwrap();
+        assert!(!h.replayed);
+        assert_eq!(drain(&mut dead_far), post);
     }
 }

@@ -283,6 +283,7 @@ covers it byte-for-byte with zero protocol change:
     "dns_healthy": true,
     "posture": {
       "schema_version": 1,
+      "posture_epoch": 1,
       "posture_seq": 42,
       "checked_at": "2026-12-29T09:00:00Z",
       "privilege": "user",
@@ -427,12 +428,16 @@ older healthy report is always rejected (`posture_seq <= stored_seq`).
 Freshness bounds **both** scan age (`server_now - checked_at <= posture_max_age_secs`)
 and receipt age (`server_now - server_received_at <= posture_max_age_secs`)
 so an old scan arriving late cannot be marked fresh for another 24h. On an
-On an admin posture reset (if an agent's local counter is wiped), NS records
-`reset_at = server_now` and enforces `checked_at > reset_at + 300s` (or
-bumps a per-device `posture_epoch` returned on next check-in/policy pull
-that the agent includes in the signed posture payload) — exceeding the
-300s future-skew window guarantees no pre-reset signed report can ever be
-replayed after a reset. POS-3 must add a golden test
+On an admin posture reset (if an agent's local counter is wiped), NS
+increments the device's `posture_epoch` (`stored_epoch += 1`), resets
+`stored_seq = 0`, and returns the new `posture_epoch` on the next policy
+pull / check-in response. Every signed posture payload carries both
+`posture_epoch` and `posture_seq`, and NS strictly enforces
+`payload.posture_epoch == stored_epoch && payload.posture_seq > stored_seq`.
+Because pre-reset signed reports carry an older `posture_epoch`, they are
+cryptographically rejected regardless of clock skew, while a wiped agent
+restarting at `posture_seq = 1` under the new epoch succeeds cleanly. POS-3
+must add a golden test
 that submits healthy (`seq=1`) → failed (`seq=2`) → replayed-healthy (`seq=1`)
 and asserts the stored posture stays failed. Sanitization reuses the existing
 `sanitize_header_value` (CR/LF/NUL rejection) that `X-ZTLP-Crypto-Suite`

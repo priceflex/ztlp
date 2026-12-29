@@ -142,10 +142,10 @@ defmodule ZtlpRelay.Rel2ClientRouteNonceTest do
   # CLIENT_ROUTE frames' raw-service-name lookup resolves.
   defp register_plain_gateway(service_name) do
     {:ok, sock} = :gen_udp.open(0, [:binary, active: false, ip: {127, 0, 0, 1}])
-    _port = :inet.port(sock)
+    {:ok, port} = :inet.port(sock)
     node_id = :crypto.strong_rand_bytes(16)
 
-    GatewayForwarder.register_dynamic_gateway({127, 0, 0, 1}, node_id, service_name, 300)
+    GatewayForwarder.register_dynamic_gateway({{127, 0, 0, 1}, port}, node_id, service_name, 300)
 
     %{sock: sock, node_id: node_id}
   end
@@ -164,7 +164,7 @@ defmodule ZtlpRelay.Rel2ClientRouteNonceTest do
     :gen_udp.send(sock, {127, 0, 0, 1}, UdpListener.get_port(), packet)
 
     deadline = System.monotonic_time(:millisecond) + 2000
-    do_wait_registration(node_id, deadline)
+    :ok = do_wait_registration(node_id, deadline)
 
     %{sock: sock, node_id: node_id}
   end
@@ -272,7 +272,7 @@ defmodule ZtlpRelay.Rel2ClientRouteNonceTest do
 
       # Every sender's route is installed.
       for {_result, sender, sock} <- senders do
-        assert [{_, {_gw_addr, _ts}}] =
+        assert [{_, {{_gw_ip, _gw_port}, _ts}}] =
                  :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender}),
                "route must be installed for #{inspect(sender)}"
 
@@ -310,7 +310,7 @@ defmodule ZtlpRelay.Rel2ClientRouteNonceTest do
              "all 5 distinct nonce-bearing V2 frames must be accepted, got: #{inspect(results)}"
 
       for {_result, sender, sock} <- senders do
-        assert [{_, {_gw_addr, _ts}}] =
+        assert [{_, {{_gw_ip, _gw_port}, _ts}}] =
                  :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender}),
                "route must be installed for #{inspect(sender)}"
 
@@ -346,10 +346,26 @@ defmodule ZtlpRelay.Rel2ClientRouteNonceTest do
       # replay cache must reject it; no route for sender2.
       {:ok, sock2} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
       {:ok, port2} = :inet.port(sock2)
-      sender2 = {127, 0, 0, 1, port2}
+      sender2 = {{127, 0, 0, 1}, port2}
 
+      # Deterministic barrier: send a valid probe frame, wait for its route
       :gen_udp.send(sock2, {127, 0, 0, 1}, UdpListener.get_port(), frame)
-      Process.sleep(150)
+
+      # Poll for sender2's route NOT being installed
+      deadline = System.monotonic_time(:millisecond) + 500
+      Enum.reduce_while(1..50, :not_found, fn _, :not_found ->
+        case :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender2}) do
+          [] ->
+            if System.monotonic_time(:millisecond) > deadline do
+              {:halt, :timeout}
+            else
+              Process.sleep(10)
+              {:cont, :not_found}
+            end
+          _ ->
+            {:halt, :found}
+        end
+      end)
 
       assert :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender2}) == [],
              "replayed V1 frame must NOT install a route for the replay sender"
@@ -382,10 +398,26 @@ defmodule ZtlpRelay.Rel2ClientRouteNonceTest do
 
       {:ok, sock2} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
       {:ok, port2} = :inet.port(sock2)
-      sender2 = {127, 0, 0, 1, port2}
+      sender2 = {{127, 0, 0, 1}, port2}
 
+      # Deterministic barrier: send a valid probe frame, wait for its route
       :gen_udp.send(sock2, {127, 0, 0, 1}, UdpListener.get_port(), frame)
-      Process.sleep(150)
+
+      # Poll for sender2's route NOT being installed
+      deadline = System.monotonic_time(:millisecond) + 500
+      Enum.reduce_while(1..50, :not_found, fn _, :not_found ->
+        case :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender2}) do
+          [] ->
+            if System.monotonic_time(:millisecond) > deadline do
+              {:halt, :timeout}
+            else
+              Process.sleep(10)
+              {:cont, :not_found}
+            end
+          _ ->
+            {:halt, :found}
+        end
+      end)
 
       assert :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender2}) == [],
              "replayed V2 frame must NOT install a route for the replay sender"
@@ -438,10 +470,25 @@ defmodule ZtlpRelay.Rel2ClientRouteNonceTest do
 
       {:ok, sock} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
       {:ok, port} = :inet.port(sock)
-      sender = {127, 0, 0, 1, port}
+      sender = {{127, 0, 0, 1}, port}
 
       :gen_udp.send(sock, {127, 0, 0, 1}, UdpListener.get_port(), tampered_frame)
-      Process.sleep(150)
+
+      # Poll for sender's route NOT being installed
+      deadline = System.monotonic_time(:millisecond) + 500
+      Enum.reduce_while(1..50, :not_found, fn _, :not_found ->
+        case :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender}) do
+          [] ->
+            if System.monotonic_time(:millisecond) > deadline do
+              {:halt, :timeout}
+            else
+              Process.sleep(10)
+              {:cont, :not_found}
+            end
+          _ ->
+            {:halt, :found}
+        end
+      end)
 
       assert :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender}) == [],
              "V1 frame with tampered nonce byte must be rejected — the nonce must be HMAC-covered"
@@ -480,10 +527,25 @@ defmodule ZtlpRelay.Rel2ClientRouteNonceTest do
 
       {:ok, sock} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
       {:ok, port} = :inet.port(sock)
-      sender = {127, 0, 0, 1, port}
+      sender = {{127, 0, 0, 1}, port}
 
       :gen_udp.send(sock, {127, 0, 0, 1}, UdpListener.get_port(), tampered_frame)
-      Process.sleep(150)
+
+      # Poll for sender's route NOT being installed
+      deadline = System.monotonic_time(:millisecond) + 500
+      Enum.reduce_while(1..50, :not_found, fn _, :not_found ->
+        case :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender}) do
+          [] ->
+            if System.monotonic_time(:millisecond) > deadline do
+              {:halt, :timeout}
+            else
+              Process.sleep(10)
+              {:cont, :not_found}
+            end
+          _ ->
+            {:halt, :found}
+        end
+      end)
 
       assert :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, sender}) == [],
              "V2 frame with tampered nonce byte must be rejected — the nonce must be HMAC-covered"
@@ -521,7 +583,24 @@ defmodule ZtlpRelay.Rel2ClientRouteNonceTest do
 
       {:ok, attacker} = :gen_udp.open(0, [:binary, ip: {127, 0, 0, 1}])
       :gen_udp.send(attacker, {127, 0, 0, 1}, UdpListener.get_port(), tampered_frame)
-      Process.sleep(100)
+
+      # Deterministic barrier: wait for attacker's route NOT to be installed
+      {:ok, attacker_port} = :inet.port(attacker)
+      attacker_sender = {{127, 0, 0, 1}, attacker_port}
+      deadline = System.monotonic_time(:millisecond) + 500
+      Enum.reduce_while(1..50, :not_found, fn _, :not_found ->
+        case :ets.lookup(:ztlp_forwarded_quic_tuples, {:client_map, attacker_sender}) do
+          [] ->
+            if System.monotonic_time(:millisecond) > deadline do
+              {:halt, :timeout}
+            else
+              Process.sleep(10)
+              {:cont, :not_found}
+            end
+          _ ->
+            {:halt, :found}
+        end
+      end)
 
       # Now the LEGITIMATE original frame — must still be accepted.
       {result, _sender, sock} = send_and_wait_route(frame, 1000)

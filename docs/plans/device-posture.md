@@ -409,26 +409,23 @@ device record — the gateway already resolves `IdentityBundle` fields from
 NS by pubkey (`owner_email`, `device_name`, `zone`, `group`, `assurance`).
 POS-3 adds `posture` to that resolution (NS stores the latest check-in's
 posture blob per device; gateway reads it with the same NS lookup it uses
-for the other bundle fields). **Replay protection:** NS must enforce a
-monotonic ordering rule on posture writes — reject a check-in if its signed
-`checked_at` timestamp is older than the currently stored posture blob's
-`checked_at`, and also reject future-dated reports (`checked_at > server_now
-+ 300s`) to bound clock skew. Without this guard, a captured healthy report
-replayed after a newer failed report would silently overwrite the failure
-with stale `pass` data for up to `posture_max_age_secs` (default 24h).
+for the other bundle fields). **Replay protection:** NS enforces monotonic
+ordering using the signed per-device `posture_seq` counter (`posture_seq >
+stored_seq`) rather than comparing `checked_at` timestamps, while still
+rejecting future-dated reports (`checked_at > server_now + 300s`) to bound
+clock skew. Without this guard, a captured healthy report replayed after a
+newer failed report would silently overwrite the failure with stale `pass`
+data for up to `posture_max_age_secs` (default 24h).
 
-**Clock-skew recovery:** never fall back to `server_received_at` for
-ordering (arrival time cannot distinguish a replayed older report from a
-newer one). Instead, every signed posture check-in carries a monotonic
-per-device `posture_seq` counter (strictly increasing, persisted by the
-agent) alongside `checked_at`: NS enforces `posture_seq > stored_seq` AND
-`checked_at <= server_now + 300s`, and uses `server_received_at` ONLY for
-staleness/freshness expiry (`server_now - server_received_at > posture_max_age_secs`).
-That way a clock correction never blocks newer reports (`posture_seq` still
-advances) and a replayed older healthy report can never overwrite a newer
-failure. Admin reset (manual posture blob clear) remains the escape hatch if
-an agent's local counter is wiped. POS-3 must add a golden test that submits
-healthy → failed → replayed-healthy and asserts the stored posture stays
+**Clock-skew recovery:** because ordering relies strictly on `posture_seq`
+(never `checked_at` or `server_received_at`), a device correcting a fast clock
+continues submitting newer reports seamlessly (`posture_seq` still advances),
+while a replayed older healthy report is always rejected (`posture_seq <=
+stored_seq`). `server_received_at` is used ONLY for staleness/freshness expiry
+(`server_now - server_received_at > posture_max_age_secs`). Admin reset (manual
+posture blob clear) remains the escape hatch if an agent's local counter is
+wiped. POS-3 must add a golden test that submits healthy (`seq=1`) → failed
+(`seq=2`) → replayed-healthy (`seq=1`) and asserts the stored posture stays
 failed. Sanitization reuses the existing
 `sanitize_header_value` (CR/LF/NUL rejection) that `X-ZTLP-Crypto-Suite`
 already passes through.

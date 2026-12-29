@@ -225,55 +225,29 @@ defmodule ZtlpNs.Attestation do
 
   defp verify_yubikey_attestation(%{cert_chain: certs, public_key: claimed_pubkey} = attestation)
        when is_list(certs) and length(certs) >= 2 do
-    # Full X.509 chain verification when trusted_roots or PIV extensions are present
-    # Falls back to legacy chain verification for simple RSA chains without PIV extensions
-
+    # Fail-closed X.509 YubiKey PIV attestation verification:
+    # 1. Decode and validate all certificates (validity, CA/leaf BasicConstraints)
+    # 2. Verify chain signatures up to a trusted Yubico PIV Root CA
+    # 3. Verify leaf public key matches the enrolled presence public key
+    # 4. Enforce Yubico PIV touch/PIN policy OID (1.3.6.1.4.1.41482.3.8)
     [leaf_der | rest_certs] = certs
-    has_trusted_roots = Map.has_key?(attestation, :trusted_roots)
     trusted_roots = Map.get(attestation, :trusted_roots) || yubico_piv_root_certs()
     require_pin = Map.get(attestation, :require_pin, false)
 
-    # Try full verification if we have trusted roots or if leaf has PIV extensions
-    with {:ok, leaf} <- decode_cert(leaf_der) do
-      # Check if leaf has PIV extensions
-      has_piv_extensions = has_piv_extension?(leaf)
-
-      if has_trusted_roots or has_piv_extensions do
-        # Full X.509 chain verification:
-        # 1. Decode and validate all certificates (validity, constraints)
-        # 2. Verify chain signatures up to trusted root
-        # 3. Verify public key binding
-        # 4. Extract and verify Yubico PIV touch/PIN policy
-
-        # Decode all intermediate certificates
-        case decode_intermediates(rest_certs) do
-          {:ok, intermediates} ->
-            with {:ok, root_certs} <- decode_trusted_roots(trusted_roots),
-                 :ok <- validate_leaf_shape(leaf),
-                 :ok <- validate_validity(leaf, "leaf"),
-                 :ok <- validate_intermediates_shape(intermediates),
-                 :ok <- verify_chain_to_root(leaf, intermediates, root_certs),
-                 :ok <- verify_public_key_binding(leaf, claimed_pubkey),
-                 :ok <- verify_yubikey_piv_policy(leaf, require_pin) do
-              true
-            else
-              {:error, reason} ->
-                Logger.warning("[Attestation] YubiKey attestation failed: #{inspect(reason)}")
-                false
-            end
-
-          {:error, _reason} ->
-            # If intermediate decoding fails, fall back to legacy
-            verify_legacy_chain(certs)
-        end
-      else
-        # Legacy path: simple chain verification without PIV extensions
-        verify_legacy_chain(certs)
-      end
+    with {:ok, leaf} <- decode_cert(leaf_der),
+         {:ok, intermediates} <- decode_intermediates(rest_certs),
+         {:ok, root_certs} <- decode_trusted_roots(trusted_roots),
+         :ok <- validate_leaf_shape(leaf),
+         :ok <- validate_validity(leaf, "leaf"),
+         :ok <- validate_intermediates_shape(intermediates),
+         :ok <- verify_chain_to_root(leaf, intermediates, root_certs),
+         :ok <- verify_public_key_binding(leaf, claimed_pubkey),
+         :ok <- verify_yubikey_piv_policy(leaf, require_pin) do
+      true
     else
-      {:error, _reason} ->
-        # If leaf decoding fails, fall back to legacy
-        verify_legacy_chain(certs)
+      {:error, reason} ->
+        Logger.warning("[Attestation] YubiKey attestation failed: #{inspect(reason)}")
+        false
     end
   end
 
@@ -311,25 +285,6 @@ defmodule ZtlpNs.Attestation do
   end
 
   defp verify_chain_structure(_), do: false
-
-  # Check if a certificate has Yubico PIV extensions (indicates full attestation)
-  defp has_piv_extension?(cert) do
-    case find_extension(cert, @oid_pin_touch_policy) do
-      {:ok, _} -> true
-      :error -> false
-    end
-  end
-
-  # Legacy verification for simple chains (RSA, no PIV extensions)
-  defp verify_legacy_chain(certs) when is_list(certs) and length(certs) >= 2 do
-    pairs = Enum.zip(certs, Enum.drop(certs, 1))
-
-    Enum.all?(pairs, fn {cert_der, issuer_der} ->
-      ZtlpNs.X509.verify_cert(cert_der, issuer_der)
-    end)
-  end
-
-  defp verify_legacy_chain(_), do: false
 
   # Decode a list of intermediate certificates
   defp decode_intermediates(ders) when is_list(ders) do

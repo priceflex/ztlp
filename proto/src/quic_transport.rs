@@ -462,6 +462,26 @@ fn trusted_fp_pin_written(already_pinned: bool, write_ok: bool) -> bool {
 /// gated on this (it is best-effort); the `Result` only feeds the SEC-9
 /// warning `reason` / `pin_written` fields.
 fn persist_tofu_pin(path: &std::path::Path, fingerprint: &str) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock_path = path.with_file_name(".pin.lock");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let _lock = loop {
+        match PinFileLock::try_acquire(&lock_path) {
+            Ok(lock) => break lock,
+            Err(PinLockError::Contended) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(PinLockError::Contended) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("timed out waiting for pin lock {}", lock_path.display()),
+                ));
+            }
+            Err(PinLockError::OpenFailed(e)) => return Err(e),
+        }
+    };
     publish_pin(path, fingerprint, |tmp| std::fs::rename(tmp, path))
 }
 
@@ -911,8 +931,11 @@ mod decide_cert_tests {
         written.unwrap().unwrap();
         assert!(writes.load(Ordering::Acquire) >= 1);
         assert!(bad_read.is_none(), "unfinished pin: {bad_read:?}");
-        let files = std::fs::read_dir(dir.path()).unwrap().count();
-        assert_eq!(files, 1, "temporary files must not be left behind");
+        let leftover_tmp = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmp, "temporary files must not be left behind");
     }
 
     #[test]

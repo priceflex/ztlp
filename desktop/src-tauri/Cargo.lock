@@ -6608,7 +6608,7 @@ dependencies = [
 
 [[package]]
 name = "ztlp-desktop"
-version = "1.4.4"
+version = "1.4.5"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
@@ -6627,7 +6627,7 @@ dependencies = [
 
 [[package]]
 name = "ztlp-proto"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

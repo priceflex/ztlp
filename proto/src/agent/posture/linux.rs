@@ -600,34 +600,38 @@ pub fn collect_os_updates() -> CheckResult {
         };
     }
 
-    // Check for unattended-upgrades (Debian/Ubuntu)
+    // Check for unattended-upgrades (Debian/Ubuntu).
+    // Note: `systemctl is-enabled` exits nonzero for "disabled"/"masked", so parse stdout
+    // for recognized states regardless of exit status.
     let mut unattended_upgrades_state: Option<String> = None;
     if let Ok(output) = Command::new("systemctl")
         .args(["is-enabled", "unattended-upgrades"])
         .output()
     {
-        if output.status.success() {
-            if let Ok(stdout) = String::from_utf8(output.stdout) {
-                let trimmed = stdout.trim().to_string();
-                if trimmed == "enabled" || trimmed == "disabled" || trimmed == "static" {
-                    unattended_upgrades_state = Some(trimmed);
-                }
+        if let Ok(stdout) = String::from_utf8(output.stdout) {
+            let trimmed = stdout.trim().to_string();
+            if matches!(
+                trimmed.as_str(),
+                "enabled" | "disabled" | "masked" | "static"
+            ) {
+                unattended_upgrades_state = Some(trimmed);
             }
         }
     }
 
-    // Check for dnf-automatic (RPM)
+    // Check for dnf-automatic (RPM).
     let mut dnf_automatic_state: Option<String> = None;
     if let Ok(output) = Command::new("systemctl")
         .args(["is-enabled", "dnf-automatic.timer"])
         .output()
     {
-        if output.status.success() {
-            if let Ok(stdout) = String::from_utf8(output.stdout) {
-                let trimmed = stdout.trim().to_string();
-                if trimmed == "enabled" || trimmed == "disabled" || trimmed == "static" {
-                    dnf_automatic_state = Some(trimmed);
-                }
+        if let Ok(stdout) = String::from_utf8(output.stdout) {
+            let trimmed = stdout.trim().to_string();
+            if matches!(
+                trimmed.as_str(),
+                "enabled" | "disabled" | "masked" | "static"
+            ) {
+                dnf_automatic_state = Some(trimmed);
             }
         }
     }

@@ -7559,31 +7559,61 @@ async fn cmd_listen(
             let stream_policy = policy_engine.clone();
             let stream_ns_server = ns_server_owned.clone();
             let stream_ns_trust = ns_trust.clone();
-            let stream_peer_identity = peer_identity.clone();
+            let stream_peer_pubkey = peer_pubkey_hex.clone();
+            let stream_admitted_identity = peer_identity.clone();
             let stream_audience = audience.clone();
             let stream_backend_host_map = backend_host_map_clone.clone();
-            let stream_backend_fallback = backend_addr.clone();
+            let latest_backend_addr =
+                std::sync::Arc::new(tokio::sync::RwLock::new(backend_addr_resolved.clone()));
             tokio::spawn(async move {
-                let mut stream_num: u64 = 0;
                 loop {
                     if let Ok((mut q_send, mut q_recv)) = conn.accept_bi().await {
-                        // Recheck current policy on subsequent streams of a
-                        // shared QUIC connection so a policy reload or group
-                        // revocation denies new streams immediately.
-                        if stream_num > 0 {
+                        // Move policy re-authorization, key-to-name revalidation,
+                        // and backend DNS resolution into the per-stream task so
+                        // slow lookups never stall sibling streams on a shared
+                        // QUIC connection.
+                        let conn_handle = conn.inner.clone();
+                        let policy_handle = stream_policy.clone();
+                        let ns_server_handle = stream_ns_server.clone();
+                        let ns_trust_handle = stream_ns_trust.clone();
+                        let peer_pubkey = stream_peer_pubkey.clone();
+                        let admitted_identity = stream_admitted_identity.clone();
+                        let aud = stream_audience.clone();
+                        let backend_host_map = stream_backend_host_map.clone();
+                        let latest_backend = latest_backend_addr.clone();
+                        let hmac = hmac_secret.clone();
+                        let bundle = identity_bundle.clone();
+                        let inject_enabled = http_inject_headers_copy;
+
+                        tokio::spawn(async move {
+                            // Revalidate the key-to-name binding and current
+                            // policy on EVERY stream (including the first) so a
+                            // policy reload or key revocation on an idle or
+                            // shared connection denies new streams immediately.
                             let still_admitted =
                                 tokio::time::timeout(QUIC_ADMISSION_TIMEOUT, async {
-                                    let resolver = stream_ns_server.as_deref().map(|ns| {
-                                        UdpNsResolver::with_trust(ns, stream_ns_trust.clone())
+                                    let current_identity = match ns_server_handle.as_deref() {
+                                        Some(ns) if !peer_pubkey.is_empty() => {
+                                            peer_ns_name(ns_trust_handle.as_ref(), ns, &peer_pubkey)
+                                                .await
+                                                .unwrap_or_else(|| peer_pubkey.clone())
+                                        }
+                                        _ => peer_pubkey.clone(),
+                                    };
+                                    if current_identity != admitted_identity {
+                                        return false;
+                                    }
+                                    let resolver = ns_server_handle.as_deref().map(|ns| {
+                                        UdpNsResolver::with_trust(ns, ns_trust_handle.clone())
                                     });
                                     let policy_snapshot = {
-                                        let engine_guard = stream_policy.read().await;
+                                        let engine_guard = policy_handle.read().await;
                                         engine_guard.clone()
                                     };
                                     policy_snapshot
                                         .authorize_peer(
-                                            &stream_peer_identity,
-                                            &stream_audience,
+                                            &current_identity,
+                                            &aud,
                                             resolver
                                                 .as_ref()
                                                 .map(|r| r as &dyn ztlp_proto::policy::NsResolver),
@@ -7596,52 +7626,50 @@ async fn cmd_listen(
                                 eprintln!(
                                     "{} {} denied on new stream for service '{}'",
                                     c_red("✗ POLICY DENIED:"),
-                                    stream_peer_identity,
-                                    stream_audience
+                                    admitted_identity,
+                                    aud
                                 );
-                                conn.inner
+                                conn_handle
                                     .close(quinn::VarInt::from_u32(0x5a01), b"ztlp policy denied");
                                 return;
                             }
-                        }
-                        stream_num = stream_num.saturating_add(1);
 
-                        // Re-resolve the backend hostname per stream so a
-                        // replaced Docker container's new IP is picked up even
-                        // on a long-lived shared QUIC connection.
-                        let stream_backend_addr = if let Some((host, port)) =
-                            stream_backend_host_map.get(&stream_audience).cloned()
-                        {
-                            match tokio::net::lookup_host((host.as_str(), port)).await {
-                                Ok(mut iter) => iter
-                                    .next()
-                                    .map(|sa| sa.to_string())
-                                    .unwrap_or_else(|| stream_backend_fallback.clone()),
-                                Err(_) => stream_backend_fallback.clone(),
-                            }
-                        } else {
-                            backend_addr_resolved.clone()
-                        };
-                        let tcp = match tokio::net::TcpStream::connect(&stream_backend_addr).await {
-                            Ok(s) => s,
-                            Err(e) => {
-                                eprintln!(
-                                    "{} backend connect to {} failed: {}",
-                                    c_red("✗"),
-                                    stream_backend_addr,
-                                    e
-                                );
-                                return;
-                            }
-                        };
-                        let (mut t_read, mut t_write) = tcp.into_split();
-
-                        let hmac = hmac_secret.clone();
-                        let bundle = identity_bundle.clone();
-                        let aud = audience.clone();
-                        let inject_enabled = http_inject_headers_copy;
-
-                        tokio::spawn(async move {
+                            // Re-resolve the backend hostname per stream so a
+                            // replaced Docker container's new IP is picked up
+                            // even on a long-lived shared QUIC connection, and
+                            // fall back to the latest resolved address on DNS
+                            // failure.
+                            let stream_backend_addr =
+                                if let Some((host, port)) = backend_host_map.get(&aud).cloned() {
+                                    match tokio::net::lookup_host((host.as_str(), port)).await {
+                                        Ok(mut iter) => {
+                                            if let Some(sa) = iter.next() {
+                                                let resolved = sa.to_string();
+                                                *latest_backend.write().await = resolved.clone();
+                                                resolved
+                                            } else {
+                                                latest_backend.read().await.clone()
+                                            }
+                                        }
+                                        Err(_) => latest_backend.read().await.clone(),
+                                    }
+                                } else {
+                                    latest_backend.read().await.clone()
+                                };
+                            let tcp =
+                                match tokio::net::TcpStream::connect(&stream_backend_addr).await {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        eprintln!(
+                                            "{} backend connect to {} failed: {}",
+                                            c_red("✗"),
+                                            stream_backend_addr,
+                                            e
+                                        );
+                                        return;
+                                    }
+                                };
+                            let (mut t_read, mut t_write) = tcp.into_split();
                             use tokio::io::AsyncWriteExt;
 
                             let mut read_buf = vec![0u8; 65000];

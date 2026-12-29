@@ -145,15 +145,26 @@ fn tunnel_conn_cache() -> &'static super::conn_cache::ConnCache<TunnelKey, Conne
     CACHE.get_or_init(super::conn_cache::ConnCache::new)
 }
 
-/// Whether a cached shared tunnel for `ztlp_name` is still backed by a live,
-/// unexpired trust grant. Mirrors the strict cache-hit check in
-/// `connect_tunnel_fresh` so a connection established before a delegation
-/// expired cannot serve new streams afterward.
-fn cached_tunnel_grant_valid(ztlp_name: &str) -> bool {
+/// Current authorizing grant expiry for `ztlp_name` from the cert cache.
+fn current_grant_expiry(ztlp_name: &str) -> Option<u64> {
+    cert_cache().read().ok().and_then(|g| {
+        g.get(&ztlp_name.to_ascii_lowercase())
+            .and_then(|e| e.grant_expiry)
+    })
+}
+
+/// Whether a cached shared tunnel for `ztlp_name` is still authorized by both
+/// its own connection-time delegation expiry and the current trust store.
+fn cached_tunnel_grant_valid(ztlp_name: &str, tunnel: &ConnectedTunnel) -> bool {
     match super::ns_trust::load_cached() {
         Ok(store) => {
             if !store.strict_for_configured(ztlp_name) {
                 return true;
+            }
+            if let Some(exp) = tunnel.grant_expires_at {
+                if super::ns_trust::now_unix() >= exp {
+                    return false;
+                }
             }
             if !grant_backing_store_is_live(&store, ztlp_name) {
                 return false;
@@ -162,7 +173,7 @@ fn cached_tunnel_grant_valid(ztlp_name: &str) -> bool {
                 .read()
                 .ok()
                 .and_then(|g| g.get(&ztlp_name.to_ascii_lowercase()).cloned())
-                .map_or(false, |e| !cached_cert_expired(&e))
+                .map_or(true, |e| !cached_cert_expired(&e))
         }
         // A broken trust file must fail closed and force a fresh check.
         Err(_) => false,
@@ -6930,6 +6941,11 @@ struct ConnectedTunnel {
     addr: SocketAddr,
     /// Set on a connection that lives in the shared cache.
     shared: Option<Arc<SharedInfo>>,
+    /// Authorizing trust-grant expiry (Unix seconds) observed when this
+    /// connection was established, if any. Checked on cache reuse so this
+    /// connection cannot outlive its authorizing delegation even if a newer
+    /// delegation is later resolved for the same name.
+    grant_expires_at: Option<u64>,
 }
 
 /// What the agent keeps about a shared connection besides the connection.
@@ -7071,7 +7087,7 @@ async fn connect_tunnel_opts(
         .get_or_dial(
             &tunnel_key(ztlp_name, port),
             |t| {
-                if !tunnel_is_open(t) || !cached_tunnel_grant_valid(ztlp_name) {
+                if !tunnel_is_open(t) || !cached_tunnel_grant_valid(ztlp_name, t) {
                     return false;
                 }
                 // Marked as in use under the slot's lock, so the idle
@@ -7518,6 +7534,7 @@ async fn run_dial_attempt(
                 via: attempt.via,
                 addr: attempt.addr,
                 shared: None,
+                grant_expires_at: current_grant_expiry(ctx.ztlp_name),
             })
         }
         Err(e) => {

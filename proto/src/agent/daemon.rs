@@ -8206,7 +8206,7 @@ fn ensure_token_file_windows(path: &Path, token: &str, parent: &Path) -> std::io
     }
 
     // 6. Flush and close.
-    unsafe { FlushFileBuffers(h_tmp) };
+    unsafe { FlushFileBuffers(h_tmp as isize) };
     unsafe { CloseHandle(h_tmp) };
 
     // 7. Atomically publish: MoveFileExW with REPLACE_EXISTING | WRITE_THROUGH.
@@ -8533,7 +8533,7 @@ mod win32_hardening {
             n_number_of_bytes_written: *mut u32,
             overlapped: *const c_void,
         ) -> i32;
-        pub fn FlushFileBuffers(handle: *mut c_void) -> i32;
+        pub fn FlushFileBuffers(handle: isize) -> i32;
         pub fn MoveFileExW(
             existing_filename: *const u16,
             new_filename: *const u16,
@@ -10959,5 +10959,112 @@ mod unenrolled_standby_tests {
             "control port must be released after standby"
         );
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn b8_windows_token_creation_hardens_dacl_and_reuses_token() {
+        let dir = std::env::temp_dir().join(format!(
+            "ztlp-b8-win-token-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token_path = dir.join("agent.token");
+
+        let token = ensure_token_file(&token_path)
+            .expect("fresh token creation under current Windows user must succeed");
+        assert_eq!(token.len(), 64);
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+
+        // Re-reading on restart / upgrade must return the identical token.
+        let token2 =
+            ensure_token_file(&token_path).expect("reloading existing hardened token must succeed");
+        assert_eq!(token, token2);
+
+        // Verify DACL via icacls: protected (no inherited `(I)` ACEs) and no broad principals.
+        let out = std::process::Command::new("icacls")
+            .arg(&token_path)
+            .output()
+            .expect("icacls must run");
+        assert!(out.status.success(), "icacls failed: {:?}", out);
+        let acl_text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !acl_text.contains("(I)"),
+            "token DACL must be protected (no inherited ACEs); got:\n{acl_text}"
+        );
+        assert!(
+            acl_text.contains("NT AUTHORITY\\SYSTEM:(F)"),
+            "token DACL must include SYSTEM; got:\n{acl_text}"
+        );
+        assert!(
+            acl_text.contains("BUILTIN\\Administrators:(F)"),
+            "token DACL must include Administrators; got:\n{acl_text}"
+        );
+        for forbidden in ["BUILTIN\\Users", "Everyone", "Authenticated Users"] {
+            assert!(
+                !acl_text.contains(forbidden),
+                "token DACL must NEVER include {forbidden}; got:\n{acl_text}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn b8_windows_stale_tmp_files_are_cleaned_safely() {
+        let dir = std::env::temp_dir().join(format!(
+            "ztlp-b8-win-stale-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token_path = dir.join("agent.token");
+        let legacy_tmp = dir.join("agent.token.tmp");
+        let unique_tmp = dir.join("agent.token.99999.deadbeef.tmp");
+        std::fs::write(&legacy_tmp, "stale-1").unwrap();
+        std::fs::write(&unique_tmp, "stale-2").unwrap();
+
+        let token = ensure_token_file(&token_path)
+            .expect("token creation must succeed even with stale .tmp files present");
+        assert_eq!(token.len(), 64);
+        assert!(
+            !legacy_tmp.exists(),
+            "legacy agent.token.tmp must be removed"
+        );
+        assert!(!unique_tmp.exists(), "stale unique .tmp must be removed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn b8_windows_token_creation_fails_closed_when_parent_is_a_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "ztlp-b8-win-failclosed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, "blocker").unwrap();
+        let impossible_token = blocker.join("agent.token");
+
+        let err = ensure_token_file(&impossible_token)
+            .expect_err("must fail closed when parent cannot hold a hardened token");
+        assert!(!impossible_token.exists());
+        let _ = err;
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

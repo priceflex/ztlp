@@ -317,18 +317,18 @@ pub struct TunnelConfig {
     /// Transport memory profile for the tunnels this agent dials.
     ///
     /// * `"desktop"` (default): 4 MiB stream / 16 MiB connection receive
-    ///   windows, quinn's default send window, one QUIC connection per
-    ///   client connection. Today's behaviour.
+    ///   windows, quinn's default send window, and one shared QUIC connection
+    ///   per (service, port).
     /// * `"mobile"`: 256 KiB stream / 8 MiB connection receive windows,
-    ///   256 KiB send window, and one QUIC connection per (service, port)
-    ///   shared by all client connections. Required inside the iOS Network
-    ///   Extension (50 MiB process limit).
+    ///   256 KiB send window, and one shared QUIC connection per (service,
+    ///   port) with idle reaping. Required inside the iOS Network Extension
+    ///   (50 MiB process limit).
     pub profile: TunnelProfile,
 
     /// Share one QUIC connection per (service, port) between client
     /// connections (a new stream per client connection) instead of dialing
-    /// a new connection for each. Unset = the profile's choice (`mobile`:
-    /// on, `desktop`: off).
+    /// a new connection for each. Unset defaults to `true` on both `desktop`
+    /// and `mobile`; set `false` to opt out.
     pub reuse_connections: Option<bool>,
 }
 
@@ -351,10 +351,9 @@ impl TunnelConfig {
     }
 
     /// Whether client connections share one QUIC connection per (service,
-    /// port): an explicit `reuse_connections` wins, else the profile decides.
+    /// port): an explicit `reuse_connections` wins, else defaults to `true`.
     pub fn reuse_connections_enabled(&self) -> bool {
-        self.reuse_connections
-            .unwrap_or(self.profile == TunnelProfile::Mobile)
+        self.reuse_connections.unwrap_or(true)
     }
 }
 
@@ -1359,11 +1358,11 @@ mod tests {
     // ── [tunnel] profile / reuse_connections ─────────────────────────────
 
     #[test]
-    fn tunnel_profile_defaults_to_desktop_without_reuse() {
+    fn tunnel_profile_defaults_to_desktop_with_reuse() {
         let cfg: AgentConfig = toml::from_str("").unwrap();
         assert_eq!(cfg.tunnel.profile, TunnelProfile::Desktop);
         assert_eq!(cfg.tunnel.reuse_connections, None);
-        assert!(!cfg.tunnel.reuse_connections_enabled());
+        assert!(cfg.tunnel.reuse_connections_enabled());
         assert_eq!(
             cfg.tunnel.transport_windows(),
             crate::quic_transport::TransportWindows::DESKTOP
@@ -1371,7 +1370,7 @@ mod tests {
         // a [tunnel] table without the new keys is still the desktop profile
         let cfg: AgentConfig = toml::from_str("[tunnel]\nprefer_relay = true\n").unwrap();
         assert_eq!(cfg.tunnel.profile, TunnelProfile::Desktop);
-        assert!(!cfg.tunnel.reuse_connections_enabled());
+        assert!(cfg.tunnel.reuse_connections_enabled());
     }
 
     #[test]
@@ -1393,6 +1392,12 @@ mod tests {
         assert_eq!(
             cfg.tunnel.transport_windows(),
             crate::quic_transport::TransportWindows::MOBILE
+        );
+        let cfg: AgentConfig = toml::from_str("[tunnel]\nreuse_connections = false\n").unwrap();
+        assert!(!cfg.tunnel.reuse_connections_enabled());
+        assert_eq!(
+            cfg.tunnel.transport_windows(),
+            crate::quic_transport::TransportWindows::DESKTOP
         );
         let cfg: AgentConfig = toml::from_str("[tunnel]\nreuse_connections = true\n").unwrap();
         assert!(cfg.tunnel.reuse_connections_enabled());

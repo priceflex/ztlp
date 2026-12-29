@@ -6951,10 +6951,10 @@ pub struct TunnelKeep {
 /// `handle_tcp_connection_bridged` (plain path), which previously carried
 /// two copies of the single-address dial.
 ///
-/// With `[tunnel] reuse_connections` on, the connection is shared: one per
-/// (name, port), dialed by the first request (concurrent first requests
-/// wait for that one dial) and reused while it is open; the caller opens
-/// its own stream on it. Off (the default), every call dials.
+/// With `[tunnel] reuse_connections` on (the default), the connection is
+/// shared: one per (name, port), dialed by the first request (concurrent
+/// first requests wait for that one dial) and reused while it is open; the
+/// caller opens its own stream on it. When set to `false`, every call dials.
 ///
 /// In that mode the dial itself is retried with a short backoff until the
 /// caller's deadline (the network may be away for a moment), inside the

@@ -1,5 +1,5 @@
 //! Reconnect logic for the shared-connection mode (`[tunnel]
-//! reuse_connections`, which the `mobile` profile turns on).
+//! reuse_connections`, enabled by default on both desktop and mobile).
 //!
 //! A phone changes network under a running agent. The shared QUIC
 //! connection to a gateway then points at a path that no longer exists,
@@ -20,8 +20,8 @@
 //! * [`ChangeSignal`]: coalesces a burst of "the network changed" calls.
 //! * [`UseState`] / [`Lease`]: is anybody using a shared connection.
 //!
-//! Nothing here runs when connections are not shared (the desktop
-//! default): every caller checks the mode first.
+//! Nothing here runs when `[tunnel] reuse_connections = false`: every
+//! caller checks the mode first.
 
 use std::future::Future;
 use std::pin::Pin;

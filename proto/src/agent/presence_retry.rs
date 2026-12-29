@@ -1859,17 +1859,34 @@ mod tests {
             // Attempt 2: ONE retry carrying exact same POST body + attestation header.
             let req2 = read_ztlp_frame(&mut recv).await.unwrap();
             assert!(req2.starts_with(b"POST /level/3 HTTP/1.1\r\n"));
-            assert!(
-                req2.ends_with(&expected_body),
-                "retry request must preserve exact POST body bytes"
+            let head_end = req2
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|p| p + 4)
+                .expect("retry request must have header terminator");
+            assert_eq!(
+                &req2[head_end..],
+                expected_body.as_slice(),
+                "retry request body must match expected_body exactly (no duplication or truncation)"
             );
             assert!(
-                String::from_utf8_lossy(&req2).contains("X-ZTLP-Presence-Attestation: "),
+                String::from_utf8_lossy(&req2[..head_end])
+                    .contains("X-ZTLP-Presence-Attestation: "),
                 "retry request must attach X-ZTLP-Presence-Attestation header"
             );
 
             let resp_200 = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
             write_ztlp_frame(&mut send, resp_200).await.unwrap();
+            // Confirm no third POST frame is replayed before the client finishes.
+            let extra = tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                read_ztlp_frame(&mut recv),
+            )
+            .await;
+            assert!(
+                extra.is_err(),
+                "no additional POST frame should be sent after the single 428 retry"
+            );
             let _ = done_rx.await;
             let _ = send.finish();
         });

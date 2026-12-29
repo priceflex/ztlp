@@ -283,6 +283,7 @@ covers it byte-for-byte with zero protocol change:
     "dns_healthy": true,
     "posture": {
       "schema_version": 1,
+      "posture_seq": 42,
       "checked_at": "2026-12-29T09:00:00Z",
       "privilege": "user",
       "checks": {
@@ -417,16 +418,22 @@ clock skew. Without this guard, a captured healthy report replayed after a
 newer failed report would silently overwrite the failure with stale `pass`
 data for up to `posture_max_age_secs` (default 24h).
 
-**Clock-skew recovery:** because ordering relies strictly on `posture_seq`
-(never `checked_at` or `server_received_at`), a device correcting a fast clock
-continues submitting newer reports seamlessly (`posture_seq` still advances),
-while a replayed older healthy report is always rejected (`posture_seq <=
-stored_seq`). `server_received_at` is used ONLY for staleness/freshness expiry
-(`server_now - server_received_at > posture_max_age_secs`). Admin reset (manual
-posture blob clear) remains the escape hatch if an agent's local counter is
-wiped. POS-3 must add a golden test that submits healthy (`seq=1`) → failed
-(`seq=2`) → replayed-healthy (`seq=1`) and asserts the stored posture stays
-failed. Sanitization reuses the existing
+**Clock-skew recovery & freshness:** because ordering relies strictly on
+`posture_seq` (a monotonically increasing `u64` persisted in the agent's
+state file `~/.ztlp/posture_seq` across restarts, never `checked_at` or
+`server_received_at`), a device correcting a fast clock continues submitting
+newer reports seamlessly (`posture_seq` still advances), while a replayed
+older healthy report is always rejected (`posture_seq <= stored_seq`).
+Freshness bounds **both** scan age (`server_now - checked_at <= posture_max_age_secs`)
+and receipt age (`server_now - server_received_at <= posture_max_age_secs`)
+so an old scan arriving late cannot be marked fresh for another 24h. On an
+admin posture reset (if an agent's local counter is wiped), NS records
+`reset_at = server_now` (and keeps a `min_checked_at = reset_at` watermark)
+rather than discarding replay protection — only reports with
+`checked_at > reset_at` are accepted after a reset, preventing previously
+captured signed reports from being replayed. POS-3 must add a golden test
+that submits healthy (`seq=1`) → failed (`seq=2`) → replayed-healthy (`seq=1`)
+and asserts the stored posture stays failed. Sanitization reuses the existing
 `sanitize_header_value` (CR/LF/NUL rejection) that `X-ZTLP-Crypto-Suite`
 already passes through.
 
@@ -491,7 +498,7 @@ are hard requirements:
 | Card | Scope | Files | Acceptance criteria |
 |---|---|---|---|
 | **POS-2** | Agent posture engine (Windows + macOS + Linux check implementations, result model, caching, privilege tiers) | new `proto/src/agent/posture.rs` (+ per-OS submodules or `cfg` blocks); wire into `daemon.rs` startup + interval; `control.rs` `posture`/`posture_refresh` commands; `ztlp-cli.rs` `ztlp agent posture --json` | Every catalog check (§2) implemented for its OS with the exact command/API listed; zero prompts in a test run (CI grep for `sudo`/`runas`/`pkexec`/`security authorize` in posture code = 0); `unknown` returned (not `fail`) on headless Linux for both screen-lock checks; golden JSON matches §3.1 shape; `cargo test` green incl. Linux-CI-runnable pure planners |
-| **POS-3** | Check-in + NS/panel storage | `fleet_checkin.rs` (posture in `health`), `ns_checkin.rs`/NS record extension to store latest posture per device, `admin` migration `posture_json` + `posture_checked_at`, `device_checkins_controller.rb` (slice + CAS write), `device.rb` accessors | Signed check-in carries compact posture (§3.3); panel stores it in the same conditional UPDATE; privacy golden test (§3.4) passes; `MAX_HEALTH_BYTES` headroom verified with a full 7-check payload; NS rejects posture writes with stale `checked_at` (golden test: healthy → failed → replayed-healthy stays failed) |
+| **POS-3** | Check-in + NS/panel storage | `fleet_checkin.rs` (posture in `health`), `ns_checkin.rs`/NS record extension to store latest posture per device, `admin` migration `posture_json` + `posture_checked_at`, `device_checkins_controller.rb` (slice + CAS write), `device.rb` accessors | Signed check-in carries compact posture (§3.3); panel stores it in the same conditional UPDATE; privacy golden test (§3.4) passes; `MAX_HEALTH_BYTES` headroom verified with a full 7-check payload; NS rejects posture writes with stale `posture_seq` (`posture_seq <= stored_seq`) or future/stale `checked_at` (golden test: healthy `seq=1` → failed `seq=2` → replayed-healthy `seq=1` stays failed) |
 | **POS-4** | Zone policy for posture | `admin/app/controllers/api/device_policies_controller.rb` `build_policy` + `proto/src/agent/policy_pull.rs` additive `posture` section (thresholds, interval, enabled checks) | Old agents ignore the new section without error (no version bump required); policy signature still verifies over canonical JSON; threshold changes propagate on next pull |
 | **POS-5** | Gateway header injection | `proto/src/http_injector.rs` (`IdentityBundle` + inject path + `sanitize_header_value` reuse), `proto/src/bin/ztlp-cli.rs` (`--inject-posture-headers` flag), `gateway/lib/ztlp_gateway/header_signer.ex` (exclude posture headers from `canonical_string/2`), `examples/gateway-auth-poc/app.py` (render, do not sign) | Flag off = byte-identical wire output to today (golden test); flag on = four headers present, sanitized, `X-ZTLP-Signature` verification unchanged in PoC app; Elixir `HeaderSigner.verify` passes with posture headers present; stale reports (>24h) emit `X-ZTLP-Posture: stale` |
 | **POS-6** | Desktop remediation UI + audit-mode dashboards | `desktop/src-tauri` posture panel, admin panel device page posture column | Remediation cards follow §5 rails (no silent OS changes, no action when `login_password_set == fail`); dashboard shows pass/fail/unknown per device, never a numeric score; audit-mode logging records every posture transition |

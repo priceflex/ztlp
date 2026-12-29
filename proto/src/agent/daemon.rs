@@ -197,6 +197,14 @@ fn forget_shared_tunnel(ztlp_name: &str, port: u16) {
     }
 }
 
+/// True when a stream error string reflects the gateway's per-stream policy /
+/// identity-binding denial reset code (`0x5a01` == `23041`). The connection is
+/// removed from the shared cache without closing it so healthy sibling streams
+/// finish undisturbed while the next request dials with fresh admission.
+fn is_policy_denied_stream_reset(reason: &str) -> bool {
+    reason.contains("23041") || reason.to_ascii_lowercase().contains("0x5a01")
+}
+
 /// Drop the shared connection for this name/port only when it still is
 /// `tunnel` (the caller saw THAT connection fail; one dialed since by
 /// another request must stay). `close` also closes it, which ends every
@@ -3916,10 +3924,17 @@ async fn proxy_dial_phase(
             cap: super::reconnect::REPLAY_CAP,
             eof_ends: true,
         };
+        let err_conn = dead_conn.clone();
         let redial = |dead: super::reconnect::Dead| async move {
             // A failed stream says nothing about the connection's other
-            // streams: only a closed or silent connection is dropped.
-            if dead.silent || dead_conn.inner.close_reason().is_some() {
+            // streams: only a closed, silent, or policy-denied (0x5a01)
+            // connection is evicted from the cache. Only a silent connection
+            // is closed; policy-denied eviction leaves healthy sibling streams
+            // undisturbed while forcing the next request to re-admit.
+            if dead.silent
+                || dead_conn.inner.close_reason().is_some()
+                || is_policy_denied_stream_reset(&dead.reason)
+            {
                 drop_shared_tunnel_if_same(ztlp_name, port, &dead_conn, dead.silent, &dead.reason);
             }
             drop(dead_conn);
@@ -3948,7 +3963,12 @@ async fn proxy_dial_phase(
         };
         return match first_exchange(&mut client_read, &mut unchanged, &[], leg, cfg, redial).await {
             Err(ExchangeEnd::ClientClosed) => Ok(DialOutcome::ClientClosedBeforeFirstByte),
-            Err(ExchangeEnd::RedialFailed(e)) => Err(e.into()),
+            Err(ExchangeEnd::RedialFailed(e)) => {
+                if is_policy_denied_stream_reset(&e) {
+                    drop_shared_tunnel_if_same(ztlp_name, port, &err_conn, false, &e);
+                }
+                Err(e.into())
+            }
             Ok(handoff) => {
                 if handoff.replayed {
                     info!(
@@ -4546,10 +4566,17 @@ where
                 }
                 out
             };
+            let err_conn = dead_conn.clone();
             let again = |dead: super::reconnect::Dead| async move {
                 // A failed stream says nothing about the connection's other
-                // streams: only a closed or silent connection is dropped.
-                if dead.silent || dead_conn.inner.close_reason().is_some() {
+                // streams: only a closed, silent, or policy-denied (0x5a01)
+                // connection is evicted from the cache. Only a silent
+                // connection is closed; policy-denied eviction leaves healthy
+                // sibling streams undisturbed.
+                if dead.silent
+                    || dead_conn.inner.close_reason().is_some()
+                    || is_policy_denied_stream_reset(&dead.reason)
+                {
                     drop_shared_tunnel_if_same(
                         ztlp_name,
                         port,
@@ -4567,7 +4594,14 @@ where
                     keep: (t._conn, t._keep, t.session_id),
                 })
             };
-            first_exchange(&mut local_read, &mut stamp, initial, leg, cfg, again).await
+            let outcome =
+                first_exchange(&mut local_read, &mut stamp, initial, leg, cfg, again).await;
+            if let Err(ExchangeEnd::RedialFailed(ref e)) = outcome {
+                if is_policy_denied_stream_reset(e) {
+                    drop_shared_tunnel_if_same(ztlp_name, port, &err_conn, false, e);
+                }
+            }
+            outcome
         };
         let handoff = match outcome {
             Ok(h) => h,

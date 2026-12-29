@@ -18,19 +18,33 @@ sensitive flows on "the endpoint looks well-configured", and so the fleet
 dashboard can show which devices need remediation.
 
 It is explicitly **not** part of the cryptographic assurance ladder
-(`docs/architecture/tls-termination.md`):
+(`docs/architecture/tls-termination.md`, as implemented by the gateway PoC
+and `hardware_key.rs`):
 
 ```
-Level 4: hardware       — key never leaves a dedicated hardware device (attested)
-Level 3: device-bound   — key in device secure hardware (TPM / Secure Enclave)
-Level 2: software       — key is an encrypted file on disk
-Level 1: unknown        — cannot determine key storage
+Level 4: attested hardware — private key generated on and never leaves a
+                             dedicated hardware device; manufacturer attestation
+                             verified (YubiKey PIV, TPM EK, Secure Enclave
+                             attestation)
+Level 3: user presence     — hardware key gated by verified user presence
+                             (Touch ID / Windows Hello / YubiKey tap)
+Level 2: hardware / device-bound — non-exportable key in device secure
+                             hardware (macOS Secure Enclave / Windows TPM 2.0)
+Level 1: software          — software key, encrypted file on disk
 ```
+
+This matches the implemented 4-level model: the agent maps software keys to
+Level 1 and TPM / Secure Enclave keys to Level 2
+(`proto/src/agent/hardware_key.rs`), and the gateway PoC app labels Level 3
+"hardware + verified user presence" and Level 4 "attested hardware"
+(`examples/gateway-auth-poc/app.py`). The older numbering in
+`docs/architecture/tls-termination.md` (software = Level 2) is the TLS-plan
+proposal, not the current implementation; the implementation wins here.
 
 There is no "Level 5". A perfectly-postured laptop is still Level 2 if it
-enrolled with a software key; a Level-4 YubiKey on an unpatched, unlocked,
-unencrypted machine is still Level 4 with bad posture. The two axes never
-feed each other:
+enrolled with a hardware key without presence gating; a Level-4 YubiKey on an
+unpatched, unlocked, unencrypted machine is still Level 4 with bad posture.
+The two axes never feed each other:
 
 - `X-ZTLP-Assurance` — where the signing key lives and whether it is
   attested. Cryptographic, verified by the NS/gateway.
@@ -158,10 +172,10 @@ root (Linux root daemon) — otherwise `unknown`.
 
 | Check id | What it reads | Command / API | Privileges | N/A rule |
 |---|---|---|---|---|
-| `login_password_set` | Logging-in user's account has a password hash (not blank, not auto-login) | `getent shadow "$USER"` needs root → instead read the agent's own process euid: when euid==0 use `getent shadow`; when unprivileged use `passwd -S "$USER"` → second field `P` (password set) / `NP` (no password) / `LP` (locked) | `passwd -S` on own account: none; root daemon: `getent shadow` | `unknown` if neither readable |
+| `login_password_set` | Logging-in user's account has a password hash (not blank, not auto-login) | Determine the active graphical/logind session UID first (see Linux notes below). If a human user UID is found, use `getent shadow "$target_user"` (root daemon) or `passwd -S "$target_user"` (user agent, same account); second field `P` = set, `NP`/`LP` = not set. If no human user can be identified, return `unknown`. | `passwd -S` on own/target account: none; root daemon: `getent shadow` | `unknown` if no human user identified or if neither readable |
 | `screen_lock_idle_secs` | Desktop idle lock timeout (GNOME/KDE) | GNOME: `gsettings get org.gnome.desktop.screensaver lock-delay` + `lock-enabled` + `idle-delay` (seconds); KDE: `kreadconfig6 --file kscreenlockerrc --group Daemon` → `Timeout` (seconds) and `Lock` (bool) | none (user session bus / user config) | `unknown` when no display manager / headless / non-GNOME-KDE (report `unknown`, never `fail`) |
 | `password_on_wake` | Lock on resume | GNOME: `gsettings get org.gnome.desktop.screensaver lock-enabled` == true; KDE: `kscreenlockerrc` `Lock=true` | none | same N/A as above |
-| `full_disk_encryption` | LUKS on the root (or home) block device | find root source: `findmnt -no SOURCE /` → `/dev/mapper/<name>` means LUKS already; else `lsblk -no TYPE,FSTYPE` on the root disk → `crypt` layer; root daemon may additionally `cryptsetup status <dev>` (LUKS2 header read needs no sudo when the mapper is open) | unprivileged: `findmnt` + `lsblk` (FSTYPE column is world-readable); `cryptsetup status` when already root | `unknown` if root is on zfs/btrfs-subvolume-only or `lsblk` lacks FSTYPE info |
+| `full_disk_encryption` | LUKS on the root (or home) block device | find root source: `findmnt -no SOURCE /` → `/dev/mapper/<name>` alone does NOT prove encryption (an unencrypted LVM logical volume also lives there). Require a crypt layer in the backing chain: `lsblk -no TYPE,MOUNTPOINT` on the root device must show a `crypt` entry above the mounted block device, or `/sys/block/dm-*/dm/uuid` must start with `CRYPT-LUKS`. Only report `pass` when a crypt layer is proven; otherwise `unknown` (never assume encryption). | unprivileged: `findmnt` + `lsblk` (world-readable); `cryptsetup status <dev>` when already root (LUKS2 header read) | `unknown` if no crypt layer found in the backing chain, or if root is on zfs/btrfs-subvolume-only or `lsblk` lacks FSTYPE info |
 | `host_firewall_enabled` | Active host firewall (nftables/ufw/firewalld) | Probe in privilege order: unprivileged first — `firewall-cmd --state` → `running` (no root needed); `ufw status` requires root (unprivileged returns "ERROR is admin required"); `nft list ruleset` requires CAP_NET_ADMIN (root only). When root: `nft list ruleset` non-empty with a `filter` family = on | `firewall-cmd --state`: none; `ufw status`: root; `nft list ruleset`: root | report `pass` if ANY backend reports active; `fail` only if the agent is root AND every backend reports inactive; `unknown` when unprivileged and all unprivileged probes error |
 | `os_updates_current` | Unattended/auto security updates enabled + last update age | `systemctl is-enabled unattended-upgrades` (Debian/Ubuntu) or `systemctl is-enabled dnf-automatic.timer` (RPM); `systemctl is-active` for current state; last-update age: mtime of `/var/lib/dpkg/status` (Debian) or `/var/lib/rpm` (RPM) in days vs policy max | `systemctl is-enabled/is-active`: none (unit state is world-readable); mtime reads: none | `unknown` if no recognized package manager or unit absent (custom images) |
 | `platform_tamper_resistance` | Secure Boot on + auto-updates + (distro hardening signals) | Secure Boot: `mokutil --sb-state` → "SecureBoot enabled" (unprivileged); sub-check `UEFISecureBoot` false on BIOS machines → that sub-check `unknown` but composite still evaluates the rest; auto-updates reuse `os_updates_current` probe | none | composite `pass` only when Secure Boot `enabled` AND auto-updates enabled AND no provable failure; `unknown` when SecureBoot probe errors |
@@ -172,6 +186,16 @@ Linux notes:
   `login` session probing for the two screen-lock checks on a box with no
   graphical session. `unknown`, not `fail` — a server with no GUI is not a
   posture violation.
+- The `login_password_set` check must resolve the **active human desktop
+  user**, not `$USER` (which is root when the agent runs as a root daemon).
+  Resolve the target user via the active logind session UID: query
+  `loginctl list-sessions` (unprivileged) or inspect `/run/systemd/seats` /
+  the display manager's active session to find the UID of the user running a
+  graphical session. If exactly one human user (UID >= 1000, not `nobody`,
+  not a service account) is found, that is the target. If zero or multiple
+  human users are found, return `unknown` — do not guess. The per-user agent
+  runs under the logged-in user's UID directly and may use that UID without
+  session probing; the root daemon must resolve the session UID explicitly.
 - The root daemon (systemd unit, `linux_daemon.rs`) may run the
   root-only probes; the user agent (per-user plan parity) reports
   `unknown` for those same checks. The report carries a `privilege`
@@ -263,7 +287,7 @@ covers it byte-for-byte with zero protocol change:
         "os_updates_current": "unknown",
         "platform_tamper_resistance": "pass"
       },
-      "flags": ["screen_lock_idle_secs"]
+      "flags": ["screen_lock_idle_secs", "os_updates_current"]
     }
   }
 }
@@ -318,7 +342,7 @@ only when `--inject-posture-headers` is set (D-9):
 
 | Header | Value | Example |
 |---|---|---|
-| `X-ZTLP-Posture` | Compact verdict: `pass` (all checks pass), `fail` (≥1 fail), `unknown` (no report or all unknown), `stale` (report older than `posture_max_age_secs`, default 86400) | `fail` |
+| `X-ZTLP-Posture` | Compact verdict, evaluated in this exact precedence order: `stale` (report older than `posture_max_age_secs`, default 86400) — checked first, regardless of check results; then `fail` (≥1 `fail` check); then `unknown` (no report, all checks `unknown`, **or any mix of `pass` and `unknown` with zero `fail`**); then `pass` (all checks `pass`). A report with 6 `pass` + 1 `unknown` is therefore `unknown`, not `pass` — unknown never counts as pass. | `fail` |
 | `X-ZTLP-Posture-Flags` | Comma-separated failed-then-unknown check names, max 256 bytes, sanitized (no CR/LF/NUL, ASCII only) | `screen_lock_idle_secs,os_updates_current` |
 | `X-ZTLP-Posture-Failed` | Count of `fail` checks only (decimal string) | `2` |
 | `X-ZTLP-Posture-Checked-At` | ISO-8601 UTC of the agent's `checked_at`, echoed so backends can enforce their own freshness | `2026-12-29T09:00:00Z` |
@@ -338,8 +362,12 @@ The posture headers are **NOT** added to the 8-field `SIGNED_FIELDS` set
   `x-ztlp-*` headers except `x-ztlp-signature` — if posture headers were
   injected on a gateway whose backends verify with the Rust 8-field contract
   (or vice versa), the canonical strings would diverge and verification
-  would fail. Keeping posture out of the signed set makes both verifiers
-  agree regardless of injection order.
+  would fail. Keeping posture out of the signed set preserves **each
+  gateway's existing signing behavior** without forcing a contract change
+  on this card. (Note: the Elixir and Rust gateways already differ in their
+  signed-field sets — Elixir signs `X-ZTLP-Node-ID` and `X-ZTLP-Nonce` which
+  Rust's 8-field set omits. That pre-existing divergence is out of scope here;
+  cross-gateway verifier compatibility is a separate concern.)
 - Consequence (accepted, documented): posture headers are
   **authenticated-adjacent, not authenticated**. A backend that wants
   tamper-proof posture must verify `X-ZTLP-Signature` first (proving the
@@ -349,6 +377,19 @@ The posture headers are **NOT** added to the 8-field `SIGNED_FIELDS` set
   cannot spoof posture onto the wire — the trust boundary is "the gateway
   saw this device's latest signed check-in", which is exactly the threat
   model in §1.
+- **Transport security is required when posture is used for risk decisions.**
+  Because posture headers ride outside the HMAC signature, they are NOT
+  tamper-protected by `X-ZTLP-Signature`. An attacker who can modify
+  gateway-to-backend traffic in flight could alter posture values while
+  leaving the identity signature intact. Deployments that use posture
+  headers for risk weighting must run the gateway-to-backend hop over a
+  loopback interface or TLS-encrypted channel. If the hop is untrusted, the
+  backend must either (a) verify `X-ZTLP-Posture-Signature` (a separate
+  HMAC over posture headers, proposed as a v2 signature in a future card),
+  or (b) treat posture as advisory-only and never gate sensitive flows on
+  it. Plaintext-TCP backends today (e.g. the current Elixir gateway on port
+  8443) must restrict gateway connections to localhost or add transport
+  encryption before posture headers are trusted.
 - If a future deployment wants posture inside the HMAC, that is a
   coordinated contract change (both verifiers + PoC app), not a gateway
   flag. Out of scope here.
@@ -361,7 +402,14 @@ device record — the gateway already resolves `IdentityBundle` fields from
 NS by pubkey (`owner_email`, `device_name`, `zone`, `group`, `assurance`).
 POS-3 adds `posture` to that resolution (NS stores the latest check-in's
 posture blob per device; gateway reads it with the same NS lookup it uses
-for the other bundle fields). Sanitization reuses the existing
+for the other bundle fields). **Replay protection:** NS must enforce a
+monotonic ordering rule on posture writes — reject a check-in if its signed
+`checked_at` timestamp is older than the currently stored posture blob's
+`checked_at`. Without this guard, a captured healthy report replayed after
+a newer failed report would silently overwrite the failure with stale
+`pass` data for up to `posture_max_age_secs` (default 24h). POS-3 must add
+a golden test that submits healthy → failed → replayed-healthy and asserts
+the stored posture stays failed. Sanitization reuses the existing
 `sanitize_header_value` (CR/LF/NUL rejection) that `X-ZTLP-Crypto-Suite`
 already passes through.
 
@@ -426,7 +474,7 @@ are hard requirements:
 | Card | Scope | Files | Acceptance criteria |
 |---|---|---|---|
 | **POS-2** | Agent posture engine (Windows + macOS + Linux check implementations, result model, caching, privilege tiers) | new `proto/src/agent/posture.rs` (+ per-OS submodules or `cfg` blocks); wire into `daemon.rs` startup + interval; `control.rs` `posture`/`posture_refresh` commands; `ztlp-cli.rs` `ztlp agent posture --json` | Every catalog check (§2) implemented for its OS with the exact command/API listed; zero prompts in a test run (CI grep for `sudo`/`runas`/`pkexec`/`security authorize` in posture code = 0); `unknown` returned (not `fail`) on headless Linux for both screen-lock checks; golden JSON matches §3.1 shape; `cargo test` green incl. Linux-CI-runnable pure planners |
-| **POS-3** | Check-in + NS/panel storage | `fleet_checkin.rs` (posture in `health`), `ns_checkin.rs`/NS record extension to store latest posture per device, `admin` migration `posture_json` + `posture_checked_at`, `device_checkins_controller.rb` (slice + CAS write), `device.rb` accessors | Signed check-in carries compact posture (§3.3); panel stores it in the same conditional UPDATE; privacy golden test (§3.4) passes; `MAX_HEALTH_BYTES` headroom verified with a full 7-check payload |
+| **POS-3** | Check-in + NS/panel storage | `fleet_checkin.rs` (posture in `health`), `ns_checkin.rs`/NS record extension to store latest posture per device, `admin` migration `posture_json` + `posture_checked_at`, `device_checkins_controller.rb` (slice + CAS write), `device.rb` accessors | Signed check-in carries compact posture (§3.3); panel stores it in the same conditional UPDATE; privacy golden test (§3.4) passes; `MAX_HEALTH_BYTES` headroom verified with a full 7-check payload; NS rejects posture writes with stale `checked_at` (golden test: healthy → failed → replayed-healthy stays failed) |
 | **POS-4** | Zone policy for posture | `admin/app/controllers/api/device_policies_controller.rb` `build_policy` + `proto/src/agent/policy_pull.rs` additive `posture` section (thresholds, interval, enabled checks) | Old agents ignore the new section without error (no version bump required); policy signature still verifies over canonical JSON; threshold changes propagate on next pull |
 | **POS-5** | Gateway header injection | `proto/src/http_injector.rs` (`IdentityBundle` + inject path + `sanitize_header_value` reuse), `proto/src/bin/ztlp-cli.rs` (`--inject-posture-headers` flag), `gateway/lib/ztlp_gateway/header_signer.ex` (exclude posture headers from `canonical_string/2`), `examples/gateway-auth-poc/app.py` (render, do not sign) | Flag off = byte-identical wire output to today (golden test); flag on = four headers present, sanitized, `X-ZTLP-Signature` verification unchanged in PoC app; Elixir `HeaderSigner.verify` passes with posture headers present; stale reports (>24h) emit `X-ZTLP-Posture: stale` |
 | **POS-6** | Desktop remediation UI + audit-mode dashboards | `desktop/src-tauri` posture panel, admin panel device page posture column | Remediation cards follow §5 rails (no silent OS changes, no action when `login_password_set == fail`); dashboard shows pass/fail/unknown per device, never a numeric score; audit-mode logging records every posture transition |

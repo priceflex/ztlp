@@ -41,7 +41,7 @@ class TestB7WhoamiGroupDisplay(unittest.TestCase):
             self.assertTrue(ok, "signature must verify with empty X-ZTLP-Group on the wire")
             html_out = app.render(headers)
         self.assertIn("example.ztlp", html_out)
-        self.assertIn("no group rule matched", html_out)
+        self.assertIn("no group reported", html_out)
 
     def test_nonempty_group_renders_group_name_without_wildcard_note(self):
         secret = "test-hmac-secret-b7"
@@ -53,7 +53,7 @@ class TestB7WhoamiGroupDisplay(unittest.TestCase):
             self.assertTrue(ok)
             html_out = app.render(headers)
         self.assertIn("admins", html_out)
-        self.assertNotIn("no group rule matched", html_out)
+        self.assertNotIn("no group reported", html_out)
 
 
 if __name__ == "__main__":

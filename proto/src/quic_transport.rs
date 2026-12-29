@@ -462,15 +462,57 @@ fn trusted_fp_pin_written(already_pinned: bool, write_ok: bool) -> bool {
 /// gated on this (it is best-effort); the `Result` only feeds the SEC-9
 /// warning `reason` / `pin_written` fields.
 fn persist_tofu_pin(path: &std::path::Path, fingerprint: &str) -> Result<(), std::io::Error> {
+    publish_pin(path, fingerprint, |tmp| std::fs::rename(tmp, path))
+}
+
+/// Like [`persist_tofu_pin`], but never replaces a pin another process wrote
+/// first: returns that pin instead. A blank file is filled in.
+fn persist_first_pin(
+    path: &std::path::Path,
+    fingerprint: &str,
+) -> Result<Option<String>, std::io::Error> {
+    let mut winner = None;
+    publish_pin(path, fingerprint, |tmp| {
+        // Unlike a rename, linking fails when the name is already taken.
+        let mut linked = std::fs::hard_link(tmp, path);
+        if matches!(&linked, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists) {
+            winner = read_pin(path)?;
+            if winner.is_some() {
+                return Ok(());
+            }
+            std::fs::remove_file(path)?;
+            linked = std::fs::hard_link(tmp, path);
+        }
+        match linked {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                // This filesystem has no hard links.
+                std::fs::rename(tmp, path)
+            }
+            Err(_) => {
+                winner = read_pin(path)?;
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        }
+    })?;
+    Ok(winner)
+}
+
+/// Write a complete pin to a temporary file and let `publish` put it at `path`.
+///
+/// Connections to the same server run at the same time. Writing in place would
+/// let one read the pin while it is still empty and refuse the server.
+fn publish_pin(
+    path: &std::path::Path,
+    fingerprint: &str,
+    publish: impl FnOnce(&std::path::Path) -> Result<(), std::io::Error>,
+) -> Result<(), std::io::Error> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // Connections to the same server run at the same time. Writing in place
-    // would let one read the pin while it is still empty and refuse the server,
-    // so write a temporary file and rename it over the pin.
-    let tmp = path.with_extension(format!("pin.tmp.{:016x}", rand::random::<u64>()));
+    let tmp = path.with_file_name(format!(".pin-{:016x}.tmp", rand::random::<u64>()));
     let write = || {
-        use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -478,13 +520,28 @@ fn persist_tofu_pin(path: &std::path::Path, fingerprint: &str) -> Result<(), std
         file.write_all(fingerprint.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp, path)
+        publish(&tmp)
     };
     let result = write();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    // Gone already after a rename.
+    let _ = std::fs::remove_file(&tmp);
+    // Best effort: without it a crash can lose the pin, which only means the
+    // next connection is a first use again.
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::File::open(parent).and_then(|dir| dir.sync_all());
     }
     result
+}
+
+/// Read a pin: trimmed and lowercased, `None` when absent or blank. Any other
+/// failure is an error, so an unreadable pin is never mistaken for no pin.
+fn read_pin(path: &std::path::Path) -> Result<Option<String>, std::io::Error> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text.trim().to_ascii_lowercase()).filter(|pin| !pin.is_empty())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -724,22 +781,42 @@ mod decide_cert_tests {
         let dir = tempfile::tempdir().unwrap();
         let pin = dir.path().join("gw.pin");
         persist_tofu_pin(&pin, FP).unwrap();
-        let done = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            let reader = scope.spawn(|| {
-                while !done.load(Ordering::Relaxed) {
-                    let seen = std::fs::read_to_string(&pin);
-                    assert_eq!(seen.unwrap(), FP, "a reader saw an unfinished pin");
+        let stop = AtomicBool::new(false);
+        // The writer runs until every read is done, so they always overlap, and
+        // nothing here panics before the writer is stopped.
+        let (bad_read, written) = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    persist_tofu_pin(&pin, FP)?;
                 }
+                Ok::<_, std::io::Error>(())
             });
-            for _ in 0..2_000 {
-                persist_tofu_pin(&pin, FP).unwrap();
-            }
-            done.store(true, Ordering::Relaxed);
-            reader.join().unwrap();
+            let bad_read = (0..20_000)
+                .map(|_| std::fs::read_to_string(&pin))
+                .find(|seen| !matches!(seen, Ok(text) if text == FP));
+            stop.store(true, Ordering::Relaxed);
+            (bad_read, writer.join())
         });
+        written.unwrap().unwrap();
+        assert!(bad_read.is_none(), "unfinished pin: {bad_read:?}");
         let files = std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(files, 1, "temporary files must not be left behind");
+    }
+
+    #[test]
+    fn the_first_pin_wins_and_a_blank_one_is_filled_in() {
+        let dir = tempfile::tempdir().unwrap();
+        // The longest name most filesystems allow.
+        let pin = dir.path().join(format!("{}.pin", "a".repeat(251)));
+        let other = "cd".repeat(32);
+        std::fs::write(&pin, "").unwrap();
+        assert_eq!(persist_first_pin(&pin, FP).unwrap(), None);
+        assert_eq!(
+            persist_first_pin(&pin, &other).unwrap().as_deref(),
+            Some(FP)
+        );
+        assert_eq!(std::fs::read_to_string(&pin).unwrap(), FP);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -1039,10 +1116,7 @@ pub mod tokio_endpoint {
     /// Split out so the callers of [`pinned_cert_sha256`] and the verifier
     /// agree on what "pinned" means.
     fn read_pin_file(path: &std::path::Path) -> Option<String> {
-        std::fs::read_to_string(path)
-            .ok()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
+        super::read_pin(path).ok().flatten()
     }
 
     /// Remove the legacy pin for `sni` unless this process already did so,
@@ -1233,12 +1307,31 @@ pub mod tokio_endpoint {
         /// (the connection must be rejected).
         fn verify_or_pin(&self, cert: &CertificateDer<'_>) -> Result<(), String> {
             use super::{
-                decide_cert, persist_tofu_pin, tofu_fallback_reason, tofu_pin_written,
-                trusted_fp_fallback_reason, trusted_fp_pin_written, CertDecision, CertReject,
+                decide_cert, persist_first_pin, persist_tofu_pin, read_pin, tofu_fallback_reason,
+                tofu_pin_written, trusted_fp_fallback_reason, trusted_fp_pin_written, CertDecision,
+                CertReject,
             };
+            // One check at a time, so simultaneous first uses cannot each pin a
+            // different certificate.
+            static PIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _guard = PIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let fingerprint = Self::fingerprint(cert);
             let path = self.pin_path();
-            let pinned = read_pin_file(&path);
+            let (pinned, pin_error) = match read_pin(&path) {
+                Ok(pinned) => (pinned, None),
+                Err(e) => (None, Some(e)),
+            };
+            let pin_mismatch = |pinned: &str| {
+                format!(
+                    "QUIC certificate fingerprint for '{}' does not match the pinned value \
+                     (expected {}, got {}). This may indicate a MITM attack, or the server's \
+                     certificate was legitimately rotated (delete {} to reset the pin).",
+                    self.server_name,
+                    pinned,
+                    fingerprint,
+                    path.display()
+                )
+            };
 
             // SEC-9 (M5): the warning emitted on every non-NS-backed accept.
             // `reason` describes the trust state; `pin_written` is true ONLY
@@ -1296,7 +1389,8 @@ pub mod tokio_endpoint {
                     // An existing matching pin: no write is attempted at all.
                     true
                 } else {
-                    persist_tofu_pin(&path, &fingerprint).is_ok()
+                    // An unreadable pin is left alone.
+                    pin_error.is_none() && persist_tofu_pin(&path, &fingerprint).is_ok()
                 };
                 warn_tofu_fallback(
                     trusted_fp_fallback_reason(already_pinned, write_ok),
@@ -1319,7 +1413,21 @@ pub mod tokio_endpoint {
                     // reported once the write actually succeeded. Certificate
                     // acceptance is unchanged: a failed write still accepts.
                     let write_ok = if write_pin {
-                        persist_tofu_pin(&path, &fingerprint).is_ok()
+                        // `write_pin` means "no pin yet", which an unreadable
+                        // pin does not prove.
+                        if let Some(e) = pin_error {
+                            return Err(format!(
+                                "cannot read the pinned QUIC certificate for '{}' at {}: {e}",
+                                self.server_name,
+                                path.display()
+                            ));
+                        }
+                        match persist_first_pin(&path, &fingerprint) {
+                            Ok(Some(winner)) if winner != fingerprint => {
+                                return Err(pin_mismatch(&winner));
+                            }
+                            written => written.is_ok(),
+                        }
                     } else {
                         // Not writing a pin; nothing to confirm.
                         true
@@ -1348,15 +1456,9 @@ pub mod tokio_endpoint {
                     super::UNVERIFIED_MARKER,
                     self.server_name
                 )),
-                CertDecision::Reject(CertReject::LegacyPinMismatch { pinned }) => Err(format!(
-                    "QUIC certificate fingerprint for '{}' does not match the pinned value \
-                     (expected {}, got {}). This may indicate a MITM attack, or the server's \
-                     certificate was legitimately rotated (delete {} to reset the pin).",
-                    self.server_name,
-                    pinned,
-                    fingerprint,
-                    path.display()
-                )),
+                CertDecision::Reject(CertReject::LegacyPinMismatch { pinned }) => {
+                    Err(pin_mismatch(&pinned))
+                }
             }
         }
     }
@@ -2283,6 +2385,43 @@ pub mod tokio_endpoint {
             );
 
             let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn only_one_certificate_can_win_a_simultaneous_first_use() {
+            for _ in 0..50 {
+                let dir = tempfile::tempdir().unwrap();
+                let start = std::sync::Barrier::new(8);
+                let accepted: Vec<bool> = std::thread::scope(|scope| {
+                    let dials: Vec<_> = (0..8u8)
+                        .map(|n| {
+                            let (dir, start) = (dir.path().to_path_buf(), &start);
+                            scope.spawn(move || {
+                                let verifier = TofuCertVerifier::with_pin_dir("gw.example", dir);
+                                start.wait();
+                                verifier
+                                    .verify_or_pin(&CertificateDer::from(vec![n; 32]))
+                                    .is_ok()
+                            })
+                        })
+                        .collect();
+                    dials.into_iter().map(|d| d.join().unwrap()).collect()
+                });
+                assert_eq!(accepted.iter().filter(|ok| **ok).count(), 1);
+            }
+        }
+
+        #[test]
+        fn an_unreadable_pin_is_refused_and_kept() {
+            let dir = tempfile::tempdir().unwrap();
+            let verifier = TofuCertVerifier::with_pin_dir("gw.example", dir.path().to_path_buf());
+            // Not text, so reading it fails for every user, root included.
+            let unreadable = [0xFFu8, 0xFE, 0x00];
+            std::fs::write(verifier.pin_path(), unreadable).unwrap();
+            let cert = CertificateDer::from(vec![1u8; 32]);
+            let err = verifier.verify_or_pin(&cert).unwrap_err();
+            assert!(err.contains("cannot read"), "{err}");
+            assert_eq!(std::fs::read(verifier.pin_path()).unwrap(), unreadable);
         }
 
         #[test]

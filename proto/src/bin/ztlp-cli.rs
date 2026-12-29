@@ -7546,7 +7546,7 @@ async fn cmd_listen(
                     &admin_map,
                     &policy_snapshot,
                     &audience,
-                    ns_trust,
+                    ns_trust.clone(),
                     &crypto_suite_clone,
                 )
                 .await;
@@ -7556,20 +7556,79 @@ async fn cmd_listen(
                 ztlp_proto::http_injector::IdentityBundle::default()
             };
 
+            let stream_policy = policy_engine.clone();
+            let stream_ns_server = ns_server_owned.clone();
+            let stream_ns_trust = ns_trust.clone();
+            let stream_peer_identity = peer_identity.clone();
+            let stream_audience = audience.clone();
+            let stream_backend_host_map = backend_host_map_clone.clone();
+            let stream_backend_fallback = backend_addr.clone();
             tokio::spawn(async move {
+                let mut stream_num: u64 = 0;
                 loop {
                     if let Ok((mut q_send, mut q_recv)) = conn.accept_bi().await {
-                        // Use the freshly-resolved backend address (re-resolved
-                        // per tunnel above) so a replaced backend container's
-                        // new IP is picked up instead of the stale startup IP.
-                        let tcp = match tokio::net::TcpStream::connect(&backend_addr_resolved).await
+                        // Recheck current policy on subsequent streams of a
+                        // shared QUIC connection so a policy reload or group
+                        // revocation denies new streams immediately.
+                        if stream_num > 0 {
+                            let still_admitted =
+                                tokio::time::timeout(QUIC_ADMISSION_TIMEOUT, async {
+                                    let resolver = stream_ns_server.as_deref().map(|ns| {
+                                        UdpNsResolver::with_trust(ns, stream_ns_trust.clone())
+                                    });
+                                    let policy_snapshot = {
+                                        let engine_guard = stream_policy.read().await;
+                                        engine_guard.clone()
+                                    };
+                                    policy_snapshot
+                                        .authorize_peer(
+                                            &stream_peer_identity,
+                                            &stream_audience,
+                                            resolver
+                                                .as_ref()
+                                                .map(|r| r as &dyn ztlp_proto::policy::NsResolver),
+                                        )
+                                        .await
+                                })
+                                .await
+                                .unwrap_or(false);
+                            if !still_admitted {
+                                eprintln!(
+                                    "{} {} denied on new stream for service '{}'",
+                                    c_red("✗ POLICY DENIED:"),
+                                    stream_peer_identity,
+                                    stream_audience
+                                );
+                                conn.inner
+                                    .close(quinn::VarInt::from_u32(0x5a01), b"ztlp policy denied");
+                                return;
+                            }
+                        }
+                        stream_num = stream_num.saturating_add(1);
+
+                        // Re-resolve the backend hostname per stream so a
+                        // replaced Docker container's new IP is picked up even
+                        // on a long-lived shared QUIC connection.
+                        let stream_backend_addr = if let Some((host, port)) =
+                            stream_backend_host_map.get(&stream_audience).cloned()
                         {
+                            match tokio::net::lookup_host((host.as_str(), port)).await {
+                                Ok(mut iter) => iter
+                                    .next()
+                                    .map(|sa| sa.to_string())
+                                    .unwrap_or_else(|| stream_backend_fallback.clone()),
+                                Err(_) => stream_backend_fallback.clone(),
+                            }
+                        } else {
+                            backend_addr_resolved.clone()
+                        };
+                        let tcp = match tokio::net::TcpStream::connect(&stream_backend_addr).await {
                             Ok(s) => s,
                             Err(e) => {
                                 eprintln!(
                                     "{} backend connect to {} failed: {}",
                                     c_red("✗"),
-                                    backend_addr_resolved,
+                                    stream_backend_addr,
                                     e
                                 );
                                 return;

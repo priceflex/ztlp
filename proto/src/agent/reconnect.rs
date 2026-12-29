@@ -283,6 +283,18 @@ async fn send_chunks<S: FrameSend>(send: &mut S, bytes: &[u8]) -> Result<(), Str
     Ok(())
 }
 
+/// True only when `bytes` begins with a safe, idempotent HTTP method
+/// (`GET`, `HEAD`, `OPTIONS`, `TRACE`). Mutating HTTP methods (`POST`, `PUT`,
+/// `PATCH`, `DELETE`) and opaque TCP bytes are never replayed on silence
+/// because the gateway may already have processed them even when its return
+/// datagrams were lost.
+pub(crate) fn is_safe_to_replay(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"GET ")
+        || bytes.starts_with(b"HEAD ")
+        || bytes.starts_with(b"OPTIONS ")
+        || bytes.starts_with(b"TRACE ")
+}
+
 /// Carry the start of a client request on a REUSED shared connection.
 ///
 /// Client bytes are read, passed through `transform` (`None` = the client
@@ -335,6 +347,13 @@ where
     // 16 KiB at a time is plenty for a request head; the steady-state
     // pumps use their own larger buffer afterwards.
     let mut buf = vec![0u8; 16 * 1024];
+    // Decide replay safety from the raw client bytes before `transform` runs
+    // so header rewrites never obscure whether the request is idempotent.
+    let mut safe_to_replay: Option<bool> = if initial.is_empty() {
+        None
+    } else {
+        Some(is_safe_to_replay(initial))
+    };
     let mut pending: Vec<u8> = if initial.is_empty() {
         Vec::new()
     } else {
@@ -438,6 +457,11 @@ where
                     // The gateway is there; the backend is just slow.
                     break None;
                 }
+                if safe_to_replay != Some(true) {
+                    // Missing acknowledgments do not prove the gateway never
+                    // received the request; never replay non-idempotent traffic.
+                    break None;
+                }
                 break Some(Dead {
                     reason: format!("no answer within {:?}", cfg.window),
                     silent: true,
@@ -445,7 +469,12 @@ where
             }
             n = client.read(&mut buf), if !client_eof => {
                 match n {
-                    Ok(n) if n > 0 => pending = transform(Some(&buf[..n])),
+                    Ok(n) if n > 0 => {
+                        if safe_to_replay.is_none() {
+                            safe_to_replay = Some(is_safe_to_replay(&buf[..n]));
+                        }
+                        pending = transform(Some(&buf[..n]));
+                    }
                     _ => {
                         // Before anything was forwarded the client asked
                         // for nothing: the plain path ends here. After its
@@ -1693,5 +1722,36 @@ mod tests {
         let idle = u.idle_for(Instant::now()).unwrap();
         assert!(idle < Duration::from_secs(1), "{idle:?}");
         assert!(u.idle_for(Instant::now() + MOBILE_IDLE_CLOSE).unwrap() >= MOBILE_IDLE_CLOSE);
+    }
+
+    #[test]
+    fn only_safe_http_methods_are_replayable_on_silence() {
+        assert!(is_safe_to_replay(b"GET / HTTP/1.1\r\n"));
+        assert!(is_safe_to_replay(b"HEAD /up HTTP/1.1\r\n"));
+        assert!(is_safe_to_replay(b"OPTIONS /api HTTP/1.1\r\n"));
+        assert!(is_safe_to_replay(b"TRACE / HTTP/1.1\r\n"));
+        assert!(!is_safe_to_replay(b"POST /transfer HTTP/1.1\r\n"));
+        assert!(!is_safe_to_replay(b"PUT /item HTTP/1.1\r\n"));
+        assert!(!is_safe_to_replay(b"PATCH /item HTTP/1.1\r\n"));
+        assert!(!is_safe_to_replay(b"DELETE /item HTTP/1.1\r\n"));
+        assert!(!is_safe_to_replay(b"SSH-2.0-OpenSSH\r\n"));
+        assert!(!is_safe_to_replay(b""));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_non_idempotent_request_is_not_replayed() {
+        let (dead, mut dead_far) = leg("dead");
+        let (mut client, mut agent_side) = tokio::io::duplex(4096);
+        let post = b"POST /transfer HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nok";
+        client.write_all(post).await.unwrap();
+        let mut t = |c: Option<&[u8]>| c.map(|b| b.to_vec()).unwrap_or_default();
+        let h = first_exchange(&mut agent_side, &mut t, &[], dead, cfg(), |_| async {
+            panic!("must not redial/replay a POST on silence");
+        })
+        .await
+        .ok()
+        .unwrap();
+        assert!(!h.replayed);
+        assert_eq!(drain(&mut dead_far), post);
     }
 }

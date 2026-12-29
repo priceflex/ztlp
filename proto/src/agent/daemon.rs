@@ -145,6 +145,30 @@ fn tunnel_conn_cache() -> &'static super::conn_cache::ConnCache<TunnelKey, Conne
     CACHE.get_or_init(super::conn_cache::ConnCache::new)
 }
 
+/// Whether a cached shared tunnel for `ztlp_name` is still backed by a live,
+/// unexpired trust grant. Mirrors the strict cache-hit check in
+/// `connect_tunnel_fresh` so a connection established before a delegation
+/// expired cannot serve new streams afterward.
+fn cached_tunnel_grant_valid(ztlp_name: &str) -> bool {
+    match super::ns_trust::load_cached() {
+        Ok(store) => {
+            if !store.strict_for_configured(ztlp_name) {
+                return true;
+            }
+            if !grant_backing_store_is_live(&store, ztlp_name) {
+                return false;
+            }
+            cert_cache()
+                .read()
+                .ok()
+                .and_then(|g| g.get(&ztlp_name.to_ascii_lowercase()).cloned())
+                .map_or(false, |e| !cached_cert_expired(&e))
+        }
+        // A broken trust file must fail closed and force a fresh check.
+        Err(_) => false,
+    }
+}
+
 fn tunnel_is_open(t: &ConnectedTunnel) -> bool {
     t.conn.inner.close_reason().is_none()
 }
@@ -7047,7 +7071,7 @@ async fn connect_tunnel_opts(
         .get_or_dial(
             &tunnel_key(ztlp_name, port),
             |t| {
-                if !tunnel_is_open(t) {
+                if !tunnel_is_open(t) || !cached_tunnel_grant_valid(ztlp_name) {
                     return false;
                 }
                 // Marked as in use under the slot's lock, so the idle

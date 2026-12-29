@@ -194,8 +194,21 @@ fn forget_shared_tunnel(ztlp_name: &str, port: u16) {
 /// removed from the shared cache without closing it so healthy sibling streams
 /// finish undisturbed while the next request dials with fresh admission.
 fn is_policy_denied_stream_reset(reason: &str) -> bool {
-    reason.contains("stream reset by peer: error 23041")
-        || reason.contains("stopped by peer: code 23041")
+    const PATTERNS: [&str; 2] = [
+        "stream reset by peer: error 23041",
+        "sending stopped by peer: error 23041",
+    ];
+    PATTERNS.iter().any(|pat| {
+        let mut rest = reason;
+        while let Some(pos) = rest.find(pat) {
+            let after = &rest[pos + pat.len()..];
+            if !after.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                return true;
+            }
+            rest = after;
+        }
+        false
+    })
 }
 
 /// Evict `tunnel` from the shared cache without closing it, awaiting the slot
@@ -561,7 +574,16 @@ pub(crate) fn set_peer_cert(
     ztlp_name: &str,
     expect: &crate::quic_transport::CertExpectation,
 ) -> Option<u64> {
-    set_peer_cert_with_store(ztlp_name, expect, &super::ns_trust::load_cached().ok())
+    match super::ns_trust::load_cached() {
+        Ok(store) => set_peer_cert_with_store(ztlp_name, expect, &Some(store)),
+        // A broken trust-store read must never be treated as a non-expiring
+        // home grant on a shared connection; return `Some(0)` (expired) so
+        // cache reuse fails closed and forces fresh validation.
+        Err(_) => {
+            set_peer_cert_with_store(ztlp_name, expect, &None);
+            Some(0)
+        }
+    }
 }
 
 /// PR #205 fix #2: [`set_peer_cert`] with an explicit trust store (tests).

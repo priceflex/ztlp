@@ -129,6 +129,23 @@ where
         removed
     }
 
+    /// Like [`Self::invalidate_if`], but awaits the slot lock so eviction
+    /// cannot be silently skipped when another task is checking `is_open`.
+    pub async fn invalidate_if_async(&self, key: &K, pred: impl FnOnce(&C) -> bool) -> bool {
+        let slot = {
+            let slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+            slots.get(key).cloned()
+        };
+        let Some(slot) = slot else {
+            return false;
+        };
+        let mut guard = slot.lock().await;
+        match guard.as_ref() {
+            Some(c) if pred(c) => guard.take().is_some(),
+            _ => false,
+        }
+    }
+
     /// Remove and return every cached connection `pred` accepts. Slots
     /// that are mid-dial are left alone (their dial has not produced a
     /// connection yet).

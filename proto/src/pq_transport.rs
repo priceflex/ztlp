@@ -75,7 +75,14 @@ use ztlp_crypto::backend::DefaultBackend;
 use ztlp_crypto::engine::{Engine, InitiatorConfig, ResponderConfig};
 use ztlp_crypto::error::Result as CryptoResult;
 use ztlp_crypto::policy::Policy;
-use ztlp_crypto::suite::{SuiteId, SuiteRegistry};
+use ztlp_crypto::suite::SuiteRegistry;
+
+// PQ-8: the locked suite tests (`proto/tests/pq8_negotiated_crypto_suite.rs`)
+// reach the transport's suite enum through this module, so re-export it here
+// alongside the new named constants and the wire-name mapping. `SuiteId`
+// itself is re-exported under its own name (the tests import it as
+// `ztlp_proto::pq_transport::SuiteId`).
+pub use ztlp_crypto::suite::SuiteId;
 
 // ─── PqWire protocol constants ──────────────────────────────────────────────
 

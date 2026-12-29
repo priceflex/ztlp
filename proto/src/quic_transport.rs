@@ -465,40 +465,143 @@ fn persist_tofu_pin(path: &std::path::Path, fingerprint: &str) -> Result<(), std
     publish_pin(path, fingerprint, |tmp| std::fs::rename(tmp, path))
 }
 
+/// Outcome of [`persist_first_pin`].
+#[derive(Debug, PartialEq, Eq)]
+enum FirstPinOutcome {
+    /// We wrote the pin (first writer).
+    Written,
+    /// Another process or thread already published a complete pin.
+    Existing(String),
+    /// Could not open or write to the pin directory (best-effort persistence
+    /// failure: caller may still accept on first use, with `pin_written=false`).
+    WriteFailed,
+    /// Lock contention timed out or re-reading the pin under the lock failed.
+    /// Caller MUST refuse the certificate (fail closed) because a competing
+    /// winner may already exist.
+    Unverifiable(String),
+}
+
+#[derive(Debug)]
+enum PinLockError {
+    Contended,
+    OpenFailed(std::io::Error),
+}
+
+/// Cross-process exclusive lock on `<pin_dir>/.pin.lock`.
+/// Self-contained on Unix (`libc::flock`) so `ios-sync` / iOS builds compile
+/// without `identity_store`.
+struct PinFileLock {
+    #[cfg(unix)]
+    file: std::fs::File,
+    #[cfg(all(windows, not(feature = "ios-sync")))]
+    _inner: crate::identity_store::IdentityFileLock,
+}
+
+impl PinFileLock {
+    fn try_acquire(path: &std::path::Path) -> Result<Self, PinLockError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .map_err(PinLockError::OpenFailed)?;
+            #[allow(unsafe_code)]
+            let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if ret != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || matches!(err.raw_os_error(), Some(libc::EWOULDBLOCK | libc::EAGAIN))
+                {
+                    return Err(PinLockError::Contended);
+                }
+                return Err(PinLockError::OpenFailed(err));
+            }
+            Ok(Self { file })
+        }
+        #[cfg(all(windows, not(feature = "ios-sync")))]
+        {
+            match crate::identity_store::IdentityFileLock::acquire(path) {
+                Ok(inner) => Ok(Self { _inner: inner }),
+                Err(crate::error::IdentityError::InvalidKey(_)) => Err(PinLockError::Contended),
+                Err(crate::error::IdentityError::Io(e)) => Err(PinLockError::OpenFailed(e)),
+                Err(e) => Err(PinLockError::OpenFailed(std::io::Error::other(
+                    e.to_string(),
+                ))),
+            }
+        }
+        #[cfg(not(any(unix, all(windows, not(feature = "ios-sync")))))]
+        {
+            let _ = path;
+            Ok(Self {})
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PinFileLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 /// Like [`persist_tofu_pin`], but never replaces a pin another process wrote
-/// first: returns that pin instead. A blank file is filled in.
-///
-/// Serialized across processes via a fixed-name `.pin.lock` file in the pin
-/// directory so blank-pin recovery and filesystems without hard links preserve
-/// the single-winner guarantee without risking `ENAMETOOLONG` on long pin names.
-fn persist_first_pin(
+/// first: returns [`FirstPinOutcome::Existing`] instead. A blank file is filled
+/// in. Serialized across processes via `<pin_dir>/.pin.lock`.
+fn persist_first_pin(path: &std::path::Path, fingerprint: &str) -> FirstPinOutcome {
+    persist_first_pin_with_timeout(path, fingerprint, std::time::Duration::from_secs(2))
+}
+
+fn persist_first_pin_with_timeout(
     path: &std::path::Path,
     fingerprint: &str,
-) -> Result<Option<String>, std::io::Error> {
+    timeout: std::time::Duration,
+) -> FirstPinOutcome {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        if std::fs::create_dir_all(parent).is_err() {
+            return FirstPinOutcome::WriteFailed;
+        }
     }
     let lock_path = path.with_file_name(".pin.lock");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + timeout;
     let _lock = loop {
-        match crate::identity_store::IdentityFileLock::acquire(&lock_path) {
+        match PinFileLock::try_acquire(&lock_path) {
             Ok(lock) => break lock,
-            Err(_) if std::time::Instant::now() < deadline => {
+            Err(PinLockError::Contended) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            Err(e) => {
-                return Err(std::io::Error::other(format!(
-                    "could not acquire pin lock {}: {e}",
+            Err(PinLockError::Contended) => {
+                return FirstPinOutcome::Unverifiable(format!(
+                    "timed out waiting for pin lock {}",
                     lock_path.display()
-                )));
+                ));
+            }
+            Err(PinLockError::OpenFailed(_)) => {
+                return FirstPinOutcome::WriteFailed;
             }
         }
     };
-    if let Some(existing) = read_pin(path)? {
-        return Ok(Some(existing));
+    match read_pin(path) {
+        Ok(Some(existing)) => return FirstPinOutcome::Existing(existing),
+        Ok(None) => {}
+        Err(e) => {
+            return FirstPinOutcome::Unverifiable(format!(
+                "cannot read pin {} under lock: {e}",
+                path.display()
+            ));
+        }
     }
-    publish_pin(path, fingerprint, |tmp| std::fs::rename(tmp, path))?;
-    Ok(None)
+    match publish_pin(path, fingerprint, |tmp| std::fs::rename(tmp, path)) {
+        Ok(()) => FirstPinOutcome::Written,
+        Err(_) => FirstPinOutcome::WriteFailed,
+    }
 }
 
 /// Write a complete pin to a temporary file and let `publish` put it at `path`.
@@ -813,10 +916,10 @@ mod decide_cert_tests {
         let pin = dir.path().join(format!("{}.pin", "a".repeat(251)));
         let other = "cd".repeat(32);
         std::fs::write(&pin, "").unwrap();
-        assert_eq!(persist_first_pin(&pin, FP).unwrap(), None);
+        assert_eq!(persist_first_pin(&pin, FP), FirstPinOutcome::Written);
         assert_eq!(
-            persist_first_pin(&pin, &other).unwrap().as_deref(),
-            Some(FP)
+            persist_first_pin(&pin, &other),
+            FirstPinOutcome::Existing(FP.to_string())
         );
         assert_eq!(std::fs::read_to_string(&pin).unwrap(), FP);
         let leftover_tmp = std::fs::read_dir(dir.path())
@@ -824,6 +927,53 @@ mod decide_cert_tests {
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
         assert!(!leftover_tmp, "temporary files must not be left behind");
+    }
+
+    #[test]
+    fn pin_file_lock_serializes_direct_publishers_and_fails_closed_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = dir.path().join("gw.pin");
+        let lock_path = dir.path().join(".pin.lock");
+
+        // Holding .pin.lock causes a contending publisher to time out and
+        // return Unverifiable (never WriteFailed).
+        let held = PinFileLock::try_acquire(&lock_path).unwrap();
+        let timed_out =
+            persist_first_pin_with_timeout(&pin, FP, std::time::Duration::from_millis(30));
+        assert!(
+            matches!(timed_out, FirstPinOutcome::Unverifiable(_)),
+            "expected Unverifiable on lock timeout, got {timed_out:?}"
+        );
+        drop(held);
+
+        // Eight direct concurrent publishers (bypassing PIN_LOCK) contend on
+        // .pin.lock: exactly one writes, the other seven see that exact winner.
+        let start = std::sync::Barrier::new(8);
+        let outcomes: Vec<FirstPinOutcome> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..8u8)
+                .map(|n| {
+                    let pin = pin.clone();
+                    let start = &start;
+                    scope.spawn(move || {
+                        let fp = format!("{n:02x}").repeat(32);
+                        start.wait();
+                        persist_first_pin(&pin, &fp)
+                    })
+                })
+                .collect();
+            jobs.into_iter().map(|j| j.join().unwrap()).collect()
+        });
+        let written = outcomes
+            .iter()
+            .filter(|o| matches!(o, FirstPinOutcome::Written))
+            .count();
+        assert_eq!(written, 1, "exactly one publisher must win: {outcomes:?}");
+        let on_disk = std::fs::read_to_string(&pin).unwrap();
+        for o in &outcomes {
+            if let FirstPinOutcome::Existing(w) = o {
+                assert_eq!(w, &on_disk);
+            }
+        }
     }
 
     #[test]
@@ -1316,7 +1466,7 @@ pub mod tokio_endpoint {
             use super::{
                 decide_cert, persist_first_pin, persist_tofu_pin, read_pin, tofu_fallback_reason,
                 tofu_pin_written, trusted_fp_fallback_reason, trusted_fp_pin_written, CertDecision,
-                CertReject,
+                CertReject, FirstPinOutcome,
             };
             // One check at a time, so simultaneous first uses cannot each pin a
             // different certificate.
@@ -1430,14 +1580,21 @@ pub mod tokio_endpoint {
                             ));
                         }
                         match persist_first_pin(&path, &fingerprint) {
-                            Ok(Some(winner)) if winner != fingerprint => {
+                            FirstPinOutcome::Existing(winner) if winner != fingerprint => {
                                 return Err(pin_mismatch(&winner));
                             }
                             // Another process already published the same pin;
                             // this connection did not write it.
-                            Ok(Some(_)) => (false, true),
-                            Ok(None) => (true, true),
-                            Err(_) => (true, false),
+                            FirstPinOutcome::Existing(_) => (false, true),
+                            FirstPinOutcome::Written => (true, true),
+                            FirstPinOutcome::WriteFailed => (true, false),
+                            FirstPinOutcome::Unverifiable(why) => {
+                                return Err(format!(
+                                    "cannot verify the pinned QUIC certificate for '{}' at {}: {why}",
+                                    self.server_name,
+                                    path.display()
+                                ));
+                            }
                         }
                     } else {
                         // Not writing a pin; nothing to confirm.

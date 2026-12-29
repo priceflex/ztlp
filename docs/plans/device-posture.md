@@ -427,11 +427,12 @@ older healthy report is always rejected (`posture_seq <= stored_seq`).
 Freshness bounds **both** scan age (`server_now - checked_at <= posture_max_age_secs`)
 and receipt age (`server_now - server_received_at <= posture_max_age_secs`)
 so an old scan arriving late cannot be marked fresh for another 24h. On an
-admin posture reset (if an agent's local counter is wiped), NS records
-`reset_at = server_now` (and keeps a `min_checked_at = reset_at` watermark)
-rather than discarding replay protection — only reports with
-`checked_at > reset_at` are accepted after a reset, preventing previously
-captured signed reports from being replayed. POS-3 must add a golden test
+On an admin posture reset (if an agent's local counter is wiped), NS records
+`reset_at = server_now` and enforces `checked_at > reset_at + 300s` (or
+bumps a per-device `posture_epoch` returned on next check-in/policy pull
+that the agent includes in the signed posture payload) — exceeding the
+300s future-skew window guarantees no pre-reset signed report can ever be
+replayed after a reset. POS-3 must add a golden test
 that submits healthy (`seq=1`) → failed (`seq=2`) → replayed-healthy (`seq=1`)
 and asserts the stored posture stays failed. Sanitization reuses the existing
 `sanitize_header_value` (CR/LF/NUL rejection) that `X-ZTLP-Crypto-Suite`

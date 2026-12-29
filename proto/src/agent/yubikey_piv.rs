@@ -277,9 +277,9 @@ impl<T: PivTransport> YubiKeyPivDriver<T> {
     }
 
     /// ATTEST: get attestation certificate for slot (X.509 DER)
+    /// Per Yubico PIV spec: CLA=0x00, INS=0xF9, P1=0x00, P2=<slot>
     pub fn attest_slot(&mut self, slot: PivSlot) -> Result<Vec<u8>, PivError> {
-        // ATTEST APDU: 00 F9 <slot> 00
-        let apdu = vec![0x00, 0xF9, slot as u8, 0x00];
+        let apdu = vec![0x00, 0xF9, 0x00, slot as u8];
         self.transmit_chained(&apdu)
     }
 
@@ -289,7 +289,7 @@ impl<T: PivTransport> YubiKeyPivDriver<T> {
         let apdu = vec![0x00, 0xCB, 0x3F, 0xFF, 0x05, 0x5C, 0x03, 0x5F, 0xFF, 0x01];
         let resp = self.transmit_chained(&apdu)?;
 
-        // Parse BER-TLV: 53 <len> 70 <der_len> <der_cert>
+        // Parse BER-TLV: 53 <outer_len> 70 <der_len> <der_cert>
         if resp.len() < 2 || resp[0] != 0x53 {
             return Err(PivError::InvalidResponse(
                 "F9 cert response missing 0x53 tag".to_string(),
@@ -298,27 +298,36 @@ impl<T: PivTransport> YubiKeyPivDriver<T> {
 
         let mut idx = 1;
         let outer_len = parse_ber_length(&resp, &mut idx)?;
-        if resp.len() < idx + outer_len {
+        let outer_end = idx
+            .checked_add(outer_len)
+            .ok_or_else(|| PivError::InvalidResponse("F9 outer TLV length overflow".to_string()))?;
+        if resp.len() < outer_end {
             return Err(PivError::InvalidResponse(
                 "F9 cert outer TLV length mismatch".to_string(),
             ));
         }
+        // Strictly bound inner TLV parsing to the declared 0x53 value slice.
+        let outer = &resp[idx..outer_end];
 
-        if idx >= resp.len() || resp[idx] != 0x70 {
+        let mut inner_idx = 0;
+        if outer.is_empty() || outer[inner_idx] != 0x70 {
             return Err(PivError::InvalidResponse(
                 "F9 cert missing inner 0x70 tag".to_string(),
             ));
         }
-        idx += 1;
+        inner_idx += 1;
 
-        let inner_len = parse_ber_length(&resp, &mut idx)?;
-        if resp.len() < idx + inner_len {
+        let inner_len = parse_ber_length(outer, &mut inner_idx)?;
+        let inner_end = inner_idx
+            .checked_add(inner_len)
+            .ok_or_else(|| PivError::InvalidResponse("F9 inner TLV length overflow".to_string()))?;
+        if outer.len() < inner_end {
             return Err(PivError::InvalidResponse(
-                "F9 cert inner TLV length mismatch".to_string(),
+                "F9 cert inner TLV exceeds outer 0x53 value bounds".to_string(),
             ));
         }
 
-        Ok(resp[idx..idx + inner_len].to_vec())
+        Ok(outer[inner_idx..inner_end].to_vec())
     }
 
     /// GENERAL AUTHENTICATE: sign 32-byte digest with P-256 key in slot
@@ -462,8 +471,9 @@ mod tests {
         struct MockTransport;
         impl PivTransport for MockTransport {
             fn transmit(&mut self, _apdu: &[u8]) -> Result<Vec<u8>, PivError> {
-                // Response: 53 81 C5 70 82 01 22 <der_cert> 90 00
-                let mut resp = vec![0x53, 0x81, 0xC5, 0x70, 0x82, 0x01, 0x22];
+                // Inner 0x70 TLV: 1 (tag) + 3 (82 01 22) + 290 (cert) = 294 = 0x0126 bytes
+                // Outer 0x53 TLV: 53 82 01 26 <294 bytes> 90 00
+                let mut resp = vec![0x53, 0x82, 0x01, 0x26, 0x70, 0x82, 0x01, 0x22];
                 resp.extend_from_slice(&[0x30; 290]); // dummy cert
                 resp.extend_from_slice(&[0x90, 0x00]); // success status
                 Ok(resp)
@@ -472,6 +482,23 @@ mod tests {
 
         let mut drv = YubiKeyPivDriver::new(MockTransport);
         let cert = drv.get_f9_attestation_cert().expect("F9 cert");
+        assert_eq!(cert.len(), 290);
+
+        // Overrun: outer 0x53 declares 197 bytes (0xC5), inner 0x70 claims 290 bytes -> MUST reject!
+        struct OverrunTransport;
+        impl PivTransport for OverrunTransport {
+            fn transmit(&mut self, _apdu: &[u8]) -> Result<Vec<u8>, PivError> {
+                let mut resp = vec![0x53, 0x81, 0xC5, 0x70, 0x82, 0x01, 0x22];
+                resp.extend_from_slice(&[0x30; 290]);
+                resp.extend_from_slice(&[0x90, 0x00]);
+                Ok(resp)
+            }
+        }
+        let mut drv_bad = YubiKeyPivDriver::new(OverrunTransport);
+        assert!(matches!(
+            drv_bad.get_f9_attestation_cert(),
+            Err(PivError::InvalidResponse(_))
+        ));
         assert_eq!(cert.len(), 290);
     }
 

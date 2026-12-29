@@ -85,8 +85,8 @@ fn attest_handles_sw_61xx_get_response_chaining() {
     resp2.extend_from_slice(&[0x90, 0x00]);
 
     let transport = MockPivTransport::new(vec![
-        // ATTEST slot 9c: 00 F9 00 9C (P1=0x00, P2=slot)
-        (vec![0x00, 0xF9, 0x00, 0x9C], resp1),
+        // ATTEST slot 9c per Yubico PIV spec: 00 F9 9C 00 (P1=slot, P2=0x00)
+        (vec![0x00, 0xF9, 0x9C, 0x00], resp1),
         // GET RESPONSE: 00 C0 00 00 <len>
         (vec![0x00, 0xC0, 0x00, 0x00, part2.len() as u8], resp2),
     ]);

@@ -210,8 +210,33 @@ impl<T: PivTransport> YubiKeyPivDriver<T> {
         Ok(())
     }
 
-    /// GENERATE P-256 key in specified slot with PIN/touch policies
-    /// Returns 65-byte uncompressed SEC1 point (0x04 || X || Y)
+    /// GENERAL AUTHENTICATE for management key (slot 0x9B).
+    ///
+    /// Callers generating keys on a YubiKey with default PIV policy must
+    /// authenticate the management key (3DES `0x03`, AES-192 `0x0A`, or
+    /// AES-256 `0x0C`) using this step before calling [`Self::generate_p256_key`].
+    pub fn send_management_auth_apdu(
+        &mut self,
+        algorithm: u8,
+        tlv_7c_payload: &[u8],
+    ) -> Result<Vec<u8>, PivError> {
+        if tlv_7c_payload.len() > 255 {
+            return Err(PivError::InvalidResponse(
+                "management auth payload exceeds short APDU Lc".to_string(),
+            ));
+        }
+        let mut apdu = Vec::with_capacity(5 + tlv_7c_payload.len());
+        apdu.extend_from_slice(&[0x00, 0x87, algorithm, 0x9B, tlv_7c_payload.len() as u8]);
+        apdu.extend_from_slice(tlv_7c_payload);
+        self.transmit_chained(&apdu)
+    }
+
+    /// GENERATE P-256 key in specified slot with PIN/touch policies.
+    ///
+    /// Precondition: caller must have authenticated the PIV management key
+    /// (slot `0x9B`, e.g. via [`Self::send_management_auth_apdu`]) after
+    /// `SELECT PIV`; `VERIFY PIN` alone does not satisfy management-key policy.
+    /// Returns 65-byte uncompressed SEC1 point (0x04 || X || Y).
     pub fn generate_p256_key(
         &mut self,
         slot: PivSlot,
@@ -220,17 +245,17 @@ impl<T: PivTransport> YubiKeyPivDriver<T> {
     ) -> Result<Vec<u8>, PivError> {
         // Generate P-256 key APDU:
         // 00 47 00 <slot> 0B AC 09 80 01 11 AA 01 <pin> AB 01 <touch>
-        let mut apdu = vec![
+        let apdu = vec![
             0x00,
             0x47,
             0x00,
             slot as u8,
             0x0B, // Lc
             0xAC,
-            0x09, // curve OID P-256
+            0x09, // algorithm template
             0x80,
             0x01,
-            0x11, // public key format: uncompressed
+            0x11, // ECC P-256
             0xAA,
             0x01,
             pin_policy as u8,
@@ -241,28 +266,44 @@ impl<T: PivTransport> YubiKeyPivDriver<T> {
 
         let resp = self.transmit_chained(&apdu)?;
 
-        // Parse BER-TLV: 7F 49 <len> 86 <key_len> <key_bytes>
-        // Expected: 7F 49 43 86 41 04 <32B X> <32B Y>
-        if resp.len() < 5 {
-            return Err(PivError::InvalidResponse(
-                "key generation response too short".to_string(),
-            ));
-        }
-
-        if resp[0] != 0x7F || resp[1] != 0x49 || resp[3] != 0x86 {
+        // Parse BER-TLV: 7F 49 <outer_len> 86 <key_len> <65B uncompressed SEC1 point>
+        if resp.len() < 3 || resp[0] != 0x7F || resp[1] != 0x49 {
             return Err(PivError::InvalidResponse(
                 "unexpected TLV structure in key generation response".to_string(),
             ));
         }
 
-        let key_start = 5;
-        if resp.len() < key_start + 65 {
+        let mut idx = 2;
+        let outer_len = parse_ber_length(&resp, &mut idx)?;
+        let outer_end = idx
+            .checked_add(outer_len)
+            .ok_or_else(|| PivError::InvalidResponse("key outer TLV overflow".to_string()))?;
+        if resp.len() < outer_end {
             return Err(PivError::InvalidResponse(
-                "public key data too short".to_string(),
+                "key generation outer TLV length mismatch".to_string(),
+            ));
+        }
+        let outer = &resp[idx..outer_end];
+
+        let mut inner_idx = 0;
+        if outer.is_empty() || outer[inner_idx] != 0x86 {
+            return Err(PivError::InvalidResponse(
+                "key generation response missing 0x86 tag inside 0x7F49".to_string(),
+            ));
+        }
+        inner_idx += 1;
+
+        let key_len = parse_ber_length(outer, &mut inner_idx)?;
+        let key_end = inner_idx
+            .checked_add(key_len)
+            .ok_or_else(|| PivError::InvalidResponse("key inner TLV overflow".to_string()))?;
+        if outer.len() < key_end || key_len != 65 {
+            return Err(PivError::InvalidResponse(
+                "public key TLV length invalid or exceeds outer 0x7F49 bounds".to_string(),
             ));
         }
 
-        let point = &resp[key_start..key_start + 65];
+        let point = &outer[inner_idx..key_end];
         if point[0] != 0x04 {
             return Err(PivError::InvalidResponse(
                 "public key not in uncompressed format".to_string(),
@@ -276,10 +317,11 @@ impl<T: PivTransport> YubiKeyPivDriver<T> {
         Ok(point.to_vec())
     }
 
-    /// ATTEST: get attestation certificate for slot (X.509 DER)
-    /// Per Yubico PIV spec: CLA=0x00, INS=0xF9, P1=0x00, P2=<slot>
+    /// ATTEST: get attestation certificate for slot (X.509 DER).
+    /// Per Yubico PIV spec (docs.yubico.com/yesdk/users-manual/application-piv/apdu/attest.html):
+    /// CLA=0x00, INS=0xF9, P1=<slot>, P2=0x00 (e.g. `00 F9 9C 00`).
     pub fn attest_slot(&mut self, slot: PivSlot) -> Result<Vec<u8>, PivError> {
-        let apdu = vec![0x00, 0xF9, 0x00, slot as u8];
+        let apdu = vec![0x00, 0xF9, slot as u8, 0x00];
         self.transmit_chained(&apdu)
     }
 
@@ -349,36 +391,45 @@ impl<T: PivTransport> YubiKeyPivDriver<T> {
 
         let resp = self.transmit_chained(&apdu)?;
 
-        // Parse BER-TLV: 7C <len> 82 <sig_len> <der_sig>
-        if resp.len() < 3 || resp[0] != 0x7C || resp[2] != 0x82 {
+        // Parse BER-TLV: 7C <outer_len> 82 <sig_len> <der_sig>
+        if resp.len() < 2 || resp[0] != 0x7C {
             return Err(PivError::InvalidResponse(
-                "signature response missing expected TLV tags".to_string(),
+                "signature response missing 0x7C tag".to_string(),
             ));
         }
 
         let mut idx = 1;
         let outer_len = parse_ber_length(&resp, &mut idx)?;
-        if resp.len() < idx + outer_len {
+        let outer_end = idx
+            .checked_add(outer_len)
+            .ok_or_else(|| PivError::InvalidResponse("signature outer TLV overflow".to_string()))?;
+        if resp.len() < outer_end {
             return Err(PivError::InvalidResponse(
                 "signature outer TLV length mismatch".to_string(),
             ));
         }
+        // Strictly bound inner 0x82 TLV parsing to the declared 0x7C value slice.
+        let outer = &resp[idx..outer_end];
 
-        if resp[idx] != 0x82 {
+        let mut inner_idx = 0;
+        if outer.is_empty() || outer[inner_idx] != 0x82 {
             return Err(PivError::InvalidResponse(
-                "signature missing 0x82 tag".to_string(),
+                "signature missing 0x82 tag inside 0x7C".to_string(),
             ));
         }
-        idx += 1;
+        inner_idx += 1;
 
-        let sig_len = parse_ber_length(&resp, &mut idx)?;
-        if resp.len() < idx + sig_len {
+        let sig_len = parse_ber_length(outer, &mut inner_idx)?;
+        let sig_end = inner_idx
+            .checked_add(sig_len)
+            .ok_or_else(|| PivError::InvalidResponse("signature inner TLV overflow".to_string()))?;
+        if outer.len() < sig_end {
             return Err(PivError::InvalidResponse(
-                "signature data length mismatch".to_string(),
+                "signature data exceeds outer 0x7C value bounds".to_string(),
             ));
         }
 
-        let der_sig = &resp[idx..idx + sig_len];
+        let der_sig = &outer[inner_idx..sig_end];
         der_ecdsa_to_raw_rs(der_sig)
     }
 }

@@ -1807,4 +1807,109 @@ mod tests {
             "software Ed25519 self-signed proof must NEVER upgrade to hardware-presence: {forged_str}"
         );
     }
+
+    #[tokio::test]
+    async fn forward_http_with_presence_retry_replays_post_body_once_on_428() {
+        use super::super::hardware_key::{
+            HardwareKeyError, KeyAssurance, MockHardwareKeyHandle, PresenceCache, PresenceCallback,
+            PresenceChallenge, PresenceRetryHandler,
+        };
+        use crate::quic_transport::noise_stream::{read_ztlp_frame, write_ztlp_frame};
+        use crate::quic_transport::tokio_endpoint::{QuicClientEndpoint, QuicEndpoint};
+        use crate::quic_transport::QuicEndpointConfig;
+
+        struct ApprovePresence;
+        impl PresenceCallback for ApprovePresence {
+            fn request_presence(&self, _c: &PresenceChallenge) -> Result<(), HardwareKeyError> {
+                Ok(())
+            }
+        }
+
+        let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = std_sock.local_addr().unwrap();
+        let server =
+            QuicEndpoint::bind_with_socket(QuicEndpointConfig::default(), std_sock).unwrap();
+
+        let body = br#"{"action":"approve","id":42}"#;
+        let mut initial_req = format!(
+            "POST /level/3 HTTP/1.1\r\nHost: whoami.example.ztlp\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        initial_req.extend_from_slice(body);
+
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let expected_body = body.to_vec();
+        let server_task = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+
+            // Attempt 1: initial POST with exact body and no attestation yet.
+            let req1 = read_ztlp_frame(&mut recv).await.unwrap();
+            assert!(req1.starts_with(b"POST /level/3 HTTP/1.1\r\n"));
+            assert!(req1.ends_with(&expected_body));
+            assert!(!String::from_utf8_lossy(&req1).contains("X-ZTLP-Presence-Attestation:"));
+
+            // Respond with HTTP 428 presence challenge.
+            let resp_428 = b"HTTP/1.1 428 Precondition Required\r\n\
+                Content-Length: 0\r\n\
+                X-ZTLP-Presence-Required: level=3; reason=presence_required\r\n\r\n";
+            write_ztlp_frame(&mut send, resp_428).await.unwrap();
+
+            // Attempt 2: ONE retry carrying exact same POST body + attestation header.
+            let req2 = read_ztlp_frame(&mut recv).await.unwrap();
+            assert!(req2.starts_with(b"POST /level/3 HTTP/1.1\r\n"));
+            assert!(
+                req2.ends_with(&expected_body),
+                "retry request must preserve exact POST body bytes"
+            );
+            assert!(
+                String::from_utf8_lossy(&req2).contains("X-ZTLP-Presence-Attestation: "),
+                "retry request must attach X-ZTLP-Presence-Attestation header"
+            );
+
+            let resp_200 = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+            write_ztlp_frame(&mut send, resp_200).await.unwrap();
+            let _ = done_rx.await;
+            let _ = send.finish();
+        });
+
+        let client = QuicClientEndpoint::new(QuicEndpointConfig::default())
+            .await
+            .unwrap();
+        let conn = client.connect_peer(addr, "localhost").await.unwrap();
+        let (q_send, q_recv) = conn.open_bi().await.unwrap();
+
+        let handler = Arc::new(PresenceRetryHandler::with_fallback_service(
+            Arc::new(PresenceCache::new()),
+            Arc::new(MockHardwareKeyHandle::new(0x42, KeyAssurance::Tpm, true)),
+            Arc::new(ApprovePresence),
+            "whoami.example.ztlp",
+        ));
+        let (client_read, client_write) = tokio::io::duplex(1024);
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            forward_http_with_presence_retry(
+                client_read,
+                client_write,
+                q_send,
+                q_recv,
+                &initial_req,
+                handler,
+                "whoami.example.ztlp".to_string(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(
+            result.first_response.starts_with(b"HTTP/1.1 200 OK\r\n"),
+            "caller must receive retried 200 OK, got: {:?}",
+            String::from_utf8_lossy(&result.first_response)
+        );
+        let _ = done_tx.send(());
+        server_task.await.unwrap();
+    }
 }

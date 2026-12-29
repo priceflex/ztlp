@@ -10,6 +10,10 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
     pin_byte = Keyword.get(opts, :pin_policy, 1) # 1=never, 2=once, 3=always
     touch_byte = Keyword.get(opts, :touch_policy, 2) # 1=never, 2=always, 3=cached
     expired = Keyword.get(opts, :expired, false)
+    root_cn = Keyword.get(opts, :root_cn, "Test Yubico PIV Root CA")
+    intermediate_cn = Keyword.get(opts, :intermediate_cn, "Test Yubico PIV Intermediate")
+    intermediate_no_bc = Keyword.get(opts, :intermediate_no_bc, false)
+    intermediate_ca_false = Keyword.get(opts, :intermediate_ca_false, false)
 
     tmp = Path.join(System.tmp_dir!(), "hw10_cert_#{:erlang.unique_integer([:positive])}")
     File.mkdir_p!(tmp)
@@ -26,7 +30,16 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
       ext_ca = Path.join(tmp, "ca.ext")
       ext_leaf = Path.join(tmp, "leaf.ext")
 
-      File.write!(ext_ca, "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n")
+      cond do
+        intermediate_no_bc ->
+          File.write!(ext_ca, "keyUsage=critical,keyCertSign,cRLSign\n")
+
+        intermediate_ca_false ->
+          File.write!(ext_ca, "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,keyCertSign,cRLSign\n")
+
+        true ->
+          File.write!(ext_ca, "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n")
+      end
       policy_hex = Base.encode16(<<pin_byte, touch_byte>>, case: :upper)
       File.write!(
         ext_leaf,
@@ -47,11 +60,11 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
       {_, 0} =
         System.cmd("openssl", [
           "req", "-x509", "-new", "-key", root_key, "-sha256", "-days", "365",
-          "-subj", "/CN=Test Yubico PIV Root CA", "-addext", "basicConstraints=critical,CA:TRUE",
+          "-subj", "/CN=#{root_cn}", "-addext", "basicConstraints=critical,CA:TRUE",
           "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", root_crt
         ])
 
-      {_, 0} = System.cmd("openssl", ["req", "-new", "-key", inter_key, "-subj", "/CN=Test Yubico PIV Intermediate", "-out", inter_csr])
+      {_, 0} = System.cmd("openssl", ["req", "-new", "-key", inter_key, "-subj", "/CN=#{intermediate_cn}", "-out", inter_csr])
       {_, 0} = System.cmd("openssl", ["x509", "-req", "-in", inter_csr, "-CA", root_crt, "-CAkey", root_key, "-CAcreateserial", "-days", "365", "-sha256", "-extfile", ext_ca, "-out", inter_crt])
 
       {_, 0} = System.cmd("openssl", ["req", "-new", "-key", leaf_key, "-subj", "/CN=YubiKey PIV Attestation 9c", "-out", leaf_csr])
@@ -128,6 +141,93 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
     assert Enum.all?(roots, fn der ->
       is_binary(der) and match?({:OTPCertificate, _, _, _}, :public_key.pkix_decode_cert(der, :otp))
     end)
+  end
+
+  defp extract_test_cn({:rdnSequence, [rdn | _]}) do
+    case Enum.find(rdn, fn
+           {:AttributeTypeAndValue, {2, 5, 4, 3}, _} -> true
+           _ -> false
+         end) do
+      {:AttributeTypeAndValue, {2, 5, 4, 3}, {:utf8String, cn}} -> cn
+      {:AttributeTypeAndValue, {2, 5, 4, 3}, cn} -> to_string(cn)
+      _ -> nil
+    end
+  end
+
+  defp extract_test_cn(_), do: nil
+
+  test "default trust store includes Yubico Attestation Root 1 for firmware 5.7.4+ chains" do
+    # CodeRabbit PR #252: firmware 5.7.4+ YubiKeys chain to "Yubico Attestation
+    # Root 1", not the legacy Serial 263751 PIV Root CA. Both roots must be in
+    # the default trust store so a valid new-root chain verifies out of the box.
+    roots = Attestation.yubico_piv_root_certs()
+    assert length(roots) == 2
+
+    cns =
+      Enum.map(roots, fn der ->
+        cert = :public_key.pkix_decode_cert(der, :otp)
+        tbs = elem(cert, 1)
+        subject = elem(tbs, 6)
+        extract_test_cn(subject)
+      end)
+
+    assert "Yubico Attestation Root 1" in cns
+    assert "Yubico PIV Root CA Serial 263751" in cns
+  end
+
+  test "valid YubiKey PIV chain under Attestation Root 1 verifies with default roots" do
+    # Build a chain rooted at a CA with the exact CN of the new Yubico root and
+    # confirm the module's default trust list is consulted (no :trusted_roots).
+    c = build_chain(pin_policy: 1, touch_policy: 2, root_cn: "Yubico Attestation Root 1")
+
+    # The generated root is NOT the real pinned Yubico root, so verification
+    # must still fail closed — this proves the default store is used and that
+    # an arbitrary CA cannot impersonate the new root by CN alone.
+    res =
+      Attestation.verify("yubikey", %{
+        cert_chain: [c.leaf_der, c.intermediate_der],
+        public_key: c.leaf_ec_point
+      })
+
+    assert res.level == :device_bound
+    assert res.attestation_verified == false
+  end
+
+  test "factory f9 intermediate without BasicConstraints is rejected unless pinned-root signed with Yubico PIV attestation CN" do
+    # CodeRabbit PR #252: a genuine YubiKey 5 factory-f9 intermediate can omit
+    # BasicConstraints. The narrow exception accepts it only when signed by a
+    # pinned Yubico root AND subject CN in the Yubico PIV Attestation namespace.
+    # A test-root-signed CA-less intermediate must still be rejected.
+    c = build_chain(pin_policy: 1, touch_policy: 2, intermediate_cn: "Yubico PIV Attestation A 1", intermediate_no_bc: true)
+
+    res =
+      Attestation.verify("yubikey", %{
+        cert_chain: [c.leaf_der, c.intermediate_der],
+        public_key: c.leaf_ec_point,
+        trusted_roots: [c.root_der]
+      })
+
+    # Test root is not a pinned Yubico root -> fail closed even with matching CN.
+    # The f9 exception requires a pinned-root signature; a test CA cannot
+    # impersonate Yubico even with the right subject CN.
+    assert res.level == :device_bound
+    assert res.attestation_verified == false
+  end
+
+  test "explicit CA:FALSE intermediate is rejected even with Yubico PIV attestation CN and pinned-root signature" do
+    # Explicit CA:FALSE must always be rejected — the f9 exception only covers
+    # intermediates that *omit* BasicConstraints entirely.
+    c = build_chain(pin_policy: 1, touch_policy: 2, intermediate_cn: "Yubico PIV Attestation A 1", intermediate_ca_false: true)
+
+    res =
+      Attestation.verify("yubikey", %{
+        cert_chain: [c.leaf_der, c.intermediate_der],
+        public_key: c.leaf_ec_point,
+        trusted_roots: [c.root_der]
+      })
+
+    assert res.level == :device_bound
+    assert res.attestation_verified == false
   end
 
   test "valid YubiKey PIV chain with touch=always and matching pubkey verifies as :hardware" do

@@ -67,17 +67,55 @@ defmodule ZtlpNs.Attestation do
   -----END CERTIFICATE-----
   """
 
-  # Decode the PEM at compile time
-  @yubico_piv_root_ca_der (fn ->
+  # Yubico Attestation Root 1 (RSA-2048, valid 2024-12-01 .. 9999-12-31).
+  # New root used by YubiKey firmware 5.7.4+; source: https://developers.yubico.com/PKI/yubico-ca-1.pem
+  @yubico_attestation_root_1_pem """
+  -----BEGIN CERTIFICATE-----
+  MIIDPjCCAiagAwIBAgIUXzeiEDJEOTt14F5n0o6Zf/bBwiUwDQYJKoZIhvcNAQEN
+  BQAwJDEiMCAGA1UEAwwZWXViaWNvIEF0dGVzdGF0aW9uIFJvb3QgMTAgFw0yNDEy
+  MDEwMDAwMDBaGA85OTk5MTIzMTIzNTk1OVowJDEiMCAGA1UEAwwZWXViaWNvIEF0
+  dGVzdGF0aW9uIFJvb3QgMTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEB
+  AMZ6/TxM8rIT+EaoPvG81ontMOo/2mQ2RBwJHS0QZcxVaNXvl12LUhBZ5LmiBScI
+  Zd1Rnx1od585h+/dhK7hEm7JAALkKKts1fO53KGNLZujz5h3wGncr4hyKF0G74b/
+  U3K9hE5mGND6zqYchCRAHfrYMYRDF4YL0X4D5nGdxvppAy6nkEmtWmMnwO3i0TAu
+  csrbE485HvGM4r0VpgVdJpvgQjiTJCTIq+D35hwtT8QDIv+nGvpcyi5wcIfCkzyC
+  imJukhYy6KoqNMKQEdpNiSOvWyDMTMt1bwCvEzpw91u+msUt4rj0efnO9s0ZOwdw
+  MRDnH4xgUl5ZLwrrPkfC1/0CAwEAAaNmMGQwHQYDVR0OBBYEFNLu71oijTptXCOX
+  PfKF1SbxJXuSMB8GA1UdIwQYMBaAFNLu71oijTptXCOXPfKF1SbxJXuSMBIGA1Ud
+  EwEB/wQIMAYBAf8CAQMwDgYDVR0PAQH/BAQDAgGGMA0GCSqGSIb3DQEBDQUAA4IB
+  AQC3IW/sgB9pZ8apJNjxuGoX+FkILks0wMNrdXL/coUvsrhzsvl6mePMrbGJByJ1
+  XnquB5sgcRENFxdQFma3mio8Upf1owM1ZreXrJ0mADG2BplqbJnxiyYa+R11reIF
+  TWeIhMNcZKsDZrFAyPuFjCWSQvJmNWe9mFRYFgNhXJKkXIb5H1XgEDlwiedYRM7V
+  olBNlld6pRFKlX8ust6OTMOeADl2xNF0m1LThSdeuXvDyC1g9+ILfz3S6OIYgc3i
+  roRcFD354g7rKfu67qFAw9gC4yi0xBTPrY95rh4/HqaUYCA/L8ldRk6H7Xk35D+W
+  Vpmq2Sh/xT5HiFuhf4wJb0bK
+  -----END CERTIFICATE-----
+  """
+
+  # Decode the PEMs at compile time. Module attributes cannot call module
+  # functions, so use immediately-invoked anonymous functions (same shape as
+  # the original single-PEM decode).
+  @yubico_piv_root_ca_der (fn pem ->
     [b64] =
-      Regex.run(~r/-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----/s, @yubico_piv_root_ca_pem,
+      Regex.run(~r/-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----/s, pem,
         capture: :all_but_first
       )
 
     cleaned = String.replace(b64, ~r/\s+/, "")
     {:ok, der} = Base.decode64(cleaned)
     der
-  end).()
+  end).(@yubico_piv_root_ca_pem)
+
+  @yubico_attestation_root_1_der (fn pem ->
+    [b64] =
+      Regex.run(~r/-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----/s, pem,
+        capture: :all_but_first
+      )
+
+    cleaned = String.replace(b64, ~r/\s+/, "")
+    {:ok, der} = Base.decode64(cleaned)
+    der
+  end).(@yubico_attestation_root_1_pem)
 
   # Yubico PIV extension OIDs
   @oid_pin_touch_policy {1, 3, 6, 1, 4, 1, 41_482, 3, 8}
@@ -88,7 +126,7 @@ defmodule ZtlpNs.Attestation do
   """
   @spec yubico_piv_root_certs() :: [binary()]
   def yubico_piv_root_certs do
-    [@yubico_piv_root_ca_der]
+    [@yubico_attestation_root_1_der, @yubico_piv_root_ca_der]
   end
 
   # ── Public API ─────────────────────────────────────────────────────
@@ -239,7 +277,7 @@ defmodule ZtlpNs.Attestation do
          {:ok, root_certs} <- decode_trusted_roots(trusted_roots),
          :ok <- validate_leaf_shape(leaf),
          :ok <- validate_validity(leaf, "leaf"),
-         :ok <- validate_intermediates_shape(intermediates),
+         :ok <- validate_intermediates_shape(intermediates, root_certs),
          :ok <- verify_chain_to_root(leaf, intermediates, root_certs),
          :ok <- verify_public_key_binding(leaf, claimed_pubkey),
          :ok <- verify_yubikey_piv_policy(leaf, require_pin) do
@@ -297,18 +335,6 @@ defmodule ZtlpNs.Attestation do
   end
 
   defp decode_intermediates(_), do: {:error, :invalid_intermediates}
-
-  # Validate all intermediates are CAs with valid validity windows
-  defp validate_intermediates_shape(intermediates) when is_list(intermediates) do
-    Enum.reduce_while(intermediates, :ok, fn cert, :ok ->
-      with :ok <- validate_issuer_shape(cert),
-           :ok <- validate_validity(cert, "intermediate") do
-        {:cont, :ok}
-      else
-        {:error, reason} -> {:halt, {:error, reason}}
-      end
-    end)
-  end
 
   # ── YubiKey PIV verification helpers ────────────────────────────────
 
@@ -394,11 +420,91 @@ defmodule ZtlpNs.Attestation do
   end
 
   # Intermediates must be CAs.
-  defp validate_issuer_shape(intermediate) do
-    case basic_constraints(intermediate) do
-      {:ok, %{ca?: true}} -> :ok
-      {:ok, %{ca?: false}} -> {:error, :issuer_not_ca}
-      :error -> {:error, :issuer_missing_basic_constraints}
+  #
+  # Exception: some genuine YubiKey 5 factory-f9 intermediate profiles omit
+  # BasicConstraints entirely. Such an intermediate is accepted ONLY when it
+  # is (a) directly signed by a pinned Yubico root and (b) has a subject CN in
+  # the documented Yubico PIV attestation-CA namespace. Explicit `CA:FALSE`
+  # and every other non-f9 intermediate missing BasicConstraints are still
+  # rejected, so the CA requirement is not broadly weakened.
+  defp validate_intermediates_shape(intermediates, trusted_roots) do
+    Enum.reduce_while(intermediates, :ok, fn cert, :ok ->
+      with :ok <- validate_issuer_shape_with_roots(cert, trusted_roots),
+           :ok <- validate_validity(cert, "intermediate") do
+        {:cont, :ok}
+      else
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  # F9 factory exception (CodeRabbit PR #252): a genuine YubiKey factory-f9
+  # intermediate can omit BasicConstraints entirely. Accept it ONLY when it
+  # cryptographically chains to one of the PINNED Yubico roots (either directly
+  # in `trusted_roots` or via the module's built-in pinned Yubico roots) AND
+  # its subject CN is in the Yubico PIV Attestation namespace. Explicit CA:FALSE
+  # and any other missing-BC intermediate are still rejected.
+  defp validate_issuer_shape_with_roots(cert, trusted_roots) do
+    case basic_constraints(cert) do
+      {:ok, %{ca?: true}} ->
+        :ok
+
+      {:ok, %{ca?: false}} ->
+        {:error, :issuer_not_ca}
+
+      :error ->
+        # F9 factory exception (CodeRabbit PR #252): a genuine YubiKey 5
+        # factory-f9 intermediate can omit BasicConstraints entirely. Accept it
+        # ONLY when it is cryptographically signed by one of the module's
+        # built-in pinned Yubico roots AND its subject CN is in the Yubico PIV
+        # Attestation namespace AND the intermediate is not itself a trusted
+        # root. Explicit CA:FALSE and any other missing-BC intermediate are
+        # still rejected.
+        signed_by_pinned =
+          case decode_trusted_roots(yubico_piv_root_certs()) do
+            {:ok, pinned_roots} -> signed_directly_by_pinned_root?(cert, pinned_roots)
+            _ -> false
+          end
+
+        if signed_by_pinned and
+             yubico_piv_attestation_subject?(cert) and
+             not Enum.any?(trusted_roots, fn r -> same_der?(r, cert) end) do
+          :ok
+        else
+          {:error, :issuer_missing_basic_constraints}
+        end
+    end
+  end
+
+  # True when the given intermediate cert is cryptographically signed by one of
+  # the decoded pinned Yubico root certificates in `trusted_roots`.
+  defp signed_directly_by_pinned_root?(cert, trusted_roots) when is_list(trusted_roots) do
+    Enum.any?(trusted_roots, fn root -> cert_signed_by?(cert, root) end)
+  end
+
+  defp signed_directly_by_pinned_root?(_cert, _trusted_roots), do: false
+
+  # True when the cert subject CN is in the Yubico PIV Attestation namespace
+  # (e.g. "Yubico PIV Attestation A 1"). Name alone is never sufficient — it is
+  # only combined with the pinned-root signature check in the f9 exception.
+  @yubico_piv_attestation_cn_prefix "Yubico PIV Attestation"
+  defp yubico_piv_attestation_subject?(cert) do
+    case extract_cn(cert.subject) do
+      {:ok, cn} -> String.starts_with?(cn, @yubico_piv_attestation_cn_prefix)
+      :error -> false
+    end
+  end
+
+  defp extract_cn(subject) do
+    case normalize_rdn(subject) do
+      rdn when is_list(rdn) ->
+        case Enum.find(rdn, fn {oid, _v} -> oid == {2, 5, 4, 3} end) do
+          {_, cn} when is_binary(cn) -> {:ok, cn}
+          _ -> :error
+        end
+
+      _ ->
+        :error
     end
   end
 
@@ -514,7 +620,7 @@ defmodule ZtlpNs.Attestation do
      }}
   end
 
-  defp parse_asn1_time(_chars, _type), do: :error
+  defp parse_asn1_time(_chars, _type), do: {:error, :invalid_cert_time}
 
   defp to_int(a, b), do: (a - ?0) * 10 + (b - ?0)
 
@@ -532,7 +638,7 @@ defmodule ZtlpNs.Attestation do
   defp verify_chain_to_root(leaf, intermediates, root_certs) do
     with {:ok, ca_chain} <- resolve_chain_to_root([leaf | intermediates], root_certs, MapSet.new(), []) do
       chain = [leaf | ca_chain]
-      validate_chain_cas(chain)
+      validate_chain_cas(chain, root_certs)
     end
   end
 
@@ -574,21 +680,26 @@ defmodule ZtlpNs.Attestation do
   defp resolve_chain_to_root([], _root_certs, _seen, _acc),
     do: {:error, :chain_does_not_reach_trusted_root}
 
-  defp validate_chain_cas(chain) do
+  defp validate_chain_cas(chain, trusted_roots) do
     cas = Enum.slice(chain, 1, length(chain) - 1)
-    do_validate_chain_cas(Enum.reverse(cas), length(cas) - 1)
+    do_validate_chain_cas(Enum.reverse(cas), length(cas) - 1, trusted_roots)
   end
 
-  defp do_validate_chain_cas([], _subordinates), do: :ok
+  defp do_validate_chain_cas([], _subordinates, _trusted_roots), do: :ok
 
-  defp do_validate_chain_cas([cert | rest], subordinates) do
-    with :ok <- validate_issuer_constraints(cert, subordinates),
+  defp do_validate_chain_cas([cert | rest], subordinates, trusted_roots) do
+    with :ok <- validate_issuer_constraints(cert, subordinates, trusted_roots),
          :ok <- validate_validity(cert, "issuer") do
-      do_validate_chain_cas(rest, subordinates - 1)
+      do_validate_chain_cas(rest, subordinates - 1, trusted_roots)
     end
   end
 
-  defp validate_issuer_constraints(issuer, subordinates) do
+  # `trusted_roots` here is the list of decoded root certs the chain resolved
+  # against. The f9 exception inside validate_issuer_shape_with_roots/2 only
+  # accepts a CA-less issuer when it is cryptographically signed by one of the
+  # pinned roots AND has a Yubico PIV Attestation subject CN, so a pinned root
+  # presented as an intermediate still fails closed.
+  defp validate_issuer_constraints(issuer, subordinates, trusted_roots) do
     case basic_constraints(issuer) do
       {:ok, %{ca?: false}} ->
         {:error, :issuer_not_ca}
@@ -599,7 +710,7 @@ defmodule ZtlpNs.Attestation do
         end
 
       :error ->
-        {:error, :issuer_missing_basic_constraints}
+        validate_issuer_shape_with_roots(issuer, trusted_roots)
     end
   end
 

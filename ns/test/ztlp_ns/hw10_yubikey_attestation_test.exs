@@ -5,7 +5,7 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
 
   # Builds a real P-256 X.509 chain (Root -> Intermediate -> Leaf) via openssl
   # with configurable Yubico PIV pin/touch policy OID (1.3.6.1.4.1.41482.3.8)
-  # and validity window. Returns %{root_der, intermediate_der, leaf_der, leaf_pubkey_sec1}.
+  # and validity window. Returns %{root_der, intermediate_der, leaf_der, leaf_ec_point}.
   defp build_chain(opts \\ []) do
     pin_byte = Keyword.get(opts, :pin_policy, 1) # 1=never, 2=once, 3=always
     touch_byte = Keyword.get(opts, :touch_policy, 2) # 1=never, 2=always, 3=cached
@@ -95,13 +95,13 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
       root_der = pem_to_der(root_crt)
       inter_der = pem_to_der(inter_crt)
       leaf_der = pem_to_der(leaf_crt)
-      leaf_pubkey_sec1 = extract_p256_sec1(leaf_der)
+      leaf_ec_point = extract_p256_sec1(leaf_der)
 
       %{
         root_der: root_der,
         intermediate_der: inter_der,
         leaf_der: leaf_der,
-        leaf_pubkey_sec1: leaf_pubkey_sec1
+        leaf_ec_point: leaf_ec_point
       }
     after
       File.rm_rf!(tmp)
@@ -135,7 +135,7 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
     res =
       Attestation.verify("yubikey", %{
         cert_chain: [c.leaf_der, c.intermediate_der],
-        public_key: c.leaf_pubkey_sec1,
+        public_key: c.leaf_ec_point,
         trusted_roots: [c.root_der]
       })
 
@@ -149,7 +149,7 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
     res =
       Attestation.verify("yubikey", %{
         cert_chain: [c.leaf_der, c.intermediate_der],
-        public_key: c.leaf_pubkey_sec1,
+        public_key: c.leaf_ec_point,
         trusted_roots: [other.root_der]
       })
 
@@ -176,7 +176,7 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
     res =
       Attestation.verify("yubikey", %{
         cert_chain: [c.leaf_der, c.intermediate_der],
-        public_key: c.leaf_pubkey_sec1,
+        public_key: c.leaf_ec_point,
         trusted_roots: [c.root_der]
       })
 
@@ -189,7 +189,7 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
     res_no_pin =
       Attestation.verify("yubikey", %{
         cert_chain: [c_no_pin.leaf_der, c_no_pin.intermediate_der],
-        public_key: c_no_pin.leaf_pubkey_sec1,
+        public_key: c_no_pin.leaf_ec_point,
         trusted_roots: [c_no_pin.root_der],
         require_pin: true
       })
@@ -201,7 +201,7 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
     res_with_pin =
       Attestation.verify("yubikey", %{
         cert_chain: [c_with_pin.leaf_der, c_with_pin.intermediate_der],
-        public_key: c_with_pin.leaf_pubkey_sec1,
+        public_key: c_with_pin.leaf_ec_point,
         trusted_roots: [c_with_pin.root_der],
         require_pin: true
       })
@@ -215,7 +215,7 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
     res_exp =
       Attestation.verify("yubikey", %{
         cert_chain: [c_exp.leaf_der, c_exp.intermediate_der],
-        public_key: c_exp.leaf_pubkey_sec1,
+        public_key: c_exp.leaf_ec_point,
         trusted_roots: [c_exp.root_der]
       })
 
@@ -226,7 +226,7 @@ defmodule ZtlpNs.Hw10YubikeyAttestationTest do
     res_trunc =
       Attestation.verify("yubikey", %{
         cert_chain: [c_ok.leaf_der],
-        public_key: c_ok.leaf_pubkey_sec1,
+        public_key: c_ok.leaf_ec_point,
         trusted_roots: [c_ok.root_der]
       })
 

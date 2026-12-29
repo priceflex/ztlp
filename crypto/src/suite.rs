@@ -33,9 +33,12 @@ impl SuiteId {
     /// the one the responder's configuration requested.
     pub fn wire_name(self) -> &'static str {
         match self {
-            Self::DEFAULT_CLASSIC => "classic",
-            Self::DEFAULT_HYBRID_KEX => "hybrid-pq",
-            _ => "hybrid-pq",
+            Self::DEFAULT_CLASSIC | Self::FIPS_CLASSIC => "classic",
+            Self::DEFAULT_HYBRID_KEX
+            | Self::DEFAULT_HYBRID
+            | Self::FIPS_HYBRID_KEX
+            | Self::FIPS_HYBRID => "hybrid-pq",
+            _ => "unknown",
         }
     }
 }

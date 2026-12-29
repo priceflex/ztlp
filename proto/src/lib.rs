@@ -177,12 +177,6 @@ pub mod updater;
 #[cfg(feature = "quic-transport")]
 pub mod quic_transport;
 
-// PQ-8: re-export the QUIC endpoint types at the `quic_transport` module root
-// so callers can `use ztlp_proto::quic_transport::{QuicEndpoint,
-// QuicClientEndpoint};` without walking through `tokio_endpoint::`.
-#[cfg(all(feature = "quic-transport", feature = "tokio-runtime"))]
-pub use quic_transport::tokio_endpoint::{QuicClientEndpoint, QuicEndpoint};
-
 // ── Tokio-runtime modules (gated out of iOS NE builds) ────────────────
 #[cfg(feature = "tokio-runtime")]
 #[allow(unsafe_code)]
@@ -240,10 +234,6 @@ pub use punch::{
     encode_list_relays_response, query_ns_for_relays, RelayListing, MAX_LIST_RELAYS_COUNT,
     NS_LIST_RELAYS,
 };
-
-// PQ-8: re-export the identity types at the crate root so callers (and the
-// locked suite tests) can `use ztlp_proto::{NodeId, NodeIdentity};` directly.
-pub use identity::{NodeId, NodeIdentity};
 
 // Security utilities for LOW severity fixes (SEC-182 to SEC-199)
 pub mod security_utils;

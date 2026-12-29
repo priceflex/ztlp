@@ -309,10 +309,9 @@ enum Commands {
 
         /// Relay address to route through (host:port)
         ///
-        /// **Deprecated (removed in 0.36):** routing through relays is
-        /// handled by the default QUIC path (CLIENT_ROUTE via NS). This
-        /// flag only enables the legacy raw-UDP tunnel path, which emits
-        /// a deprecation warning at connect time.
+        /// Use together with `--ns-server` to route over QUIC via
+        /// CLIENT_ROUTE. Passing `--relay` without `--ns-server` invokes
+        /// the retired legacy raw-UDP path and is rejected.
         #[arg(short, long)]
         relay: Option<String>,
 
@@ -322,7 +321,8 @@ enum Commands {
 
         /// NS server address for name resolution (host:port)
         ///
-        /// **Note:** setting `--ns-server` auto-enables multi-candidate mode, which forces the QUIC path even when `--transport udp` is passed. To use the legacy raw-UDP path with `--ns-server`, add `--no-multi-candidate`.
+        /// Resolves the target via the Name Server and connects over the
+        /// default QUIC transport (multi-candidate mode).
         #[arg(long)]
         ns_server: Option<String>,
         /// Transport to use: `quic` (default). `udp` (legacy raw-UDP tunnel)
@@ -445,19 +445,15 @@ enum Commands {
         /// leave on.
         ///
         /// **v0.32.3 default flip:** when `--ns-server` is set, this flag
-        /// auto-enables (the legacy `--punch` UDP path is broken against
-        /// v0.32.x relays and fails with "Invalid argument (os error 22)").
-        /// Use `--no-multi-candidate` to opt out for debugging.
+        /// auto-enables (the legacy raw-UDP path has been retired).
         #[arg(long, hide = true, conflicts_with = "no_multi_candidate")]
         multi_candidate: bool,
 
         /// Opt out of the v0.32.3 multi-candidate auto-flip.
         ///
-        /// When `--ns-server` is set, `--multi-candidate` auto-enables to
-        /// route the connect through the QUIC path that works against
-        /// v0.32.x relays. This flag is the explicit escape hatch for users
-        /// who specifically want the legacy `--punch` UDP path (typically
-        /// for debugging or against a pre-v0.32 relay).
+        /// Hidden compatibility flag; disabling multi-candidate mode when
+        /// legacy raw-UDP flags are active is rejected because the legacy
+        /// raw-UDP path has been retired.
         #[arg(long, hide = true, conflicts_with = "multi_candidate")]
         no_multi_candidate: bool,
 
@@ -16853,7 +16849,19 @@ format. Use only while upgrading peers."
                 );
             }
 
-            if !use_supervisor {
+            // Reject retired legacy raw-UDP flags before entering the
+            // auto-reconnect supervisor loop so `ztlp connect --transport udp`
+            // fails fast instead of retrying forever.
+            if let Some(err) = legacy_raw_udp_retired_error(
+                &transport,
+                multi_candidate_active,
+                relay.is_some(),
+                punch_active,
+                *nat_assist,
+                relay_pool_active,
+            ) {
+                Err(err.into())
+            } else if !use_supervisor {
                 cmd_connect(
                     *quic,
                     target,

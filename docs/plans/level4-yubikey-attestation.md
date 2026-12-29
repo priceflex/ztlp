@@ -21,7 +21,7 @@ Read at `5ff553cc` (origin/main, v0.44.0):
 | same file | `verify_attestation_signature` **rejects all `KeyAlgorithm::P256` attestations** at the signature layer unless the caller supplies the full SEC1 key via `verify_presence_attestation_with_p256_key` (Greptile PR #237 fix); `http_injector.rs` already passes `bundle.peer_p256_sec1` | A YubiKey PIV handle signs P-256. The gateway-side verification path already supports it via the NS-enrolled `presence_public_key`. HW-10/HW-12 must keep using that path, not the Ed25519 one. |
 | `proto/src/agent/enroll.rs` | `build_enroll_packet_with_presence` appends trailing, length-prefixed extensions in strict order: signing key `<<32::16, ed25519::32>>` → assurance `<<len::16, str>>` → key_source `<<len::16, str>>` → presence key `<<65::16, 0x04, x::64>>`. `should_retry_enroll_without_signing_key` triggers on `0x08 0x06` and steps down progressively | HW-11 adds one MORE trailing extension after the presence key. Older NS must answer `0x08 0x06` so the agent can downgrade — the retry ladder already exists, it just gains a step. |
 | `proto/src/enroll_crypto.rs` | 0x26 ENCRYPTED_ENROLL / 0x27 ENCRYPTED_ENROLL_RESPONSE wraps the byte-identical 0x07/0x08 body in ChaCha20-Poly1305 (X25519 ECDH against the NS's pinned Ed25519 registration key; AAD binds opcode + ephemeral key). Opcodes 0x26/0x27 are the newest allocated; 0x09/0x0A are taken by signed REGISTER / PEER_ENDPOINTS | The attestation extension rides inside the 0x26 envelope for free (plaintext is the exact 0x07 body). HW-11 must not touch the envelope; opcode space for a new "attestation upload" message must skip 0x09/0x0A/0x24/0x25/0x26/0x27. |
-| `ns/lib/ztlp_ns/server.ex` | UDP only (`:gen_udp`), `max_packet_size` default **8192** (silent drop above); per-IP rate limit; 0x01 responses capped to `request_size × 8` amplification threshold; 0x26 handler decrypts → runs unchanged `Enrollment.process_enroll/1` → re-seals 0x08 as 0x27; silent-drop contract on auth failure | The 0x07 body itself is NOT size-capped for enrollment (only 0x01 reads are), and 8192 > worst-case attestation packet (§5.3). But real-world UDP MTU ~1200–1400 means an attestation-carrying ENROLL can fragment/drop on the wire → HW-11 adds an explicit size gate + TCP fallback (§5.4). |
+| `ns/lib/ztlp_ns/server.ex` | UDP only (`:gen_udp`), `max_packet_size` default **8192** (silent drop above); per-IP rate limit; 0x01 responses capped to `request_size × 8` amplification threshold; 0x26 handler decrypts → runs unchanged `Enrollment.process_enroll/1` → re-seals 0x08 as 0x27; silent-drop contract on auth failure | The 0x07 body itself is NOT size-capped for enrollment (only 0x01 reads are), and 8192 > worst-case attestation packet (§5.3). But real-world UDP MTU ~1200–1400 means an attestation-carrying ENROLL can fragment/drop on the wire → HW-11 adds an explicit size gate on the FINAL 0x26 packet (≤ 1200 B, under the IPv6 1232-byte floor) + TCP upload tier (§5.4). |
 | `ns/lib/ztlp_ns/large_record_framing.ex` | Length-prefixed (u32 BE) TCP framing helper, 64 KiB cap, incremental decode — **exists but only used for large records, not enrollment** | Reuse its framing shape for the attestation-upload TCP path (§5.4) rather than inventing new framing. |
 | `ns/lib/ztlp_ns/enrollment.ex` | `process_enroll/1` is an ordered binary-pattern ladder (HW-5 full format first, then B-4, signing-key-only, legacy, catch-all `<<0x08, 0x06>>`). KEY record stores `assurance`, `key_source`, `presence_public_key` (hex) only when hardware-assured and a valid SEC1 point | HW-11 inserts one new clause for the attestation extension. Storage: add `attestation_leaf`, `attestation_intermediate`, `attestation_verified`, `attestation_serial`, `attestation_touch_policy` to the KEY record data (CBOR map; additive, old readers ignore). |
 | `ns/lib/ztlp_ns/attestation.ex` | `verify/2` returns `:hardware` only if `verify_chain_structure` passes — which today just checks each cert is signed by the next (no root pinning, no OID/policy checks). Comment: "Placeholder for future Yubico PIV attestation root verification" | HW-10 is exactly this: real chain verification with pinned roots + D-5 policy enforcement. |
@@ -75,10 +75,10 @@ Per D-5:
   The agent must keep the PIN-verified session open (do NOT disconnect the card
   between signatures) — see HW-12's session rules.
 - **Rejected policies:** `touch = never (0x01)` fails any org policy; `pin = always
-  (0x03)` is not offered (PIN fatigue); `touch = cached (0x03)` (15 s cache) is not
-  offered as the *required* value but IS accepted as satisfying the touch requirement
-  when present, because some pre-provisioned fleets use it and the 15 s cache still
-  implies a real touch happened.
+  (0x03)` is not offered (PIN fatigue); `touch = cached (0x03)` (15 s cache) is
+  **rejected for all ZTLP attestation policies** — cached-touch satisfies neither
+  "one touch per signature" (default) nor the high-security "touch always"
+  requirement.
 
 The verifier enforces this from the leaf certificate extension (§2.3); the agent
 enforces it at key-generation time and re-checks at every 428 presence mint.
@@ -143,8 +143,8 @@ All under Yubico's enterprise arc `1.3.6.1.4.1.41482.3`:
 
 | OID | Name | Encoding | HW-10 check |
 |---|---|---|---|
-| `1.3.6.1.4.1.41482.3.3` | Firmware version | PrintableString, e.g. `"5.7.2"` | Informational + root-selection input (§2.2). Reject firmware < 4.3 (no attestation feature). |
-| `1.3.6.1.4.1.41482.3.7` | Serial number | INTEGER (uint32) | Record on the KEY record (`attestation_serial`). Must equal the serial the agent reported from `ykman info`/GET SERIAL at enrollment — mismatch = evidence swap. |
+| `1.3.6.1.4.1.41482.3.3` | Firmware version | **Native:** 3 raw version bytes (major.minor.patch), rendered as `"5.7.2"` by the gateway decoder. **Compat:** DER `PrintableString` / `IA5String` wrappers (e.g. `"5.7.2"`). | Informational + root-selection input (§2.2). Reject firmware < 4.3 (no attestation feature). |
+| `1.3.6.1.4.1.41482.3.7` | Serial number | **Native:** 4-byte big-endian integer (DER-wrapped or bare). **Compat:** DER `PrintableString` / `IA5String` wrapper (decimal string). | Record on the KEY record (`attestation_serial`). Must equal the serial the agent reported from `ykman info`/GET SERIAL at enrollment — mismatch = evidence swap. |
 | `1.3.6.1.4.1.41482.3.8` | **Usage policy** (PIN policy byte + Touch policy byte) | OCTET STRING of 2 bytes: DER `SEQUENCE { INTEGER pin, INTEGER touch }` per Yubico (the gateway decoder accepts both the DER form `<<2,1,pin,2,1,touch>>` and the raw 2-byte form `<<pin,touch>>`) | **D-5 enforcement.** Pin values: `0x01` never, `0x02` once per session, `0x03` always. Touch values: `0x01` never, `0x02` always, `0x03` cached 15 s. |
 | `1.3.6.1.4.1.41482.3.9` | Form factor | OCTET STRING 1 byte (`0x01` USB-A keychain … `0x05` NFC+USB-C) | Informational only (no policy). |
 
@@ -152,12 +152,22 @@ All under Yubico's enterprise arc `1.3.6.1.4.1.41482.3`:
 
 | Org policy (Admin Panel) | Required pin byte | Required touch byte | Accept |
 |---|---|---|---|
-| default (Touch-only) | `0x01` (never) | `0x02` (always) **or** `0x03` (cached) | pin=never ∧ touch∈{always,cached} |
+| default (Touch-only) | `0x01` (never) | `0x02` (always) | pin=never ∧ touch=always |
 | high-security (PIN once + Touch) | `0x02` (once) | `0x02` (always) | pin=once ∧ touch=always |
 
-Everything else (`touch=0x01` never, `pin=0x03` always, any other combination) →
+Everything else (`touch=0x01` never, `touch=0x03` cached, `pin=0x03` always, any other combination) →
 `attestation_verified: false`, KEY record stays at its pre-attestation assurance
 (never upgrade on failure).
+
+**Re-evaluation on policy change:** when an organization toggles its Admin Panel
+policy (e.g., default → high-security), the NS must re-evaluate all enrolled devices
+against the new policy. Devices enrolled under the old policy (e.g., `pin=never`)
+whose `attestation_pin_policy` / `attestation_touch_policy` do not satisfy the new
+requirement are immediately marked `attestation_compliant: false` by the gateway
+before granting any policy-dependent access, **without** requiring the device to
+re-enroll. The server-owned `attestation_pin_policy` and `attestation_touch_policy`
+fields (§5.5) are stored on the KEY record and compared against the current org policy
+on every access-check, so the toggle takes effect for existing devices instantly.
 
 Additional leaf checks (port from `gateway/lib/ztlp_gateway/attestation.ex`):
 
@@ -281,7 +291,7 @@ NEW: attestation block, present only when the device has PIV evidence:
   "slot":            0x9c,
   "algorithm":       "p256",
   "pin_policy":      1 | 2,       ; as observed in leaf OID .3.8 (agent-side check)
-  "touch_policy":    2 | 3,
+  "touch_policy":    2,           ; only 0x02 (always) accepted; 0x03 (cached) rejected
   "firmware":        "5.7.x",     ; from OID .3.3
   "serial":          33554432,    ; from OID .3.7 (INTEGER)
 }
@@ -339,14 +349,22 @@ signing key 34 B + assurance/key_source ~40 B + presence key 67 B) ≈ 0.5 KB.
 
 **Two-tier, decided by size:**
 
-1. **Inline tier (≤ 1200 bytes total 0x07 body):** send the attestation block
+**Size gate applies to the FINAL packet** (the complete `0x26` envelope, not just
+the `0x07` body): the 61-byte ChaCha20-Poly1305 envelope overhead (12-byte nonce
++ opcode/key headers + 16-byte tag + 32-byte ephemeral pubkey framing) means a
+1200-byte `0x07` body becomes a 1261-byte UDP payload — exceeding the IPv6 minimum
+reassembly size of 1232 bytes. The limit is therefore **≤ 1139 bytes total 0x07
+body**, which keeps the final packet at ≤ 1200 bytes and safely under the 1232-byte
+IPv6 MTU floor.
+
+1. **Inline tier (≤ 1139 bytes total 0x07 body):** send the attestation block
    inline in the 0x07/0x26 ENROLL as specified in §5.2. This covers the common
    case where both DER certs are compact (typical 5-series leaves are ~700 B,
-   f9 ~640 B → total ~1.4 KB *exceeds* 1200, so in practice most attested
+   f9 ~640 B → total ~1.4 KB *exceeds* 1139, so in practice most attested
    enrollments take tier 2 — the inline tier exists for future compact evidence
    and for LAN deployments with jumbo UDP).
 
-2. **Upload tier (> 1200 bytes):** two-message exchange, reusing the existing
+2. **Upload tier (> 1139 bytes):** two-message exchange, reusing the existing
    length-prefixed framing shape from `ZtlpNs.LargeRecordFraming`:
 
    ```
@@ -381,12 +399,25 @@ signing key 34 B + assurance/key_source ~40 B + presence key 67 B) ≈ 0.5 KB.
    for the NS today (QUIC lives on the gateway/relay path); if the NS ever grows a
    QUIC listener, the upload tier moves there unchanged (same token, same CBOR).
 
-   **Fallback when the TCP port is disabled:** the agent retries the inline tier
-   once; if the enrollment reply is a timeout (fragment drop), it degrades to an
-   unattested enrollment and prints a loud warning (same UX contract as the
-   relay-secret warnings in `enroll.rs`). Enrollment NEVER fails because
-   attestation transport failed — the honest-assurance rule (`effective_assurance`)
-   already enforces this.
+   **Recovery after a committed enrollment:** if step 1 succeeds but step 2
+   (TCP upload) fails (port disabled, timeout, network), the agent **must not**
+   retry the inline ENROLL — step 1 already committed the device name and the
+   server's `reserve_device` refuses an existing name (`0x08 0x05`) even when the
+   tunnel key matches. Instead:
+
+   - When the TCP port is disabled (default today), retain the successfully
+     enrolled `device-bound` record with `attestation_pending = true`.
+   - The agent exposes an **authenticated, retryable attestation-attach path**
+     (opcode `0x28`, bound to the tunnel key's enrolled identity and the existing
+     `upload_token` or a server-minted replacement) that re-sends the CBOR
+     attestation block **without re-running `0x07` ENROLL**.
+   - Lost success replies after step 1 are handled by a pre-step liveness probe:
+     if the agent detects the record exists (e.g., signed check-in returns
+     `enrolled_refresh?`), it skips ENROLL and moves directly to step 2.
+   - Repeated step 2 failures print a loud warning (same UX contract as the
+     relay-secret warnings in `enroll.rs`); enrollment NEVER fails because
+     attestation transport failed — the honest-assurance rule (`effective_assurance`)
+     already enforces this.
 
 ### 5.5 NS storage and propagation (HW-10/HW-11 boundary)
 
@@ -403,10 +434,40 @@ KEY record data gains (additive CBOR keys; old readers ignore unknown keys):
 "attestation_pending":     true   (upload tier only, cleared on step 3)
 ```
 
+**Server ownership of `attestation_*` fields:**
+
+- **Registration path (`registration_auth.ex` / `server.ex`):** both the
+  `scrub_enrollment_ref` scrubber (KEY record branch) and the registration
+  handler must **discard all client-supplied `attestation_*` keys** on KEY
+  registration. The scrubber currently preserves `assurance`, `key_source`,
+  `enrollment_ref`, and `presence_public_key`; it must also delete any incoming
+  `attestation_leaf`, `attestation_intermediate`, `attestation_verified`,
+  `attestation_serial`, `attestation_pin_policy`, `attestation_touch_policy`,
+  `attestation_firmware`, and `attestation_pending` from the registrant's payload.
+  Only the NS's own verifier (HW-10) writes these fields after successful
+  chain/policy verification.
+
+- **Check-in preservation path (`server.ex` signed check-in /
+  `registration_auth.scrub_enrollment_ref`):** when an enrolled device performs
+  a signed check-in (`enrolled_refresh? = true`) with the same tunnel key,
+  `scrub_enrollment_ref` currently carries forward only `enrollment_ref`,
+  `assurance`, `key_source`, and (conditionally) `presence_public_key`. It must
+  **also carry forward all eight `attestation_*` fields** from the existing
+  record. Without this, the next hourly check-in after a successful upload
+  (§5.4 step 3) would erase the verified attestation evidence and flip the
+  device back to unattested. Add a test that uploads evidence, then refreshes
+  the device, and asserts all §5.5 fields survive.
+
 Gateways read these off the KEY record (they already read `assurance` /
 `key_source` / `presence_public_key` from there) and can refuse a
 `X-ZTLP-Presence-Attestation` upgrade for a device whose
 `attestation_verified != true` when org policy demands it (Admin Panel toggle).
+
+The gateway also compares the stored `attestation_pin_policy` and
+`attestation_touch_policy` against the **current** org policy on every
+access-check, so a toggle (e.g., default → high-security) immediately marks
+previously-compliant devices noncompliant without requiring re-enrollment
+(§2.3 re-evaluation rule).
 
 ---
 
@@ -434,11 +495,14 @@ Gateways read these off the KEY record (they already read `assurance` /
       root variants (fixture chains captured in HW-14, synthetic chains in CI).
 - [ ] Chain that roots at an untrusted CA → `attestation_verified: false`.
 - [ ] Leaf with `touch=0x01` → rejected under both org policies.
+- [ ] Leaf with `touch=0x03` (cached) → rejected under both org policies.
 - [ ] Default policy accepts `pin=0x01 ∧ touch=0x02`; high-security policy accepts
       only `pin=0x02 ∧ touch=0x02`; `pin=0x03` rejected everywhere.
 - [ ] Leaf SPKI ≠ claimed `presence_public_key` → rejected (binding check).
 - [ ] Expired leaf / leaf marked CA / unsupported critical extension → rejected.
 - [ ] Serial from `.3.7` and firmware from `.3.3` surface in the result map.
+- [ ] Native encoding tests: 3 raw bytes for firmware, 4 big-endian bytes for
+      serial; compatibility wrapper tests: PrintableString/IA5String forms.
 - [ ] `mix test` green; no new NS dependencies.
 
 ### HW-11 — 0x07/0x26 ENROLL wire format + upload tier
@@ -447,14 +511,23 @@ Gateways read these off the KEY record (they already read `assurance` /
 - `proto/src/agent/enroll.rs`: `build_enroll_packet_with_attestation(...)` adding
   the `0xA7` marker + CBOR block (§5.2); retry-ladder step for `0x08 0x06`
   (drop attestation, keep everything else); upload-tier client (opcode 0x28,
-  token, TCP, 64 KiB cap) with the degrade-to-unattested fallback.
+  token, TCP, 64 KiB cap) with the **attestation-attach recovery path**
+  (§5.4: never re-send `0x07` after a committed step 1; retry step 2 only).
 - `ns/lib/ztlp_ns/enrollment.ex`: new ladder clause for the `0xA7` extension
   (inline + empty-inline+upload-token variants); `attestation_pending` flow;
   KEY-record fields (§5.5); `normalize` the new fields into the allowed
-  vocabulary.
+  vocabulary; **strip all client-supplied `attestation_*` keys** from the
+  parsed 0x07 body before storing.
 - `ns/lib/ztlp_ns/server.ex`: opcode 0x28 routing to a small TCP acceptor
   (new `attestation_port` config, default off) reusing `LargeRecordFraming`
-  encode/decode shape; single-use token store (TTL 120 s).
+  encode/decode shape; single-use token store (TTL 120 s); **preserve
+  `attestation_*` fields across signed check-ins** in the record-replacement
+  path (extend `RegistrationAuth.scrub_enrollment_ref` or the check-in handler
+  to carry forward the eight §5.5 fields when `enrolled_refresh? = true`).
+- `ns/lib/ztlp_ns/registration_auth.ex`: extend `scrub_enrollment_ref/4` to
+  **delete all `attestation_*` keys** from the registrant's payload (KEY branch)
+  and **preserve the server-verified `attestation_*` fields** from the existing
+  record when `enrolled_refresh? = true`.
 - `proto/src/enroll_crypto.rs`: no change (envelope untouched) — add a test
   proving a 2.4 KB attested body seals/opens byte-identically.
 - Cross-language test vectors: Rust builder ⇄ Elixir ladder clause (same pattern
@@ -462,13 +535,21 @@ Gateways read these off the KEY record (they already read `assurance` /
 
 **Acceptance criteria:**
 - [ ] Unattested enrollments produce byte-identical packets to today (golden test).
-- [ ] Attested inline body ≤ 1200 B round-trips Rust→NS and back.
+- [ ] Attested inline body ≤ 1139 B (final 0x26 packet, including 61-byte envelope)
+      round-trips Rust→NS and back; 1140 B is rejected before sending.
 - [ ] Upload tier: token minted, stored, single-use (second use rejected),
       120 s expiry, 64 KiB cap enforced, wrong-token rejected without oracle.
 - [ ] Old NS (`0x08 0x06`) → agent steps down and still enrolls (integration
       test with a stub NS).
 - [ ] KEY record after verified upload carries all §5.5 fields; after failed
       verification `attestation_verified: false` and assurance unchanged.
+- [ ] **Signed check-in after verified upload preserves all §5.5 fields**
+      (upload evidence → hourly refresh → `attestation_verified` still true).
+- [ ] **Upload failure after committed step 1:** agent retries step 2 only
+      (0x28 attestation-attach), never re-sends 0x07 ENROLL; record remains
+      `device-bound` with `attestation_pending = true` until step 2 succeeds.
+- [ ] **Lost success reply after step 1:** agent detects existing record via
+      signed check-in and moves directly to step 2 without ENROLL.
 - [ ] `cargo test -p ztlp-proto` + `mix test` green.
 
 ### HW-12 — Rust PC/SC driver (`proto/src/agent/yubikey_pcsc.rs` new)
@@ -558,7 +639,8 @@ fixtures fed back into HW-10/HW-12 test corpora.
    pins fingerprints at deploy time from Yubico's published files; add a CI job
    that re-fetches and diffs the pinned PEMs quarterly.
 2. **UDP fragmentation:** mitigated by the §5.4 two-tier design; the inline tier
-   is deliberately size-gated at 1200 B so the common case never fragments.
+   is deliberately size-gated at 1139 B (final 0x26 packet ≤ 1200 B, safely under
+   the IPv6 1232-byte MTU floor) so the common case never fragments.
 3. **`pcsc` crate staleness:** last release ~2 years old but stable and tiny;
    the `PcscRunner` seam means a future swap (e.g. to `yubikey`/`yubirs`) is
    contained to one module.

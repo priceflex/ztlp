@@ -44,11 +44,22 @@ $log = Join-Path $env:ProgramData "ZTLP-machine-$Action.log"
 $outLog = "$log.out"
 $errLog = "$log.err"
 
-$p = Start-Process -FilePath $ztlp `
-  -ArgumentList @('agent', "machine-$Action") `
-  -NoNewWindow -Wait -PassThru `
-  -RedirectStandardOutput $outLog `
-  -RedirectStandardError $errLog
+try {
+  $p = Start-Process -FilePath $ztlp `
+    -ArgumentList @('agent', "machine-$Action") `
+    -NoNewWindow -Wait -PassThru `
+    -RedirectStandardOutput $outLog `
+    -RedirectStandardError $errLog `
+    -ErrorAction Stop
+} catch {
+  "ERROR: failed to launch ztlp.exe: $_" | Out-File -FilePath $log -Append
+  exit 1
+}
+
+if (-not $p) {
+  "ERROR: failed to launch ztlp.exe" | Out-File -FilePath $log -Append
+  exit 1
+}
 
 # Combine stdout + stderr into the single log file.
 Get-Content $outLog, $errLog -ErrorAction SilentlyContinue | Out-File $log -Encoding UTF8

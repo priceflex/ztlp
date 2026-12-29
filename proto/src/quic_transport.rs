@@ -465,7 +465,26 @@ fn persist_tofu_pin(path: &std::path::Path, fingerprint: &str) -> Result<(), std
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, fingerprint)
+    // Connections to the same server run at the same time. Writing in place
+    // would let one read the pin while it is still empty and refuse the server,
+    // so write a temporary file and rename it over the pin.
+    let tmp = path.with_extension(format!("pin.tmp.{:016x}", rand::random::<u64>()));
+    let write = || {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(fingerprint.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    };
+    let result = write();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -697,6 +716,30 @@ mod decide_cert_tests {
         assert!(trusted_fp_pin_written(false, true));
         // trusted_fp accepted but persistence failed → false.
         assert!(!trusted_fp_pin_written(false, false));
+    }
+
+    #[test]
+    fn a_pin_is_never_visible_half_written() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let pin = dir.path().join("gw.pin");
+        persist_tofu_pin(&pin, FP).unwrap();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    let seen = std::fs::read_to_string(&pin);
+                    assert_eq!(seen.unwrap(), FP, "a reader saw an unfinished pin");
+                }
+            });
+            for _ in 0..2_000 {
+                persist_tofu_pin(&pin, FP).unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+            reader.join().unwrap();
+        });
+        let files = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(files, 1, "temporary files must not be left behind");
     }
 
     #[test]
@@ -1195,7 +1238,7 @@ pub mod tokio_endpoint {
             };
             let fingerprint = Self::fingerprint(cert);
             let path = self.pin_path();
-            let pinned = std::fs::read_to_string(&path).ok();
+            let pinned = read_pin_file(&path);
 
             // SEC-9 (M5): the warning emitted on every non-NS-backed accept.
             // `reason` describes the trust state; `pin_written` is true ONLY
@@ -2240,6 +2283,19 @@ pub mod tokio_endpoint {
             );
 
             let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn a_blank_pin_file_counts_as_not_pinned_yet() {
+            // Left behind when an older version was interrupted mid-write.
+            let dir = tempfile::tempdir().unwrap();
+            let verifier = TofuCertVerifier::with_pin_dir("gw.example", dir.path().to_path_buf());
+            let cert = CertificateDer::from(vec![1u8; 32]);
+            std::fs::write(verifier.pin_path(), "").unwrap();
+            verifier.verify_or_pin(&cert).unwrap();
+            // It is now pinned, so another certificate is refused.
+            let other = CertificateDer::from(vec![2u8; 32]);
+            assert!(verifier.verify_or_pin(&other).is_err());
         }
 
         #[test]

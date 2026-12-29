@@ -7884,6 +7884,105 @@ fn service_name_for_ztlp_name(ztlp_name: &str, port: u16) -> String {
 /// 4. Rename tmp → final. Rename is atomic on the same filesystem.
 ///
 /// Whitespace-only existing files are treated as missing and regenerated.
+
+// ────────────────────────────────────────────────────────────────────────────
+// Token ACL helpers (pure, cross-platform — unit-tested on every OS)
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Scope for Windows token DACL (discretionary access control list).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenAclScope<'a> {
+    /// Per-user token file (e.g. `~/.ztlp/agent.token`): grant current user,
+    /// SYSTEM, and Administrators.
+    PerUser { user_sid: &'a str },
+    /// System service token file: grant only SYSTEM and Administrators.
+    SystemService,
+}
+
+/// Build a Windows SDDL (Security Descriptor Definition Language) string for
+/// token file DACL hardening.
+///
+/// For [`TokenAclScope::PerUser`], validates `user_sid` strictly (must start
+/// with `"S-1-"`, contain only ASCII digits and `'-'`, and have >= 3 numeric
+/// components) and returns:
+///
+/// ```text
+/// D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)(A;;GA;;;BA)
+/// ```
+///
+/// (Protected DACL, Full Control to user + SYSTEM + Administrators.)
+///
+/// For [`TokenAclScope::SystemService`], returns:
+///
+/// ```text
+/// D:P(A;;GA;;;SY)(A;;GA;;;BA)
+/// ```
+///
+/// (Protected DACL, Full Control to SYSTEM + Administrators only.)
+///
+/// **Fail-closed:** invalid/empty SID returns `Err`, never emits an unhardened
+/// or injected SDDL.
+pub fn build_windows_token_sddl(scope: TokenAclScope<'_>) -> Result<String, std::io::Error> {
+    match scope {
+        TokenAclScope::PerUser { user_sid } => {
+            // Strict validation: must start with S-1-, contain only digits and hyphens.
+            if user_sid.is_empty() || !user_sid.starts_with("S-1-") {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "user SID must start with 'S-1-'",
+                ));
+            }
+            // Check for forbidden characters (semicolons, parens, whitespace).
+            if user_sid
+                .chars()
+                .any(|c| !c.is_ascii_digit() && c != '-' && c != 'S' && c != '1')
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "user SID contains forbidden characters",
+                ));
+            }
+            // Count numeric components: S-1-5-21-... = 4+ components.
+            let parts: Vec<&str> = user_sid.split('-').collect();
+            if parts.len() < 4 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "user SID must have >= 3 numeric components",
+                ));
+            }
+            Ok(format!("D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)(A;;GA;;;BA)"))
+        }
+        TokenAclScope::SystemService => Ok("D:P(A;;GA;;;SY)(A;;GA;;;BA)".to_string()),
+    }
+}
+
+/// Check if a filename is a stale temp file matching `token_file_name`.
+///
+/// Returns `true` for:
+/// - Exact match: `{token_file_name}.tmp`
+/// - Unique temp pattern: `{token_file_name}.{pid}.{rand_hex}.tmp`
+///   (candidate starts with `{token_file_name}.` and ends with `.tmp`)
+///
+/// Returns `false` for:
+/// - The token file itself (`token_file_name`)
+/// - Any file that doesn't match the token name
+pub fn is_stale_token_tmp_name(token_file_name: &str, candidate_name: &str) -> bool {
+    let legacy_tmp = format!("{token_file_name}.tmp");
+    if candidate_name == legacy_tmp {
+        return true;
+    }
+    // Unique pattern: starts with "{token_name}." and ends with ".tmp",
+    // but is NOT the token file itself.
+    let prefix = format!("{token_file_name}.");
+    if candidate_name.starts_with(&prefix)
+        && candidate_name.ends_with(".tmp")
+        && candidate_name != token_file_name
+    {
+        return true;
+    }
+    false
+}
+
 pub fn ensure_token_file(path: &Path) -> std::io::Result<String> {
     // Fast path: existing non-empty token.
     if path.exists() {
@@ -7905,52 +8004,331 @@ pub fn ensure_token_file(path: &Path) -> std::io::Result<String> {
     let token = hex::encode(raw);
 
     // Ensure parent dir exists.
-    if let Some(parent) = path.parent() {
+    let parent = if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
+            parent
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "token path has no parent directory",
+            ));
         }
-    }
-
-    // Atomic write: tmp → chmod tmp → rename.
-    let tmp_path = {
-        let mut p = path.as_os_str().to_owned();
-        p.push(".tmp");
-        std::path::PathBuf::from(p)
+    } else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "token path has no parent directory",
+        ));
     };
 
-    std::fs::write(&tmp_path, &token)?;
+    #[cfg(windows)]
+    {
+        // Windows: unique temp file with hardened ACL established at creation.
+        return ensure_token_file_windows(path, &token, parent);
+    }
 
     #[cfg(unix)]
     {
+        // Unix: atomic write: tmp → chmod 0600 → rename.
+        let tmp_path = {
+            let mut p = path.as_os_str().to_owned();
+            p.push(".tmp");
+            std::path::PathBuf::from(p)
+        };
+
+        std::fs::write(&tmp_path, &token)?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
-    }
+        std::fs::rename(&tmp_path, path)?;
 
-    // SEC-71 (CR-62): on Windows the fresh tmp file inherits the token
-    // directory's ACL, which may include local accounts the installer's
-    // hardened token DACL deliberately excludes. Hardening happens AFTER
-    // the secret bytes are written but BEFORE the rename publishes the
-    // file: the window in which the replacement credential exists at an
-    // unprotected path is the write-then-rename interval, and the DACL is
-    // in place before the final path ever carries bearer bytes. The DACL
-    // applied is the same hardened service ACL (Administrators + SYSTEM),
-    // so a previously hardened destination is never downgraded.
-    //
-    // Fail-closed: a hardening failure aborts publication — an unhardened
-    // bearer token must never reach the final path.
-    #[cfg(windows)]
-    {
-        if let Err(e) = harden_token_file_before_publish(&tmp_path, path) {
-            // Best effort: remove the unhardened tmp file (it carries bearer
-            // bytes under the directory's inherited ACL) before propagating.
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
+        Ok(token)
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn ensure_token_file_windows(path: &Path, token: &str, parent: &Path) -> std::io::Result<String> {
+    use std::ptr;
+    use tracing::{info, warn};
+
+    // 1. Get current user's SID (fail closed if unavailable).
+    let user_sid = get_current_user_sid()?;
+    info!("Windows: token hardening for user SID {user_sid}");
+
+    // 2. Build SDDL (protected DACL: user + SYSTEM + Admins).
+    let sddl = build_windows_token_sddl(TokenAclScope::PerUser {
+        user_sid: &user_sid,
+    })
+    .map_err(|e| {
+        warn!("Windows: cannot build hardened token DACL (error {e})");
+        e
+    })?;
+
+    // 3. Clean up stale temp files (best-effort).
+    if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if is_stale_token_tmp_name(file_name, name) {
+                        if let Err(e) = std::fs::remove_file(entry.path()) {
+                            warn!(
+                                "Windows: cannot remove stale temp file {} (error {}); \
+                                 continuing with fresh temp",
+                                entry.path().display(),
+                                e
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
-    std::fs::rename(&tmp_path, path)?;
+    // 4. Create unique temp file with hardened ACL ATOMICALLY via CreateFileW.
+    let pid = std::process::id();
+    let mut rand_bytes = [0u8; 4];
+    rand::thread_rng().fill_bytes(&mut rand_bytes);
+    let rand_hex = hex::encode(rand_bytes);
 
-    Ok(token)
+    let tmp_path = parent.join(format!(
+        "{}.{}.{}.tmp",
+        path.file_name().unwrap().to_string_lossy(),
+        pid,
+        rand_hex
+    ));
+
+    let tmp_w: Vec<u16> = tmp_path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // Convert SDDL to security descriptor.
+    let sddl_w: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sd_ptr: *mut std::ffi::c_void = ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            1, // SDDL_REVISION_1
+            &mut sd_ptr,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        warn!(
+            "Windows: cannot build security descriptor for {} (error {})",
+            tmp_path.display(),
+            err
+        );
+        return Err(err);
+    }
+
+    // Extract DACL from descriptor.
+    let mut dacl_present: i32 = 0;
+    let mut dacl_defaulted: i32 = 0;
+    let mut dacl_ptr: *mut std::ffi::c_void = ptr::null_mut();
+    let ok = unsafe {
+        GetSecurityDescriptorDacl(
+            sd_ptr,
+            &mut dacl_present,
+            &mut dacl_ptr,
+            &mut dacl_defaulted,
+        )
+    };
+    if ok == 0 || dacl_present == 0 || dacl_ptr.is_null() {
+        let err = std::io::Error::last_os_error();
+        warn!(
+            "Windows: cannot extract DACL for {} (error {})",
+            tmp_path.display(),
+            err
+        );
+        unsafe { LocalFree(sd_ptr) };
+        return Err(err);
+    }
+
+    // Build SECURITY_ATTRIBUTES with the DACL.
+    let sa = win32_hardening::SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<win32_hardening::SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd_ptr,
+        bInheritHandle: 0,
+    };
+
+    // Create the file with GENERIC_WRITE | READ_CONTROL | WRITE_DAC, CREATE_NEW,
+    // and the hardened SECURITY_ATTRIBUTES (protected DACL established atomically!).
+    let desired_access: u32 = 0x40000000 | 0x00020000 | 0x00040000; // GENERIC_WRITE | READ_CONTROL | WRITE_DAC
+    let h_tmp = unsafe {
+        CreateFileW(
+            tmp_w.as_ptr(),
+            desired_access,
+            0, // No sharing (exclusive)
+            &sa as *const _ as *const std::ffi::c_void,
+            1,          // CREATE_NEW
+            0x00000080, // FILE_ATTRIBUTE_NORMAL
+            ptr::null_mut(),
+        )
+    };
+    unsafe { LocalFree(sd_ptr) };
+
+    if h_tmp == win32_hardening::INVALID_HANDLE_VALUE {
+        let err = std::io::Error::last_os_error();
+        warn!(
+            "Windows: cannot create hardened temp file {} (error {}, access mask 0x{:08X})",
+            tmp_path.display(),
+            err,
+            desired_access
+        );
+        return Err(err);
+    }
+
+    // 5. Write token bytes to the handle.
+    let token_bytes = token.as_bytes();
+    let mut written: u32 = 0;
+    let ok = unsafe {
+        WriteFile(
+            h_tmp,
+            token_bytes.as_ptr() as *const std::ffi::c_void,
+            token_bytes.len() as u32,
+            &mut written,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        warn!(
+            "Windows: WriteFile failed for {} (error {})",
+            tmp_path.display(),
+            err
+        );
+        unsafe { CloseHandle(h_tmp) };
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    // 6. Flush and close.
+    unsafe { FlushFileBuffers(h_tmp) };
+    unsafe { CloseHandle(h_tmp) };
+
+    // 7. Atomically publish: MoveFileExW with REPLACE_EXISTING | WRITE_THROUGH.
+    let final_w: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = unsafe {
+        MoveFileExW(
+            tmp_w.as_ptr(),
+            final_w.as_ptr(),
+            0x00000002 | 0x00000008, // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        warn!(
+            "Windows: MoveFileExW failed (error {}); removing temp {}",
+            err,
+            tmp_path.display()
+        );
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    info!(
+        "Windows: {} hardened and published (user + SYSTEM + Admins only)",
+        tmp_path.display()
+    );
+
+    Ok(token.to_string())
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn get_current_user_sid() -> Result<String, std::io::Error> {
+    use std::ptr;
+
+    unsafe {
+        let mut token_handle: *mut std::ffi::c_void = ptr::null_mut();
+        let ok = OpenProcessToken(
+            win32_hardening::GetCurrentProcess(),
+            win32_hardening::TOKEN_QUERY,
+            &mut token_handle,
+        );
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        // Get token info (size).
+        let mut return_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token_handle,
+            win32_hardening::TokenUser,
+            ptr::null_mut(),
+            0,
+            &mut return_len,
+        );
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(122) {
+                // ERROR_INSUFFICIENT_BUFFER is expected (return_len not populated yet).
+                CloseHandle(token_handle);
+                return Err(err);
+            }
+        }
+
+        // Allocate buffer and get actual token info.
+        if return_len == 0 {
+            CloseHandle(token_handle);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "GetTokenInformation returned 0 length",
+            ));
+        }
+        let mut buffer = vec![0u8; return_len as usize];
+        let ok = GetTokenInformation(
+            token_handle,
+            win32_hardening::TokenUser,
+            buffer.as_mut_ptr() as *mut std::ffi::c_void,
+            return_len,
+            &mut return_len,
+        );
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            CloseHandle(token_handle);
+            return Err(err);
+        }
+
+        // Extract SID pointer.
+        let token_user = buffer.as_ptr() as *const win32_hardening::TOKEN_USER;
+        let sid = (*token_user).User.Sid;
+        if sid.is_null() {
+            CloseHandle(token_handle);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "TokenUser.Sid is null",
+            ));
+        }
+
+        // Convert SID to string.
+        let mut sid_str: *mut u16 = ptr::null_mut();
+        let ok = ConvertSidToStringSidW(sid, &mut sid_str);
+        CloseHandle(token_handle);
+
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        // Convert to Rust string.
+        let mut len = 0;
+        while *sid_str.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(sid_str, len);
+        let sid_string = String::from_utf16(slice)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "invalid UTF-16"))?;
+        LocalFree(sid_str as *mut std::ffi::c_void);
+
+        Ok(sid_string)
+    }
 }
 
 /// SEC-71 (CR-62): restrict `tmp_path` to the service DACL (Administrators +
@@ -8110,6 +8488,30 @@ mod win32_hardening {
     /// winbase.h: PROTECTED_DACL_SECURITY_INFORMATION — disable inheritance.
     pub const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x40000000;
 
+    pub const TOKEN_QUERY: u32 = 0x0008;
+    pub const TokenUser: u32 = 1;
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct SECURITY_ATTRIBUTES {
+        pub nLength: u32,
+        pub lpSecurityDescriptor: *mut c_void,
+        pub bInheritHandle: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct TOKEN_USER {
+        pub User: SID_AND_ATTRIBUTES,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct SID_AND_ATTRIBUTES {
+        pub Sid: *mut c_void,
+        pub Attributes: u32,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         pub fn CreateFileW(
@@ -8122,6 +8524,25 @@ mod win32_hardening {
             template: *const c_void,
         ) -> *mut c_void;
         pub fn CloseHandle(handle: *mut c_void) -> i32;
+        pub fn GetCurrentProcess() -> *mut c_void;
+        pub fn LocalFree(mem: *mut c_void) -> *mut c_void;
+        pub fn WriteFile(
+            handle: *mut c_void,
+            buffer: *const c_void,
+            n_number_of_bytes_to_write: u32,
+            n_number_of_bytes_written: *mut u32,
+            overlapped: *const c_void,
+        ) -> i32;
+        pub fn FlushFileBuffers(handle: *mut c_void) -> i32;
+        pub fn MoveFileExW(
+            existing_filename: *const u16,
+            new_filename: *const u16,
+            flags: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
         pub fn SetSecurityInfo(
             handle: *mut c_void,
             object_type: u32,
@@ -8143,7 +8564,19 @@ mod win32_hardening {
             dacl: *mut *mut c_void,
             dacl_defaulted: *mut i32,
         ) -> i32;
-        pub fn LocalFree(mem: *mut c_void) -> *mut c_void;
+        pub fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        pub fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        pub fn ConvertSidToStringSidW(sid: *const c_void, string_sid: *mut *mut u16) -> i32;
     }
 }
 

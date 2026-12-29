@@ -16,6 +16,48 @@ use std::time::Duration;
 
 use ztlp_proto::agent::peruser::{HEALTH_BODY, HEALTH_NAME, HEALTH_PORT, HEALTH_VIP};
 
+// ────────────────────────────────────────────────────────────────────────────
+// Persistent agent failure detection (pure, cross-platform — unit-tested)
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Maximum consecutive permission failures before halting the restart loop.
+pub const MAX_CONSECUTIVE_PERMISSION_FAILURES: u32 = 3;
+
+/// Classify a log tail for Windows token ACL / permission errors that indicate
+/// a persistent failure (e.g. SetSecurityInfo access denied, unhardened token
+/// refusal, os error 5 in token/startup context).
+///
+/// Returns `Some(remediation_message)` if a persistent permission failure is
+/// detected, `None` otherwise.
+pub fn classify_persistent_agent_failure(log_tail: &str) -> Option<String> {
+    let lower = log_tail.to_lowercase();
+
+    // Windows token ACL / permission errors.
+    if lower.contains("setsecurityinfo failed")
+        || lower.contains("refusing to publish an unhardened token")
+        || (lower.contains("access is denied") && lower.contains("os error 5"))
+        || (lower.contains("access is denied") && lower.contains("token"))
+    {
+        Some(
+            "Agent startup is failing due to file permission errors. \
+             Check that you have write access to %USERPROFILE%\\.ztlp, \
+             or click Fix/Retry to attempt a repair."
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
+/// Should the supervisor halt its restart loop?
+///
+/// Returns `true` when:
+/// - A persistent permission failure reason is detected (`persistent_reason.is_some()`), AND
+/// - The number of consecutive failures has reached [`MAX_CONSECUTIVE_PERMISSION_FAILURES`].
+pub fn should_halt_restart_loop(consecutive_failures: u32, persistent_reason: Option<&str>) -> bool {
+    persistent_reason.is_some() && consecutive_failures >= MAX_CONSECUTIVE_PERMISSION_FAILURES
+}
+
 /// Is this build using the per-user agent model? (Windows only; Linux keeps
 /// its existing service flow, macOS uses the Swift app.)
 pub const PER_USER_AGENT: bool = cfg!(target_os = "windows");
@@ -162,11 +204,29 @@ pub fn compute_health(i: &HealthInputs) -> HealthReport {
             None,
         ),
         AgentProbe::Down(e) => {
-            let d = match &i.supervisor_note {
-                Some(n) if !n.is_empty() => format!("Starting… ({n})"),
-                _ => format!("Starting… ({})", short(e)),
-            };
-            row("agent", "Agent", "waiting", d, None)
+            let halted = i
+                .supervisor_note
+                .as_deref()
+                .map(|n| {
+                    let nl = n.to_lowercase();
+                    nl.contains("halted") && nl.contains("permission")
+                })
+                .unwrap_or(false);
+            if halted {
+                row(
+                    "agent",
+                    "Agent",
+                    "failed",
+                    format!("Startup halted ({}). Click Fix to retry.", short(e)),
+                    Some("repair"),
+                )
+            } else {
+                let d = match &i.supervisor_note {
+                    Some(n) if !n.is_empty() => format!("Starting… ({n})"),
+                    _ => format!("Starting… ({})", short(e)),
+                };
+                row("agent", "Agent", "waiting", d, None)
+            }
         }
     };
     let agent_up = agent_row.state == "ready";
@@ -675,6 +735,8 @@ pub mod win {
         failures: u32,
         next_try: Option<Instant>,
         note: Option<String>,
+        /// Supervisor halted: persistent permission failure detected.
+        halted: bool,
     }
 
     /// Owns the per-user agent child process.
@@ -706,6 +768,7 @@ pub mod win {
         pub fn kick(&self) {
             if let Ok(mut s) = self.inner.lock() {
                 s.next_try = None;
+                s.halted = false; // Clear halt on explicit user action.
             }
         }
 
@@ -754,6 +817,23 @@ pub mod win {
                     Ok(Some(status)) => {
                         s.child = None;
                         s.failures += 1;
+
+                        // Read last ~4 KiB of log and classify for persistent permission failure.
+                        let log_tail = std::fs::read_to_string(log_path())
+                            .map(|s| s.chars().rev().take(4096).collect::<Vec<_>>().into_iter().rev().collect::<String>())
+                            .unwrap_or_default();
+                        let persistent_reason = classify_persistent_agent_failure(&log_tail);
+
+                        if should_halt_restart_loop(s.failures, persistent_reason.as_deref()) {
+                            s.halted = true;
+                            s.note = Some(format!(
+                                "Agent startup halted: {} (see {})",
+                                persistent_reason.unwrap_or_default(),
+                                log_path().display()
+                            ));
+                            return;
+                        }
+
                         let wait = restart_backoff(s.failures);
                         s.note = Some(format!(
                             "agent exited ({status}); restarting in {}s, see {}",
@@ -773,6 +853,10 @@ pub mod win {
                 if Instant::now() < t {
                     return;
                 }
+            }
+            // Halted: persistent permission failure, stop trying.
+            if s.halted {
+                return;
             }
             // Something already answering? Our own agent from an earlier
             // app instance (fine, adopt it) or another user's (wait).

@@ -3039,6 +3039,10 @@ pub const CLIENT_ROUTE_TYPE: u8 = 0x0B;
 /// Max service-name length a CLIENT_ROUTE frame can carry (1-byte length
 /// prefix caps this well below 255, matched to the CLI's existing limit).
 pub const CLIENT_ROUTE_MAX_SVC_LEN: usize = 63;
+/// REL-2: per-request nonce length (bytes) appended between timestamp and
+/// HMAC in CLIENT_ROUTE frames. 8 bytes gives 2^64 distinct values, so 20
+/// same-second dials from one node/service/secret can never collide.
+pub const CLIENT_ROUTE_NONCE_LEN: usize = 8;
 
 /// Decode a relay HMAC secret using the SAME rules as the Elixir relay's
 /// `ZtlpRelay.HmacSecrets.decode_secret/1`:
@@ -3107,6 +3111,70 @@ pub fn build_client_route_packet(
     signed.push(svc_len);
     signed.extend_from_slice(svc_bytes);
     signed.extend_from_slice(&timestamp.to_be_bytes());
+
+    let hmac: [u8; 32] = match secret {
+        None => [0u8; 32],
+        Some(key) => {
+            use hmac::{Hmac, Mac};
+            let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key)
+                .map_err(|_| "invalid HMAC key length".to_string())?;
+            mac.update(&signed);
+            let out = mac.finalize().into_bytes();
+            let mut h = [0u8; 32];
+            h.copy_from_slice(&out);
+            h
+        }
+    };
+
+    let mut packet = Vec::with_capacity(2 + signed.len() + 32);
+    packet.extend_from_slice(&CLIENT_ROUTE_MAGIC);
+    packet.extend_from_slice(&signed);
+    packet.extend_from_slice(&hmac);
+    Ok(packet)
+}
+
+/// REL-2: build a CLIENT_ROUTE frame carrying a per-request nonce.
+///
+/// Wire layout:
+/// `[magic(2) | type(1=0x0B) | node_id(16) | svc_len(1) | service(N) |
+///   timestamp(8, i64 BE) | nonce(8) | hmac(32)]`
+///
+/// where `hmac = HMAC-SHA256(key, [type | node_id | svc_len | service |
+/// timestamp | nonce])`, or 32 zero bytes when `secret` is `None`.
+///
+/// The nonce defeats same-second replay collisions: the relay's replay cache
+/// keys on the HMAC, so without the nonce N dials in the same second from the
+/// same node/service produce the SAME HMAC and dials 2..N are rejected as
+/// replays. With a per-request nonce every dial's HMAC is unique, while an
+/// exact retransmission of a captured frame still replays byte-identically
+/// (same HMAC) and is rejected.
+///
+/// Legacy relays that do not know about the nonce field will reject these
+/// frames as malformed; senders MUST only use this variant against relays
+/// that support it (relay-side `parse_client_route_v1/1` accepts both shapes).
+pub fn build_client_route_packet_with_nonce(
+    node_id: &[u8; 16],
+    service_name: &str,
+    timestamp: i64,
+    nonce: &[u8; CLIENT_ROUTE_NONCE_LEN],
+    secret: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let svc_bytes = service_name.as_bytes();
+    if svc_bytes.is_empty() {
+        return Err("service_name must not be empty".to_string());
+    }
+    if svc_bytes.len() > CLIENT_ROUTE_MAX_SVC_LEN {
+        return Err("service_name exceeds CLIENT_ROUTE_MAX_SVC_LEN".to_string());
+    }
+
+    let svc_len = svc_bytes.len() as u8;
+    let mut signed = Vec::with_capacity(1 + 16 + 1 + svc_bytes.len() + 8 + CLIENT_ROUTE_NONCE_LEN);
+    signed.push(CLIENT_ROUTE_TYPE);
+    signed.extend_from_slice(node_id);
+    signed.push(svc_len);
+    signed.extend_from_slice(svc_bytes);
+    signed.extend_from_slice(&timestamp.to_be_bytes());
+    signed.extend_from_slice(nonce);
 
     let hmac: [u8; 32] = match secret {
         None => [0u8; 32],

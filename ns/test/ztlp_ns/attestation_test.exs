@@ -4,8 +4,9 @@ defmodule ZtlpNs.AttestationTest do
   alias ZtlpNs.Attestation
 
   describe "verify/2" do
-    test "yubikey with valid attestation chain returns hardware level" do
-      # Build a simple attestation chain (root -> leaf)
+    test "yubikey with self-signed spoofed root and no PIV OID downgrades to device-bound" do
+      # A self-signed CA with CN "Yubico PIV Root CA" is NOT the pinned Yubico root
+      # and lacks Yubico PIV touch-policy extensions — must fail closed (HW-10).
       {_pub, root_priv} = ZtlpNs.X509.generate_rsa_keypair(2048)
       root_cert = ZtlpNs.X509.create_root_ca(root_priv, %{cn: "Yubico PIV Root CA"})
 
@@ -19,9 +20,9 @@ defmodule ZtlpNs.AttestationTest do
         public_key: leaf_pub
       })
 
-      assert result.level == :hardware
+      assert result.level == :device_bound
       assert result.key_source == "yubikey"
-      assert result.attestation_verified == true
+      assert result.attestation_verified == false
     end
 
     test "yubikey without attestation returns device-bound" do

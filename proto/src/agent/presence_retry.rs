@@ -19,6 +19,10 @@ pub const LIVE_PRESENCE_KEY_ID: &str = "live-hardware-presence";
 /// to keep an HTTP/1.1 keep-alive stream aligned for an automatic retry.
 pub const MAX_428_DRAIN_BYTES: usize = 256 * 1024;
 
+/// Maximum request body size (bytes) allowed for buffered bodied 428 retries.
+/// POST/PUT/PATCH requests with bodies larger than this are not replayed.
+pub const MAX_428_RETRY_BODY_BYTES: usize = 1024 * 1024;
+
 /// Process-wide cache of verified hardware-presence attestations (default 300s
 /// grace window) shared across all connections in the agent daemon.
 pub fn global_presence_cache() -> &'static Arc<PresenceCache> {
@@ -861,15 +865,29 @@ pub fn is_http_request_with_complete_head(request: &[u8]) -> bool {
     is_http_method && request.windows(4).any(|w| w == b"\r\n\r\n")
 }
 
-/// Returns true when `request` is a complete, bodyless, idempotent HTTP/1.x
-/// request head (`GET`, `HEAD`, `OPTIONS`, `DELETE`) that can be safely
-/// replayed on an HTTP `428` challenge.
+/// Returns true when `request` is a complete, idempotent HTTP/1.x
+/// request head (`GET`, `HEAD`, `OPTIONS`, `DELETE`) or a complete POST/PUT/PATCH
+/// request with a small, fully-buffered body (≤ `MAX_428_RETRY_BODY_BYTES`) that
+/// can be safely replayed on an HTTP `428` challenge.
+///
+/// Rejects:
+/// - Incomplete header block (no `\r\n\r\n`)
+/// - Invalid UTF-8 in header block
+/// - Any `Transfer-Encoding` header (chunked or other)
+/// - Missing or non-numeric `Content-Length` when present
+/// - Conflicting duplicate `Content-Length` headers
+/// - `Content-Length` exceeding `MAX_428_RETRY_BODY_BYTES`
+/// - Incomplete body (bytes present < `Content-Length`)
+/// - Pipelined follow-up requests (bytes present > `head_end + Content-Length`)
 pub fn is_replayable_http_request(request: &[u8]) -> bool {
-    let is_safe_method = request.starts_with(b"GET ")
+    let is_allowed_method = request.starts_with(b"GET ")
         || request.starts_with(b"HEAD ")
         || request.starts_with(b"OPTIONS ")
-        || request.starts_with(b"DELETE ");
-    if !is_safe_method {
+        || request.starts_with(b"DELETE ")
+        || request.starts_with(b"POST ")
+        || request.starts_with(b"PUT ")
+        || request.starts_with(b"PATCH ");
+    if !is_allowed_method {
         return false;
     }
     let Some(head_end) = request
@@ -879,26 +897,49 @@ pub fn is_replayable_http_request(request: &[u8]) -> bool {
     else {
         return false;
     };
-    if request.len() > head_end {
-        return false;
-    }
     let head_str = match std::str::from_utf8(&request[..head_end]) {
         Ok(s) => s,
         Err(_) => return false,
     };
+    let mut content_length: Option<usize> = None;
+    let mut bad_content_length = false;
     for line in head_str.split("\r\n").skip(1) {
         if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                if value.trim().parse::<usize>().unwrap_or(1) > 0 {
-                    return false;
-                }
-            }
-            if name.trim().eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
-            {
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("transfer-encoding") {
                 return false;
             }
+            if name.eq_ignore_ascii_case("content-length") {
+                match value.parse::<usize>() {
+                    Ok(cl) => {
+                        if let Some(prev) = content_length {
+                            if prev != cl {
+                                bad_content_length = true;
+                                break;
+                            }
+                        } else {
+                            content_length = Some(cl);
+                        }
+                    }
+                    Err(_) => {
+                        bad_content_length = true;
+                        break;
+                    }
+                }
+            }
         }
+    }
+    if bad_content_length {
+        return false;
+    }
+    let cl = content_length.unwrap_or(0);
+    if cl > MAX_428_RETRY_BODY_BYTES {
+        return false;
+    }
+    let expected_len = head_end + cl;
+    if request.len() != expected_len {
+        return false;
     }
     true
 }
@@ -1147,17 +1188,13 @@ where
                 challenge.service
             );
 
-            // Check if the request had a large body that we can't retry.
-            let has_body = request_to_send.windows(4).any(|w| w == b"\r\n\r\n")
-                && request_to_send.len()
-                    > request_to_send
-                        .windows(4)
-                        .position(|w| w == b"\r\n\r\n")
-                        .unwrap()
-                        + 4;
-
-            if has_body {
-                debug!("Cannot retry request with body (not implemented in this helper)");
+            // Check if the request is replayable (complete, bounded body).
+            // POST/PUT/PATCH with small complete bodies are now replayable;
+            // incomplete, chunked, oversized, or pipelined requests pass through.
+            if !is_replayable_http_request(&request_to_send) {
+                debug!(
+                    "Cannot safely replay request (incomplete, chunked, oversized, or pipelined)"
+                );
                 return Ok(ForwardedStreams {
                     client_read,
                     client_write,
@@ -1444,7 +1481,8 @@ mod tests {
         assert!(is_http_request_with_complete_head(
             b"POST /level/3 HTTP/1.1\r\nHost: whoami.example.ztlp\r\nContent-Length: 4\r\n\r\nbody"
         ));
-        assert!(!is_replayable_http_request(
+        // POST with complete small body is now replayable (HW-17)
+        assert!(is_replayable_http_request(
             b"POST /level/3 HTTP/1.1\r\nHost: whoami.example.ztlp\r\nContent-Length: 4\r\n\r\nbody"
         ));
         assert!(!is_replayable_http_request(
@@ -1453,6 +1491,45 @@ mod tests {
         assert!(!is_replayable_http_request(
             b"GET /level/3 HTTP/1.1\r\nHost: whoami.example.ztlp\r\nTransfer-Encoding: chunked\r\n\r\n"
         ));
+
+        // PUT with complete small body is now replayable (HW-17)
+        assert!(is_replayable_http_request(
+            b"PUT /api/item/1 HTTP/1.1\r\nHost: app.example.ztlp\r\nContent-Length: 11\r\n\r\nname=update"
+        ));
+
+        // PATCH with complete small body is now replayable (HW-17)
+        assert!(is_replayable_http_request(
+            b"PATCH /api/item/1 HTTP/1.1\r\nHost: app.example.ztlp\r\nContent-Length: 11\r\n\r\nname=update"
+        ));
+
+        // Incomplete body (declared 20, only 5 present)
+        assert!(!is_replayable_http_request(
+            b"POST /api HTTP/1.1\r\nHost: app.example.ztlp\r\nContent-Length: 20\r\n\r\nhello"
+        ));
+
+        // Pipelined trailing request after body
+        assert!(!is_replayable_http_request(
+            b"POST /api HTTP/1.1\r\nHost: app.example.ztlp\r\nContent-Length: 2\r\n\r\nokGET /next HTTP/1.1\r\nHost: app.example.ztlp\r\n\r\n"
+        ));
+
+        // Chunked Transfer-Encoding
+        assert!(!is_replayable_http_request(
+            b"POST /api HTTP/1.1\r\nHost: app.example.ztlp\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"
+        ));
+
+        // Conflicting duplicate Content-Length headers
+        assert!(!is_replayable_http_request(
+            b"POST /api HTTP/1.1\r\nHost: app.example.ztlp\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\nok"
+        ));
+
+        // Oversized body (> MAX_428_RETRY_BODY_BYTES)
+        let over = MAX_428_RETRY_BODY_BYTES + 1;
+        let mut big = format!(
+            "POST /upload HTTP/1.1\r\nHost: app.example.ztlp\r\nContent-Length: {over}\r\n\r\n"
+        )
+        .into_bytes();
+        big.resize(big.len() + over, b'a');
+        assert!(!is_replayable_http_request(&big));
 
         // Proactive attachment works on POST with body intact
         let post_req =
@@ -1729,5 +1806,127 @@ mod tests {
             forged_str.contains("X-ZTLP-Assurance: hardware\r\n"),
             "software Ed25519 self-signed proof must NEVER upgrade to hardware-presence: {forged_str}"
         );
+    }
+
+    #[tokio::test]
+    async fn forward_http_with_presence_retry_replays_post_body_once_on_428() {
+        use super::super::hardware_key::{
+            HardwareKeyError, KeyAssurance, MockHardwareKeyHandle, PresenceCache, PresenceCallback,
+            PresenceChallenge, PresenceRetryHandler,
+        };
+        use crate::quic_transport::noise_stream::{read_ztlp_frame, write_ztlp_frame};
+        use crate::quic_transport::tokio_endpoint::{QuicClientEndpoint, QuicEndpoint};
+        use crate::quic_transport::QuicEndpointConfig;
+
+        struct ApprovePresence;
+        impl PresenceCallback for ApprovePresence {
+            fn request_presence(&self, _c: &PresenceChallenge) -> Result<(), HardwareKeyError> {
+                Ok(())
+            }
+        }
+
+        let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = std_sock.local_addr().unwrap();
+        let server =
+            QuicEndpoint::bind_with_socket(QuicEndpointConfig::default(), std_sock).unwrap();
+
+        let body = br#"{"action":"approve","id":42}"#;
+        let mut initial_req = format!(
+            "POST /level/3 HTTP/1.1\r\nHost: whoami.example.ztlp\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        initial_req.extend_from_slice(body);
+
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let expected_body = body.to_vec();
+        let server_task = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+
+            // Attempt 1: initial POST with exact body and no attestation yet.
+            let req1 = read_ztlp_frame(&mut recv).await.unwrap();
+            assert!(req1.starts_with(b"POST /level/3 HTTP/1.1\r\n"));
+            assert!(req1.ends_with(&expected_body));
+            assert!(!String::from_utf8_lossy(&req1).contains("X-ZTLP-Presence-Attestation:"));
+
+            // Respond with HTTP 428 presence challenge.
+            let resp_428 = b"HTTP/1.1 428 Precondition Required\r\n\
+                Content-Length: 0\r\n\
+                X-ZTLP-Presence-Required: level=3; reason=presence_required\r\n\r\n";
+            write_ztlp_frame(&mut send, resp_428).await.unwrap();
+
+            // Attempt 2: ONE retry carrying exact same POST body + attestation header.
+            let req2 = read_ztlp_frame(&mut recv).await.unwrap();
+            assert!(req2.starts_with(b"POST /level/3 HTTP/1.1\r\n"));
+            let head_end = req2
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|p| p + 4)
+                .expect("retry request must have header terminator");
+            assert_eq!(
+                &req2[head_end..],
+                expected_body.as_slice(),
+                "retry request body must match expected_body exactly (no duplication or truncation)"
+            );
+            assert!(
+                String::from_utf8_lossy(&req2[..head_end])
+                    .contains("X-ZTLP-Presence-Attestation: "),
+                "retry request must attach X-ZTLP-Presence-Attestation header"
+            );
+
+            let resp_200 = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+            write_ztlp_frame(&mut send, resp_200).await.unwrap();
+            // Confirm no third POST frame is replayed before the client finishes.
+            let extra = tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                read_ztlp_frame(&mut recv),
+            )
+            .await;
+            assert!(
+                extra.is_err(),
+                "no additional POST frame should be sent after the single 428 retry"
+            );
+            let _ = done_rx.await;
+            let _ = send.finish();
+        });
+
+        let client = QuicClientEndpoint::new(QuicEndpointConfig::default())
+            .await
+            .unwrap();
+        let conn = client.connect_peer(addr, "localhost").await.unwrap();
+        let (q_send, q_recv) = conn.open_bi().await.unwrap();
+
+        let handler = Arc::new(PresenceRetryHandler::with_fallback_service(
+            Arc::new(PresenceCache::new()),
+            Arc::new(MockHardwareKeyHandle::new(0x42, KeyAssurance::Tpm, true)),
+            Arc::new(ApprovePresence),
+            "whoami.example.ztlp",
+        ));
+        let (client_read, client_write) = tokio::io::duplex(1024);
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            forward_http_with_presence_retry(
+                client_read,
+                client_write,
+                q_send,
+                q_recv,
+                &initial_req,
+                handler,
+                "whoami.example.ztlp".to_string(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(
+            result.first_response.starts_with(b"HTTP/1.1 200 OK\r\n"),
+            "caller must receive retried 200 OK, got: {:?}",
+            String::from_utf8_lossy(&result.first_response)
+        );
+        let _ = done_tx.send(());
+        server_task.await.unwrap();
     }
 }

@@ -85,6 +85,8 @@ pub mod stream;
 pub mod tunnel_pool;
 pub mod user_binding;
 pub mod vip_pool;
+/// HW-12: Native PC/SC YubiKey PIV APDU driver with P-256 signing + attestation.
+pub mod yubikey_piv;
 // Windows service-tier locations/planning (pure) + executor. Compiles on
 // every platform so the plan/path tests run in Linux CI; only invoked from
 // daemon.rs behind cfg(windows) + a real "are we the service" check.

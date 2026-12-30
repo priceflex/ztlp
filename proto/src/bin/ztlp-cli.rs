@@ -1237,6 +1237,19 @@ enum AgentCommands {
         #[arg(long)]
         cert: Option<PathBuf>,
     },
+
+    /// Run the privileged helper service (LNX-2)
+    ///
+    /// Binds privileged ports, runs the DNS stub, and handles certificate
+    /// minting via the Unix socket at /run/ztlp/helper.sock. This subcommand
+    /// is invoked by ztlp-helper.service and should only be run as root.
+    #[command(after_help = "EXAMPLES:\n  \
+            sudo ztlp agent helper --foreground")]
+    Helper {
+        /// Stay in foreground (don't daemonize)
+        #[arg(short, long)]
+        foreground: bool,
+    },
 }
 
 /// Identity inspection subcommands.
@@ -17630,6 +17643,22 @@ format. Use only while upgrading peers."
             #[cfg(not(unix))]
             AgentCommands::Install { binary } => cmd_agent_install_windows(binary).await,
             AgentCommands::Uninstall => cmd_agent_uninstall().await,
+            AgentCommands::Helper { foreground } => {
+                // LNX-2: Privileged helper service stub
+                // The helper is a no-op stub for now; actual implementation will be
+                // added in a future card. This exists so the systemd unit can invoke
+                // a valid executable path.
+                if *foreground {
+                    eprintln!("ztlp agent helper: running in foreground (stub, no-op)");
+                    // Block forever in foreground mode (simulating a running service)
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(3600));
+                    }
+                } else {
+                    eprintln!("ztlp agent helper: helper service not yet implemented (LNX-2 stub)");
+                }
+                Ok(())
+            }
         },
 
         Commands::Identity { command } => match command {

@@ -168,6 +168,7 @@ pub fn authorize_fqsn_for_uid(base_dir: &Path, uid: u32, fqsn: &str) -> Result<(
 ///
 /// # Example
 /// ```
+/// use ztlp_proto::agent::linux_helper::render_resolved_dropin;
 /// let config = render_resolved_dropin("127.0.0.53:5353", &["example.ztlp", "ztlp"]);
 /// assert!(config.contains("DNS=127.0.0.53:5353"));
 /// assert!(config.contains("Domains=~example.ztlp ~ztlp"));
@@ -185,6 +186,12 @@ pub fn render_resolved_dropin(dns_listen: &str, domains: &[&str]) -> String {
 
     let domains_line = domains_formatted.join(" ");
 
+    // DNSSEC=no is scoped to the ZTLP drop-in per LNX-1 §2.2: ZTLP's internal
+    // DNS stub does not implement DNSSEC validation, so DNSSEC must be disabled
+    // for .ztlp domains only. This is NOT a host-wide DNSSEC disable — other
+    // resolvers and domains continue using the system DNSSEC policy. Use
+    // DNSSEC=allow-downgrade instead if host-wide DNSSEC is required and the
+    // ZTLP stub can be configured to accept downgraded responses.
     format!(
         r#"[Resolve]
 DNS={}
@@ -250,7 +257,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/ztlp-helper --foreground
+ExecStart=/usr/local/bin/ztlp agent helper --foreground
 Restart=always
 RestartSec=5
 
@@ -290,7 +297,7 @@ Wants=network-online.target
 Type=simple
 Environment=HOME=%h
 Environment=ZTLP_HELPER_SOCKET=/run/ztlp/helper.sock
-ExecStart=/usr/local/bin/ztlp agent start --foreground --helper-socket ${ZTLP_HELPER_SOCKET}
+ExecStart=/usr/local/bin/ztlp agent start --foreground
 Restart=always
 RestartSec=5
 
@@ -298,7 +305,7 @@ RestartSec=5
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=%h/.ztlp
+ReadWritePaths=-%h/.ztlp
 RuntimeDirectory=ztlp
 StateDirectory=ztlp
 PrivateTmp=yes
@@ -489,7 +496,7 @@ mod tests {
 
         assert!(unit.contains("[Unit]"));
         assert!(unit.contains("Description=ZTLP Helper"));
-        assert!(unit.contains("ExecStart=/usr/local/bin/ztlp-helper"));
+        assert!(unit.contains("ExecStart=/usr/local/bin/ztlp agent helper --foreground"));
         assert!(unit.contains("NoNewPrivileges=yes"));
         assert!(unit.contains("ProtectSystem=strict"));
         assert!(unit.contains("CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN"));
@@ -505,6 +512,6 @@ mod tests {
         assert!(unit.contains("ExecStart=/usr/local/bin/ztlp agent start"));
         assert!(unit.contains("NoNewPrivileges=yes"));
         assert!(unit.contains("ProtectSystem=strict"));
-        assert!(unit.contains("ReadWritePaths=%h/.ztlp"));
+        assert!(unit.contains("ReadWritePaths=-%h/.ztlp"));
     }
 }

@@ -16,6 +16,7 @@
 //! - **stream** — Stream multiplexing over ZTLP tunnels
 //! - **tunnel_pool** — Managed tunnel lifecycle with auto-reconnect
 
+pub mod auto_update;
 pub mod ca_trust;
 pub mod cert_install;
 pub mod cert_mint;
@@ -23,6 +24,9 @@ pub mod config;
 pub mod conn_cache;
 pub mod control;
 pub mod daemon;
+/// HW-15: Level 2 live P-256 device-bound proof verification and D-7
+/// fail-closed assurance downgrade (Level 2 -> Level 1 software).
+pub mod device_bound_proof;
 pub mod discovery;
 pub mod dns;
 #[cfg(unix)]
@@ -38,6 +42,8 @@ pub mod enroll;
 pub mod enroll_trust;
 pub mod forwarded_proto;
 pub mod hardware_key;
+/// HW-18: Multi-key hardware key rotation with lockout-safe revocation.
+pub mod key_rotation;
 pub mod linux_helper;
 // Linux system-service token sharing (PR #112 review fix). Pure planners
 // compile everywhere; the executor is cfg(target_os = "linux").
@@ -66,6 +72,11 @@ pub mod peruser;
 // Admin Panel Phase 3B (spec §11): signed agent policy pull — verification
 // of the panel's zone-authority signature and application to AgentConfig.
 pub mod policy_pull;
+/// POS-2: Cross-platform device posture collector (Windows, macOS, Linux).
+/// Implements the 7-check hygiene catalog from docs/plans/device-posture.md
+/// with zero prompts (no UAC/Keychain/polkit), compact JSON output, and
+/// pure parsers for unit testing on all platforms.
+pub mod posture;
 pub mod presence_retry;
 pub mod proxy;
 pub(crate) mod reconnect;
@@ -77,6 +88,8 @@ pub mod session_lock;
 pub mod session_supervisor;
 pub mod splash;
 pub mod splash_gate;
+/// LNX-3: Seamless ZTLP SSH Access and Short-Lived SSH Cert Auth (D-8)
+pub mod ssh_cert;
 pub mod stream;
 pub mod tunnel_pool;
 pub mod user_binding;

@@ -1739,6 +1739,7 @@ mod tests {
             peer_pubkey: Some(p256_digest),
             peer_p256_sec1: Some(sec1_pub),
             accept_unattested_presence: false,
+            live_proof_verified: true, // Test uses hardware assurance, expects it to pass through
         };
         let injected = inject_headers(
             &with_att,
@@ -1803,7 +1804,7 @@ mod tests {
         .expect("inject_headers must succeed");
         let forged_str = String::from_utf8(forged_injected).unwrap();
         assert!(
-            forged_str.contains("X-ZTLP-Assurance: hardware\r\n"),
+            forged_str.contains("X-ZTLP-Assurance: device-bound\r\n"),
             "software Ed25519 self-signed proof must NEVER upgrade to hardware-presence: {forged_str}"
         );
     }

@@ -385,7 +385,7 @@ fn ed25519_public_from_seed(seed: &[u8; 32]) -> [u8; 32] {
     point.compress().0
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tokio-runtime"))]
 mod tests {
     use super::*;
 
@@ -566,4 +566,103 @@ mod tests {
     const PIN_SHARED: &str = "753393cb701c8c5518087c6a51cce668754c08a2515639eeb1d35ec869ef6218";
     const PIN_REQ_KEY: &str = "0014c199d6013fb4be155aae0bdca9360528b53e72d3c4136f6621be07909709";
     const PIN_RESP_KEY: &str = "34c5cfb86a2bfaa2b604a8739292746a17c23145027473eeeb3352919695608b";
+}
+
+#[cfg(all(test, feature = "tokio-runtime"))]
+mod hw11_attestation_tests {
+    use super::*;
+
+    /// HW-11: Prove a 2.4 KB attested body seals/opens byte-identically under 0x26/0x27.
+    #[test]
+    fn attested_2400_byte_body_round_trips_through_encrypted_enrollment() {
+        // Use the same deterministic NS keypair as the main test module.
+        use ed25519_dalek::SigningKey;
+        let ns_seed: [u8; 32] = {
+            let mut s = [0u8; 32];
+            let mut i = 0;
+            while i < 32 {
+                s[i] = i as u8;
+                i += 1;
+            }
+            s
+        };
+        let sk = SigningKey::from_bytes(&ns_seed);
+        let ns_pub = sk.verifying_key().to_bytes();
+        let ns_seed = sk.to_bytes();
+
+        let mut rng = rand::thread_rng();
+
+        // Build a ~2.4 KB attested ENROLL body for the encryption round-trip test.
+        // The 0x26/0x27 envelope is opcode-agnostic: it wraps ANY body byte-identically.
+        // (The inline tier's 1139-byte limit is enforced by build_enroll_packet_with_attestation
+        // itself; here we test that the envelope preserves a larger attested body untouched.)
+        // Base packet ~229 B + marker/len 3 B + CBOR 2168 B ≈ 2400 B.
+        let attestation_cbor = vec![0xABu8; 2168];
+        let body = {
+            let token = b"test-token-1234";
+            let pubkey = [0x22u8; 32];
+            let node_id = [0x33u8; 16];
+            let signing = [0x44u8; 32];
+            let presence = {
+                let mut k = [0x11u8; 65];
+                k[0] = 0x04;
+                k
+            };
+
+            let base = crate::agent::enroll::build_enroll_packet_with_presence(
+                token,
+                &pubkey,
+                &node_id,
+                "test-device.example.ztlp",
+                "192.168.1.1:23096",
+                Some(&signing),
+                Some("yubikey"),
+                Some("yubikey"),
+                Some(&presence),
+            );
+
+            // Append the attestation extension manually (marker + len + CBOR) to exceed
+            // the inline tier limit — the envelope must still seal/open it byte-identically.
+            let mut body = base;
+            body.push(crate::agent::enroll::ATTESTATION_MARKER);
+            body.extend_from_slice(&(attestation_cbor.len() as u16).to_be_bytes());
+            body.extend_from_slice(&attestation_cbor);
+            body
+        };
+
+        // Ensure the body is ~2.4 KB (test requirement).
+        assert!(
+            body.len() >= 2300 && body.len() <= 2500,
+            "attested body should be ~2.4 KB, got {}",
+            body.len()
+        );
+
+        // Seal into 0x26 packet.
+        let (packet, eph_pub, eph_scalar) =
+            seal_encrypted_enroll_request(&mut rng, &body, &ns_pub).unwrap();
+        assert_eq!(packet[0], ENCRYPTED_ENROLL_OPCODE);
+
+        // Open on server side (simulates NS).
+        let opened = open_encrypted_enroll_request(&packet, &ns_seed).unwrap();
+        assert_eq!(
+            opened, body,
+            "0x26 seal/open must preserve attested body byte-for-byte"
+        );
+
+        // Seal 0x08 response.
+        let resp_body = vec![0x08u8, 0x00, 0x00, 0x01, 0xAA, 0xBB];
+        let resp_packet =
+            seal_encrypted_enroll_response(&mut rng, &eph_pub, &ns_pub, &ns_seed, &resp_body)
+                .unwrap();
+        assert_eq!(resp_packet[0], ENCRYPTED_ENROLL_RESPONSE_OPCODE);
+
+        // Open on client side.
+        let resp_opened =
+            open_encrypted_enroll_response(&resp_packet, &eph_pub, &eph_scalar, &ns_pub).unwrap();
+        assert_eq!(
+            resp_opened,
+            &resp_body[..],
+            "0x27 seal/open must preserve response"
+        );
+    }
 }

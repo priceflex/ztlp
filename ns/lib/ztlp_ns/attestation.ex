@@ -119,6 +119,7 @@ defmodule ZtlpNs.Attestation do
 
   # Yubico PIV extension OIDs
   @oid_pin_touch_policy {1, 3, 6, 1, 4, 1, 41_482, 3, 8}
+  @oid_yubikey_device_serial {1, 3, 6, 1, 4, 1, 41_482, 3, 7}
   @oid_basic_constraints {2, 5, 29, 19}
 
   @doc """
@@ -148,9 +149,11 @@ defmodule ZtlpNs.Attestation do
 
   def verify("yubikey", attestation) when is_map(attestation) do
     case verify_yubikey_attestation(attestation) do
-      true ->
-        %{level: :hardware, key_source: "yubikey", attestation_verified: true}
-      false ->
+      {:ok, metadata} ->
+        # CodeRabbit fix #2: return verified metadata from the verified leaf cert.
+        Map.merge(%{level: :hardware, key_source: "yubikey", attestation_verified: true}, metadata)
+
+      :error ->
         # Claimed YubiKey but attestation failed — downgrade to device-bound
         %{level: :device_bound, key_source: "yubikey", attestation_verified: false}
     end
@@ -264,18 +267,18 @@ defmodule ZtlpNs.Attestation do
   defp verify_yubikey_attestation(%{cert_chain: certs, public_key: _claimed_pubkey} = attestation)
        when is_list(certs) and length(certs) >= 2 do
     # Public verify/2 ALWAYS uses pinned Yubico PIV Root CAs (never caller-supplied roots).
+    # CodeRabbit fix #2: return {:ok, metadata} with verified fields on success.
     verify_yubikey_attestation_with_roots(attestation, yubico_piv_root_certs())
   end
 
-  defp verify_yubikey_attestation(_), do: false
+  defp verify_yubikey_attestation(_), do: :error
 
   @doc false
   def verify_with_trusted_roots("yubikey", attestation, trusted_roots)
       when is_map(attestation) and is_list(trusted_roots) do
-    if verify_yubikey_attestation_with_roots(attestation, trusted_roots) do
-      %{level: :hardware, attestation_verified: true}
-    else
-      %{level: :device_bound, attestation_verified: false}
+    case verify_yubikey_attestation_with_roots(attestation, trusted_roots) do
+      {:ok, metadata} -> Map.merge(%{level: :hardware, attestation_verified: true}, metadata)
+      :error -> %{level: :device_bound, attestation_verified: false}
     end
   end
 
@@ -289,6 +292,8 @@ defmodule ZtlpNs.Attestation do
     # 2. Verify chain signatures up to a trusted Yubico PIV Root CA
     # 3. Verify leaf public key matches the enrolled presence public key
     # 4. Enforce Yubico PIV touch/PIN policy OID (1.3.6.1.4.1.41482.3.8)
+    # CodeRabbit fix #2: extract verified metadata (serial, policies, DER blobs)
+    # from the verified leaf cert and return it as {:ok, metadata}.
     [leaf_der | rest_certs] = certs
     require_pin = Map.get(attestation, :require_pin, false)
 
@@ -300,16 +305,41 @@ defmodule ZtlpNs.Attestation do
          :ok <- validate_intermediates_shape(intermediates, root_certs),
          :ok <- verify_chain_to_root(leaf, intermediates, root_certs),
          :ok <- verify_public_key_binding(leaf, claimed_pubkey),
-         :ok <- verify_yubikey_piv_policy(leaf, require_pin) do
-      true
+         {:ok, policy} <- verify_yubikey_piv_policy(leaf, require_pin) do
+      metadata = extract_verified_metadata(leaf, intermediates, policy, leaf_der)
+      {:ok, metadata}
     else
       {:error, reason} ->
         Logger.warning("[Attestation] YubiKey attestation failed: #{inspect(reason)}")
-        false
+        :error
     end
   end
 
-  defp verify_yubikey_attestation_with_roots(_, _), do: false
+  defp verify_yubikey_attestation_with_roots(_, _), do: :error
+
+  # CodeRabbit fix #2: extract the verified metadata from the verified leaf cert
+  # so callers (enrollment.ex, attestation_upload.ex) can populate the KEY
+  # record's attestation_* fields with server-verified values — never nil.
+  defp extract_verified_metadata(_leaf, intermediates, policy, leaf_der) do
+    {:ok, serial} = Map.fetch(policy, :serial)
+    {:ok, touch_policy} = Map.fetch(policy, :touch_policy)
+    {:ok, pin_policy} = Map.fetch(policy, :pin_policy)
+
+    %{
+      serial: serial,
+      touch_policy: touch_policy,
+      pin_policy: pin_policy,
+      firmware: Map.get(policy, :firmware),
+      slot: Map.get(policy, :slot),
+      leaf_der: leaf_der,
+      intermediate_der: hd_safe_der(intermediates)
+    }
+    |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+    |> Map.new()
+  end
+
+  defp hd_safe_der([]), do: nil
+  defp hd_safe_der([first | _]), do: first.der
 
   defp verify_tpm_attestation(%{cert_chain: certs} = _attestation)
        when is_list(certs) and length(certs) > 0 do
@@ -866,6 +896,8 @@ defmodule ZtlpNs.Attestation do
   end
 
   # Extract and verify Yubico PIV touch/PIN policy.
+  # CodeRabbit fix #2: return {:ok, %{serial, touch_policy, pin_policy, firmware, slot}}
+  # instead of :ok, so verified metadata flows to the KEY record.
   defp verify_yubikey_piv_policy(_leaf, require_pin) when not is_boolean(require_pin) do
     {:error, :invalid_require_pin_option}
   end
@@ -886,7 +918,10 @@ defmodule ZtlpNs.Attestation do
                 {:error, :touch_policy_insufficient}
 
               true ->
-                :ok
+                # CodeRabbit fix #2: return verified metadata map, not :ok
+                # Greptile fix: serial MUST come from the Yubico device serial OID
+                # (1.3.6.1.4.1.41482.3.7), NOT the X.509 certificate serial number.
+                {:ok, %{serial: yubikey_device_serial(leaf), touch_policy: touch, pin_policy: pin}}
             end
 
           :error ->
@@ -919,4 +954,45 @@ defmodule ZtlpNs.Attestation do
         :error
     end
   end
+
+  # Greptile fix: extract the YubiKey device serial from the Yubico PIV extension
+  # OID 1.3.6.1.4.1.41482.3.7 (DER INTEGER inside the extension value).
+  # Returns the serial as a string, or nil if the extension is absent or malformed.
+  defp yubikey_device_serial(leaf) do
+    case find_extension(leaf, @oid_yubikey_device_serial) do
+      {:ok, value} ->
+        case decode_der_integer(value) do
+          {:ok, n} when is_integer(n) and n >= 0 ->
+            Integer.to_string(n)
+
+          _ ->
+            nil
+        end
+
+      :error ->
+        nil
+    end
+  end
+
+  # Decode a YubiKey serial from OID 1.3.6.1.4.1.41482.3.7 extension value bytes.
+  # Supports both DER INTEGER (tag 0x02, length-prefixed; handles leading 0x00 for high bit)
+  # and bare 4-byte big-endian unsigned integer representations.
+  defp decode_der_integer(<<2, len, int_bytes::binary-size(len)>>)
+       when len >= 1 and len <= 8 and len != 2 do
+    case int_bytes do
+      <<0, bytes::binary>> when byte_size(bytes) >= 1 ->
+        {:ok, :binary.decode_unsigned(bytes)}
+
+      _ ->
+        {:ok, :binary.decode_unsigned(int_bytes)}
+    end
+  end
+
+  defp decode_der_integer(<<serial::32-big>>), do: {:ok, serial}
+
+  defp decode_der_integer(<<2, 2, int_bytes::binary-size(2)>>) do
+    {:ok, :binary.decode_unsigned(int_bytes)}
+  end
+
+  defp decode_der_integer(_), do: :error
 end

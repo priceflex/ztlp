@@ -161,7 +161,7 @@ defmodule ZtlpNs.SshCa do
           {:ok, map()} | {:error, atom() | String.t()}
   def verify_user_cert(cert_line, expected_ca_pubkey_32)
       when is_binary(cert_line) and byte_size(expected_ca_pubkey_32) == 32 do
-    with {:ok, cert_type, cert_b64, _comment} <- parse_cert_line(cert_line),
+    with {:ok, _cert_type, cert_b64, _comment} <- parse_cert_line(cert_line),
          {:ok, cert_blob} <- decode_base64(cert_b64),
          {:ok, parsed} <- parse_cert_blob(cert_blob),
          :ok <- verify_ca_pubkey(parsed.ca_pubkey, expected_ca_pubkey_32),

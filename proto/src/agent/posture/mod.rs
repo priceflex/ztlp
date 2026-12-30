@@ -164,28 +164,36 @@ impl PostureReport {
 ///
 /// Returns `Pass` only when:
 /// - `dm_uuid` starts with `CRYPT-LUKS` (LUKS header magic), OR
-/// - `lsblk_line` contains `crypt` (crypt device mapper layer)
+/// - the `lsblk_line` has a `crypt` TYPE token (crypt device mapper layer)
 ///
 /// Returns `Fail` for plain partitions.
 /// Returns `Unknown` when indeterminate.
 ///
 /// **NEVER passes unencrypted LVM!** An unencrypted LVM logical volume under
 /// `/dev/mapper` is not encrypted and must fail this check.
+///
+/// **Security fix**: Split the lsblk line into whitespace tokens and match the exact
+/// `"crypt"` token, never using substring matching (which false-positives on names
+/// like `/dev/mapper/unencrypted-root`).
 pub fn parse_linux_luks_root(dm_uuid: &str, lsblk_line: &str) -> CheckStatus {
     if dm_uuid.starts_with("CRYPT-LUKS") {
         return CheckStatus::Pass;
     }
-    if lsblk_line.contains("crypt") {
+
+    // Split lsblk_line into tokens and check the TYPE (first token)
+    let mut tokens = lsblk_line.split_whitespace();
+    let dev_type = tokens.next().unwrap_or("");
+
+    // Check for exact "crypt" type token
+    if dev_type == "crypt" {
         return CheckStatus::Pass;
     }
-    // Check if this looks like a plain partition (not encrypted)
-    if lsblk_line.contains("part") {
+
+    // Check for other known types that indicate no encryption
+    if dev_type == "part" || dev_type == "lvm" {
         return CheckStatus::Fail;
     }
-    // LVM without crypt is NOT encrypted (unencrypted LVM under /dev/mapper)
-    if lsblk_line.contains("lvm") {
-        return CheckStatus::Fail;
-    }
+
     CheckStatus::Unknown
 }
 
@@ -268,26 +276,39 @@ pub fn parse_linux_firewall(output: &str) -> CheckStatus {
 /// `policy drop` or `policy reject`, or explicit drop/reject rules.
 /// Returns `Fail` if only NAT/non-filter chains exist or empty input chain.
 /// Returns `Unknown` if the ruleset cannot be determined.
+///
+/// **Security fix**: Reset `in_input_chain` when a new `chain` block starts or `}` closes
+/// the chain, so rules in a later chain don't inherit `has_filter_input_hook` from an
+/// earlier accept-all input chain.
 pub fn parse_linux_nftables_ruleset(output: &str) -> CheckStatus {
     let mut has_filter_input_hook = false;
     let mut has_input_filtering = false;
+    let mut in_input_chain = false;
 
     for line in output.lines() {
         let trimmed = line.trim();
+
+        // Track chain boundaries: new chain start or close resets context
+        if trimmed.starts_with("chain ") {
+            // New chain starts — reset input chain context
+            in_input_chain = false;
+        } else if trimmed == "}" {
+            // Close of a chain block
+            in_input_chain = false;
+        }
+
         // Look for filter chain with input hook
         if trimmed.contains("hook input") {
             has_filter_input_hook = true;
+            in_input_chain = true;
             // Check if this chain has drop/reject policy or rules
             if trimmed.contains("policy drop") || trimmed.contains("policy reject") {
                 has_input_filtering = true;
             }
         }
         // Check for explicit drop/reject rules in input chains
-        if trimmed.contains("drop") || trimmed.contains("reject") {
-            // If we saw an input hook, this might be a filtering rule
-            if has_filter_input_hook {
-                has_input_filtering = true;
-            }
+        if (trimmed.contains("drop") || trimmed.contains("reject")) && in_input_chain {
+            has_input_filtering = true;
         }
     }
 

@@ -46,14 +46,18 @@ pub fn parse_reg_query_value(line: &str) -> Option<&str> {
 /// - `CheckStatus::Pass` if `Password required` is `Yes` (account has real password)
 /// - `CheckStatus::Unknown` if `Password required` is `No` (policy flag, not proof of blank password)
 /// - `CheckStatus::Unknown` if the line is not present or value is unexpected
+///
+/// **Security fix**: Use `starts_with("password required")` instead of `.contains()` to
+/// prevent false matches on lines like `Comment    Password required Yes`.
 pub fn parse_windows_net_user_password_required(output: &str) -> CheckStatus {
     for line in output.lines() {
-        let line_upper = line.to_uppercase();
-        if line_upper.contains("PASSWORD REQUIRED") {
-            // Look for "Yes" or "No" in the same line
-            if line_upper.contains("YES") {
+        let trimmed = line.trim().to_ascii_lowercase();
+        if trimmed.starts_with("password required") {
+            // Look for "Yes" or "No" in the same line (after the prefix)
+            let rest = &trimmed["password required".len()..];
+            if rest.contains("yes") {
                 return CheckStatus::Pass;
-            } else if line_upper.contains("NO") {
+            } else if rest.contains("no") {
                 // "Password required: No" means blank password is ALLOWED, not that one doesn't exist.
                 // Return Unknown to avoid false-failing a user who has a real password.
                 return CheckStatus::Unknown;

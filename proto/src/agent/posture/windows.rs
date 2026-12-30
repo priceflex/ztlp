@@ -146,26 +146,38 @@ pub fn collect_login_password_set() -> CheckResult {
 
 /// Collect the `screen_lock_idle_secs` check.
 pub fn collect_screen_lock_idle_secs(policy: &PosturePolicy) -> CheckResult {
-    // Query ScreenSaveTimeOut from HKCU\Control Panel\Desktop
+    // Security fix: Query managed policy FIRST before user HKCU prefs
+    // Query HKCU\Software\Policies\Microsoft\Windows\Control Panel\Desktop FIRST
+    // for ScreenSaveActive, ScreenSaverIsSecure, ScreenSaveTimeOut,
+    // falling back to HKCU\Control Panel\Desktop only when the policy value is absent!
+
     let mut idle_secs = None;
     let mut saver_active = None;
 
-    if let Ok(output) = Command::new("reg")
-        .args([
-            "query",
-            "HKCU\\Control Panel\\Desktop",
-            "/v",
-            "ScreenSaveTimeOut",
-        ])
-        .output()
-    {
-        if let Ok(stdout) = String::from_utf8(output.stdout) {
-            for line in stdout.lines() {
-                if line.contains("ScreenSaveTimeOut") {
-                    if let Some(value) = super::win_parsers::parse_reg_query_value(line) {
-                        // Value is in seconds, but Windows stores it as a string
-                        if let Ok(secs) = value.trim().parse::<u64>() {
-                            idle_secs = Some(secs);
+    // Try policy path first
+    let policy_path = "HKCU\\Software\\Policies\\Microsoft\\Windows\\Control Panel\\Desktop";
+    let user_path = "HKCU\\Control Panel\\Desktop";
+
+    // Query ScreenSaveTimeOut from policy, then user
+    for reg_path in &[policy_path, user_path] {
+        if idle_secs.is_some() {
+            break;
+        }
+        if let Ok(output) = Command::new("reg")
+            .args(["query", reg_path, "/v", "ScreenSaveTimeOut"])
+            .output()
+        {
+            if output.status.success() {
+                if let Ok(stdout) = String::from_utf8(output.stdout) {
+                    for line in stdout.lines() {
+                        if line.contains("ScreenSaveTimeOut") {
+                            if let Some(value) = super::win_parsers::parse_reg_query_value(line) {
+                                // Value is in seconds, but Windows stores it as a string
+                                if let Ok(secs) = value.trim().parse::<u64>() {
+                                    idle_secs = Some(secs);
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -173,21 +185,24 @@ pub fn collect_screen_lock_idle_secs(policy: &PosturePolicy) -> CheckResult {
         }
     }
 
-    // Check ScreenSaveActive to see if screen saver is enabled
-    if let Ok(output) = Command::new("reg")
-        .args([
-            "query",
-            "HKCU\\Control Panel\\Desktop",
-            "/v",
-            "ScreenSaveActive",
-        ])
-        .output()
-    {
-        if let Ok(stdout) = String::from_utf8(output.stdout) {
-            for line in stdout.lines() {
-                if line.contains("ScreenSaveActive") {
-                    if let Some(value) = super::win_parsers::parse_reg_query_value(line) {
-                        saver_active = Some(value.trim() == "1");
+    // Query ScreenSaveActive from policy, then user
+    for reg_path in &[policy_path, user_path] {
+        if saver_active.is_some() {
+            break;
+        }
+        if let Ok(output) = Command::new("reg")
+            .args(["query", reg_path, "/v", "ScreenSaveActive"])
+            .output()
+        {
+            if output.status.success() {
+                if let Ok(stdout) = String::from_utf8(output.stdout) {
+                    for line in stdout.lines() {
+                        if line.contains("ScreenSaveActive") {
+                            if let Some(value) = super::win_parsers::parse_reg_query_value(line) {
+                                saver_active = Some(value.trim() == "1");
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -201,6 +216,16 @@ pub fn collect_screen_lock_idle_secs(policy: &PosturePolicy) -> CheckResult {
             status: CheckStatus::Fail,
             observed: Some("Screen saver lock is disabled".to_string()),
             remediation: Some("Enable screen saver and set a lock timeout".to_string()),
+        };
+    }
+
+    // Security fix: When saver_active is None (unreadable), return Unknown (NOT Pass)
+    if saver_active.is_none() {
+        return CheckResult {
+            name: "screen_lock_idle_secs".to_string(),
+            status: CheckStatus::Unknown,
+            observed: Some("Could not determine screen saver active state".to_string()),
+            remediation: None,
         };
     }
 
@@ -333,8 +358,20 @@ pub fn collect_password_on_wake() -> CheckResult {
 
 /// Collect the `full_disk_encryption` check.
 pub fn collect_full_disk_encryption() -> CheckResult {
-    // manage-bde -status C:
-    if let Ok(output) = Command::new("manage-bde").args(["-status", "C:"]).output() {
+    // Security fix: Read SystemDrive env var (e.g. "D:") instead of hardcoding "C:"
+    // Normalize to e.g. "D:\" for manage-bde, defaulting to "C:" only if unset/empty
+    let system_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    let volume = if system_drive.ends_with(':') {
+        format!("{}\\", system_drive)
+    } else {
+        format!("{}:\\", system_drive)
+    };
+
+    // manage-bde -status <volume>
+    if let Ok(output) = Command::new("manage-bde")
+        .args(["-status", &volume])
+        .output()
+    {
         if let Ok(stdout) = String::from_utf8(output.stdout) {
             let status = super::parse_windows_bitlocker(&stdout);
             return CheckResult {
@@ -388,7 +425,11 @@ pub fn collect_host_firewall() -> CheckResult {
 
 /// Collect the `os_updates_current` check.
 pub fn collect_os_updates() -> CheckResult {
+    // Security fix: Check AUOptions value (4 = auto download & schedule install;
+    // 2/3 = notify only -> NOT Pass), not just NoAutoUpdate=0 alone!
+
     // Check Windows Update policy: HKLM\...\WindowsUpdate\AU\NoAutoUpdate
+    let mut no_auto_update: Option<u32> = None;
     if let Ok(output) = Command::new("reg")
         .args([
             "query",
@@ -405,27 +446,10 @@ pub fn collect_os_updates() -> CheckResult {
                         if let Some(value) = super::win_parsers::parse_reg_query_value(line) {
                             match value.trim() {
                                 "0x1" => {
-                                    return CheckResult {
-                                        name: "os_updates_current".to_string(),
-                                        status: CheckStatus::Fail,
-                                        observed: Some(
-                                            "Automatic updates disabled by policy".to_string(),
-                                        ),
-                                        remediation: Some(
-                                            "Enable automatic Windows updates".to_string(),
-                                        ),
-                                    };
+                                    no_auto_update = Some(1);
                                 }
                                 "0x0" => {
-                                    return CheckResult {
-                                        name: "os_updates_current".to_string(),
-                                        status: CheckStatus::Pass,
-                                        observed: Some(
-                                            "Windows Update automatic updates enabled by policy"
-                                                .to_string(),
-                                        ),
-                                        remediation: None,
-                                    };
+                                    no_auto_update = Some(0);
                                 }
                                 _ => {}
                             }
@@ -434,6 +458,105 @@ pub fn collect_os_updates() -> CheckResult {
                 }
             }
         }
+    }
+
+    // If NoAutoUpdate is explicitly 1, updates are disabled
+    if no_auto_update == Some(1) {
+        return CheckResult {
+            name: "os_updates_current".to_string(),
+            status: CheckStatus::Fail,
+            observed: Some("Automatic updates disabled by policy".to_string()),
+            remediation: Some("Enable automatic Windows updates".to_string()),
+        };
+    }
+
+    // Check AUOptions: 4 = auto download & schedule install, 2/3 = notify only
+    let mut au_options: Option<u32> = None;
+    if let Ok(output) = Command::new("reg")
+        .args([
+            "query",
+            "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU",
+            "/v",
+            "AUOptions",
+        ])
+        .output()
+    {
+        if output.status.success() {
+            if let Ok(stdout) = String::from_utf8(output.stdout) {
+                for line in stdout.lines() {
+                    if line.contains("AUOptions") {
+                        if let Some(value) = super::win_parsers::parse_reg_query_value(line) {
+                            // Parse hex or decimal value
+                            let parsed = if value.trim().starts_with("0x") {
+                                u32::from_str_radix(value.trim().trim_start_matches("0x"), 16).ok()
+                            } else {
+                                value.trim().parse::<u32>().ok()
+                            };
+                            au_options = parsed;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // AUOptions=4 means auto download & schedule install -> Pass
+    // AUOptions=2 or 3 means notify only -> Fail (not automatic installation)
+    if let Some(options) = au_options {
+        if options == 4 {
+            return CheckResult {
+                name: "os_updates_current".to_string(),
+                status: CheckStatus::Pass,
+                observed: Some(
+                    "Windows Update automatic updates enabled (AUOptions=4)".to_string(),
+                ),
+                remediation: None,
+            };
+        } else if options == 2 || options == 3 {
+            return CheckResult {
+                name: "os_updates_current".to_string(),
+                status: CheckStatus::Fail,
+                observed: Some(format!(
+                    "Windows Update notification only (AUOptions={options}, not auto-install)"
+                )),
+                remediation: Some("Enable automatic Windows update installation".to_string()),
+            };
+        }
+    }
+
+    // If NoAutoUpdate=0 and AUOptions not found, check for recent installed update timestamp
+    // (as a fallback when AUOptions is not configured)
+    if no_auto_update == Some(0) {
+        // Check Windows Update log for recent activity
+        let wua_log = std::path::Path::new("C:\\Windows\\Logs\\WindowsUpdate.log");
+        if let Ok(metadata) = std::fs::metadata(wua_log) {
+            if let Ok(modified) = metadata.modified() {
+                if let Ok(elapsed) = modified.elapsed() {
+                    // If log was updated within 30 days, updates are running
+                    if elapsed.as_secs() <= 2_592_000 {
+                        return CheckResult {
+                            name: "os_updates_current".to_string(),
+                            status: CheckStatus::Pass,
+                            observed: Some(
+                                "Windows Update automatic updates enabled (NoAutoUpdate=0, recent log)"
+                                    .to_string(),
+                            ),
+                            remediation: None,
+                        };
+                    }
+                }
+            }
+        }
+        // If log not found or stale, return Unknown (can't confirm auto-install is working)
+        return CheckResult {
+            name: "os_updates_current".to_string(),
+            status: CheckStatus::Unknown,
+            observed: Some(
+                "Windows Update enabled (NoAutoUpdate=0) but auto-install not confirmed"
+                    .to_string(),
+            ),
+            remediation: None,
+        };
     }
 
     // If reg query succeeded but NoAutoUpdate was not found, the parent key exists and

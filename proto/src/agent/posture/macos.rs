@@ -198,6 +198,35 @@ pub fn collect_password_on_wake() -> CheckResult {
             if let Ok(stdout) = String::from_utf8(output.stdout) {
                 let trimmed = stdout.trim();
                 if trimmed == "1" {
+                    // Security fix: also check askForPasswordDelay
+                    // If askForPasswordDelay >= 2147483647 (or > 300s grace), return Fail
+                    let delay_check = Command::new("defaults")
+                        .args(["read", "com.apple.screensaver", "askForPasswordDelay"])
+                        .output();
+
+                    if let Ok(delay_output) = delay_check {
+                        if delay_output.status.success() {
+                            if let Ok(delay_stdout) = String::from_utf8(delay_output.stdout) {
+                                if let Ok(delay_secs) = delay_stdout.trim().parse::<u64>() {
+                                    // If delay is unreasonably high (> 300s), treat as effectively disabled
+                                    if delay_secs > 300 {
+                                        return CheckResult {
+                                            name: "password_on_wake".to_string(),
+                                            status: CheckStatus::Fail,
+                                            observed: Some(format!(
+                                                "askForPassword=1 but askForPasswordDelay={delay_secs}s (unreasonable delay)"
+                                            )),
+                                            remediation: Some(
+                                                "Set askForPasswordDelay to 0 or a reasonable value"
+                                                    .to_string(),
+                                            ),
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     return CheckResult {
                         name: "password_on_wake".to_string(),
                         status: CheckStatus::Pass,
@@ -280,9 +309,11 @@ pub fn collect_host_firewall() -> CheckResult {
 
 /// Collect the `os_updates_current` check.
 pub fn collect_os_updates() -> CheckResult {
-    // Read the specific key: defaults read /Library/Preferences/com.apple.SoftwareUpdate AutomaticCheckEnabled
-    // This returns just the value "1" or "0", not a whole dictionary
-    if let Ok(output) = Command::new("defaults")
+    // Security fix: require AutomaticallyInstallMacOSUpdates == 1 OR CriticalUpdateInstall == 1
+    // in addition to AutomaticCheckEnabled == 1, not just AutomaticCheckEnabled == 1 alone.
+
+    // Read AutomaticCheckEnabled
+    let automatic_check_enabled = if let Ok(output) = Command::new("defaults")
         .args([
             "read",
             "/Library/Preferences/com.apple.SoftwareUpdate",
@@ -292,48 +323,133 @@ pub fn collect_os_updates() -> CheckResult {
     {
         if output.status.success() {
             if let Ok(stdout) = String::from_utf8(output.stdout) {
-                let value = stdout.trim();
-                if value == "1" {
-                    return CheckResult {
-                        name: "os_updates_current".to_string(),
-                        status: CheckStatus::Pass,
-                        observed: Some("AutomaticCheckEnabled=1".to_string()),
-                        remediation: None,
-                    };
-                } else if value == "0" {
-                    return CheckResult {
-                        name: "os_updates_current".to_string(),
-                        status: CheckStatus::Fail,
-                        observed: Some(
-                            "AutomaticCheckEnabled=0 (update checks disabled)".to_string(),
-                        ),
-                        remediation: Some(
-                            "Enable automatic update checks in System Preferences".to_string(),
-                        ),
-                    };
-                }
+                Some(stdout.trim() == "1")
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Read AutomaticallyInstallMacOSUpdates
+    let auto_install = if let Ok(output) = Command::new("defaults")
+        .args([
+            "read",
+            "/Library/Preferences/com.apple.SoftwareUpdate",
+            "AutomaticallyInstallMacOSUpdates",
+        ])
+        .output()
+    {
+        if output.status.success() {
+            if let Ok(stdout) = String::from_utf8(output.stdout) {
+                Some(stdout.trim() == "1")
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Read CriticalUpdateInstall
+    let critical_install = if let Ok(output) = Command::new("defaults")
+        .args([
+            "read",
+            "/Library/Preferences/com.apple.SoftwareUpdate",
+            "CriticalUpdateInstall",
+        ])
+        .output()
+    {
+        if output.status.success() {
+            if let Ok(stdout) = String::from_utf8(output.stdout) {
+                Some(stdout.trim() == "1")
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Determine status based on all three settings
+    match (automatic_check_enabled, auto_install, critical_install) {
+        (Some(true), Some(true), _) | (Some(true), _, Some(true)) => {
+            // AutomaticCheckEnabled=1 AND (AutomaticallyInstallMacOSUpdates=1 OR CriticalUpdateInstall=1)
+            CheckResult {
+                name: "os_updates_current".to_string(),
+                status: CheckStatus::Pass,
+                observed: Some("AutomaticCheckEnabled=1 and automatic install enabled".to_string()),
+                remediation: None,
             }
         }
-    }
-
-    CheckResult {
-        name: "os_updates_current".to_string(),
-        status: CheckStatus::Unknown,
-        observed: Some("could not determine auto-update state".to_string()),
-        remediation: None,
+        (Some(false), _, _) => {
+            // AutomaticCheckEnabled=0 (update checks disabled)
+            CheckResult {
+                name: "os_updates_current".to_string(),
+                status: CheckStatus::Fail,
+                observed: Some("AutomaticCheckEnabled=0 (update checks disabled)".to_string()),
+                remediation: Some(
+                    "Enable automatic update checks in System Preferences".to_string(),
+                ),
+            }
+        }
+        (Some(true), Some(false), Some(false)) => {
+            // AutomaticCheckEnabled=1 but both install settings are 0 (notification only)
+            CheckResult {
+                name: "os_updates_current".to_string(),
+                status: CheckStatus::Fail,
+                observed: Some(
+                    "AutomaticCheckEnabled=1 but no automatic install (notification only)"
+                        .to_string(),
+                ),
+                remediation: Some(
+                    "Enable automatic macOS update installation in System Preferences".to_string(),
+                ),
+            }
+        }
+        _ => {
+            // Could not determine or partial data
+            CheckResult {
+                name: "os_updates_current".to_string(),
+                status: CheckStatus::Unknown,
+                observed: Some("could not determine auto-update state".to_string()),
+                remediation: None,
+            }
+        }
     }
 }
 
 /// Collect the `platform_tamper_resistance` check.
 pub fn collect_platform_tamper() -> CheckResult {
     // csrutil status (SIP)
+    // Security fix: parse the overall "System Integrity Protection status:" line,
+    // not substring matching anywhere in custom component output
     let mut sip_status = CheckStatus::Unknown;
     if let Ok(output) = Command::new("csrutil").arg("status").output() {
         if let Ok(stdout) = String::from_utf8(output.stdout) {
-            if stdout.contains("enabled") {
-                sip_status = CheckStatus::Pass;
-            } else if stdout.contains("disabled") {
-                sip_status = CheckStatus::Fail;
+            // Look for the overall status line: "System Integrity Protection status: enabled." or "disabled."
+            for line in stdout.lines() {
+                let trimmed = line.trim();
+                if trimmed
+                    .to_lowercase()
+                    .contains("system integrity protection status")
+                {
+                    // Check if this is the overall status (not a custom component line)
+                    if trimmed.to_lowercase().contains("enabled") {
+                        sip_status = CheckStatus::Pass;
+                        break;
+                    } else if trimmed.to_lowercase().contains("disabled") {
+                        sip_status = CheckStatus::Fail;
+                        break;
+                    }
+                }
             }
         }
     }

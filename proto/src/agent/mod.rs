@@ -76,6 +76,8 @@ pub mod session_lock;
 pub mod session_supervisor;
 pub mod splash;
 pub mod splash_gate;
+/// LNX-3: Seamless ZTLP SSH Access and Short-Lived SSH Cert Auth (D-8)
+pub mod ssh_cert;
 pub mod stream;
 pub mod tunnel_pool;
 pub mod user_binding;

@@ -35,6 +35,9 @@ mod windows;
 mod win_parsers;
 pub use win_parsers::*;
 
+/// Device posture policy engine (Audit vs Enforce) and opt-in HTTP header formatter (POS-4).
+pub mod policy;
+
 /// Result of a single posture check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

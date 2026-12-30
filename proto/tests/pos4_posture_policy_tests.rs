@@ -15,7 +15,7 @@ fn make_report(checks: Vec<(&str, CheckStatus)>) -> PostureReport {
             remediation: None,
         })
         .collect();
-    PostureReport::from_checks("linux", 1_700_000_000, items)
+    PostureReport::from_checks(1_700_000_000, items)
 }
 
 #[test]

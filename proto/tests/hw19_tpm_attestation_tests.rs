@@ -12,7 +12,7 @@ fn valid_tpm2_certify_proof_verifies_ak_signature_magic_type_and_nonce() {
     assert_eq!(TPM_ST_ATTEST_CERTIFY, 0x8017);
 
     let ak_sk = SigningKey::from_slice(&[0x55; 32]).expect("valid P-256 signing key");
-    let ak_vk = ak_sk.verifying_key().to_encoded_point(false);
+    let ak_vk = ak_sk.verifying_key().to_sec1_point(false);
     let mut ak_pubkey = [0u8; 65];
     ak_pubkey.copy_from_slice(ak_vk.as_bytes());
 

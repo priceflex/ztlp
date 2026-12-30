@@ -90,6 +90,8 @@ pub mod splash_gate;
 /// LNX-3: Seamless ZTLP SSH Access and Short-Lived SSH Cert Auth (D-8)
 pub mod ssh_cert;
 pub mod stream;
+/// HW-19: Windows TPM 2.0 TPMS_ATTEST certify proof and AK signature verification.
+pub mod tpm_attestation;
 pub mod tunnel_pool;
 pub mod user_binding;
 pub mod vip_pool;

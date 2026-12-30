@@ -60,18 +60,22 @@ defmodule ZtlpNs.AttestationUpload do
   Register a single-use upload token with a 120-second TTL, bound to the
   device's node_id, fqsn, and presence_public_key.
 
+  SECURITY: presence_pubkey and key_source registered here are the ONLY trust
+  anchors for the later upload verification — the uploaded CBOR claim's own
+  presence_public_key / key_source fields are untrusted and ignored.
+
   Returns `:ok`.
   """
-  @spec register(binary(), binary(), String.t(), binary()) :: :ok
-  def register(upload_token, node_id, fqsn, presence_pubkey)
+  @spec register(binary(), binary(), String.t(), binary(), binary() | nil) :: :ok
+  def register(upload_token, node_id, fqsn, presence_pubkey, key_source \\ "yubikey")
       when is_binary(upload_token) and byte_size(upload_token) == 16 and
              is_binary(node_id) and is_binary(fqsn) and is_binary(presence_pubkey) do
     init()
     now = System.system_time(:second)
     expires_at = now + @ttl_seconds
 
-    # Store: {upload_token, node_id, fqsn, presence_pubkey, expires_at}
-    :ets.insert(@table, {upload_token, node_id, fqsn, presence_pubkey, expires_at})
+    # Store: {upload_token, node_id, fqsn, presence_pubkey, expires_at, key_source}
+    :ets.insert(@table, {upload_token, node_id, fqsn, presence_pubkey, expires_at, key_source})
     :ok
   end
 
@@ -112,14 +116,18 @@ defmodule ZtlpNs.AttestationUpload do
           # Not found: reject with no oracle (no distinction between unknown/expired/used).
           {:error, :invalid_or_expired_token}
 
-        [{_tok, _node_id, _fqsn, _presence_pubkey, expires_at}] ->
+        [{_tok, _node_id, _fqsn, presence_pubkey, expires_at, key_source}] ->
+          # 6-tuple entry (new format with key_source registered)
           now = System.system_time(:second)
 
           if now <= expires_at do
             # Token was valid and not expired: decode and verify the CBOR attestation.
+            # Greptile fix: bind verification to the REGISTERED presence_pubkey and
+            # key_source from enrollment — NEVER to claim["presence_public_key"] or
+            # claim["key_source"] (the uploaded CBOR is untrusted).
             case ZtlpNs.Cbor.decode(attestation_cbor) do
               {:ok, %{} = claim} ->
-                verify_and_upgrade_record(claim)
+                verify_and_upgrade_record(claim, presence_pubkey, key_source)
 
               _ ->
                 Logger.warning("[AttestationUpload] Malformed CBOR attestation block")
@@ -127,6 +135,23 @@ defmodule ZtlpNs.AttestationUpload do
             end
           else
             # Expired: reject with no oracle.
+            {:error, :invalid_or_expired_token}
+          end
+
+        [{_tok, _node_id, _fqsn, presence_pubkey, expires_at}] ->
+          # 5-tuple entry (backward compat: no key_source stored, default to "yubikey")
+          now = System.system_time(:second)
+
+          if now <= expires_at do
+            case ZtlpNs.Cbor.decode(attestation_cbor) do
+              {:ok, %{} = claim} ->
+                verify_and_upgrade_record(claim, presence_pubkey, "yubikey")
+
+              _ ->
+                Logger.warning("[AttestationUpload] Malformed CBOR attestation block")
+                {:error, :malformed_frame}
+            end
+          else
             {:error, :invalid_or_expired_token}
           end
       end
@@ -165,30 +190,51 @@ defmodule ZtlpNs.AttestationUpload do
   @doc """
   Apply verified attestation fields to the KEY record.
   Called by the upload handler after successful verification.
+
+  Greptile fix: the store_mod_or_fn callback's return value is PROPAGATED —
+  `{:error, reason}` is returned to the caller, never swallowed as `:ok`.
   """
-  @spec apply_verified_upload(binary(), binary(), module() | function()) :: :ok | {:error, atom()}
+  @spec apply_verified_upload(binary(), binary(), module() | function()) :: :ok | {:error, term()}
   def apply_verified_upload(upload_token, cbor, store_mod_or_fn) do
-    # Decode and verify the CBOR attestation.
+    # Look up the registered entry FIRST to get the trusted presence_pubkey/key_source.
+    case :ets.lookup(@table, upload_token) do
+      [{_tok, node_id, fqsn, presence_pubkey, _exp, key_source}] ->
+        # 6-tuple (new format): apply with registered key_source.
+        apply_verified_upload_with_entry(upload_token, cbor, store_mod_or_fn, node_id, fqsn, presence_pubkey, key_source)
+
+      [{_tok, node_id, fqsn, presence_pubkey, _exp}] ->
+        # 5-tuple (backward compat): default key_source to "yubikey".
+        apply_verified_upload_with_entry(upload_token, cbor, store_mod_or_fn, node_id, fqsn, presence_pubkey, "yubikey")
+
+      [] ->
+        {:error, :token_not_found}
+    end
+  rescue
+    e ->
+      Logger.error("[AttestationUpload] apply_verified_upload crashed: #{Exception.message(e)}")
+      {:error, :verification_failed}
+  end
+
+  defp apply_verified_upload_with_entry(_upload_token, cbor, store_mod_or_fn, node_id, fqsn, presence_pubkey, key_source) do
+    # Decode and verify the CBOR attestation, binding to registered entry.
     case ZtlpNs.Cbor.decode(cbor) do
       {:ok, %{} = claim} ->
-        case verify_and_upgrade_record(claim) do
+        case verify_and_upgrade_record(claim, presence_pubkey, key_source) do
           {:ok, attestation_fields} ->
             # Update the KEY record with verified attestation fields.
-            # The store_mod_or_fn should be a module with update/2 or a function.
-            # For now, we'll assume it's a function that takes (node_id, fqsn, fields).
-            # This will be wired up by the caller.
-            if is_function(store_mod_or_fn, 3) do
-              # Extract node_id and fqsn from the stored token entry.
-              case :ets.lookup(@table, upload_token) do
-                [{_tok, node_id, fqsn, _presence, _exp}] ->
-                  store_mod_or_fn.(node_id, fqsn, attestation_fields)
-                  :ok
+            # The store_mod_or_fn should be a function that takes (node_id, fqsn, fields).
+            # Greptile fix: PROPAGATE the callback's {:error, reason} — never discard.
+            case store_mod_or_fn do
+              f when is_function(f, 3) ->
+                case f.(node_id, fqsn, attestation_fields) do
+                  {:error, _reason} = err -> err
+                  :ok -> :ok
+                  {:ok, _} = ok -> ok
+                  _ -> :ok
+                end
 
-                [] ->
-                  {:error, :token_not_found}
-              end
-            else
-              {:error, :invalid_store_callback}
+              _ ->
+                {:error, :invalid_store_callback}
             end
 
           {:error, reason} ->
@@ -198,10 +244,6 @@ defmodule ZtlpNs.AttestationUpload do
       _ ->
         {:error, :malformed_frame}
     end
-  rescue
-    e ->
-      Logger.error("[AttestationUpload] apply_verified_upload crashed: #{Exception.message(e)}")
-      {:error, :verification_failed}
   end
 
   # ── GenServer callbacks ───────────────────────────────────────────
@@ -229,9 +271,13 @@ defmodule ZtlpNs.AttestationUpload do
   # ── Private helpers ─────────────────────────────────────────────────
 
   # Verify the attestation claim and upgrade the KEY record.
-  defp verify_and_upgrade_record(claim) do
-    key_source = claim["key_source"] || "yubikey"
-    presence_pubkey = claim["presence_public_key"]
+  # Greptile fix: presence_pubkey and key_source come from the registered
+  # enrollment entry — the uploaded CBOR claim's own fields are ignored.
+  defp verify_and_upgrade_record(claim, registered_presence_pubkey, registered_key_source) do
+    # Use the registered key_source from enrollment, default to "yubikey" if nil.
+    key_source = if is_binary(registered_key_source) and byte_size(registered_key_source) > 0,
+      do: registered_key_source,
+      else: "yubikey"
 
     # Build cert_chain from claim["cert_chain"] OR [claim["leaf_der"], claim["intermediate_der"]]
     cert_chain =
@@ -256,23 +302,23 @@ defmodule ZtlpNs.AttestationUpload do
     else
       evidence = %{
         cert_chain: cert_chain,
-        public_key: presence_pubkey
+        public_key: registered_presence_pubkey
       }
 
       result = ZtlpNs.Attestation.verify(key_source, evidence)
 
       if result.attestation_verified do
-        # Build the attestation_* fields for the KEY record.
+        # CodeRabbit fix #2: verified metadata comes from the verify/2 return map.
         attestation_fields = %{
           attestation_verified: true,
           attestation_pending: false,
-          attestation_serial: claim["serial"],
-          attestation_touch_policy: claim["touch_policy"],
-          attestation_pin_policy: claim["pin_policy"],
-          attestation_firmware: claim["firmware"],
-          attestation_slot: claim["slot"],
-          attestation_leaf: claim["leaf_der"],
-          attestation_intermediate: claim["intermediate_der"]
+          attestation_serial: result[:serial],
+          attestation_touch_policy: result[:touch_policy],
+          attestation_pin_policy: result[:pin_policy],
+          attestation_firmware: result[:firmware],
+          attestation_slot: result[:slot],
+          attestation_leaf: result[:leaf_der],
+          attestation_intermediate: result[:intermediate_der]
         }
         |> Enum.reject(fn {_k, v} -> is_nil(v) end)
         |> Map.new()
@@ -310,13 +356,24 @@ defmodule ZtlpNs.AttestationUpload do
     now = System.system_time(:second)
 
     :ets.foldl(
-      fn {tok, _node, _fqsn, _presence, expires_at}, acc ->
-        if now > expires_at do
-          :ets.delete(@table, tok)
-          acc + 1
-        else
-          acc
-        end
+      fn
+        {tok, _node, _fqsn, _presence, expires_at, _key_source}, acc ->
+          # 6-tuple (new format with key_source)
+          if now > expires_at do
+            :ets.delete(@table, tok)
+            acc + 1
+          else
+            acc
+          end
+
+        {tok, _node, _fqsn, _presence, expires_at}, acc ->
+          # 5-tuple (backward compat)
+          if now > expires_at do
+            :ets.delete(@table, tok)
+            acc + 1
+          else
+            acc
+          end
       end,
       0,
       @table

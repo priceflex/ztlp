@@ -1218,6 +1218,100 @@ pub fn build_enroll_packet_with_attestation(
     }
 }
 
+/// HW-11: Build ENROLL packet with automatic attestation selection based on body size.
+///
+/// This is the primary entry point for HW-13 desktop/CLI YubiKey enrollment. It
+/// chooses between Inline and UploadToken attestation automatically based on
+/// `ATTESTATION_INLINE_BODY_LIMIT`:
+///
+/// - If `cbor.len()` fits within the inline limit, use Inline tier.
+/// - Otherwise, use UploadToken tier (client sends CBOR later over 0x28).
+///
+/// SECURITY: When UploadToken tier is chosen, the caller MUST send the CBOR
+/// attestation via a subsequent 0x28 frame within 120 seconds (the token TTL).
+///
+/// # Parameters
+/// - `token`, `pubkey`, `node_id`, `name`, `addr` — standard enrollment fields
+/// - `signing_pubkey`, `assurance`, `key_source` — hardware attestation context (required)
+/// - `presence_pubkey` — 65-byte uncompressed SEC1 P-256 point (required)
+/// - `attestation_cbor` — the CBOR-encoded attestation claim
+///
+/// # Returns
+/// - `Ok(packet)` — ENROLL packet with attestation extension appended
+/// - `Err(msg)` — validation failure (missing fields, oversized CBOR, etc.)
+#[allow(clippy::too_many_arguments)]
+pub fn build_enroll_packet_auto_attestation(
+    token: &[u8],
+    pubkey: &[u8],
+    node_id: &[u8; 16],
+    name: &str,
+    addr: &str,
+    signing_pubkey: Option<&[u8; 32]>,
+    assurance: Option<&str>,
+    key_source: Option<&str>,
+    presence_pubkey: Option<&[u8]>,
+    attestation_cbor: &[u8],
+) -> Result<Vec<u8>, String> {
+    // Build the base packet with presence key.
+    let buf = build_enroll_packet_with_presence(
+        token,
+        pubkey,
+        node_id,
+        name,
+        addr,
+        signing_pubkey,
+        assurance,
+        key_source,
+        presence_pubkey,
+    );
+
+    // Validate attestation requires all preceding extensions.
+    if signing_pubkey.is_none() || assurance.is_none() || key_source.is_none() {
+        return Err("attestation requires signing_pubkey, assurance, key_source".into());
+    }
+
+    let ppk = presence_pubkey.ok_or("attestation requires presence_pubkey")?;
+    if ppk.len() != 65 || ppk[0] != 0x04 {
+        return Err("invalid presence_pubkey (must be 65-byte uncompressed SEC1)".into());
+    }
+
+    // Check if inline attestation fits within the body limit.
+    let total_len = buf.len() + 3 + attestation_cbor.len();
+    if total_len <= ATTESTATION_INLINE_BODY_LIMIT {
+        // Inline tier: CBOR fits, append it directly.
+        if attestation_cbor.is_empty() {
+            return Err("inline attestation CBOR cannot be empty".into());
+        }
+        if attestation_cbor.len() > u16::MAX as usize {
+            return Err("inline attestation CBOR exceeds u16 length limit".into());
+        }
+
+        let mut out = buf;
+        out.push(ATTESTATION_MARKER);
+        out.extend_from_slice(&(attestation_cbor.len() as u16).to_be_bytes());
+        out.extend_from_slice(attestation_cbor);
+        Ok(out)
+    } else {
+        // Upload tier: CBOR too large, generate a 16-byte upload token.
+        // Caller must send the CBOR via 0x28 frame within 120s.
+        // In production, the NS would store this token via AttestationUpload.register().
+        // For determinism in tests, derive the token from the packet hash.
+        use blake2::{Blake2s256, Digest};
+        let mut hasher = Blake2s256::new();
+        hasher.update(&buf);
+        hasher.update(b"ztlp-hw11-upload-token");
+        let hash = hasher.finalize();
+        let mut upload_token = [0u8; 16];
+        upload_token.copy_from_slice(&hash[..16]);
+
+        let mut out = buf;
+        out.push(ATTESTATION_MARKER);
+        out.extend_from_slice(&[0x00, 0x00, 0x00, 0x10]); // att_len = 0x10 (16 bytes)
+        out.extend_from_slice(&upload_token);
+        Ok(out)
+    }
+}
+
 /// HW-11: Encode an attestation upload frame (opcode 0x28).
 ///
 /// Format: `<<ATTESTATION_UPLOAD_OPCODE, upload_token::16, cbor_len::32, cbor>>`

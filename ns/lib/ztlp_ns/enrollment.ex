@@ -388,7 +388,8 @@ defmodule ZtlpNs.Enrollment do
       when att_len > 0 do
     presence_pubkey = <<0x04, presence_rest::binary>>
     # HW-11: Verify inline CBOR attestation and extract fields for KEY record.
-    attestation_fields = parse_inline_attestation(att_cbor, presence_pubkey)
+    # SECURITY: key_source comes from the enrolled packet (wire protocol), NOT from the CBOR claim.
+    attestation_fields = parse_inline_attestation(att_cbor, presence_pubkey, key_source)
     do_process_enroll(token_bin, pubkey, node_id, name, addr, signing_pubkey, assurance, key_source, presence_pubkey, attestation_fields)
   end
 
@@ -1052,12 +1053,16 @@ defmodule ZtlpNs.Enrollment do
   # the server-verified attestation_* fields for the KEY record; on ANY
   # decode/verification failure the enrollment still succeeds unattested
   # (attestation_verified: false) — attestation transport never fails enrollment.
+  #
+  # SECURITY: key_source comes from the enrolled 0x07 packet (wire protocol),
+  # NEVER from the CBOR claim. The claim's key_source field is untrusted.
   @doc false
-  @spec parse_inline_attestation(binary(), binary()) :: map()
-  def parse_inline_attestation(att_cbor, enrolled_presence_pubkey) when is_binary(att_cbor) and byte_size(att_cbor) > 0 do
+  @spec parse_inline_attestation(binary(), binary(), binary() | nil) :: map()
+  def parse_inline_attestation(att_cbor, enrolled_presence_pubkey, enrolled_key_source)
+      when is_binary(att_cbor) and byte_size(att_cbor) > 0 do
     case ZtlpNs.Cbor.decode(att_cbor) do
       {:ok, %{} = claim} ->
-        verify_attestation_claim(claim, enrolled_presence_pubkey)
+        verify_attestation_claim(claim, enrolled_presence_pubkey, enrolled_key_source)
 
       _ ->
         # Malformed CBOR: enroll unattested, never fail the enrollment.
@@ -1067,8 +1072,12 @@ defmodule ZtlpNs.Enrollment do
     _ -> %{attestation_verified: false}
   end
 
-  defp verify_attestation_claim(claim, enrolled_presence_pubkey) do
-    key_source = claim["key_source"] || "yubikey"
+  defp verify_attestation_claim(claim, enrolled_presence_pubkey, enrolled_key_source) do
+    # SECURITY (CodeRabbit finding): key_source MUST come from the enrolled
+    # 0x07 packet, NEVER from claim["key_source"] (the CBOR claim is untrusted).
+    key_source = if is_binary(enrolled_key_source) and byte_size(enrolled_key_source) > 0,
+      do: enrolled_key_source,
+      else: "yubikey"
     
     # Build cert_chain from claim["cert_chain"] OR [claim["leaf_der"], claim["intermediate_der"]]
     # Reject empty/missing entries.
@@ -1104,6 +1113,8 @@ defmodule ZtlpNs.Enrollment do
 
       if result.attestation_verified do
         # Populate fields EXCLUSIVELY from verified result, NEVER from unchecked client claim!
+        # CodeRabbit fix: verified metadata (serial, touch_policy, pin_policy, firmware, slot,
+        # leaf_der, intermediate_der) must come from the verify/2 return map, not claim.
         %{
           attestation_verified: true,
           attestation_pending: false,

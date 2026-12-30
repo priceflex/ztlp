@@ -57,6 +57,21 @@ pub struct YubiKeyStatusView {
     pub backup_recovery_warning: Option<String>,
 }
 
+/// Map a [`YubiKeyHardwareState`]'s `require_pin` flag to Yubico PIV slot policy bytes
+/// `(touch_policy, pin_policy)` per D-5: Touch-only (`0x02, 0x01`) by default,
+/// PIN + Touch (`0x02, 0x03`) when admin enables `require_pin`.
+pub fn piv_policy_for_state(state: &YubiKeyHardwareState) -> (u8, u8) {
+    const PIV_TOUCH_ALWAYS: u8 = 0x02;
+    const PIV_PIN_NEVER: u8 = 0x01;
+    const PIV_PIN_ALWAYS: u8 = 0x03;
+    let pin_policy = if state.require_pin {
+        PIV_PIN_ALWAYS
+    } else {
+        PIV_PIN_NEVER
+    };
+    (PIV_TOUCH_ALWAYS, pin_policy)
+}
+
 /// Evaluate desktop YubiKey UX status, unplugged error copy, and backup-key reminder.
 pub fn evaluate_yubikey_status(state: &YubiKeyHardwareState) -> YubiKeyStatusView {
     let backup_recovery_warning = if state.backup_key_count == 0 {

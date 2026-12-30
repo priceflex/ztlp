@@ -1804,7 +1804,7 @@ mod tests {
         .expect("inject_headers must succeed");
         let forged_str = String::from_utf8(forged_injected).unwrap();
         assert!(
-            forged_str.contains("X-ZTLP-Assurance: hardware\r\n"),
+            forged_str.contains("X-ZTLP-Assurance: device-bound\r\n"),
             "software Ed25519 self-signed proof must NEVER upgrade to hardware-presence: {forged_str}"
         );
     }

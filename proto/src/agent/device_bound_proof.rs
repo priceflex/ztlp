@@ -315,28 +315,12 @@ pub fn verify_device_bound_proof(
 /// # Returns
 ///
 /// The effective assurance level after applying D-7 downgrade logic.
+///
+/// Delegates to [`crate::http_injector::effective_level2_assurance_str`] so that
+/// the canonical logic lives in one place and `http_injector` can compile without
+/// `tokio-runtime` (which gates this module).
 pub fn effective_level2_assurance(claimed_assurance: &str, live_proof_verified: bool) -> String {
-    let normalized = claimed_assurance.trim().to_lowercase();
-
-    // Check if this is a Level 2 hardware claim.
-    // Note: match both "secure_enclave" and "secure-enclave"/"secureenclave" (case-insensitive)
-    // to catch all common spellings of secure enclave claims.
-    if matches!(
-        normalized.as_str(),
-        "device-bound" | "tpm" | "secure_enclave" | "secure-enclave" | "secureenclave" | "hardware"
-    ) {
-        if live_proof_verified {
-            // Verified: normalize to canonical Level 2 wire value.
-            // Per HW-15 contract, all proven Level 2 claims become "device-bound".
-            "device-bound".to_string()
-        } else {
-            // D-7: fail closed — unproven Level 2 claim downgrades to Level 1 software.
-            "software".to_string()
-        }
-    } else {
-        // Non-hardware claims pass through unchanged.
-        normalized
-    }
+    crate::http_injector::effective_level2_assurance_str(claimed_assurance, live_proof_verified)
 }
 
 #[cfg(test)]

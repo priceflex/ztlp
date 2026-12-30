@@ -48,6 +48,28 @@ pub fn derive_zone_from_device_name(record_zone: Option<&str>, device_name: &str
     String::new()
 }
 
+/// D-7 fail-closed downgrade: if the assurance claims Level 2 hardware
+/// (device-bound, tpm, secure_enclave, etc.) but no live proof was verified,
+/// downgrade to "software" (Level 1). This is a duplicate of
+/// `agent::device_bound_proof::effective_level2_assurance` so that this module
+/// compiles without the `tokio-runtime` feature (which gates `crate::agent`).
+pub(crate) fn effective_level2_assurance_str(raw: &str, live_proof_verified: bool) -> String {
+    let normalized = raw.trim().to_lowercase();
+
+    if matches!(
+        normalized.as_str(),
+        "device-bound" | "tpm" | "secure_enclave" | "secure-enclave" | "secureenclave" | "hardware"
+    ) {
+        if live_proof_verified {
+            "device-bound".to_string()
+        } else {
+            "software".to_string()
+        }
+    } else {
+        normalized
+    }
+}
+
 /// Maximum number of HTTP headers accepted per request.
 /// Requests exceeding this cap fail closed rather than passing through unstripped.
 pub const MAX_HEADERS: usize = 256;
@@ -586,10 +608,8 @@ fn inject_headers_internal(
     // (device-bound, tpm, secure_enclave, etc.) but no live proof was verified, downgrade
     // to "software" (Level 1). This runs AFTER the presence upgrade logic so that a
     // verified Level-3 attestation is not accidentally downgraded.
-    let d7_downgraded_assurance = crate::agent::device_bound_proof::effective_level2_assurance(
-        &effective_assurance,
-        bundle.live_proof_verified,
-    );
+    let d7_downgraded_assurance =
+        effective_level2_assurance_str(&effective_assurance, bundle.live_proof_verified);
 
     // 4. Inject new ZTLP identity headers. Every field is NS-resolved
     // (see IdentityBundle doc comment) — none of it is agent-self-reported.

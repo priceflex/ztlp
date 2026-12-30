@@ -92,7 +92,6 @@ defmodule ZtlpNs.SshCa do
              byte_size(user_pubkey_32) == 32 and
              is_binary(key_id) and
              is_list(principals) do
-
     now = Keyword.get(opts, :now, System.system_time(:second))
     ttl_secs = Keyword.get(opts, :ttl_secs, @default_ttl_secs)
     serial = Keyword.get(opts, :serial, :crypto.strong_rand_bytes(8) |> :binary.decode_unsigned())
@@ -117,15 +116,16 @@ defmodule ZtlpNs.SshCa do
 
         try do
           # Build certificate body (everything except signature)
-          body = build_cert_body(
-            ca_pubkey_32,
-            user_pubkey_32,
-            serial,
-            key_id,
-            principals,
-            valid_after,
-            valid_before
-          )
+          body =
+            build_cert_body(
+              ca_pubkey_32,
+              user_pubkey_32,
+              serial,
+              key_id,
+              principals,
+              valid_after,
+              valid_before
+            )
 
           # Sign the body with Ed25519 using ZtlpNs.Crypto
           signature = ZtlpNs.Crypto.sign(body, ca_privkey_32)
@@ -161,7 +161,6 @@ defmodule ZtlpNs.SshCa do
           {:ok, map()} | {:error, atom() | String.t()}
   def verify_user_cert(cert_line, expected_ca_pubkey_32)
       when is_binary(cert_line) and byte_size(expected_ca_pubkey_32) == 32 do
-
     with {:ok, cert_type, cert_b64, _comment} <- parse_cert_line(cert_line),
          {:ok, cert_blob} <- decode_base64(cert_b64),
          {:ok, parsed} <- parse_cert_blob(cert_blob),
@@ -194,8 +193,10 @@ defmodule ZtlpNs.SshCa do
 
       wire =
         <<@ssh_cert_request_opcode>> <>
-          encode_u16(byte_size(zone_bytes)) <> zone_bytes <>
-          encode_u16(byte_size(user_bytes)) <> user_bytes <>
+          encode_u16(byte_size(zone_bytes)) <>
+          zone_bytes <>
+          encode_u16(byte_size(user_bytes)) <>
+          user_bytes <>
           <<req.ttl_secs::64-big>> <>
           encode_u16(length(principals)) <>
           principals_encoded <>
@@ -220,13 +221,14 @@ defmodule ZtlpNs.SshCa do
 
       <<pubkey::binary-32>> = rest
 
-      {:ok, %{
-        zone: zone,
-        username: username,
-        ttl_secs: ttl_secs,
-        principals: principals,
-        client_ed25519_pubkey: pubkey
-      }}
+      {:ok,
+       %{
+         zone: zone,
+         username: username,
+         ttl_secs: ttl_secs,
+         principals: principals,
+         client_ed25519_pubkey: pubkey
+       }}
     rescue
       _ -> {:error, "malformed request packet"}
     end
@@ -269,19 +271,21 @@ defmodule ZtlpNs.SshCa do
   @spec decode_response(binary()) :: {:ok, map()} | {:error, String.t()}
   def decode_response(<<@ssh_cert_response_opcode, rest::binary>>) do
     try do
-      <<serial::64-big, valid_after::64-big, valid_before::64-big, cert_len::32-big, rest::binary>> = rest
+      <<serial::64-big, valid_after::64-big, valid_before::64-big, cert_len::32-big,
+        rest::binary>> = rest
 
       if byte_size(rest) < cert_len do
         {:error, "truncated cert_line"}
       else
         <<cert_line::binary-size(cert_len), _::binary>> = rest
 
-        {:ok, %{
-          cert_line: cert_line,
-          serial: serial,
-          valid_after: valid_after,
-          valid_before: valid_before
-        }}
+        {:ok,
+         %{
+           cert_line: cert_line,
+           serial: serial,
+           valid_after: valid_after,
+           valid_before: valid_before
+         }}
       end
     rescue
       _ -> {:error, "malformed response packet"}
@@ -294,19 +298,46 @@ defmodule ZtlpNs.SshCa do
   # Private helpers
   # ─────────────────────────────────────────────────────────────────────────
 
-  defp validate_request(%{zone: zone, username: username, ttl_secs: ttl, principals: principals, client_ed25519_pubkey: pubkey}) do
+  defp validate_request(%{
+         zone: zone,
+         username: username,
+         ttl_secs: ttl,
+         principals: principals,
+         client_ed25519_pubkey: pubkey
+       }) do
     cond do
-      zone == "" -> {:error, "zone cannot be empty"}
-      username == "" -> {:error, "username cannot be empty"}
-      principals == [] -> {:error, "principals cannot be empty"}
-      Enum.any?(principals, fn p -> p == "" end) -> {:error, "principal cannot be empty"}
-      ttl < @min_ttl_secs or ttl > @max_ttl_secs -> {:error, "ttl_secs outside bounds [#{@min_ttl_secs}, #{@max_ttl_secs}]"}
-      byte_size(pubkey) != 32 -> {:error, "pubkey must be 32 bytes"}
-      true -> :ok
+      zone == "" ->
+        {:error, "zone cannot be empty"}
+
+      username == "" ->
+        {:error, "username cannot be empty"}
+
+      principals == [] ->
+        {:error, "principals cannot be empty"}
+
+      Enum.any?(principals, fn p -> p == "" end) ->
+        {:error, "principal cannot be empty"}
+
+      ttl < @min_ttl_secs or ttl > @max_ttl_secs ->
+        {:error, "ttl_secs outside bounds [#{@min_ttl_secs}, #{@max_ttl_secs}]"}
+
+      byte_size(pubkey) != 32 ->
+        {:error, "pubkey must be 32 bytes"}
+
+      true ->
+        :ok
     end
   end
 
-  defp build_cert_body(ca_pubkey_32, user_pubkey_32, serial, key_id, principals, valid_after, valid_before) do
+  defp build_cert_body(
+         ca_pubkey_32,
+         user_pubkey_32,
+         serial,
+         key_id,
+         principals,
+         valid_after,
+         valid_before
+       ) do
     nonce = :crypto.strong_rand_bytes(32)
 
     # Principals are encoded as a length-prefixed list inside a string
@@ -315,7 +346,8 @@ defmodule ZtlpNs.SshCa do
     # Standard extensions (permit-pty, permit-user-rc, permit-port-forwarding)
     extensions_blob = encode_principals_list(@default_extensions)
 
-    <<encode_string(@ed25519_cert_type)::binary,
+    <<
+      encode_string(@ed25519_cert_type)::binary,
       nonce::binary-32,
       user_pubkey_32::binary-32,
       <<serial::64-big>>,
@@ -324,11 +356,15 @@ defmodule ZtlpNs.SshCa do
       encode_string(principals_blob)::binary,
       <<valid_after::64-big>>,
       <<valid_before::64-big>>,
-      encode_string("")::binary,  # critical_options (empty)
-      encode_string(extensions_blob)::binary,  # extensions
-      encode_string("")::binary,  # reserved (must be empty)
+      # critical_options (empty)
+      encode_string("")::binary,
+      # extensions
+      encode_string(extensions_blob)::binary,
+      # reserved (must be empty)
+      encode_string("")::binary,
       encode_string(@ed25519_key_type)::binary,
-      ca_pubkey_32::binary-32>>
+      ca_pubkey_32::binary-32
+    >>
   end
 
   defp verify_signature(cert_blob, parsed) do
@@ -423,20 +459,21 @@ defmodule ZtlpNs.SshCa do
       {signature, rest} = decode_string(rest)
       :ok = ensure_empty(rest, "trailing data")
 
-      {:ok, %{
-        nonce: nonce,
-        pubkey: pubkey,
-        serial: serial,
-        cert_type: cert_type,
-        key_id: key_id,
-        principals: principals,
-        valid_after: valid_after,
-        valid_before: valid_before,
-        critical_opts: critical_opts,
-        extensions: extensions,
-        ca_pubkey: ca_pubkey,
-        signature: signature
-      }}
+      {:ok,
+       %{
+         nonce: nonce,
+         pubkey: pubkey,
+         serial: serial,
+         cert_type: cert_type,
+         key_id: key_id,
+         principals: principals,
+         valid_after: valid_after,
+         valid_before: valid_before,
+         critical_opts: critical_opts,
+         extensions: extensions,
+         ca_pubkey: ca_pubkey,
+         signature: signature
+       }}
     rescue
       e -> {:error, {:parse_error, inspect(e)}}
     end

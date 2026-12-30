@@ -20,8 +20,10 @@ defmodule ZtlpNs.SshCaTest do
 
   describe "format_ca_pubkey/2" do
     test "formats CA public key for TrustedUserCAKeys" do
-      ca_pub = <<1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
-                 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32>>
+      ca_pub =
+        <<1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+          25, 26, 27, 28, 29, 30, 31, 32>>
+
       zone = "corp.example.com"
 
       result = SshCa.format_ca_pubkey(ca_pub, zone)

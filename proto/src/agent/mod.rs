@@ -44,6 +44,7 @@ pub mod forwarded_proto;
 pub mod hardware_key;
 /// HW-18: Multi-key hardware key rotation with lockout-safe revocation.
 pub mod key_rotation;
+pub mod linux_helper;
 // Linux system-service token sharing (PR #112 review fix). Pure planners
 // compile everywhere; the executor is cfg(target_os = "linux").
 pub mod linux_daemon;

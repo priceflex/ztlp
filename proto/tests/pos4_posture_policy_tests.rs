@@ -99,7 +99,5 @@ fn posture_headers_respect_opt_in_flag_and_format_canonical_values() {
         get("X-ZTLP-Posture-Checked-At"),
         Some("2023-11-14T22:13:20Z")
     );
-    assert!(get("X-ZTLP-Posture-Flags")
-        .unwrap()
-        .contains("full_disk_encryption=pass"));
+    assert_eq!(get("X-ZTLP-Posture-Flags"), Some("host_firewall_enabled"));
 }

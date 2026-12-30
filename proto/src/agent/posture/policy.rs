@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::{CheckStatus, PostureReport};
+use super::{CheckStatus, PostureReport, PostureVerdict};
 
 /// Rollout mode for a posture policy (D-9 defaults to `Audit`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -47,15 +47,6 @@ pub enum PolicyDecision {
 pub struct PostureEvaluation {
     pub decision: PolicyDecision,
     pub failed_checks: Vec<String>,
-}
-
-fn check_status_str(status: CheckStatus) -> &'static str {
-    match status {
-        CheckStatus::Pass => "pass",
-        CheckStatus::Fail => "fail",
-        CheckStatus::Unknown => "unknown",
-        CheckStatus::NotApplicable => "not_applicable",
-    }
 }
 
 fn sanitize_header_token(raw: &str) -> String {
@@ -120,26 +111,57 @@ pub fn format_posture_headers(
         return Vec::new();
     }
 
-    let eval = evaluate_posture_policy(report, policy);
-    let overall = if eval.failed_checks.is_empty() {
-        "pass"
-    } else {
-        "fail"
+    let overall = match report.verdict {
+        PostureVerdict::Compliant => "pass",
+        PostureVerdict::NonCompliant => "fail",
+        PostureVerdict::Unknown => "unknown",
     };
 
-    let mut flags: Vec<String> = report
+    let mut failed_names: Vec<String> = report
         .checks
         .iter()
+        .filter(|c| c.status == CheckStatus::Fail)
         .filter_map(|c| {
             let name = sanitize_header_token(&c.name);
             if name.is_empty() {
                 None
             } else {
-                Some(format!("{name}={}", check_status_str(c.status)))
+                Some(name)
             }
         })
         .collect();
-    flags.sort();
+    failed_names.sort();
+    failed_names.dedup();
+
+    let mut unknown_names: Vec<String> = report
+        .checks
+        .iter()
+        .filter(|c| c.status == CheckStatus::Unknown)
+        .filter_map(|c| {
+            let name = sanitize_header_token(&c.name);
+            if name.is_empty() {
+                None
+            } else {
+                Some(name)
+            }
+        })
+        .collect();
+    unknown_names.sort();
+    unknown_names.dedup();
+
+    let failed_count = report
+        .checks
+        .iter()
+        .filter(|c| c.status == CheckStatus::Fail)
+        .count();
+
+    let mut flags: Vec<String> = Vec::new();
+    for name in failed_names.into_iter().chain(unknown_names.into_iter()) {
+        if flags.len() >= 16 {
+            break;
+        }
+        flags.push(name);
+    }
 
     let checked_at_rfc3339 = chrono::DateTime::from_timestamp(report.checked_at as i64, 0)
         .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
@@ -150,7 +172,7 @@ pub fn format_posture_headers(
         ("X-ZTLP-Posture-Flags".to_string(), flags.join(",")),
         (
             "X-ZTLP-Posture-Failed".to_string(),
-            eval.failed_checks.len().to_string(),
+            failed_count.to_string(),
         ),
         ("X-ZTLP-Posture-Checked-At".to_string(), checked_at_rfc3339),
     ]

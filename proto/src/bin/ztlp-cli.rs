@@ -43,6 +43,10 @@ use ztlp_proto::agent::enroll::{
     guard_existing_identity, is_valid_record_type, ns_query_raw, parse_enrollment_token,
     resolve_ns_address, EnrollUi, SetupOpts, NS_QUERY_PAD_BYTES,
 };
+#[cfg(target_os = "linux")]
+use ztlp_proto::agent::linux_helper::{
+    authorize_fqsn_for_uid, HelperMintRequest, ENROLLMENT_ALLOWLIST_DIR, HELPER_SOCKET_PATH,
+};
 // Moved to the library with the enrollment code; still exercised by this
 // file's unit tests.
 #[cfg(test)]
@@ -1236,6 +1240,19 @@ enum AgentCommands {
         /// Path to the root CA cert (default: ~/.ztlp/ca/root.pem).
         #[arg(long)]
         cert: Option<PathBuf>,
+    },
+
+    /// Run the privileged helper service (LNX-2)
+    ///
+    /// Binds privileged ports, runs the DNS stub, and handles certificate
+    /// minting via the Unix socket at /run/ztlp/helper.sock. This subcommand
+    /// is invoked by ztlp-helper.service and should only be run as root.
+    #[command(after_help = "EXAMPLES:\n  \
+            sudo ztlp agent helper --foreground")]
+    Helper {
+        /// Stay in foreground (don't daemonize)
+        #[arg(short, long)]
+        foreground: bool,
     },
 }
 
@@ -15524,6 +15541,181 @@ fn cmd_agent_hardware_test(touch: bool) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
+/// `ztlp agent helper` — Linux privileged helper service listener.
+///
+/// Binds a Unix domain socket at `/run/ztlp/helper.sock`, accepts client connections,
+/// parses MINT requests, and authorizes FQSN minting via the root-owned allowlist.
+#[cfg(target_os = "linux")]
+async fn run_linux_helper_listener() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+    use tokio::time::{timeout, Duration};
+
+    let socket_path =
+        std::env::var("ZTLP_HELPER_SOCKET").unwrap_or_else(|_| HELPER_SOCKET_PATH.to_string());
+    let socket_path = PathBuf::from(socket_path);
+
+    // Ensure parent directory exists
+    if let Some(parent) = socket_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create socket directory {}: {}",
+                parent.display(),
+                e
+            )
+        })?;
+    }
+
+    // Remove stale socket file if it exists (from previous run)
+    if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
+        if meta.file_type().is_socket() {
+            std::fs::remove_file(&socket_path).map_err(|e| {
+                format!(
+                    "failed to remove stale socket {}: {}",
+                    socket_path.display(),
+                    e
+                )
+            })?;
+        }
+    }
+
+    // Bind Unix socket
+    let listener = UnixListener::bind(&socket_path).map_err(|e| {
+        format!(
+            "failed to bind Unix socket {}: {}",
+            socket_path.display(),
+            e
+        )
+    })?;
+
+    // Set socket permissions to 0666 (world-writable) — access control is enforced
+    // by kernel SO_PEERCRED UID + root-owned /etc/ztlp/enrollment/<uid>/allowed-fqsns
+    // allowlist (fail-closed), not filesystem permissions. This matches macOS port_broker.
+    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o666)).map_err(
+        |e| {
+            format!(
+                "failed to set socket permissions on {}: {}",
+                socket_path.display(),
+                e
+            )
+        },
+    )?;
+
+    eprintln!("ztlp agent helper: listening on {}", socket_path.display());
+
+    let conn_limit = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
+
+    // Accept loop
+    loop {
+        match listener.accept().await {
+            Ok((mut stream, _addr)) => {
+                let permit = match conn_limit.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        let _ = stream.write_all(b"ERR busy\n").await;
+                        continue;
+                    }
+                };
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    // Read request with 5s timeout + 4096-byte cap to prevent FD/memory exhaustion
+                    let read_result = timeout(Duration::from_secs(5), async {
+                        let mut reader = BufReader::new(&mut stream).take(4096);
+                        let mut line = String::new();
+                        reader.read_line(&mut line).await?;
+                        Ok::<String, std::io::Error>(line)
+                    })
+                    .await;
+
+                    let request = match read_result {
+                        Ok(Ok(line)) => {
+                            if !line.ends_with('\n') {
+                                let resp = "ERR request-too-long-or-unterminated\n";
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                return;
+                            }
+                            line.trim().to_string()
+                        }
+                        Ok(Err(e)) => {
+                            let resp = format!("ERR read-failed: {}\n", e);
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                        Err(_) => {
+                            // Timeout
+                            let resp = "ERR timeout\n".to_string();
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                    };
+
+                    if request.is_empty() {
+                        let resp = "ERR empty-request\n".to_string();
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    // Extract peer UID from socket credentials
+                    let peer_uid = match get_peer_uid(&stream).await {
+                        Ok(uid) => uid,
+                        Err(e) => {
+                            let resp = format!("ERR peer-cred-failed: {}\n", e);
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                    };
+
+                    // Parse MINT request
+                    let req = match HelperMintRequest::parse(&request) {
+                        Ok(req) => req,
+                        Err(e) => {
+                            let resp = format!("ERR parse-failed: {}\n", e);
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                    };
+
+                    // Authorize FQSN for the calling UID
+                    let allowlist_dir = PathBuf::from(ENROLLMENT_ALLOWLIST_DIR);
+                    match authorize_fqsn_for_uid(&allowlist_dir, peer_uid, &req.fqsn) {
+                        Ok(()) => {
+                            // For now, return OK (actual cert minting happens in a future card)
+                            let resp = "OK\n".to_string();
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            eprintln!("helper: MINT {} authorized for uid {}", req.fqsn, peer_uid);
+                        }
+                        Err(e) => {
+                            let resp = format!("ERR not-authorized: {}\n", e);
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            eprintln!(
+                                "helper: MINT {} denied for uid {}: {}",
+                                req.fqsn, peer_uid, e
+                            );
+                        }
+                    }
+                });
+            }
+            Err(e) => {
+                eprintln!("helper: accept failed: {}", e);
+                // Backoff to prevent busy-loop on EMFILE/ENFILE
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+/// Extract the peer UID from a Unix socket connection.
+///
+/// On Linux, this uses `SO_PEERCRED` via `tokio::net::UnixStream::peer_cred()`.
+#[cfg(target_os = "linux")]
+async fn get_peer_uid(
+    stream: &tokio::net::UnixStream,
+) -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
+    let cred = stream.peer_cred()?;
+    Ok(cred.uid())
+}
+
 /// `ztlp agent stop` — Stop the running agent daemon.
 async fn cmd_agent_stop() -> Result<(), Box<dyn std::error::Error>> {
     use ztlp_proto::agent::config::AgentConfig;
@@ -17632,6 +17824,30 @@ format. Use only while upgrading peers."
             #[cfg(not(unix))]
             AgentCommands::Install { binary } => cmd_agent_install_windows(binary).await,
             AgentCommands::Uninstall => cmd_agent_uninstall().await,
+            AgentCommands::Helper { foreground } => {
+                // LNX-2: Privileged helper service
+                // The helper runs as root and binds privileged ports, runs the DNS stub,
+                // and handles certificate minting via the Unix socket at /run/ztlp/helper.sock.
+                // This subcommand is invoked by ztlp-helper.service and should only be run as root.
+
+                if !*foreground {
+                    eprintln!(
+                        "ztlp agent helper: --foreground is required when running from systemd"
+                    );
+                    Err("ztlp agent helper must be run with --foreground flag".into())
+                } else {
+                    #[cfg(target_os = "linux")]
+                    {
+                        run_linux_helper_listener().await
+                    }
+
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        eprintln!("ztlp agent helper is only supported on Linux");
+                        Err("ztlp agent helper is only supported on Linux".into())
+                    }
+                }
+            }
         },
 
         Commands::Identity { command } => match command {

@@ -35,6 +35,8 @@ mod windows;
 mod win_parsers;
 pub use win_parsers::*;
 
+/// End-user Device Security Checklist view-model and OS-specific fix guidance (POS-3).
+pub mod checklist;
 /// Device posture policy engine (Audit vs Enforce) and opt-in HTTP header formatter (POS-4).
 pub mod policy;
 /// Safe, opt-in device posture remediation planner (POS-5).

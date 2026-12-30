@@ -44,6 +44,7 @@ pub mod forwarded_proto;
 pub mod hardware_key;
 /// HW-18: Multi-key hardware key rotation with lockout-safe revocation.
 pub mod key_rotation;
+pub mod linux_helper;
 // Linux system-service token sharing (PR #112 review fix). Pure planners
 // compile everywhere; the executor is cfg(target_os = "linux").
 pub mod linux_daemon;
@@ -90,6 +91,8 @@ pub mod splash_gate;
 /// LNX-3: Seamless ZTLP SSH Access and Short-Lived SSH Cert Auth (D-8)
 pub mod ssh_cert;
 pub mod stream;
+/// HW-19: Windows TPM 2.0 TPMS_ATTEST certify proof and AK signature verification.
+pub mod tpm_attestation;
 pub mod tunnel_pool;
 pub mod user_binding;
 pub mod vip_pool;

@@ -1,0 +1,30 @@
+[Unit]
+Description=ZTLP Helper — Privileged Port Broker and DNS Stub
+After=network-online.target systemd-resolved.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/ztlp agent helper --foreground
+Restart=always
+RestartSec=5
+
+# Security hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+# /etc/resolv.conf may be a symlink to /run/systemd/resolve/resolv.conf;
+# list both the file and its target so ProtectSystem=strict does not block
+# fallback DNS writes (§2.3).
+ReadWritePaths=/run/ztlp -/etc/systemd/resolved.conf.d /etc/resolv.conf -/run/systemd/resolve
+RuntimeDirectory=ztlp
+StateDirectory=ztlp
+PrivateTmp=yes
+ProtectKernelTunables=yes
+
+# Only the capabilities needed
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
+
+[Install]
+WantedBy=multi-user.target

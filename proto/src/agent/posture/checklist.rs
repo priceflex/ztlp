@@ -105,21 +105,21 @@ fn guidance_for_check(id: &str, platform: ChecklistPlatform) -> (Vec<String>, Op
         ("screen_lock_idle_secs" | "password_on_wake", ChecklistPlatform::Macos) => (
             vec![
                 "Open System Settings > Lock Screen.".to_string(),
-                "Set display lock timeout to 15 minutes or less and require password immediately after sleep or screen saver.".to_string(),
+                "Set the screen lock timeout within your organization's policy maximum (default 15 minutes or less) and require password immediately after sleep or screen saver.".to_string(),
             ],
             Some("x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension".to_string()),
         ),
         ("screen_lock_idle_secs" | "password_on_wake", ChecklistPlatform::Windows) => (
             vec![
                 "Open Settings > Accounts > Sign-in options and Personalization > Lock screen.".to_string(),
-                "Set screen timeout to 15 minutes or less and require sign-in on resume.".to_string(),
+                "Set the screen lock timeout within your organization's policy maximum (default 15 minutes or less) and require sign-in on resume.".to_string(),
             ],
             Some("ms-settings:signinoptions".to_string()),
         ),
         ("screen_lock_idle_secs" | "password_on_wake", ChecklistPlatform::Linux) => (
             vec![
                 "Open Desktop Settings > Privacy / Screen Lock.".to_string(),
-                "Enable Automatic Screen Lock with timeout <= 15 minutes and lock on suspend.".to_string(),
+                "Enable Automatic Screen Lock within your organization's policy maximum (default 15 minutes or less) and lock on suspend.".to_string(),
             ],
             None,
         ),
@@ -132,6 +132,7 @@ fn guidance_for_check(id: &str, platform: ChecklistPlatform) -> (Vec<String>, Op
         ("login_password_set", ChecklistPlatform::Windows) => (
             vec![
                 "Open Settings > Accounts > Sign-in options and set a strong account password or Windows Hello PIN.".to_string(),
+                "Run `netplwiz` and ensure 'Users must enter a user name and password to use this computer' is checked (disabling AutoAdminLogon).".to_string(),
             ],
             Some("ms-settings:signinoptions".to_string()),
         ),
@@ -143,13 +144,13 @@ fn guidance_for_check(id: &str, platform: ChecklistPlatform) -> (Vec<String>, Op
         ),
         ("os_updates_current", ChecklistPlatform::Macos) => (
             vec![
-                "Open System Settings > General > Software Update and install pending security updates.".to_string(),
+                "Open System Settings > General > Software Update, turn on Automatic Updates, and install any pending security updates.".to_string(),
             ],
             Some("x-apple.systempreferences:com.apple.Software-Update-Settings.extension".to_string()),
         ),
         ("os_updates_current", ChecklistPlatform::Windows) => (
             vec![
-                "Open Settings > Windows Update and install pending updates.".to_string(),
+                "Open Settings > Windows Update, enable automatic update downloads and installation, and install any pending updates.".to_string(),
             ],
             Some("ms-settings:windowsupdate".to_string()),
         ),
@@ -158,6 +159,13 @@ fn guidance_for_check(id: &str, platform: ChecklistPlatform) -> (Vec<String>, Op
                 "Install pending OS updates and enable unattended security upgrades.".to_string(),
             ],
             None,
+        ),
+        ("platform_tamper_resistance", ChecklistPlatform::Macos) => (
+            vec![
+                "Open System Settings > Privacy & Security and ensure Gatekeeper allows only App Store and identified developers.".to_string(),
+                "Verify System Integrity Protection (SIP) is enabled (`csrutil status`; re-enable with `csrutil enable` in macOS Recovery if disabled).".to_string(),
+            ],
+            Some("x-apple.systempreferences:com.apple.preference.security".to_string()),
         ),
         (_, ChecklistPlatform::Macos) => (
             vec!["Open System Settings > Privacy & Security and review platform security settings.".to_string()],

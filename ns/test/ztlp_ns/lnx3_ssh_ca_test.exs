@@ -367,9 +367,14 @@ defmodule ZtlpNs.SshCaTest do
         )
 
       if System.find_executable("ssh-keygen") && uid_maps?() do
-        # Write to a fixed path and always clean it up — never leave files
-        # behind (the old version copied to /tmp/lnx3_cert_for_ssh_keygen).
-        path = Path.join(System.tmp_dir!(), "lnx3_cert_for_ssh_keygen")
+        tmp_dir =
+          Path.join(
+            System.tmp_dir!(),
+            "lnx3_ssh_#{System.unique_integer([:positive, :monotonic])}_#{:rand.uniform(999_999)}"
+          )
+
+        File.mkdir_p!(tmp_dir)
+        path = Path.join(tmp_dir, "cert-cert.pub")
         File.write!(path, cert_line <> "\n")
 
         try do
@@ -381,7 +386,7 @@ defmodule ZtlpNs.SshCaTest do
           assert output =~ "Serial: "
           assert output =~ "ssh-ed25519-cert-v01@openssh.com user certificate"
         after
-          File.rm_rf!(path)
+          File.rm_rf!(tmp_dir)
         end
       else
         :ok

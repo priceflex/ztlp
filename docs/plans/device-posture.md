@@ -431,11 +431,13 @@ so an old scan arriving late cannot be marked fresh for another 24h.
 On an admin posture reset (if an agent's local counter is wiped), **NS is the
 single authoritative epoch source**: the admin panel sends an idempotent
 `reset_posture(device_id, target_epoch)` call to NS (or queries NS for
-`next_epoch = ns_stored_epoch + 1`), NS atomically commits
-`stored_epoch = target_epoch, stored_seq = 0`, and the admin panel then sets
-its own `stored_epoch = target_epoch, stored_seq = 0` to match (so retrying a
-partial failure reconciles both stores to the exact same `target_epoch` instead
-of drifting). The new `posture_epoch` is delivered **exclusively** through a
+`next_epoch = ns_stored_epoch + 1`). Both NS and the admin panel apply the
+reset strictly monotonically: **only when `target_epoch > stored_epoch`** do
+they advance `stored_epoch = target_epoch` and reset `stored_seq = 0`; if
+`stored_epoch >= target_epoch` already, the call is a no-op that preserves
+`stored_seq` (so retrying a partial failure reconciles both stores to the exact
+same `target_epoch` without ever reopening old reports under that epoch). The
+new `posture_epoch` is delivered **exclusively** through a
 device-bound, nonce-fresh signed policy-pull response (POS-3 includes wiring
 the `policy_pull` HTTPS fetch caller in `proto/src`, binding the signed
 envelope to `device_id`, `request_nonce`, and `issued_at` freshness, never via

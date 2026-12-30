@@ -271,9 +271,14 @@ const HomeComponent = (() => {
           await new Promise((r) => setTimeout(r, 2000));
           await loadHealth(true);
           const r = currentReadiness;
-          const agentReady = r && r.rows && r.rows.some((x) => x.key === 'agent' && x.state === 'ready');
+          const agentRow = r && r.rows && r.rows.find((x) => x.key === 'agent');
+          const agentReady = agentRow && agentRow.state === 'ready';
           if (r && r.rows && agentReady && !r.rows.some((x) => x.action === 'repair')) {
             LiveLog.success('Repair done.');
+            break;
+          }
+          if (i >= 2 && agentRow && agentRow.state === 'failed' && agentRow.action === 'repair') {
+            LiveLog.fail(agentRow.detail || 'Agent startup halted on a permission error.');
             break;
           }
         }

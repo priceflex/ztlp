@@ -8246,12 +8246,32 @@ fn ensure_token_file_windows(path: &Path, token: &str, parent: &Path) -> std::io
             &mut verified_sd,
         )
     };
-    if get_ok != 0 || verified_dacl.is_null() {
-        let err = std::io::Error::from_raw_os_error(get_ok);
+    let mut sd_control: u16 = 0;
+    let mut sd_revision: u32 = 0;
+    let dacl_protected = if get_ok == 0 && !verified_sd.is_null() {
+        let ctrl_ok =
+            unsafe { GetSecurityDescriptorControl(verified_sd, &mut sd_control, &mut sd_revision) };
+        ctrl_ok != 0 && (sd_control & win32_hardening::SE_DACL_PROTECTED) != 0
+    } else {
+        false
+    };
+    if get_ok != 0 || verified_dacl.is_null() || !dacl_protected {
+        let err = if get_ok != 0 {
+            std::io::Error::from_raw_os_error(get_ok)
+        } else {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "token file DACL is not protected after hardening (control=0x{:04x})",
+                    sd_control
+                ),
+            )
+        };
         warn!(
-            "Windows: GetSecurityInfo verification failed for {} (error {}); refusing to write token",
+            "Windows: GetSecurityInfo verification failed for {} (error {}, control=0x{:04x}); refusing to write token",
             tmp_path.display(),
-            err
+            err,
+            sd_control
         );
         if !verified_sd.is_null() {
             unsafe { LocalFree(verified_sd) };
@@ -8583,6 +8603,8 @@ mod win32_hardening {
     pub const DACL_SECURITY_INFORMATION: u32 = 0x00000004;
     /// winbase.h: PROTECTED_DACL_SECURITY_INFORMATION — disable inheritance.
     pub const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x80000000;
+    /// winnt.h: SE_DACL_PROTECTED — DACL inheritance is disabled on the SD.
+    pub const SE_DACL_PROTECTED: u16 = 0x1000;
     /// winbase.h: OWNER_SECURITY_INFORMATION for GetSecurityInfo.
     pub const OWNER_SECURITY_INFORMATION: u32 = 0x00000001;
     /// winbase.h: GROUP_SECURITY_INFORMATION for GetSecurityInfo.
@@ -8665,6 +8687,11 @@ mod win32_hardening {
             dacl_present: *mut i32,
             dacl: *mut *mut c_void,
             dacl_defaulted: *mut i32,
+        ) -> i32;
+        pub fn GetSecurityDescriptorControl(
+            sd: *const c_void,
+            control: *mut u16,
+            revision: *mut u32,
         ) -> i32;
         pub fn OpenProcessToken(
             process_handle: *mut c_void,

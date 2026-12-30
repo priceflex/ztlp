@@ -15607,11 +15607,10 @@ async fn run_linux_helper_listener() -> Result<(), Box<dyn std::error::Error>> {
         match listener.accept().await {
             Ok((mut stream, _addr)) => {
                 tokio::spawn(async move {
-                    // Read request with 5s timeout + 4096-byte cap to prevent FD leaks
+                    // Read request with 5s timeout + 4096-byte cap to prevent FD/memory exhaustion
                     let read_result = timeout(Duration::from_secs(5), async {
-                        let mut reader = BufReader::new(&mut stream);
+                        let mut reader = BufReader::new(&mut stream).take(4096);
                         let mut line = String::new();
-                        // Take(4096) limits read to prevent unbounded memory usage
                         reader.read_line(&mut line).await?;
                         Ok::<String, std::io::Error>(line)
                     })

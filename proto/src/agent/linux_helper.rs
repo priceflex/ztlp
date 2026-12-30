@@ -304,7 +304,7 @@ RestartSec=5
 
 # Security hardening
 NoNewPrivileges=yes
-ProtectSystem=strict
+ProtectSystem=full
 ReadWritePaths=-%h/.ztlp
 RuntimeDirectory=ztlp
 StateDirectory=ztlp
@@ -511,7 +511,7 @@ mod tests {
         assert!(unit.contains("user %i"));
         assert!(unit.contains("ExecStart=/usr/local/bin/ztlp agent start"));
         assert!(unit.contains("NoNewPrivileges=yes"));
-        assert!(unit.contains("ProtectSystem=strict"));
+        assert!(unit.contains("ProtectSystem=full"));
         assert!(unit.contains("ReadWritePaths=-%h/.ztlp"));
     }
 }

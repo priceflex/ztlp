@@ -15659,15 +15659,13 @@ async fn run_linux_helper_listener() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Extract the peer UID from a Unix socket connection.
 ///
-/// On Linux, this uses `SO_PEERCRED` to get the credentials of the connected peer.
+/// On Linux, this uses `SO_PEERCRED` via `tokio::net::UnixStream::peer_cred()`.
 #[cfg(target_os = "linux")]
 async fn get_peer_uid(
-    _stream: &tokio::net::UnixStream,
+    stream: &tokio::net::UnixStream,
 ) -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
-    // For now, return a placeholder UID (0 = root).
-    // Actual implementation will use SO_PEERCRED via raw fd or libc::getpeereid.
-    // This is a minimal stub that allows the listener to compile and run.
-    Ok(0)
+    let cred = stream.peer_cred()?;
+    Ok(cred.uid())
 }
 
 /// `ztlp agent stop` — Stop the running agent daemon.

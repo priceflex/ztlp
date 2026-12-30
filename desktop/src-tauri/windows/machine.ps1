@@ -41,10 +41,33 @@ if ($Action -eq 'teardown') {
   }
 }
 $log = Join-Path $env:ProgramData "ZTLP-machine-$Action.log"
-& $ztlp agent "machine-$Action" *> $log
-$rc = $LASTEXITCODE
+$outLog = "$log.out"
+$errLog = "$log.err"
+
+try {
+  $p = Start-Process -FilePath $ztlp `
+    -ArgumentList @('agent', "machine-$Action") `
+    -NoNewWindow -Wait -PassThru `
+    -RedirectStandardOutput $outLog `
+    -RedirectStandardError $errLog `
+    -ErrorAction Stop
+} catch {
+  "ERROR: failed to launch ztlp.exe: $_" | Out-File -FilePath $log -Append
+  exit 1
+}
+
+if (-not $p) {
+  "ERROR: failed to launch ztlp.exe" | Out-File -FilePath $log -Append
+  exit 1
+}
+
+# Combine stdout + stderr into the single log file.
+Get-Content $outLog, $errLog -ErrorAction SilentlyContinue | Out-File $log -Encoding UTF8
+Remove-Item $outLog, $errLog -ErrorAction SilentlyContinue
+
 if ($Action -eq 'setup') {
   # A negative answer cached before the rule existed would hide .ztlp names.
   try { Clear-DnsClientCache } catch { }
 }
-exit $rc
+
+exit $p.ExitCode

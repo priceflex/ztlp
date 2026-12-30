@@ -41,6 +41,8 @@ pub mod enroll;
 pub mod enroll_trust;
 pub mod forwarded_proto;
 pub mod hardware_key;
+/// HW-18: Multi-key hardware key rotation with lockout-safe revocation.
+pub mod key_rotation;
 // Linux system-service token sharing (PR #112 review fix). Pure planners
 // compile everywhere; the executor is cfg(target_os = "linux").
 pub mod linux_daemon;
@@ -84,6 +86,8 @@ pub mod session_lock;
 pub mod session_supervisor;
 pub mod splash;
 pub mod splash_gate;
+/// LNX-3: Seamless ZTLP SSH Access and Short-Lived SSH Cert Auth (D-8)
+pub mod ssh_cert;
 pub mod stream;
 pub mod tunnel_pool;
 pub mod user_binding;

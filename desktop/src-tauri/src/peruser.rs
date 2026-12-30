@@ -16,6 +16,67 @@ use std::time::Duration;
 
 use ztlp_proto::agent::peruser::{HEALTH_BODY, HEALTH_NAME, HEALTH_PORT, HEALTH_VIP};
 
+// ────────────────────────────────────────────────────────────────────────────
+// Persistent agent failure detection (pure, cross-platform — unit-tested)
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Maximum consecutive permission failures before halting the restart loop.
+pub const MAX_CONSECUTIVE_PERMISSION_FAILURES: u32 = 3;
+
+/// Classify a log tail for Windows token ACL / permission errors that indicate
+/// a persistent failure (e.g. SetSecurityInfo access denied, unhardened token
+/// refusal, os error 5 in token/startup context).
+///
+/// Returns `Some(remediation_message)` if a persistent permission failure is
+/// detected, `None` otherwise.
+pub fn classify_persistent_agent_failure(log_tail: &str) -> Option<String> {
+    let lower = log_tail.to_lowercase();
+
+    // Windows token ACL / permission errors (case-insensitive).
+    // Match on English error strings and on raw os error 5 with ACL context.
+    if lower.contains("setsecurityinfo failed")
+        || lower.contains("refusing to publish an unhardened token")
+        || (lower.contains("access is denied") && lower.contains("os error 5"))
+        || (lower.contains("access is denied") && lower.contains("token"))
+    {
+        Some(
+            "Agent startup is failing due to file permission errors. \
+             Check that you have write access to %USERPROFILE%\\.ztlp, \
+             or click Fix/Retry to attempt a repair."
+                .to_string(),
+        )
+    } else if lower.contains("os error 5")
+        && (lower.contains("token")
+            || lower.contains("setsecurityinfo")
+            || lower.contains("createfilew")
+            || lower.contains("getsecurityinfo")
+            || lower.contains("dacl")
+            || lower.contains("sddl"))
+    {
+        // Localized Windows permission errors: os error 5 + token/ACL context.
+        Some(
+            "Agent startup is failing due to file permission errors. \
+             Check that you have write access to %USERPROFILE%\\.ztlp, \
+             or click Fix/Retry to attempt a repair."
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
+/// Should the supervisor halt its restart loop?
+///
+/// Returns `true` when:
+/// - A persistent permission failure reason is detected (`persistent_reason.is_some()`), AND
+/// - The number of consecutive failures has reached [`MAX_CONSECUTIVE_PERMISSION_FAILURES`].
+pub fn should_halt_restart_loop(
+    consecutive_failures: u32,
+    persistent_reason: Option<&str>,
+) -> bool {
+    persistent_reason.is_some() && consecutive_failures >= MAX_CONSECUTIVE_PERMISSION_FAILURES
+}
+
 /// Is this build using the per-user agent model? (Windows only; Linux keeps
 /// its existing service flow, macOS uses the Swift app.)
 pub const PER_USER_AGENT: bool = cfg!(target_os = "windows");
@@ -162,11 +223,29 @@ pub fn compute_health(i: &HealthInputs) -> HealthReport {
             None,
         ),
         AgentProbe::Down(e) => {
-            let d = match &i.supervisor_note {
-                Some(n) if !n.is_empty() => format!("Starting… ({n})"),
-                _ => format!("Starting… ({})", short(e)),
-            };
-            row("agent", "Agent", "waiting", d, None)
+            let halted = i
+                .supervisor_note
+                .as_deref()
+                .map(|n| {
+                    let nl = n.to_lowercase();
+                    nl.contains("halted") && nl.contains("permission")
+                })
+                .unwrap_or(false);
+            if halted {
+                row(
+                    "agent",
+                    "Agent",
+                    "failed",
+                    format!("Startup halted ({}). Click Fix to retry.", short(e)),
+                    Some("repair"),
+                )
+            } else {
+                let d = match &i.supervisor_note {
+                    Some(n) if !n.is_empty() => format!("Starting… ({n})"),
+                    _ => format!("Starting… ({})", short(e)),
+                };
+                row("agent", "Agent", "waiting", d, None)
+            }
         }
     };
     let agent_up = agent_row.state == "ready";
@@ -673,8 +752,14 @@ pub mod win {
         /// Fix finished).
         started_without_machine_ca: bool,
         failures: u32,
+        /// Dedicated counter for consecutive permission failures (tracked separately from `failures`).
+        consecutive_permission_failures: u32,
         next_try: Option<Instant>,
         note: Option<String>,
+        /// Supervisor halted: persistent permission failure detected.
+        halted: bool,
+        /// Byte offset in the log at spawn time; read only bytes from here onward on exit.
+        log_offset_at_spawn: u64,
     }
 
     /// Owns the per-user agent child process.
@@ -706,6 +791,10 @@ pub mod win {
         pub fn kick(&self) {
             if let Ok(mut s) = self.inner.lock() {
                 s.next_try = None;
+                s.halted = false; // Clear halt on explicit user action.
+                s.failures = 0;
+                s.consecutive_permission_failures = 0;
+                s.note = None;
             }
         }
 
@@ -731,6 +820,7 @@ pub mod win {
                             .unwrap_or(false)
                         {
                             s.failures = 0;
+                            s.consecutive_permission_failures = 0;
                             s.note = None;
                         }
                         if s.started_without_machine_ca
@@ -754,11 +844,62 @@ pub mod win {
                     Ok(Some(status)) => {
                         s.child = None;
                         s.failures += 1;
+
+                        // Read last ~8 KiB of log from log_offset_at_spawn onward, classify for persistent permission failure.
+                        let log_file = log_path();
+                        let current_len =
+                            std::fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
+                        let offset = if current_len < s.log_offset_at_spawn {
+                            // Log was rotated (file shrank); reset offset.
+                            0
+                        } else {
+                            s.log_offset_at_spawn
+                        };
+                        let log_tail = if current_len > offset {
+                            let tail_len = std::cmp::min(current_len - offset, 8192);
+                            let start = current_len - tail_len;
+                            use std::io::{Seek, SeekFrom};
+                            let mut f = std::fs::File::open(&log_file).ok();
+                            f.as_mut()
+                                .map(|f| f.seek(SeekFrom::Start(start)))
+                                .and_then(|_| {
+                                    let mut buf = vec![0u8; tail_len as usize];
+                                    use std::io::Read;
+                                    f.as_mut()
+                                        .map(|f| f.read_exact(&mut buf))
+                                        .map(|_| String::from_utf8_lossy(&buf).to_string())
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        let persistent_reason = classify_persistent_agent_failure(&log_tail);
+
+                        // Track permission failures separately; reset on non-permission exit.
+                        if persistent_reason.is_some() {
+                            s.consecutive_permission_failures += 1;
+                        } else {
+                            s.consecutive_permission_failures = 0;
+                        }
+
+                        if should_halt_restart_loop(
+                            s.consecutive_permission_failures,
+                            persistent_reason.as_deref(),
+                        ) {
+                            s.halted = true;
+                            s.note = Some(format!(
+                                "Agent startup halted: {} (see {})",
+                                persistent_reason.unwrap_or_default(),
+                                log_file.display()
+                            ));
+                            return;
+                        }
+
                         let wait = restart_backoff(s.failures);
                         s.note = Some(format!(
                             "agent exited ({status}); restarting in {}s, see {}",
                             wait.as_secs(),
-                            log_path().display()
+                            log_file.display()
                         ));
                         s.next_try = Some(Instant::now() + wait);
                         return;
@@ -773,6 +914,10 @@ pub mod win {
                 if Instant::now() < t {
                     return;
                 }
+            }
+            // Halted: persistent permission failure, stop trying.
+            if s.halted {
+                return;
             }
             // Something already answering? Our own agent from an earlier
             // app instance (fine, adopt it) or another user's (wait).
@@ -789,8 +934,12 @@ pub mod win {
                 }
                 Err(_) => {}
             }
+            // Sample log offset BEFORE spawn so startup errors written immediately by the child are captured.
+            let offset_before_spawn = std::fs::metadata(log_path()).map(|m| m.len()).unwrap_or(0);
             match spawn_agent() {
                 Ok(child) => {
+                    // Record log offset at spawn so we read only bytes from this attempt onward.
+                    s.log_offset_at_spawn = offset_before_spawn;
                     s.child = Some(child);
                     s.started_at = Some(Instant::now());
                     s.started_without_machine_ca =
@@ -1229,5 +1378,55 @@ mod tests {
         let err = probe_https_with_roots(addr, wrong).unwrap_err();
         assert!(err.contains("not trusted"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_persistent_agent_failure_detects_localized_os_error_5_with_token_context() {
+        // Localized Windows error (non-English OS message) with os error 5 and token context.
+        let log = "Fehler: os error 5 (token-Datei kann nicht geschrieben werden)";
+        assert!(classify_persistent_agent_failure(log).is_some());
+
+        // os error 5 with DACL context.
+        let log = "SetSecurityInfo failed: os error 5, DACL is invalid";
+        assert!(classify_persistent_agent_failure(log).is_some());
+
+        // os error 5 with SDDL context.
+        let log = "Cannot apply SDDL: os error 5";
+        assert!(classify_persistent_agent_failure(log).is_some());
+
+        // os error 5 with CreateFileW context.
+        let log = "CreateFileW failed: os error 5";
+        assert!(classify_persistent_agent_failure(log).is_some());
+
+        // os error 5 with GetSecurityInfo context.
+        let log = "GetSecurityInfo returned os error 5";
+        assert!(classify_persistent_agent_failure(log).is_some());
+
+        // os error 5 WITHOUT token/ACL context should NOT be detected as persistent permission failure.
+        let log = "os error 5: random file access error without ACL context";
+        assert!(classify_persistent_agent_failure(log).is_none());
+
+        // Non-permission errors.
+        let log = "connection refused";
+        assert!(classify_persistent_agent_failure(log).is_none());
+
+        let log = "out of memory";
+        assert!(classify_persistent_agent_failure(log).is_none());
+    }
+
+    #[test]
+    fn should_halt_restart_loop_uses_consecutive_permission_failures() {
+        // No persistent reason: never halt, even with many failures.
+        assert!(!should_halt_restart_loop(5, None));
+
+        // Persistent reason but not enough consecutive failures.
+        let reason = Some("permission error");
+        assert!(!should_halt_restart_loop(1, reason));
+        assert!(!should_halt_restart_loop(2, reason));
+
+        // Persistent reason with MAX_CONSECUTIVE_PERMISSION_FAILURES (3): halt.
+        assert!(should_halt_restart_loop(3, reason));
+        assert!(should_halt_restart_loop(4, reason));
+        assert!(should_halt_restart_loop(10, reason));
     }
 }

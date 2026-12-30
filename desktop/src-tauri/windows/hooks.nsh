@@ -32,10 +32,27 @@
   nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\machine.ps1" -InstallDir "$INSTDIR" -Action setup'
   Pop $0
   DetailPrint "Machine setup finished (exit $0)"
-  StrCmp $0 "0" ztlp_setup_ok
-    IfSilent ztlp_setup_ok
-    MessageBox MB_OK|MB_ICONEXCLAMATION "ZTLP could not finish the one-time DNS and certificate setup (exit code $0).$\r$\n$\r$\nOpen ZTLP and click Fix on the DNS or HTTPS check to try again."
-  ztlp_setup_ok:
+  StrCmp $0 "0" ztlp_setup_ok ztlp_setup_fail
+
+ztlp_setup_fail:
+  ; Setup failed. On silent installs, abort with an error so the installer NEVER reports success.
+  IfSilent ztlp_setup_fail_silent
+    ; Interactive: read ProgramData via ReadEnvStr so the log path resolves cleanly.
+    ReadEnvStr $1 "ProgramData"
+    StrCmp $1 "" 0 +2
+      StrCpy $1 "C:\ProgramData"
+    MessageBox MB_YESNO|MB_ICONEXCLAMATION "ZTLP could not finish the one-time DNS and certificate setup (exit code $0).$\r$\n$\r$\nSee $1\ZTLP-machine-setup.log for details.$\r$\n$\r$\nContinue anyway? The agent will not work until DNS and certificates are set up. Click No to abort." IDYES ztlp_setup_continue
+    SetErrorLevel $0
+    Abort "ZTLP machine setup failed (exit code $0)"
+  ztlp_setup_continue:
+  Goto ztlp_setup_done
+
+ztlp_setup_fail_silent:
+  SetErrorLevel $0
+  Abort "ZTLP machine setup failed (exit code $0)"
+
+ztlp_setup_done:
+ztlp_setup_ok:
   ; Start the app (tray) at every logon; it runs this user's agent.
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ZTLP" '"$INSTDIR\ztlp-desktop.exe" --autostart'
 !macroend

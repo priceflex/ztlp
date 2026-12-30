@@ -264,4 +264,44 @@ mod tests {
             Err(TpmAttestationError::EmptyCertifiedName)
         );
     }
+
+    #[test]
+    fn rejects_truncated_blob_and_unsupported_attest_type() {
+        let sk = SigningKey::from_slice(&[0x88; 32]).unwrap();
+        let vk_point = sk.verifying_key().to_sec1_point(false);
+        let mut ak_pubkey = [0u8; 65];
+        ak_pubkey.copy_from_slice(vk_point.as_bytes());
+        let nonce = [0x55u8; 32];
+
+        // Signed truncated blob -> TruncatedAttestBlob
+        let full = build_test_tpms_attest_certify(&nonce, &[0xBB; 34]);
+        let truncated = full[..12].to_vec();
+        let sig_trunc: Signature = sk.sign(&truncated);
+        let proof_trunc = TpmCertifyProof {
+            attest_blob: truncated,
+            ak_signature_raw: sig_trunc.to_bytes().into(),
+            ak_pubkey,
+            expected_nonce: nonce,
+        };
+        assert_eq!(
+            verify_tpm2_certify_proof(&proof_trunc),
+            Err(TpmAttestationError::TruncatedAttestBlob)
+        );
+
+        // Signed wrong attest type (0x8018 Quote instead of 0x8017 Certify) -> UnsupportedAttestType
+        let mut wrong_type = full;
+        wrong_type[4] = 0x80;
+        wrong_type[5] = 0x18;
+        let sig_type: Signature = sk.sign(&wrong_type);
+        let proof_type = TpmCertifyProof {
+            attest_blob: wrong_type,
+            ak_signature_raw: sig_type.to_bytes().into(),
+            ak_pubkey,
+            expected_nonce: nonce,
+        };
+        assert_eq!(
+            verify_tpm2_certify_proof(&proof_type),
+            Err(TpmAttestationError::UnsupportedAttestType(0x8018))
+        );
+    }
 }

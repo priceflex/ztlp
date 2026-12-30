@@ -80,12 +80,16 @@ pub fn evaluate_posture_policy(
         if req_trimmed.is_empty() {
             continue;
         }
-        let matching = report.checks.iter().find(|c| c.name == req_trimmed);
-        match matching {
-            Some(c) if c.status == CheckStatus::Pass => {}
-            _ => {
-                failed.insert(req_trimmed.to_string());
+        let mut matched_any = false;
+        let mut all_passed = true;
+        for c in report.checks.iter().filter(|c| c.name == req_trimmed) {
+            matched_any = true;
+            if c.status != CheckStatus::Pass {
+                all_passed = false;
             }
+        }
+        if !matched_any || !all_passed {
+            failed.insert(req_trimmed.to_string());
         }
     }
 

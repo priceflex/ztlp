@@ -16,6 +16,7 @@
 //! - **stream** — Stream multiplexing over ZTLP tunnels
 //! - **tunnel_pool** — Managed tunnel lifecycle with auto-reconnect
 
+pub mod auto_update;
 pub mod ca_trust;
 pub mod cert_install;
 pub mod cert_mint;

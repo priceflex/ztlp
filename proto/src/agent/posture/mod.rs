@@ -35,6 +35,9 @@ mod windows;
 mod win_parsers;
 pub use win_parsers::*;
 
+/// Safe, opt-in device posture remediation planner (POS-5).
+pub mod remediation;
+
 /// Result of a single posture check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

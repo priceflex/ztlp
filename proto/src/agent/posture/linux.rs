@@ -197,10 +197,20 @@ pub fn collect_login_password_set() -> CheckResult {
         if output.status.success() {
             if let Ok(stdout) = String::from_utf8(output.stdout) {
                 let status = super::parse_linux_passwd_s(&stdout);
+                let is_locked = stdout
+                    .split_whitespace()
+                    .nth(1)
+                    .map(|code| code == "L")
+                    .unwrap_or(false);
+                let observed = if is_locked {
+                    "passwd -S indicates locked account"
+                } else {
+                    "passwd -S indicates password status"
+                };
                 return CheckResult {
                     name: "login_password_set".to_string(),
                     status,
-                    observed: Some("passwd -S indicates password status".to_string()),
+                    observed: Some(observed.to_string()),
                     remediation: None,
                 };
             }
@@ -213,10 +223,21 @@ pub fn collect_login_password_set() -> CheckResult {
             if output.status.success() {
                 if let Ok(stdout) = String::from_utf8(output.stdout) {
                     let status = super::parse_linux_shadow_entry(&stdout);
+                    let is_locked = stdout
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split(':').nth(1))
+                        .map(|hash| hash.starts_with('!') || hash.starts_with('*'))
+                        .unwrap_or(false);
+                    let observed = if is_locked {
+                        "shadow entry indicates locked account"
+                    } else {
+                        "shadow entry indicates password status"
+                    };
                     return CheckResult {
                         name: "login_password_set".to_string(),
                         status,
-                        observed: Some("shadow entry indicates password status".to_string()),
+                        observed: Some(observed.to_string()),
                         remediation: None,
                     };
                 }

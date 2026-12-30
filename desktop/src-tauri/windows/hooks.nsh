@@ -37,8 +37,11 @@
 ztlp_setup_fail:
   ; Setup failed. On silent installs, abort with an error so the installer NEVER reports success.
   IfSilent ztlp_setup_fail_silent
-    ; Interactive: show a clear warning with log path, let user abort or continue.
-    MessageBox MB_YESNO|MB_ICONEXCLAMATION "ZTLP could not finish the one-time DNS and certificate setup (exit code $0).$\r$\n$\r$\nSee $COMMONPROGRAMDATA\ZTLP-machine-setup.log for details.$\r$\n$\r$\nContinue anyway? The agent will not work until DNS and certificates are set up. Click No to abort." IDYES ztlp_setup_continue
+    ; Interactive: read ProgramData via ReadEnvStr so the log path resolves cleanly.
+    ReadEnvStr $1 "ProgramData"
+    StrCmp $1 "" 0 +2
+      StrCpy $1 "C:\ProgramData"
+    MessageBox MB_YESNO|MB_ICONEXCLAMATION "ZTLP could not finish the one-time DNS and certificate setup (exit code $0).$\r$\n$\r$\nSee $1\ZTLP-machine-setup.log for details.$\r$\n$\r$\nContinue anyway? The agent will not work until DNS and certificates are set up. Click No to abort." IDYES ztlp_setup_continue
     SetErrorLevel $0
     Abort "ZTLP machine setup failed (exit code $0)"
   ztlp_setup_continue:

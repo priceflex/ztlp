@@ -21,6 +21,10 @@ pub struct PlatformArtifact {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateManifest {
     pub version: String,
+    /// Optional monotonic macOS `CFBundleVersion` build number for Sparkle `sparkle:version`.
+    /// Falls back to `version` when absent.
+    #[serde(default)]
+    pub build_number: Option<String>,
     pub notes: String,
     pub pub_date: String,
     pub platforms: BTreeMap<String, PlatformArtifact>,
@@ -243,6 +247,13 @@ pub fn render_sparkle_appcast_xml(
         .get(platform_key)
         .ok_or_else(|| format!("platform '{platform_key}' not present in manifest"))?;
     let version = validate_and_escape_xml(&manifest.version)?;
+    let sparkle_build = validate_and_escape_xml(
+        manifest
+            .build_number
+            .as_deref()
+            .filter(|b| !b.trim().is_empty())
+            .unwrap_or(&manifest.version),
+    )?;
     let notes = validate_and_escape_xml(&manifest.notes)?;
     let pub_date = validate_and_escape_xml(&format_rss_pub_date(&manifest.pub_date)?)?;
     let url = validate_and_escape_xml(&artifact.url)?;
@@ -256,7 +267,7 @@ pub fn render_sparkle_appcast_xml(
       <title>Version {version}</title>\n\
       <description>{notes}</description>\n\
       <pubDate>{pub_date}</pubDate>\n\
-      <enclosure url=\"{url}\" sparkle:version=\"{version}\" sparkle:shortVersionString=\"{version}\" sparkle:edSignature=\"{sig}\" type=\"application/octet-stream\" />\n\
+      <enclosure url=\"{url}\" sparkle:version=\"{sparkle_build}\" sparkle:shortVersionString=\"{version}\" sparkle:edSignature=\"{sig}\" type=\"application/octet-stream\" />\n\
     </item>\n\
   </channel>\n\
 </rss>\n"
@@ -334,12 +345,14 @@ mod tests {
         );
         let manifest = UpdateManifest {
             version: "0.45.0".to_string(),
+            build_number: Some("450".to_string()),
             notes: "Fixes <wake> & \"sleep\" bugs".to_string(),
             pub_date: "2026-12-30T00:00:00Z".to_string(),
             platforms,
         };
         let xml = render_sparkle_appcast_xml(&manifest, "darwin-aarch64", "AAAA==").unwrap();
         assert!(xml.contains("Fixes &lt;wake&gt; &amp; &quot;sleep&quot; bugs"));
+        assert!(xml.contains("sparkle:version=\"450\""));
         assert!(xml.contains("sparkle:shortVersionString=\"0.45.0\""));
         assert!(xml.contains("sparkle:edSignature=\"AAAA==\""));
     }

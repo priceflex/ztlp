@@ -190,38 +190,64 @@ pub fn build_checklist_view(
 ) -> ChecklistView {
     let mut items = Vec::with_capacity(report.checks.len());
     let mut failing_required = Vec::new();
+    let mut seen_ids = std::collections::BTreeSet::new();
     let mut any_action_needed = false;
     let mut any_unavailable = false;
 
     for check in &report.checks {
+        seen_ids.insert(check.name.as_str());
         let badge = match check.status {
             CheckStatus::Pass => ChecklistBadge::Pass,
             CheckStatus::Fail => {
                 any_action_needed = true;
                 ChecklistBadge::ActionNeeded
             }
-            CheckStatus::Unknown | CheckStatus::NotApplicable => {
+            CheckStatus::Unknown => {
                 any_unavailable = true;
                 ChecklistBadge::Unavailable
             }
+            CheckStatus::NotApplicable => ChecklistBadge::Unavailable,
         };
         let policy_required = required_checks
             .iter()
             .any(|r| r.trim() == check.name.as_str());
-        if policy_required && badge != ChecklistBadge::Pass {
+        if policy_required && matches!(check.status, CheckStatus::Fail | CheckStatus::Unknown) {
             failing_required.push(title_for_check(&check.name));
         }
-        let (fix_steps, settings_deep_link) = if badge == ChecklistBadge::Pass {
-            (Vec::new(), None)
-        } else {
-            guidance_for_check(&check.name, platform)
-        };
+        let (fix_steps, settings_deep_link) =
+            if matches!(check.status, CheckStatus::Pass | CheckStatus::NotApplicable) {
+                (Vec::new(), None)
+            } else {
+                guidance_for_check(&check.name, platform)
+            };
         items.push(ChecklistItem {
             id: check.name.clone(),
             title: title_for_check(&check.name),
             badge,
             policy_required,
             observed: check.observed.clone(),
+            fix_steps,
+            settings_deep_link,
+        });
+    }
+
+    // Surface any policy-required check that was omitted from the report.
+    for req in required_checks {
+        let req_id = req.trim();
+        if req_id.is_empty() || seen_ids.contains(req_id) {
+            continue;
+        }
+        seen_ids.insert(req_id);
+        any_unavailable = true;
+        let title = title_for_check(req_id);
+        failing_required.push(title.clone());
+        let (fix_steps, settings_deep_link) = guidance_for_check(req_id, platform);
+        items.push(ChecklistItem {
+            id: req_id.to_string(),
+            title,
+            badge: ChecklistBadge::Unavailable,
+            policy_required: true,
+            observed: Some("Check not reported by agent".to_string()),
             fix_steps,
             settings_deep_link,
         });

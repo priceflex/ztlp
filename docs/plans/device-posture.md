@@ -427,19 +427,26 @@ newer reports seamlessly (`posture_seq` still advances), while a replayed
 older healthy report is always rejected (`posture_seq <= stored_seq`).
 Freshness bounds **both** scan age (`server_now - checked_at <= posture_max_age_secs`)
 and receipt age (`server_now - server_received_at <= posture_max_age_secs`)
-so an old scan arriving late cannot be marked fresh for another 24h. On an
-On an admin posture reset (if an agent's local counter is wiped), NS and the
-admin panel both increment the device's `posture_epoch` (`stored_epoch += 1`),
-reset `stored_seq = 0`, and deliver the new `posture_epoch` **exclusively**
-through the signed policy-pull response (never via unauthenticated UDP
-check-in replies, preventing forged epoch jumps). Both NS and the admin panel
-persist `stored_epoch` and `stored_seq` on the device record, preserve them
-across posture-less renewals, and enforce the same CAS rule on every posture
-write: `payload.posture_epoch == stored_epoch && payload.posture_seq >
-stored_seq`. Because pre-reset signed reports carry an older `posture_epoch`,
-they are cryptographically rejected on both NS and the panel regardless of
-clock skew, while a wiped agent restarting at `posture_seq = 1` under the new
-signed epoch succeeds cleanly. POS-3 must add a golden test
+so an old scan arriving late cannot be marked fresh for another 24h.
+On an admin posture reset (if an agent's local counter is wiped), **NS is the
+single authoritative epoch source**: the admin panel sends an idempotent
+`reset_posture(device_id, target_epoch)` call to NS (or queries NS for
+`next_epoch = ns_stored_epoch + 1`), NS atomically commits
+`stored_epoch = target_epoch, stored_seq = 0`, and the admin panel then sets
+its own `stored_epoch = target_epoch, stored_seq = 0` to match (so retrying a
+partial failure reconciles both stores to the exact same `target_epoch` instead
+of drifting). The new `posture_epoch` is delivered **exclusively** through a
+device-bound, nonce-fresh signed policy-pull response (POS-3 includes wiring
+the `policy_pull` HTTPS fetch caller in `proto/src`, binding the signed
+envelope to `device_id`, `request_nonce`, and `issued_at` freshness, never via
+unauthenticated UDP check-in replies). Both NS and the admin panel persist
+`stored_epoch` and `stored_seq` on the device record, preserve them across
+posture-less renewals, and enforce the same CAS rule on every posture write:
+`payload.posture_epoch == stored_epoch && payload.posture_seq > stored_seq`.
+Because pre-reset signed reports carry an older `posture_epoch`, they are
+cryptographically rejected on both NS and the panel regardless of clock skew,
+while a wiped agent restarting at `posture_seq = 1` under the new signed epoch
+succeeds cleanly. POS-3 must add a golden test
 that submits healthy (`seq=1`) → failed (`seq=2`) → replayed-healthy (`seq=1`)
 and asserts the stored posture stays failed. Sanitization reuses the existing
 `sanitize_header_value` (CR/LF/NUL rejection) that `X-ZTLP-Crypto-Suite`

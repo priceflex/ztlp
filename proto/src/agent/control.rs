@@ -648,6 +648,9 @@ fn cmd_freeze(frozen: bool) -> ControlResponse {
         // NXDOMAIN answers given while frozen sit in the Windows DNS client
         // cache; clear it so names work right after unlock.
         crate::agent::peruser::flush_os_dns_cache();
+        // Evict stale shared QUIC connections cached before sleep/lock and
+        // trigger background prewarm on the awake network (parity with iOS).
+        crate::agent::daemon::notify_network_changed();
     }
     if was != frozen {
         info!(

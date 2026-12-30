@@ -401,6 +401,12 @@ fn reap_idle_shared_tunnels(idle: Duration) -> usize {
     closed
 }
 
+/// Spawn the background shared-tunnel housekeeping task (handles coalesced
+/// `notify_network_changed()` events and optional idle reaping).
+pub fn spawn_shared_tunnel_keeper(idle_close: Option<Duration>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(keep_shared_tunnels(idle_close))
+}
+
 /// The background work of shared-connection mode: act on network changes
 /// and, when `idle_close` is set (mobile profile), close unused shared
 /// connections. Runs until dropped.

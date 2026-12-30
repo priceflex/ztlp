@@ -38,6 +38,7 @@ pub mod enroll;
 pub mod enroll_trust;
 pub mod forwarded_proto;
 pub mod hardware_key;
+pub mod linux_helper;
 // Linux system-service token sharing (PR #112 review fix). Pure planners
 // compile everywhere; the executor is cfg(target_os = "linux").
 pub mod linux_daemon;

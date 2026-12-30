@@ -305,7 +305,6 @@ RestartSec=5
 # Security hardening
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=read-only
 ReadWritePaths=-%h/.ztlp
 RuntimeDirectory=ztlp
 StateDirectory=ztlp

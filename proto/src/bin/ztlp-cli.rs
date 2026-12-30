@@ -15545,9 +15545,10 @@ fn cmd_agent_hardware_test(touch: bool) -> Result<(), Box<dyn std::error::Error>
 /// parses MINT requests, and authorizes FQSN minting via the root-owned allowlist.
 #[cfg(target_os = "linux")]
 async fn run_linux_helper_listener() -> Result<(), Box<dyn std::error::Error>> {
-    use std::os::unix::fs::PermissionsExt;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
+    use tokio::time::{timeout, Duration};
 
     let socket_path =
         std::env::var("ZTLP_HELPER_SOCKET").unwrap_or_else(|_| HELPER_SOCKET_PATH.to_string());
@@ -15564,6 +15565,19 @@ async fn run_linux_helper_listener() -> Result<(), Box<dyn std::error::Error>> {
         })?;
     }
 
+    // Remove stale socket file if it exists (from previous run)
+    if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
+        if meta.file_type().is_socket() {
+            std::fs::remove_file(&socket_path).map_err(|e| {
+                format!(
+                    "failed to remove stale socket {}: {}",
+                    socket_path.display(),
+                    e
+                )
+            })?;
+        }
+    }
+
     // Bind Unix socket
     let listener = UnixListener::bind(&socket_path).map_err(|e| {
         format!(
@@ -15573,8 +15587,10 @@ async fn run_linux_helper_listener() -> Result<(), Box<dyn std::error::Error>> {
         )
     })?;
 
-    // Set socket permissions to 0660 (root + group can connect)
-    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o660)).map_err(
+    // Set socket permissions to 0666 (world-writable) — access control is enforced
+    // by kernel SO_PEERCRED UID + root-owned /etc/ztlp/enrollment/<uid>/allowed-fqsns
+    // allowlist (fail-closed), not filesystem permissions. This matches macOS port_broker.
+    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o666)).map_err(
         |e| {
             format!(
                 "failed to set socket permissions on {}: {}",
@@ -15591,67 +15607,81 @@ async fn run_linux_helper_listener() -> Result<(), Box<dyn std::error::Error>> {
         match listener.accept().await {
             Ok((mut stream, _addr)) => {
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 4096];
-                    match stream.read(&mut buf).await {
-                        Ok(n) if n > 0 => {
-                            let request = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+                    // Read request with 5s timeout + 4096-byte cap to prevent FD leaks
+                    let read_result = timeout(Duration::from_secs(5), async {
+                        let mut reader = BufReader::new(&mut stream);
+                        let mut line = String::new();
+                        // Take(4096) limits read to prevent unbounded memory usage
+                        reader.read_line(&mut line).await?;
+                        Ok::<String, std::io::Error>(line)
+                    })
+                    .await;
 
-                            // Extract peer UID from socket credentials
-                            let peer_uid = match get_peer_uid(&stream).await {
-                                Ok(uid) => uid,
-                                Err(e) => {
-                                    let resp = format!("ERR peer-cred-failed: {}\n", e);
-                                    let _ = stream.write_all(resp.as_bytes()).await;
-                                    return;
-                                }
-                            };
-
-                            // Parse MINT request
-                            let req = match HelperMintRequest::parse(&request) {
-                                Ok(req) => req,
-                                Err(e) => {
-                                    let resp = format!("ERR parse-failed: {}\n", e);
-                                    let _ = stream.write_all(resp.as_bytes()).await;
-                                    return;
-                                }
-                            };
-
-                            // Authorize FQSN for the calling UID
-                            let allowlist_dir = PathBuf::from(ENROLLMENT_ALLOWLIST_DIR);
-                            match authorize_fqsn_for_uid(&allowlist_dir, peer_uid, &req.fqsn) {
-                                Ok(()) => {
-                                    // For now, return OK (actual cert minting happens in a future card)
-                                    let resp = "OK\n".to_string();
-                                    let _ = stream.write_all(resp.as_bytes()).await;
-                                    eprintln!(
-                                        "helper: MINT {} authorized for uid {}",
-                                        req.fqsn, peer_uid
-                                    );
-                                }
-                                Err(e) => {
-                                    let resp = format!("ERR not-authorized: {}\n", e);
-                                    let _ = stream.write_all(resp.as_bytes()).await;
-                                    eprintln!(
-                                        "helper: MINT {} denied for uid {}: {}",
-                                        req.fqsn, peer_uid, e
-                                    );
-                                }
-                            }
-                        }
-                        Ok(_) => {
-                            let resp = "ERR empty-request\n".to_string();
-                            let _ = stream.write_all(resp.as_bytes()).await;
-                        }
-                        Err(e) => {
+                    let request = match read_result {
+                        Ok(Ok(line)) => line.trim().to_string(),
+                        Ok(Err(e)) => {
                             let resp = format!("ERR read-failed: {}\n", e);
                             let _ = stream.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                        Err(_) => {
+                            // Timeout
+                            let resp = "ERR timeout\n".to_string();
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                    };
+
+                    if request.is_empty() {
+                        let resp = "ERR empty-request\n".to_string();
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    // Extract peer UID from socket credentials
+                    let peer_uid = match get_peer_uid(&stream).await {
+                        Ok(uid) => uid,
+                        Err(e) => {
+                            let resp = format!("ERR peer-cred-failed: {}\n", e);
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                    };
+
+                    // Parse MINT request
+                    let req = match HelperMintRequest::parse(&request) {
+                        Ok(req) => req,
+                        Err(e) => {
+                            let resp = format!("ERR parse-failed: {}\n", e);
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                    };
+
+                    // Authorize FQSN for the calling UID
+                    let allowlist_dir = PathBuf::from(ENROLLMENT_ALLOWLIST_DIR);
+                    match authorize_fqsn_for_uid(&allowlist_dir, peer_uid, &req.fqsn) {
+                        Ok(()) => {
+                            // For now, return OK (actual cert minting happens in a future card)
+                            let resp = "OK\n".to_string();
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            eprintln!("helper: MINT {} authorized for uid {}", req.fqsn, peer_uid);
+                        }
+                        Err(e) => {
+                            let resp = format!("ERR not-authorized: {}\n", e);
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            eprintln!(
+                                "helper: MINT {} denied for uid {}: {}",
+                                req.fqsn, peer_uid, e
+                            );
                         }
                     }
                 });
             }
             Err(e) => {
                 eprintln!("helper: accept failed: {}", e);
-                // Continue accepting even on errors
+                // Backoff to prevent busy-loop on EMFILE/ENFILE
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         }
     }

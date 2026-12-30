@@ -11112,23 +11112,14 @@ mod unenrolled_standby_tests {
             String::from_utf8_lossy(&out.stderr)
         );
 
-        // icacls /save writes UTF-16LE with optional BOM.
+        // icacls /save writes UTF-16LE (typically without a BOM).
         let raw = std::fs::read(&acl_file).expect("icacls /save must create the ACL file");
-        let text = if raw.starts_with(&[0xFF, 0xFE]) {
-            // Strip BOM, decode UTF-16LE.
-            let mut s = String::new();
-            let mut chunks = raw[2..].chunks_exact(2);
-            for chunk in &mut chunks {
-                let u = u16::from_le_bytes([chunk[0], chunk[1]]);
-                if let Some(c) = char::from_u32(u as u32) {
-                    s.push(c);
-                }
-            }
-            s
-        } else {
-            // No BOM — assume UTF-8 fallback.
-            String::from_utf8_lossy(&raw).to_string()
-        };
+        let utf16_bytes = raw.strip_prefix(&[0xFF, 0xFE]).unwrap_or(&raw);
+        let units: Vec<u16> = utf16_bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let text = String::from_utf16_lossy(&units);
 
         // Assert: protected DACL present (D:P).
         assert!(

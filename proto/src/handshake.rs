@@ -527,6 +527,11 @@ pub struct HandshakeResult {
     /// both ends (initiator.send_key == responder.recv_key etc.).
     pub responder_session: SessionState,
     pub session_id: crate::packet::SessionId,
+    /// PQ-8: the crypto suite the handshake ACTUALLY negotiated on the wire
+    /// (not the configured responder default). Classic handshakes and
+    /// classic-fallback paths report [`SuiteId::DEFAULT_CLASSIC`]; a completed
+    /// hybrid `0x0002` handshake reports [`SuiteId::DEFAULT_HYBRID_KEX`].
+    pub negotiated_suite: crate::pq_transport::SuiteId,
 }
 
 /// Perform a complete Noise_XX handshake in-process (no network).
@@ -588,6 +593,8 @@ pub fn perform_handshake(
         initiator_session: init_session,
         responder_session: resp_session,
         session_id,
+        // In-process classic handshake: always suite 0x0001 (PQ-8).
+        negotiated_suite: crate::pq_transport::SuiteId::DEFAULT_CLASSIC,
     })
 }
 

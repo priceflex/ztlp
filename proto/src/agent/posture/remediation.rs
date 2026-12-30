@@ -141,35 +141,49 @@ pub fn plan_remediation(
                     continue;
                 }
 
-                // Hard safety rail: NEVER enforce screen-lock unless login_password_set == Pass.
-                if check_status(report, "login_password_set") != Some(CheckStatus::Pass) {
+                // Hard safety rail: NEVER enforce screen-lock unless login_password_set == Pass
+                // and observed state does not indicate a locked/non-unlockable account.
+                let pw_check = report
+                    .checks
+                    .iter()
+                    .find(|c| c.name == "login_password_set");
+                let pw_unlockable = match pw_check {
+                    Some(c) if c.status == CheckStatus::Pass => !c
+                        .observed
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains("locked"),
+                    _ => false,
+                };
+                if !pw_unlockable {
                     skipped.push(SkippedRemediation {
                         action,
-                        reason: "refused by safety rail: login_password_set is not Pass (cannot enforce lock screen on passwordless/unknown account)".to_string(),
+                        reason: "refused by safety rail: login_password_set is not an unlockable Pass (cannot enforce lock screen on passwordless, locked, or unknown account)".to_string(),
                     });
                     continue;
                 }
 
-                let timeout = policy.max_idle_lock_secs.clamp(60, 3600);
+                let timeout = policy.max_idle_lock_secs.clamp(1, 3600);
                 match target {
                     RemediationTarget::Windows => steps.push(RemediationStep {
                         action,
                         target,
                         summary: format!(
-                            "Set Windows ScreenSaveTimeOut={timeout} and ScreenSaverIsSecure=1 via elevated ZTLP service"
+                            "Set Windows ScreenSaveActive=1, ScreenSaveTimeOut={timeout}, ScreenSaverIsSecure=1, and CONSOLELOCK=1 via elevated ZTLP service"
                         ),
                         rollback_hint: Some(
-                            "Restore previous HKCU\\Control Panel\\Desktop ScreenSaveTimeOut/ScreenSaverIsSecure values from audit log".to_string(),
+                            "Restore previous HKCU\\Control Panel\\Desktop ScreenSaveActive/ScreenSaveTimeOut/ScreenSaverIsSecure and CONSOLELOCK values from audit log".to_string(),
                         ),
                     }),
                     RemediationTarget::Linux => steps.push(RemediationStep {
                         action,
                         target,
                         summary: format!(
-                            "Configure GNOME/KDE idle-delay={timeout}s and lock-enabled=true for active desktop session"
+                            "Configure GNOME/KDE idle-delay={timeout}s, lock-delay=0s, and lock-enabled=true for active desktop session"
                         ),
                         rollback_hint: Some(
-                            "Restore prior gsettings/kscreenlockerrc idle-delay and lock-enabled values".to_string(),
+                            "Restore prior gsettings/kscreenlockerrc idle-delay, lock-delay, and lock-enabled values".to_string(),
                         ),
                     }),
                     RemediationTarget::Macos => skipped.push(SkippedRemediation {

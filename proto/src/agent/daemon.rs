@@ -8582,7 +8582,7 @@ mod win32_hardening {
     /// winbase.h: DACL_SECURITY_INFORMATION — replace the DACL only.
     pub const DACL_SECURITY_INFORMATION: u32 = 0x00000004;
     /// winbase.h: PROTECTED_DACL_SECURITY_INFORMATION — disable inheritance.
-    pub const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x40000000;
+    pub const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x80000000;
     /// winbase.h: OWNER_SECURITY_INFORMATION for GetSecurityInfo.
     pub const OWNER_SECURITY_INFORMATION: u32 = 0x00000001;
     /// winbase.h: GROUP_SECURITY_INFORMATION for GetSecurityInfo.

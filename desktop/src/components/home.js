@@ -271,7 +271,8 @@ const HomeComponent = (() => {
           await new Promise((r) => setTimeout(r, 2000));
           await loadHealth(true);
           const r = currentReadiness;
-          if (r && r.rows && !r.rows.some((x) => x.action === 'repair')) {
+          const agentReady = r && r.rows && r.rows.some((x) => x.key === 'agent' && x.state === 'ready');
+          if (r && r.rows && agentReady && !r.rows.some((x) => x.action === 'repair')) {
             LiveLog.success('Repair done.');
             break;
           }

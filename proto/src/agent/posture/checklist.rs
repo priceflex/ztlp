@@ -268,7 +268,16 @@ pub fn build_checklist_view(
         any_unavailable = true;
         let title = title_for_check(req_id);
         failing_required.push(title.clone());
-        let (fix_steps, settings_deep_link) = guidance_for_check(req_id, platform);
+        let (mut fix_steps, settings_deep_link) = guidance_for_check(req_id, platform);
+        if !pw_unlockable
+            && !fix_steps.is_empty()
+            && matches!(req_id, "screen_lock_idle_secs" | "password_on_wake")
+        {
+            fix_steps.insert(
+                0,
+                "First set an unlockable login password (do not enable screen lock before a password is set).".to_string(),
+            );
+        }
         items.push(ChecklistItem {
             id: req_id.to_string(),
             title,

@@ -1097,7 +1097,7 @@ defmodule ZtlpNs.Enrollment do
     else
       evidence = %{
         cert_chain: cert_chain,
-        presence_public_key: enrolled_presence_pubkey  # Use ENROLLED pubkey, never claim["presence_public_key"]!
+        public_key: enrolled_presence_pubkey
       }
 
       result = ZtlpNs.Attestation.verify(key_source, evidence)

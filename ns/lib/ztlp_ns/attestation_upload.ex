@@ -211,7 +211,19 @@ defmodule ZtlpNs.AttestationUpload do
     # Create the ETS table owned by this GenServer (permanent supervised process).
     # This ensures the table is never deleted when a short-lived enrollment task exits.
     table = :ets.new(@table, [:named_table, :public, :set, read_concurrency: true])
+    schedule_prune()
     {:ok, %{table: table}}
+  end
+
+  @impl true
+  def handle_info(:prune, state) do
+    prune_expired()
+    schedule_prune()
+    {:noreply, state}
+  end
+
+  defp schedule_prune do
+    Process.send_after(self(), :prune, 60_000)
   end
 
   # ── Private helpers ─────────────────────────────────────────────────
@@ -244,7 +256,7 @@ defmodule ZtlpNs.AttestationUpload do
     else
       evidence = %{
         cert_chain: cert_chain,
-        presence_public_key: presence_pubkey
+        public_key: presence_pubkey
       }
 
       result = ZtlpNs.Attestation.verify(key_source, evidence)

@@ -119,6 +119,7 @@ defmodule ZtlpNs.Attestation do
 
   # Yubico PIV extension OIDs
   @oid_pin_touch_policy {1, 3, 6, 1, 4, 1, 41_482, 3, 8}
+  @oid_yubikey_device_serial {1, 3, 6, 1, 4, 1, 41_482, 3, 7}
   @oid_basic_constraints {2, 5, 29, 19}
 
   @doc """
@@ -918,7 +919,9 @@ defmodule ZtlpNs.Attestation do
 
               true ->
                 # CodeRabbit fix #2: return verified metadata map, not :ok
-                {:ok, %{serial: leaf.serial_number, touch_policy: touch, pin_policy: pin}}
+                # Greptile fix: serial MUST come from the Yubico device serial OID
+                # (1.3.6.1.4.1.41482.3.7), NOT the X.509 certificate serial number.
+                {:ok, %{serial: yubikey_device_serial(leaf), touch_policy: touch, pin_policy: pin}}
             end
 
           :error ->
@@ -951,4 +954,38 @@ defmodule ZtlpNs.Attestation do
         :error
     end
   end
+
+  # Greptile fix: extract the YubiKey device serial from the Yubico PIV extension
+  # OID 1.3.6.1.4.1.41482.3.7 (DER INTEGER inside the extension value).
+  # Returns the serial as a string, or nil if the extension is absent or malformed.
+  defp yubikey_device_serial(leaf) do
+    case find_extension(leaf, @oid_yubikey_device_serial) do
+      {:ok, value} ->
+        case decode_der_integer(value) do
+          {:ok, n} when is_integer(n) and n >= 0 ->
+            Integer.to_string(n)
+
+          _ ->
+            nil
+        end
+
+      :error ->
+        nil
+    end
+  end
+
+  # Decode a DER INTEGER (tag 0x02) from raw extension value bytes.
+  # Handles positive integers (DER requires a leading 0x00 when the high bit is set).
+  defp decode_der_integer(<<2, len, int_bytes::binary-size(len)>>) when len >= 1 and len <= 8 do
+    # Strip leading zero if present (DER spec: required when high bit is set on positive ints).
+    case int_bytes do
+      <<0, bytes::binary>> when byte_size(bytes) >= 1 ->
+        {:ok, :binary.decode_unsigned(bytes)}
+
+      _ ->
+        {:ok, :binary.decode_unsigned(int_bytes)}
+    end
+  end
+
+  defp decode_der_integer(_), do: :error
 end

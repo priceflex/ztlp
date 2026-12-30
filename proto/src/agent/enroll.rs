@@ -1275,13 +1275,23 @@ pub fn build_enroll_packet_auto_attestation(
         return Err("invalid presence_pubkey (must be 65-byte uncompressed SEC1)".into());
     }
 
+    // Greptile fix: validate CBOR size against the upload cap BEFORE selecting a tier.
+    // Oversized CBOR (> 64 KiB) must be rejected immediately — it can never be uploaded
+    // over 0x28 either, so silently falling back to UploadToken would burn a token.
+    if attestation_cbor.is_empty() {
+        return Err("inline attestation CBOR cannot be empty".into());
+    }
+    if attestation_cbor.len() > ATTESTATION_UPLOAD_MAX_BYTES {
+        return Err(format!(
+            "attestation CBOR exceeds {}-byte upload limit",
+            ATTESTATION_UPLOAD_MAX_BYTES
+        ));
+    }
+
     // Check if inline attestation fits within the body limit.
     let total_len = buf.len() + 3 + attestation_cbor.len();
     if total_len <= ATTESTATION_INLINE_BODY_LIMIT {
         // Inline tier: CBOR fits, append it directly.
-        if attestation_cbor.is_empty() {
-            return Err("inline attestation CBOR cannot be empty".into());
-        }
         if attestation_cbor.len() > u16::MAX as usize {
             return Err("inline attestation CBOR exceeds u16 length limit".into());
         }
@@ -1292,7 +1302,7 @@ pub fn build_enroll_packet_auto_attestation(
         out.extend_from_slice(attestation_cbor);
         Ok(out)
     } else {
-        // Upload tier: CBOR too large, generate a 16-byte upload token.
+        // Upload tier: CBOR too large for inline, generate a 16-byte upload token.
         // Caller must send the CBOR via 0x28 frame within 120s.
         // In production, the NS would store this token via AttestationUpload.register().
         // For determinism in tests, derive the token from the packet hash.
@@ -1304,11 +1314,20 @@ pub fn build_enroll_packet_auto_attestation(
         let mut upload_token = [0u8; 16];
         upload_token.copy_from_slice(&hash[..16]);
 
-        let mut out = buf;
-        out.push(ATTESTATION_MARKER);
-        out.extend_from_slice(&[0x00, 0x00, 0x00, 0x10]); // att_len = 0x10 (16 bytes)
-        out.extend_from_slice(&upload_token);
-        Ok(out)
+        // Greptile fix: delegate to build_enroll_packet_with_attestation so BOTH
+        // builders enforce identical size limits (21-byte extension <= body limit).
+        build_enroll_packet_with_attestation(
+            token,
+            pubkey,
+            node_id,
+            name,
+            addr,
+            signing_pubkey,
+            assurance,
+            key_source,
+            presence_pubkey,
+            Some(AttestationExtension::UploadToken(upload_token)),
+        )
     }
 }
 

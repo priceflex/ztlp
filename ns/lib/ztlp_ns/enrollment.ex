@@ -371,7 +371,9 @@ defmodule ZtlpNs.Enrollment do
       ) do
     presence_pubkey = <<0x04, presence_rest::binary>>
     # HW-11: Register attestation upload token (120s TTL) and enroll with attestation_pending.
-    ZtlpNs.AttestationUpload.register(upload_token, node_id, name, presence_pubkey)
+    # Greptile fix: normalize key_source before storing (trim + downcase, default "yubikey").
+    normalized_key_source = normalize_key_source_for_attestation(key_source)
+    ZtlpNs.AttestationUpload.register(upload_token, node_id, name, presence_pubkey, normalized_key_source)
     do_process_enroll(token_bin, pubkey, node_id, name, addr, signing_pubkey, assurance, key_source, presence_pubkey, %{attestation_pending: true, attestation_verified: false})
   end
 
@@ -389,7 +391,9 @@ defmodule ZtlpNs.Enrollment do
     presence_pubkey = <<0x04, presence_rest::binary>>
     # HW-11: Verify inline CBOR attestation and extract fields for KEY record.
     # SECURITY: key_source comes from the enrolled packet (wire protocol), NOT from the CBOR claim.
-    attestation_fields = parse_inline_attestation(att_cbor, presence_pubkey, key_source)
+    # Greptile fix: normalize key_source before passing to attestation verification.
+    normalized_key_source = normalize_key_source_for_attestation(key_source)
+    attestation_fields = parse_inline_attestation(att_cbor, presence_pubkey, normalized_key_source)
     do_process_enroll(token_bin, pubkey, node_id, name, addr, signing_pubkey, assurance, key_source, presence_pubkey, attestation_fields)
   end
 
@@ -1646,6 +1650,18 @@ defmodule ZtlpNs.Enrollment do
     case String.trim(raw) do
       v when v in ["yubikey", "tpm", "secure-enclave", "strongbox", "file", "unknown"] -> v
       _ -> "unknown"
+    end
+  end
+
+  # Greptile fix: normalize key_source for attestation verification and upload registration.
+  # Per finding: String.trim(to_string(key_source || "")) |> String.downcase(), defaulting to
+  # "yubikey" if empty. Vocabulary check after downcasing so "YubiKey"/"YUBIKEY" both work.
+  defp normalize_key_source_for_attestation(nil), do: "yubikey"
+
+  defp normalize_key_source_for_attestation(raw) do
+    case raw |> to_string() |> String.trim() |> String.downcase() do
+      "" -> "yubikey"
+      v -> normalize_key_source(v)
     end
   end
 

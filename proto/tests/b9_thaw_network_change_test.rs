@@ -1,9 +1,16 @@
+#![cfg(feature = "tokio-runtime")]
+
+use std::sync::Mutex;
 use std::time::Duration;
 use ztlp_proto::agent::control::handle_standby_request_line;
 use ztlp_proto::agent::daemon::{network_change_runs, spawn_shared_tunnel_keeper};
 
+static B9_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn thaw_after_freeze_triggers_network_change_to_evict_stale_shared_tunnels() {
+    let _guard = B9_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let keeper = spawn_shared_tunnel_keeper(None);
     tokio::time::sleep(Duration::from_millis(20)).await;
 
@@ -32,7 +39,9 @@ async fn thaw_after_freeze_triggers_network_change_to_evict_stale_shared_tunnels
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn redundant_thaw_when_already_thawed_does_not_churn_shared_tunnels() {
+    let _guard = B9_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let keeper = spawn_shared_tunnel_keeper(None);
     tokio::time::sleep(Duration::from_millis(20)).await;
 

@@ -235,7 +235,7 @@ defmodule ZtlpNs.HW11AttestationEnrollmentTest do
       AttestationUpload.init()
       # Insert an already-expired entry directly (TTL simulated: expired 1s ago).
       :ets.insert(
-        :ztlp_attestation_upload_tokens,
+        :ztlp_attestation_uploads,
         {upload_token, node_id, fqsn, presence, System.system_time(:second) - 1}
       )
 
@@ -243,7 +243,7 @@ defmodule ZtlpNs.HW11AttestationEnrollmentTest do
       assert {:error, :invalid_or_expired_token} = AttestationUpload.consume(upload_token, cbor)
 
       # The expired token is deleted, not left behind.
-      refute :ets.member(:ztlp_attestation_upload_tokens, upload_token)
+      refute :ets.member(:ztlp_attestation_uploads, upload_token)
     end
 
     test "consume enforces the 64 KiB cap before any lookup" do
@@ -254,10 +254,14 @@ defmodule ZtlpNs.HW11AttestationEnrollmentTest do
       assert {:error, :malformed_frame} = AttestationUpload.consume(upload_token, huge)
 
       # Token was NOT consumed (cap check happens before consumption).
-      cbor = Cbor.encode(%{"key_source" => "yubikey"})
-      assert {:error, :invalid_or_expired_token} == nil || true
-      # (token still valid; verified by the fact that a subsequent consume
-      # with valid-size CBOR gets past the token check)
+      # Verify by attempting to consume with a valid-size CBOR payload.
+      # The token should still be valid, so we should get past the token check
+      # (we'll get a verification error, not an invalid-token error).
+      cbor = Cbor.encode(%{"key_source" => "yubikey", "cert_chain" => [<<0x30>>]})
+      result = AttestationUpload.consume(upload_token, cbor)
+      
+      # The result should NOT be :invalid_or_expired_token, proving the token survived.
+      refute match?({:error, :invalid_or_expired_token}, result)
     end
 
     test "register + consume round trip with a valid token binding" do

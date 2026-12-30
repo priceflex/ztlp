@@ -138,6 +138,8 @@ defmodule ZtlpNs.Application do
       ZtlpNs.Federation,
       {Task.Supervisor, name: ZtlpNs.QuerySupervisor, max_children: ZtlpNs.Config.worker_pool_size()},
       ZtlpNs.EndpointStore,
+      # HW-11: Attestation upload token store (ETS table owned by GenServer).
+      ZtlpNs.AttestationUpload,
       ZtlpNs.Audit,
       ZtlpNs.CertAuthority,
       ZtlpNs.AntiEntropy,

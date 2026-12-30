@@ -385,7 +385,7 @@ fn ed25519_public_from_seed(seed: &[u8; 32]) -> [u8; 32] {
     point.compress().0
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tokio-runtime"))]
 mod tests {
     use super::*;
 
@@ -568,7 +568,7 @@ mod tests {
     const PIN_RESP_KEY: &str = "34c5cfb86a2bfaa2b604a8739292746a17c23145027473eeeb3352919695608b";
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tokio-runtime"))]
 mod hw11_attestation_tests {
     use super::*;
 

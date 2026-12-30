@@ -388,7 +388,7 @@ defmodule ZtlpNs.Enrollment do
       when att_len > 0 do
     presence_pubkey = <<0x04, presence_rest::binary>>
     # HW-11: Verify inline CBOR attestation and extract fields for KEY record.
-    attestation_fields = parse_inline_attestation(att_cbor)
+    attestation_fields = parse_inline_attestation(att_cbor, presence_pubkey)
     do_process_enroll(token_bin, pubkey, node_id, name, addr, signing_pubkey, assurance, key_source, presence_pubkey, attestation_fields)
   end
 
@@ -1053,11 +1053,11 @@ defmodule ZtlpNs.Enrollment do
   # decode/verification failure the enrollment still succeeds unattested
   # (attestation_verified: false) — attestation transport never fails enrollment.
   @doc false
-  @spec parse_inline_attestation(binary()) :: map()
-  def parse_inline_attestation(att_cbor) when is_binary(att_cbor) and byte_size(att_cbor) > 0 do
+  @spec parse_inline_attestation(binary(), binary()) :: map()
+  def parse_inline_attestation(att_cbor, enrolled_presence_pubkey) when is_binary(att_cbor) and byte_size(att_cbor) > 0 do
     case ZtlpNs.Cbor.decode(att_cbor) do
       {:ok, %{} = claim} ->
-        verify_attestation_claim(claim)
+        verify_attestation_claim(claim, enrolled_presence_pubkey)
 
       _ ->
         # Malformed CBOR: enroll unattested, never fail the enrollment.
@@ -1067,34 +1067,60 @@ defmodule ZtlpNs.Enrollment do
     _ -> %{attestation_verified: false}
   end
 
-  defp verify_attestation_claim(claim) do
+  defp verify_attestation_claim(claim, enrolled_presence_pubkey) do
     key_source = claim["key_source"] || "yubikey"
-    presence_pubkey = claim["presence_public_key"]
-
-    evidence = %{
-      cert_chain: List.wrap(claim["cert_chain"] || claim["leaf_der"] || []),
-      public_key: presence_pubkey
-    }
-
-    result = ZtlpNs.Attestation.verify(key_source, evidence)
-
-    if result.attestation_verified do
-      %{
-        attestation_verified: true,
-        attestation_pending: false,
-        attestation_serial: claim["serial"],
-        attestation_touch_policy: claim["touch_policy"],
-        attestation_pin_policy: claim["pin_policy"],
-        attestation_firmware: claim["firmware"],
-        attestation_slot: claim["slot"],
-        attestation_leaf: claim["leaf_der"],
-        attestation_intermediate: claim["intermediate_der"]
-      }
-      |> Enum.reject(fn {_k, v} -> is_nil(v) end)
-      |> Map.new()
-    else
+    
+    # Build cert_chain from claim["cert_chain"] OR [claim["leaf_der"], claim["intermediate_der"]]
+    # Reject empty/missing entries.
+    cert_chain = 
+      case claim["cert_chain"] do
+        chain when is_list(chain) and length(chain) > 0 ->
+          # Filter out nil/empty entries
+          Enum.filter(chain, fn c -> is_binary(c) and byte_size(c) > 0 end)
+        
+        _ ->
+          # Try leaf_der + intermediate_der
+          leaf = claim["leaf_der"]
+          intermediate = claim["intermediate_der"]
+          
+          chain = []
+          chain = if is_binary(leaf) and byte_size(leaf) > 0, do: chain ++ [leaf], else: chain
+          chain = if is_binary(intermediate) and byte_size(intermediate) > 0, do: chain ++ [intermediate], else: chain
+          
+          chain
+      end
+    
+    # Reject if cert_chain is empty
+    if length(cert_chain) == 0 do
       # Failed verification: enrollment still succeeds, marked unattested.
       %{attestation_verified: false, attestation_pending: false}
+    else
+      evidence = %{
+        cert_chain: cert_chain,
+        presence_public_key: enrolled_presence_pubkey  # Use ENROLLED pubkey, never claim["presence_public_key"]!
+      }
+
+      result = ZtlpNs.Attestation.verify(key_source, evidence)
+
+      if result.attestation_verified do
+        # Populate fields EXCLUSIVELY from verified result, NEVER from unchecked client claim!
+        %{
+          attestation_verified: true,
+          attestation_pending: false,
+          attestation_serial: result[:serial],
+          attestation_touch_policy: result[:touch_policy],
+          attestation_pin_policy: result[:pin_policy],
+          attestation_firmware: result[:firmware],
+          attestation_slot: result[:slot],
+          attestation_leaf: result[:leaf_der],
+          attestation_intermediate: result[:intermediate_der]
+        }
+        |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+        |> Map.new()
+      else
+        # Failed verification: enrollment still succeeds, marked unattested.
+        %{attestation_verified: false, attestation_pending: false}
+      end
     end
   rescue
     _ -> %{attestation_verified: false, attestation_pending: false}

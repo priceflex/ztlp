@@ -297,6 +297,7 @@ Wants=network-online.target
 Type=simple
 Environment=HOME=%h
 Environment=ZTLP_HELPER_SOCKET=/run/ztlp/helper.sock
+ExecStartPre=/bin/mkdir -p %h/.ztlp
 ExecStart=/usr/local/bin/ztlp agent start --foreground
 Restart=always
 RestartSec=5

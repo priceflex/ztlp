@@ -356,6 +356,47 @@ defmodule ZtlpNs.Enrollment do
   Returns the response binary (0x08 + status + optional config).
   """
   @spec process_enroll(binary()) :: binary()
+  # HW-11 (v0.43+): full format with attestation extension (0xA7 marker)
+  # Upload-token variant: <<0xA7, 0x00, 0x00, 0x00, 0x10, upload_token::16>>
+  # MUST come before HW-5 clause: Elixir tries clauses in order, and HW-5 would
+  # match the prefix and succeed even with trailing 0xA7 bytes.
+  def process_enroll(
+        <<token_len::16, token_bin::binary-size(token_len), pubkey::binary-size(32),
+          node_id::binary-size(16), name_len::16, name::binary-size(name_len), addr_len::16,
+          addr::binary-size(addr_len), 32::16, signing_pubkey::binary-size(32),
+          ass_len::16, assurance::binary-size(ass_len),
+          ks_len::16, key_source::binary-size(ks_len),
+          65::16, 0x04, presence_rest::binary-size(64),
+          0xA7, 0x00, 0x00, 0x00, 0x10, upload_token::binary-size(16)>>
+      ) do
+    presence_pubkey = <<0x04, presence_rest::binary>>
+    # HW-11: Register attestation upload token (120s TTL) and enroll with attestation_pending.
+    # Greptile fix: normalize key_source before storing (trim + downcase, default "yubikey").
+    normalized_key_source = normalize_key_source_for_attestation(key_source)
+    ZtlpNs.AttestationUpload.register(upload_token, node_id, name, presence_pubkey, normalized_key_source)
+    do_process_enroll(token_bin, pubkey, node_id, name, addr, signing_pubkey, assurance, key_source, presence_pubkey, %{attestation_pending: true, attestation_verified: false})
+  end
+
+  # HW-11: Inline CBOR attestation variant: <<0xA7, att_len::16, att_cbor::binary-size(att_len)>>
+  def process_enroll(
+        <<token_len::16, token_bin::binary-size(token_len), pubkey::binary-size(32),
+          node_id::binary-size(16), name_len::16, name::binary-size(name_len), addr_len::16,
+          addr::binary-size(addr_len), 32::16, signing_pubkey::binary-size(32),
+          ass_len::16, assurance::binary-size(ass_len),
+          ks_len::16, key_source::binary-size(ks_len),
+          65::16, 0x04, presence_rest::binary-size(64),
+          0xA7, att_len::16, att_cbor::binary-size(att_len)>>
+      )
+      when att_len > 0 do
+    presence_pubkey = <<0x04, presence_rest::binary>>
+    # HW-11: Verify inline CBOR attestation and extract fields for KEY record.
+    # SECURITY: key_source comes from the enrolled packet (wire protocol), NOT from the CBOR claim.
+    # Greptile fix: normalize key_source before passing to attestation verification.
+    normalized_key_source = normalize_key_source_for_attestation(key_source)
+    attestation_fields = parse_inline_attestation(att_cbor, presence_pubkey, normalized_key_source)
+    do_process_enroll(token_bin, pubkey, node_id, name, addr, signing_pubkey, assurance, key_source, presence_pubkey, attestation_fields)
+  end
+
   # HW-5 (v0.42+): full format with signing key + assurance + key_source + 65-byte SEC1 P-256 presence key
   def process_enroll(
         <<token_len::16, token_bin::binary-size(token_len), pubkey::binary-size(32),
@@ -436,6 +477,14 @@ defmodule ZtlpNs.Enrollment do
   end
 
   defp do_process_enroll(token_bin, pubkey, node_id, name, addr, signing_pubkey, assurance, key_source, presence_pubkey) do
+    do_process_enroll(token_bin, pubkey, node_id, name, addr, signing_pubkey, assurance, key_source, presence_pubkey, %{})
+  end
+
+  # HW-11: `attestation_fields` carries server-verified attestation_* KEY-record
+  # fields (from the inline tier) or %{attestation_pending: true} (upload tier).
+  # Client-supplied attestation_* keys never reach here: the wire parser only
+  # binds fixed fields, and register_device/3 strips them defensively.
+  defp do_process_enroll(token_bin, pubkey, node_id, name, addr, signing_pubkey, assurance, key_source, presence_pubkey, attestation_fields) do
     if enrollments_paused?() do
       <<0x08, 0x07>>
     else
@@ -446,12 +495,12 @@ defmodule ZtlpNs.Enrollment do
           <<0x08, 0x06>>
 
         secret ->
-          do_process_enroll_with_secret(secret, token_bin, pubkey, node_id, name, addr, signing_pubkey, assurance, key_source, presence_pubkey)
+          do_process_enroll_with_secret(secret, token_bin, pubkey, node_id, name, addr, signing_pubkey, assurance, key_source, presence_pubkey, attestation_fields)
       end
     end
   end
 
-  defp do_process_enroll_with_secret(secret, token_bin, pubkey, node_id, name, addr, signing_pubkey, assurance, key_source, presence_pubkey) do
+  defp do_process_enroll_with_secret(secret, token_bin, pubkey, node_id, name, addr, signing_pubkey, assurance, key_source, presence_pubkey, attestation_fields) do
     case secret do
 
       secret ->
@@ -466,7 +515,7 @@ defmodule ZtlpNs.Enrollment do
             # B-4: normalize assurance/key_source to allowed vocabulary before storing
             assurance_str = if assurance, do: normalize_assurance(assurance), else: nil
             key_source_str = if key_source, do: normalize_key_source(key_source), else: nil
-            register_device(token, pubkey, node_id, name, addr_str, signing_pubkey, assurance_str, key_source_str, presence_pubkey)
+            register_device(token, pubkey, node_id, name, addr_str, signing_pubkey, assurance_str, key_source_str, presence_pubkey, attestation_fields)
 
           {:error, :expired} ->
             <<0x08, 0x01>>
@@ -969,7 +1018,12 @@ defmodule ZtlpNs.Enrollment do
   # validation and the taken-name check happen before reserve_usage/1 under the
   # per-name lock, mirroring register_gateway/4 so refused attempts never burn
   # a token use and concurrent ENROLLs for the same name cannot race.
-  defp register_device(token, pubkey, node_id, name, addr_str, signing_pubkey, assurance, key_source, presence_pubkey) do
+  # HW-11: `attestation_fields` are server-derived only (inline-verified or
+  # %{attestation_pending: true}); client-supplied attestation_* keys are
+  # stripped defensively before anything is stored.
+  defp register_device(token, pubkey, node_id, name, addr_str, signing_pubkey, assurance, key_source, presence_pubkey, attestation_fields) do
+    attestation_fields = strip_client_attestation_fields(attestation_fields)
+
     cond do
       not String.valid?(name) or ZtlpNs.NameValidator.validate(name) != :ok ->
         <<0x08, 0x06>>
@@ -979,9 +1033,112 @@ defmodule ZtlpNs.Enrollment do
 
       true ->
         with_reservation_lock(name, fn ->
-          reserve_device(token, pubkey, node_id, name, addr_str, signing_pubkey, assurance, key_source, presence_pubkey)
+          reserve_device(token, pubkey, node_id, name, addr_str, signing_pubkey, assurance, key_source, presence_pubkey, attestation_fields)
         end)
     end
+  end
+
+  # HW-11 §5.5: only these attestation_* keys may ever be written to a KEY
+  # record, and only with server-verified values (ZtlpNs.Attestation.verify/2
+  # or the pending-attestation marker). Any other attestation_* key the
+  # client tried to smuggle through is deleted.
+  @server_attestation_fields ~w(attestation_verified attestation_pending attestation_serial
+                                attestation_touch_policy attestation_pin_policy attestation_firmware
+                                attestation_slot attestation_leaf attestation_intermediate)a
+
+  defp strip_client_attestation_fields(fields) when is_map(fields) do
+    Map.take(fields, @server_attestation_fields)
+  end
+
+  defp strip_client_attestation_fields(_), do: %{}
+
+  # HW-11: Decode the inline 0xA7 CBOR attestation block and verify it with
+  # ZtlpNs.Attestation.verify/2 (pinned Yubico roots + D-5 policy). Returns
+  # the server-verified attestation_* fields for the KEY record; on ANY
+  # decode/verification failure the enrollment still succeeds unattested
+  # (attestation_verified: false) — attestation transport never fails enrollment.
+  #
+  # SECURITY: key_source comes from the enrolled 0x07 packet (wire protocol),
+  # NEVER from the CBOR claim. The claim's key_source field is untrusted.
+  @doc false
+  @spec parse_inline_attestation(binary(), binary(), binary() | nil) :: map()
+  def parse_inline_attestation(att_cbor, enrolled_presence_pubkey, enrolled_key_source)
+      when is_binary(att_cbor) and byte_size(att_cbor) > 0 do
+    case ZtlpNs.Cbor.decode(att_cbor) do
+      {:ok, %{} = claim} ->
+        verify_attestation_claim(claim, enrolled_presence_pubkey, enrolled_key_source)
+
+      _ ->
+        # Malformed CBOR: enroll unattested, never fail the enrollment.
+        %{attestation_verified: false}
+    end
+  rescue
+    _ -> %{attestation_verified: false}
+  end
+
+  defp verify_attestation_claim(claim, enrolled_presence_pubkey, enrolled_key_source) do
+    # SECURITY (CodeRabbit finding): key_source MUST come from the enrolled
+    # 0x07 packet, NEVER from claim["key_source"] (the CBOR claim is untrusted).
+    key_source = if is_binary(enrolled_key_source) and byte_size(enrolled_key_source) > 0,
+      do: enrolled_key_source,
+      else: "yubikey"
+    
+    # Build cert_chain from claim["cert_chain"] OR [claim["leaf_der"], claim["intermediate_der"]]
+    # Reject empty/missing entries.
+    cert_chain = 
+      case claim["cert_chain"] do
+        chain when is_list(chain) and length(chain) > 0 ->
+          # Filter out nil/empty entries
+          Enum.filter(chain, fn c -> is_binary(c) and byte_size(c) > 0 end)
+        
+        _ ->
+          # Try leaf_der + intermediate_der
+          leaf = claim["leaf_der"]
+          intermediate = claim["intermediate_der"]
+          
+          chain = []
+          chain = if is_binary(leaf) and byte_size(leaf) > 0, do: chain ++ [leaf], else: chain
+          chain = if is_binary(intermediate) and byte_size(intermediate) > 0, do: chain ++ [intermediate], else: chain
+          
+          chain
+      end
+    
+    # Reject if cert_chain is empty
+    if length(cert_chain) == 0 do
+      # Failed verification: enrollment still succeeds, marked unattested.
+      %{attestation_verified: false, attestation_pending: false}
+    else
+      evidence = %{
+        cert_chain: cert_chain,
+        public_key: enrolled_presence_pubkey
+      }
+
+      result = ZtlpNs.Attestation.verify(key_source, evidence)
+
+      if result.attestation_verified do
+        # Populate fields EXCLUSIVELY from verified result, NEVER from unchecked client claim!
+        # CodeRabbit fix: verified metadata (serial, touch_policy, pin_policy, firmware, slot,
+        # leaf_der, intermediate_der) must come from the verify/2 return map, not claim.
+        %{
+          attestation_verified: true,
+          attestation_pending: false,
+          attestation_serial: result[:serial],
+          attestation_touch_policy: result[:touch_policy],
+          attestation_pin_policy: result[:pin_policy],
+          attestation_firmware: result[:firmware],
+          attestation_slot: result[:slot],
+          attestation_leaf: result[:leaf_der],
+          attestation_intermediate: result[:intermediate_der]
+        }
+        |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+        |> Map.new()
+      else
+        # Failed verification: enrollment still succeeds, marked unattested.
+        %{attestation_verified: false, attestation_pending: false}
+      end
+    end
+  rescue
+    _ -> %{attestation_verified: false, attestation_pending: false}
   end
 
   defp name_in_zone?(name, zone) do
@@ -990,7 +1147,7 @@ defmodule ZtlpNs.Enrollment do
     String.ends_with?(canonical_name, ".#{canonical_zone}") or canonical_name == canonical_zone
   end
 
-  defp reserve_device(token, pubkey, node_id, name, addr_str, signing_pubkey, assurance, key_source, presence_pubkey) do
+  defp reserve_device(token, pubkey, node_id, name, addr_str, signing_pubkey, assurance, key_source, presence_pubkey, attestation_fields) do
     # Check if name is already taken
     case Store.lookup(name, :key) do
       {:ok, existing_record} ->
@@ -1013,7 +1170,7 @@ defmodule ZtlpNs.Enrollment do
       :not_found ->
         case reserve_usage(token) do
           :ok ->
-            do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, nil, assurance, key_source, presence_pubkey)
+            do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, nil, assurance, key_source, presence_pubkey, attestation_fields)
 
           {:error, :expired} ->
             <<0x08, 0x01>>
@@ -1026,7 +1183,7 @@ defmodule ZtlpNs.Enrollment do
         # Name was revoked — allow re-registration
         case reserve_usage(token) do
           :ok ->
-            do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, nil, assurance, key_source, presence_pubkey)
+            do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, nil, assurance, key_source, presence_pubkey, attestation_fields)
 
           {:error, :expired} ->
             <<0x08, 0x01>>
@@ -1041,7 +1198,7 @@ defmodule ZtlpNs.Enrollment do
   # claimed name carries over the existing record's values (or their absence).
   @owner_fields ["enrollment_ref", "signing_public_key", "assurance", "key_source", "presence_public_key"]
 
-  defp do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, existing, assurance, key_source, presence_pubkey) do
+  defp do_register(token, pubkey, node_id, name, addr_str, signing_pubkey, existing, assurance, key_source, presence_pubkey, attestation_fields) do
     pubkey_hex = Base.encode16(pubkey, case: :lower)
     node_id_hex = Base.encode16(node_id, case: :lower)
 
@@ -1075,12 +1232,22 @@ defmodule ZtlpNs.Enrollment do
 
     # HW-5 (v0.42+): store the device's hardware user-presence P-256 SEC1
     # public key (65 bytes) ONLY when the device's enrolled assurance is
-    # hardware-backed and the point is a valid uncompressed NIST P-256 key.
+    # hardware-backed and the point lies on NIST P-256.
     # Software / device-bound enrollments never receive a presence_public_key.
     key_data =
       if hardware_assurance?(assurance) and valid_p256_sec1_point?(presence_pubkey),
         do: Map.put(key_data, "presence_public_key", Base.encode16(presence_pubkey, case: :lower)),
         else: key_data
+
+    # HW-11 (v0.43+): store server-verified attestation fields on the KEY record.
+    # These are written ONLY by the NS verifier (inline CBOR or upload-token path),
+    # never by client-supplied data. The register_device/4 entry point strips any
+    # client-supplied attestation_* keys defensively before they reach here.
+    key_data = Enum.reduce(attestation_fields, key_data, fn {k, v}, acc ->
+      # Convert atom keys to string for CBOR/JSON storage consistency.
+      str_key = if is_atom(k), do: Atom.to_string(k), else: k
+      Map.put(acc, str_key, v)
+    end)
 
     # Which token this enrollment used, as a fingerprint of the token's nonce. The admin panel
     # stores the same fingerprint when it mints the token, so it can find the device whatever
@@ -1483,6 +1650,18 @@ defmodule ZtlpNs.Enrollment do
     case String.trim(raw) do
       v when v in ["yubikey", "tpm", "secure-enclave", "strongbox", "file", "unknown"] -> v
       _ -> "unknown"
+    end
+  end
+
+  # Greptile fix: normalize key_source for attestation verification and upload registration.
+  # Per finding: String.trim(to_string(key_source || "")) |> String.downcase(), defaulting to
+  # "yubikey" if empty. Vocabulary check after downcasing so "YubiKey"/"YUBIKEY" both work.
+  defp normalize_key_source_for_attestation(nil), do: "yubikey"
+
+  defp normalize_key_source_for_attestation(raw) do
+    case raw |> to_string() |> String.trim() |> String.downcase() do
+      "" -> "yubikey"
+      v -> normalize_key_source(v)
     end
   end
 

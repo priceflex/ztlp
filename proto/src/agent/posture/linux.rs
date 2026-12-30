@@ -297,16 +297,43 @@ pub fn collect_screen_lock_idle_secs(policy: &PosturePolicy) -> CheckResult {
                         .trim()
                         .parse::<u64>();
                     if let Ok(idle_secs) = parsed {
-                        // Check if lock is enabled
-                        let lock_enabled = Command::new("gsettings")
+                        // Security fix: idle-delay=0 means screen locks immediately (Fail),
+                        // and MUST be checked BEFORE any lock-enabled / lock-delay reads.
+                        if idle_secs == 0 {
+                            return CheckResult {
+                                name: "screen_lock_idle_secs".to_string(),
+                                status: CheckStatus::Fail,
+                                observed: Some(
+                                    "GNOME idle-delay=0 (screen locks immediately)".to_string(),
+                                ),
+                                remediation: Some(
+                                    "Set a positive idle-delay in GNOME settings".to_string(),
+                                ),
+                            };
+                        }
+
+                        // Check if lock is enabled (read failure -> Unknown, not Fail).
+                        let lock_enabled_raw = Command::new("gsettings")
                             .args(["get", "org.gnome.desktop.screensaver", "lock-enabled"])
                             .output()
                             .ok()
-                            .and_then(|o| String::from_utf8(o.stdout).ok())
-                            .map(|s| s.trim().to_lowercase() == "true")
-                            .unwrap_or(false);
+                            .and_then(|o| String::from_utf8(o.stdout).ok());
 
-                        // Security fix: if lock-enabled is explicitly false, return Fail immediately
+                        let lock_enabled = match lock_enabled_raw {
+                            Some(ref s) => s.trim().to_lowercase() == "true",
+                            None => {
+                                return CheckResult {
+                                    name: "screen_lock_idle_secs".to_string(),
+                                    status: CheckStatus::Unknown,
+                                    observed: Some(
+                                        "could not read GNOME lock-enabled setting".to_string(),
+                                    ),
+                                    remediation: None,
+                                };
+                            }
+                        };
+
+                        // If lock-enabled is explicitly false, return Fail.
                         if !lock_enabled {
                             return CheckResult {
                                 name: "screen_lock_idle_secs".to_string(),
@@ -321,20 +348,34 @@ pub fn collect_screen_lock_idle_secs(policy: &PosturePolicy) -> CheckResult {
                             };
                         }
 
-                        // GNOME lock-delay: extra delay after idle before lock activates
-                        let lock_delay_secs = Command::new("gsettings")
+                        // GNOME lock-delay: extra delay after idle before lock activates.
+                        // Read failure -> Unknown, not 0.
+                        let lock_delay_secs = match Command::new("gsettings")
                             .args(["get", "org.gnome.desktop.screensaver", "lock-delay"])
                             .output()
-                            .ok()
-                            .and_then(|o| String::from_utf8(o.stdout).ok())
-                            .map(|s| {
-                                s.trim()
-                                    .trim_start_matches("uint32 ")
-                                    .trim()
-                                    .parse::<u64>()
-                                    .unwrap_or(0)
-                            })
-                            .unwrap_or(0);
+                        {
+                            Ok(ref o) if o.status.success() => String::from_utf8(o.stdout.clone())
+                                .ok()
+                                .and_then(|s| {
+                                    s.trim()
+                                        .trim_start_matches("uint32 ")
+                                        .trim()
+                                        .parse::<u64>()
+                                        .ok()
+                                })
+                                .unwrap_or(0),
+                            Ok(_) => 0,
+                            Err(_) => {
+                                return CheckResult {
+                                    name: "screen_lock_idle_secs".to_string(),
+                                    status: CheckStatus::Unknown,
+                                    observed: Some(
+                                        "could not read GNOME lock-delay setting".to_string(),
+                                    ),
+                                    remediation: None,
+                                };
+                            }
+                        };
 
                         // Total idle time before lock = idle-delay + lock-delay
                         let total_idle_secs = idle_secs.saturating_add(lock_delay_secs);
@@ -388,8 +429,10 @@ pub fn collect_screen_lock_idle_secs(policy: &PosturePolicy) -> CheckResult {
                     if let Ok(timeout_mins) = stdout.trim().parse::<u64>() {
                         let idle_secs = timeout_mins.saturating_mul(60);
 
-                        // Check Autolock (default true in KDE unless explicitly false)
-                        let autolock = Command::new("kreadconfig6")
+                        // Check Autolock (KDE default is true unless explicitly false).
+                        // Distinguish: key absent (kreadconfig6 prints nothing -> default true),
+                        // key = "false" (Fail), key = "true" (ok), command Err (Unknown).
+                        let autolock_cmd = Command::new("kreadconfig6")
                             .args([
                                 "--file",
                                 "kscreenlockerrc",
@@ -398,14 +441,36 @@ pub fn collect_screen_lock_idle_secs(policy: &PosturePolicy) -> CheckResult {
                                 "--key",
                                 "Autolock",
                             ])
-                            .output()
-                            .ok()
-                            .and_then(|o| String::from_utf8(o.stdout).ok())
-                            .map(|s| s.trim().to_lowercase() != "false")
-                            .unwrap_or(true); // default true
+                            .output();
 
-                        // Check Lock (must not be false)
-                        let lock = Command::new("kreadconfig6")
+                        let autolock = match autolock_cmd {
+                            Ok(ref o) if o.status.success() => {
+                                let val = String::from_utf8_lossy(&o.stdout).trim().to_lowercase();
+                                if val.is_empty() {
+                                    // Key absent: KDE default is true
+                                    true
+                                } else {
+                                    val != "false"
+                                }
+                            }
+                            Ok(_) => {
+                                // Non-zero exit: treat as key-absent (default true)
+                                true
+                            }
+                            Err(_) => {
+                                return CheckResult {
+                                    name: "screen_lock_idle_secs".to_string(),
+                                    status: CheckStatus::Unknown,
+                                    observed: Some(
+                                        "could not read KDE Autolock setting".to_string(),
+                                    ),
+                                    remediation: None,
+                                };
+                            }
+                        };
+
+                        // Check Lock (same semantics as Autolock).
+                        let lock_cmd = Command::new("kreadconfig6")
                             .args([
                                 "--file",
                                 "kscreenlockerrc",
@@ -414,11 +479,27 @@ pub fn collect_screen_lock_idle_secs(policy: &PosturePolicy) -> CheckResult {
                                 "--key",
                                 "Lock",
                             ])
-                            .output()
-                            .ok()
-                            .and_then(|o| String::from_utf8(o.stdout).ok())
-                            .map(|s| s.trim().to_lowercase() != "false")
-                            .unwrap_or(true);
+                            .output();
+
+                        let lock = match lock_cmd {
+                            Ok(ref o) if o.status.success() => {
+                                let val = String::from_utf8_lossy(&o.stdout).trim().to_lowercase();
+                                if val.is_empty() {
+                                    true
+                                } else {
+                                    val != "false"
+                                }
+                            }
+                            Ok(_) => true,
+                            Err(_) => {
+                                return CheckResult {
+                                    name: "screen_lock_idle_secs".to_string(),
+                                    status: CheckStatus::Unknown,
+                                    observed: Some("could not read KDE Lock setting".to_string()),
+                                    remediation: None,
+                                };
+                            }
+                        };
 
                         // If Autolock or Lock is explicitly false, return Fail
                         if !autolock || !lock {
@@ -776,22 +857,43 @@ pub fn collect_os_updates() -> CheckResult {
         }
     }
 
-    // Check APT::Periodic config files for unattended-upgrades schedule
-    // Security fix: check /etc/apt/apt.conf.d/20auto-upgrades or 10periodic for
-    // APT::Periodic::Unattended-Upgrade "1" and Update-Package-Lists "1"
-    let mut apt_periodic_config_found = false;
-    if let Ok(config_content) = std::fs::read_to_string("/etc/apt/apt.conf.d/20auto-upgrades") {
-        if config_content.contains(r#"APT::Periodic::Unattended-Upgrade "1""#) {
-            apt_periodic_config_found = true;
-        }
-    }
-    if !apt_periodic_config_found {
-        if let Ok(config_content) = std::fs::read_to_string("/etc/apt/apt.conf.d/10periodic") {
-            if config_content.contains(r#"APT::Periodic::Unattended-Upgrade "1""#) {
-                apt_periodic_config_found = true;
+    // Check APT::Periodic config files for unattended-upgrades schedule.
+    // Security fix: parse all /etc/apt/apt.conf.d/* files in lexicographic order,
+    // strip comment lines, and track the FINAL boolean value so later "0" overrides earlier "1".
+    let apt_periodic_config_found = {
+        let apt_conf_dir = std::path::Path::new("/etc/apt/apt.conf.d");
+        let mut files: Vec<_> = std::fs::read_dir(apt_conf_dir)
+            .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+            .unwrap_or_default();
+        files.sort();
+
+        let mut final_value: Option<bool> = None;
+
+        for path in &files {
+            if !path.is_file() {
+                continue;
+            }
+            let content = match std::fs::read_to_string(path) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            for line in content.lines() {
+                let trimmed = line.trim();
+                // Strip comments (APT uses // and config files often use #)
+                if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') {
+                    continue;
+                }
+                // Look for APT::Periodic::Unattended-Upgrade "1" or "0"
+                if trimmed.contains(r#"APT::Periodic::Unattended-Upgrade "1""#) {
+                    final_value = Some(true);
+                } else if trimmed.contains(r#"APT::Periodic::Unattended-Upgrade "0""#) {
+                    final_value = Some(false);
+                }
             }
         }
-    }
+
+        final_value.unwrap_or(false)
+    };
 
     // Check for dnf-automatic (RPM).
     let mut dnf_automatic_state: Option<String> = None;
@@ -850,15 +952,10 @@ pub fn collect_os_updates() -> CheckResult {
         }
     }
 
-    // Check recent update stamp freshness (auto-updates enabled but stale = Fail)
-    // Security fix: only use real install stamps, not cache directory mtime
-    // Check these in order:
-    // - /var/lib/apt/periodic/upgrade-stamp (Debian/Ubuntu unattended-upgrades)
-    // - /var/log/apt/history.log (Debian/Ubuntu apt history)
-    // - /var/log/dnf.rpm.log (RPM-based)
-    // - /var/log/pacman.log (Arch)
-    let mut update_recent = None;
-
+    // Check recent update stamp freshness (auto-updates enabled but stale = Fail).
+    // Security fix: inspect ALL candidate install stamp files and use the MOST RECENT
+    // (max) modification time, not just the first readable one. This ensures a recent
+    // update in any package manager is detected.
     let stamp_paths = [
         "/var/lib/apt/periodic/upgrade-stamp",
         "/var/lib/apt/periodic/update-success-stamp",
@@ -867,20 +964,27 @@ pub fn collect_os_updates() -> CheckResult {
         "/var/log/pacman.log",
     ];
 
+    let mut newest_mtime: Option<std::time::SystemTime> = None;
+
     for stamp_path in &stamp_paths {
-        if update_recent.is_some() {
-            break;
-        }
         let path = std::path::Path::new(stamp_path);
         if let Ok(metadata) = std::fs::metadata(path) {
             if let Ok(modified) = metadata.modified() {
-                if let Ok(elapsed) = modified.elapsed() {
-                    // 30 days = 2_592_000 seconds
-                    update_recent = Some(elapsed.as_secs() <= 2_592_000);
+                match newest_mtime {
+                    Some(ref current) if modified > *current => newest_mtime = Some(modified),
+                    None => newest_mtime = Some(modified),
+                    _ => {}
                 }
             }
         }
     }
+
+    let update_recent = newest_mtime
+        .and_then(|mtime| mtime.elapsed().ok())
+        .map(|elapsed| {
+            // 30 days = 2_592_000 seconds
+            elapsed.as_secs() <= 2_592_000
+        });
 
     match update_recent {
         Some(true) => CheckResult {

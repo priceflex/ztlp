@@ -307,6 +307,12 @@ pub struct IdentityBundle {
     /// enrollment but not attested) as `device-bound-presence` when its proof
     /// verifies under its enrolled P-256 key. Off by default.
     pub accept_unattested_presence: bool,
+    /// HW-15 D-7: whether a live P-256 device-bound proof has been verified.
+    /// When `false` (default), any Level 2 hardware claim (`device-bound`, `tpm`,
+    /// `secure_enclave`, `hardware`, etc.) downgrades to `"software"` (Level 1)
+    /// to fail closed. Set to `true` ONLY by callers that have actually verified
+    /// a live proof against the enrolled key.
+    pub live_proof_verified: bool,
 }
 
 /// HW-6: Map any assurance spelling a device record may carry onto the
@@ -576,6 +582,15 @@ fn inject_headers_internal(
         // If bundle is software or unknown, NEVER upgrade to hardware-presence
     }
 
+    // Apply HW-15 D-7 fail-closed downgrade: if the assurance claims Level 2 hardware
+    // (device-bound, tpm, secure_enclave, etc.) but no live proof was verified, downgrade
+    // to "software" (Level 1). This runs AFTER the presence upgrade logic so that a
+    // verified Level-3 attestation is not accidentally downgraded.
+    let d7_downgraded_assurance = crate::agent::device_bound_proof::effective_level2_assurance(
+        &effective_assurance,
+        bundle.live_proof_verified,
+    );
+
     // 4. Inject new ZTLP identity headers. Every field is NS-resolved
     // (see IdentityBundle doc comment) — none of it is agent-self-reported.
     let fields: [(&str, &str); 8] = [
@@ -584,7 +599,7 @@ fn inject_headers_internal(
         ("X-ZTLP-Device-Name", &bundle.device_name),
         ("X-ZTLP-Zone", &bundle.zone),
         ("X-ZTLP-Group", &bundle.group),
-        ("X-ZTLP-Assurance", &effective_assurance),
+        ("X-ZTLP-Assurance", &d7_downgraded_assurance),
         ("X-ZTLP-Audience", audience),
         ("X-ZTLP-Timestamp", timestamp),
     ];
@@ -1748,6 +1763,10 @@ mod tests {
             peer_pubkey: None,
             peer_p256_sec1: None,
             accept_unattested_presence: false,
+            // D-7: live_proof_verified=true so "hardware" normalizes to "device-bound"
+            // (the canonical Level 2 wire value). Existing tests are updated to expect
+            // "device-bound" instead of the raw assurance spelling.
+            live_proof_verified: true,
         }
     }
 
@@ -1881,7 +1900,8 @@ mod tests {
         assert!(modified_str.contains("X-ZTLP-Device-Name: steves-macbook.demo.ztlp"));
         assert!(modified_str.contains("X-ZTLP-Zone: demo.ztlp"));
         assert!(modified_str.contains("X-ZTLP-Group: techs@demo.ztlp"));
-        assert!(modified_str.contains("X-ZTLP-Assurance: hardware"));
+        // D-7: "hardware" + live_proof_verified=true normalizes to "device-bound"
+        assert!(modified_str.contains("X-ZTLP-Assurance: device-bound"));
         assert!(modified_str.contains("X-ZTLP-Audience: web.demo.spongebob.ztlp"));
         assert!(modified_str.contains("X-ZTLP-Timestamp: 2026-05-20T12:00:00Z"));
         assert!(modified_str.contains("X-ZTLP-Signature: "));
@@ -1918,8 +1938,9 @@ mod tests {
 
         // Expected canonical string: all EIGHT injected ZTLP headers,
         // lowercased, sorted, joined by '\n', NO trailing newline.
+        // D-7: "hardware" + live_proof_verified=true normalizes to "device-bound"
         let expected_canonical = "x-ztlp-admin-email:ops@techrockstars.com\n\
-             x-ztlp-assurance:hardware\n\
+             x-ztlp-assurance:device-bound\n\
              x-ztlp-audience:bootstrap.example.ztlp\n\
              x-ztlp-authenticated:1\n\
              x-ztlp-device-name:steves-macbook.demo.ztlp\n\
@@ -2977,6 +2998,7 @@ mod tests {
             peer_pubkey: None,
             peer_p256_sec1: None,
             accept_unattested_presence: false,
+            live_proof_verified: true, // Existing test expects tpm to pass through
         };
         let raw_req = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
         let audience = "svc.test.ztlp";
@@ -2987,7 +3009,8 @@ mod tests {
         let s = String::from_utf8(out).unwrap();
 
         // The X-ZTLP-Assurance header MUST be injected with the bundle value.
-        assert!(s.contains("X-ZTLP-Assurance: tpm\r\n"));
+        // D-7: "tpm" + live_proof_verified=true normalizes to "device-bound"
+        assert!(s.contains("X-ZTLP-Assurance: device-bound\r\n"));
         // And the signature covers it (canonical string includes it).
         assert!(s.contains("X-ZTLP-Signature: "));
     }
@@ -3006,6 +3029,7 @@ mod tests {
             peer_pubkey: None,
             peer_p256_sec1: None,
             accept_unattested_presence: false,
+            live_proof_verified: true, // software passes through regardless
         };
         let raw_req = b"POST /api HTTP/1.1\r\nHost: api.home.ztlp\r\nContent-Length: 0\r\n\r\n";
         let out = inject_headers(
@@ -3035,6 +3059,7 @@ mod tests {
             peer_pubkey: None,
             peer_p256_sec1: None,
             accept_unattested_presence: false,
+            live_proof_verified: true, // Existing test expects secure_enclave to pass through
         };
         // Client forges X-ZTLP-Assurance: tpm (or any value).
         let raw_req = b"GET /admin HTTP/1.1\r\n\
@@ -3054,8 +3079,9 @@ mod tests {
 
         // The forged headers MUST be gone.
         assert!(!s.contains("fake@example.com"));
-        // The injected assurance is the bundle's (secure_enclave), NOT the client's (tpm).
-        assert!(s.contains("X-ZTLP-Assurance: secure_enclave\r\n"));
+        // D-7: "secure_enclave" + live_proof_verified=true normalizes to "device-bound"
+        // The injected assurance is the bundle's (normalized to device-bound), NOT the client's (tpm).
+        assert!(s.contains("X-ZTLP-Assurance: device-bound\r\n"));
         // And there's only ONE X-ZTLP-Assurance header (no duplicate from forgery).
         assert_eq!(s.matches("X-ZTLP-Assurance: ").count(), 1);
     }
@@ -3075,6 +3101,7 @@ mod tests {
             peer_pubkey: None,
             peer_p256_sec1: None,
             accept_unattested_presence: false,
+            live_proof_verified: true, // Existing test expects yubikey to pass through
         };
         let raw_req = b"GET / HTTP/1.1\r\n\
                         Host: svc.corp.ztlp\r\n\
@@ -3092,6 +3119,7 @@ mod tests {
         // The lowercase forged header is stripped (case-insensitive prefix match).
         // Only the injected one remains.
         assert_eq!(s.matches("X-ZTLP-Assurance: ").count(), 1);
+        // D-7: "yubikey" is NOT a Level 2 claim (not in the match list), so it passes through unchanged
         assert!(s.contains("X-ZTLP-Assurance: yubikey\r\n"));
         assert!(!s.contains("x-ztlp-assurance: software"));
     }
@@ -3111,6 +3139,7 @@ mod tests {
             peer_pubkey: None,
             peer_p256_sec1: None,
             accept_unattested_presence: false,
+            live_proof_verified: true, // empty assurance passes through
         };
         let raw_req = b"GET / HTTP/1.1\r\nHost: legacy.ztlp\r\n\r\n";
         let out = inject_headers(
@@ -3190,6 +3219,7 @@ mod tests {
             peer_pubkey: None,
             peer_p256_sec1: None,
             accept_unattested_presence: false,
+            live_proof_verified: true,
         };
         normalize_bundle_assurance(&mut bundle);
         assert_eq!(bundle.assurance, "tpm");
@@ -3214,6 +3244,7 @@ mod tests {
             peer_pubkey: None,
             peer_p256_sec1: None,
             accept_unattested_presence: false,
+            live_proof_verified: true, // Existing test expects secure-enclave to pass through (after normalize)
         };
         normalize_bundle_assurance(&mut bundle);
         assert_eq!(bundle.assurance, "secure_enclave");
@@ -3228,7 +3259,9 @@ mod tests {
         )
         .expect("injection must succeed");
         let s = String::from_utf8(out).unwrap();
-        assert!(s.contains("X-ZTLP-Assurance: secure_enclave\r\n"));
+        // D-7: "secure_enclave" (after normalize_bundle_assurance) + live_proof_verified=true
+        // normalizes to "device-bound"
+        assert!(s.contains("X-ZTLP-Assurance: device-bound\r\n"));
         assert!(s.contains("X-ZTLP-Signature: "));
         // Exactly one assurance header (no duplicates from normalization).
         assert_eq!(s.matches("X-ZTLP-Assurance: ").count(), 1);
@@ -3246,14 +3279,15 @@ mod tests {
             .feed(b"GET /first HTTP/1.1\r\nHost: example.com\r\n\r\n", "t1")
             .unwrap();
         let s1 = String::from_utf8_lossy(&out1);
-        assert!(s1.contains("X-ZTLP-Assurance: hardware\r\n"));
+        // D-7: "hardware" + live_proof_verified=true normalizes to "device-bound"
+        assert!(s1.contains("X-ZTLP-Assurance: device-bound\r\n"));
 
         // Second request (keep-alive).
         let out2 = inj
             .feed(b"GET /second HTTP/1.1\r\nHost: example.com\r\n\r\n", "t2")
             .unwrap();
         let s2 = String::from_utf8_lossy(&out2);
-        assert!(s2.contains("X-ZTLP-Assurance: hardware\r\n"));
+        assert!(s2.contains("X-ZTLP-Assurance: device-bound\r\n"));
 
         // Both have signatures.
         assert_eq!(s1.matches("X-ZTLP-Signature: ").count(), 1);
@@ -3275,6 +3309,7 @@ mod tests {
             peer_pubkey: None,
             peer_p256_sec1: None,
             accept_unattested_presence: false,
+            live_proof_verified: true, // Existing test expects fido2 to pass through
         };
         let raw_req = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
         let audience = "h";
@@ -3598,15 +3633,53 @@ mod tests {
             .expect("inject_headers must succeed");
         let s = String::from_utf8(modified).unwrap();
 
-        // Must NOT upgrade — stays at secure_enclave (Level 2)
+        // Must NOT upgrade — D-7 normalizes "secure_enclave" + live_proof_verified=true
+        // to "device-bound" (Level 2)
         assert!(
-            s.contains("X-ZTLP-Assurance: secure_enclave\r\n"),
-            "must stay at secure_enclave: {s}"
+            s.contains("X-ZTLP-Assurance: device-bound\r\n"),
+            "must stay at device-bound (normalized from secure_enclave): {s}"
         );
         // Must NOT contain the raw presence attestation header
         assert!(
             !s.contains("X-ZTLP-Presence-Attestation"),
             "must strip attestation header: {s}"
+        );
+    }
+
+    #[test]
+    fn test_d7_downgrade_unproven_device_bound() {
+        // HW-15 D-7: unproven "device-bound" claim downgrades to "software"
+        // when live_proof_verified=false (default).
+        let raw_req = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let mut bundle = IdentityBundle {
+            owner_email: "admin@example.com".to_string(),
+            device_name: "device.ztlp".to_string(),
+            zone: "demo.ztlp".to_string(),
+            group: "users@demo.ztlp".to_string(),
+            assurance: "device-bound".to_string(),
+            pubkey_fingerprint: "aa".to_string(),
+            crypto_suite: None,
+            peer_pubkey: None,
+            peer_p256_sec1: None,
+            accept_unattested_presence: false,
+            live_proof_verified: false, // D-7 fail-closed: unproven claim
+        };
+        let audience = "svc.ztlp";
+        let timestamp = "2026-12-29T12:00:00Z";
+        let hmac_key = b"key";
+
+        let modified = inject_headers(raw_req, &bundle, audience, timestamp, hmac_key)
+            .expect("inject_headers must succeed");
+        let s = String::from_utf8(modified).unwrap();
+
+        // D-7 downgrade: "device-bound" → "software" when unproven
+        assert!(
+            s.contains("X-ZTLP-Assurance: software\r\n"),
+            "unproven device-bound must downgrade to software: {s}"
+        );
+        assert!(
+            !s.contains("X-ZTLP-Assurance: device-bound"),
+            "must not retain unproven device-bound: {s}"
         );
     }
 }

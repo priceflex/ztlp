@@ -298,9 +298,12 @@ pub fn verify_device_bound_proof(
 
 /// Apply D-7 fail-closed downgrade logic to a claimed Level 2 assurance.
 ///
-/// Level 2 hardware claims (`"device-bound"`, `"tpm"`, `"secure_enclave"`, `"hardware"`)
-/// MUST be backed by a live verified proof. If `live_proof_verified` is `false`,
-/// the assurance downgrades to `"software"` (Level 1) to fail closed.
+/// Level 2 hardware claims (`"device-bound"`, `"tpm"`, `"secure_enclave"`, `"secure-enclave"`,
+/// `"secureenclave"`, `"hardware"`) MUST be backed by a live verified proof. If
+/// `live_proof_verified` is `false`, the assurance downgrades to `"software"` (Level 1) to fail closed.
+///
+/// When `live_proof_verified` is `true`, all Level 2 claims normalize to the canonical
+/// `"device-bound"` wire value (Level 2), regardless of the specific hardware type claimed.
 ///
 /// Other claims (e.g., `"software"`, `"unknown"`) pass through unchanged.
 ///
@@ -316,11 +319,15 @@ pub fn effective_level2_assurance(claimed_assurance: &str, live_proof_verified: 
     let normalized = claimed_assurance.trim().to_lowercase();
 
     // Check if this is a Level 2 hardware claim.
+    // Note: match both "secure_enclave" and "secure-enclave"/"secureenclave" (case-insensitive)
+    // to catch all common spellings of secure enclave claims.
     if matches!(
         normalized.as_str(),
-        "device-bound" | "tpm" | "secure_enclave" | "hardware"
+        "device-bound" | "tpm" | "secure_enclave" | "secure-enclave" | "secureenclave" | "hardware"
     ) {
         if live_proof_verified {
+            // Verified: normalize to canonical Level 2 wire value.
+            // Per HW-15 contract, all proven Level 2 claims become "device-bound".
             "device-bound".to_string()
         } else {
             // D-7: fail closed — unproven Level 2 claim downgrades to Level 1 software.
@@ -384,14 +391,30 @@ mod tests {
 
     #[test]
     fn wire_rejects_duplicate_fields() {
-        let wire = "v1;n=0000000000000000000000000000000000000000000000000000000000000000;n=1111111111111111111111111111111111111111111111111111111111111111;ts=123;aud=74657374;sig=0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
-        assert!(DeviceBoundProof::from_wire(wire).is_err());
+        // Exactly 5 fields: the second `n=` REPLACES `ts=` (a required field),
+        // so the parser reaches the field loop instead of failing the field count.
+        // Assert the specific duplicate-field error, not a generic field-count error.
+        let wire = "v1;n=0000000000000000000000000000000000000000000000000000000000000000;n=1111111111111111111111111111111111111111111111111111111111111111;aud=74657374;sig=0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+        let err = DeviceBoundProof::from_wire(wire).unwrap_err();
+        assert_eq!(
+            err,
+            DeviceBoundProofError::MalformedWire("duplicate nonce field".to_string()),
+            "expected the specific duplicate-field error, got: {err}"
+        );
     }
 
     #[test]
     fn wire_rejects_unknown_fields() {
-        let wire = "v1;n=0000000000000000000000000000000000000000000000000000000000000000;ts=123;aud=74657374;sig=0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000;unknown=xyz";
-        assert!(DeviceBoundProof::from_wire(wire).is_err());
+        // Exactly 5 fields: `unknown=xyz` REPLACES `ts=` (a required field),
+        // so the parser reaches the field loop and hits the unknown-prefix branch.
+        // Assert the specific unknown-field error, not a generic field-count error.
+        let wire = "v1;n=0000000000000000000000000000000000000000000000000000000000000000;unknown=xyz;aud=74657374;sig=0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+        let err = DeviceBoundProof::from_wire(wire).unwrap_err();
+        assert_eq!(
+            err,
+            DeviceBoundProofError::MalformedWire("unknown field: unknown=xyz".to_string()),
+            "expected the specific unknown-field error, got: {err}"
+        );
     }
 
     #[test]
@@ -489,7 +512,7 @@ mod tests {
             assert_eq!(
                 effective_level2_assurance(claim, true),
                 "device-bound",
-                "proven '{}' claim must stay device-bound",
+                "proven '{}' claim must normalize to device-bound",
                 claim
             );
         }
@@ -498,6 +521,26 @@ mod tests {
         assert_eq!(effective_level2_assurance("software", false), "software");
         assert_eq!(effective_level2_assurance("software", true), "software");
         assert_eq!(effective_level2_assurance("unknown", false), "unknown");
+    }
+
+    #[test]
+    fn d7_downgrades_secure_enclave_aliases() {
+        // CodeRabbit/Greptile PR #257: unproven "secure-enclave" or "SecureEnclave"
+        // (case-insensitive) must downgrade to "software", not pass through as Level 2.
+        for claim in &["secure-enclave", "SecureEnclave", "SECURE_ENCLAVE"] {
+            assert_eq!(
+                effective_level2_assurance(claim, false),
+                "software",
+                "unproven '{}' claim must downgrade to software",
+                claim
+            );
+            assert_eq!(
+                effective_level2_assurance(claim, true),
+                "device-bound",
+                "proven '{}' claim must normalize to device-bound",
+                claim
+            );
+        }
     }
 
     #[test]

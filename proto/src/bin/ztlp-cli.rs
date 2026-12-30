@@ -6472,6 +6472,7 @@ async fn resolve_identity_bundle(
             peer_pubkey,
             peer_p256_sec1,
             accept_unattested_presence: false,
+            live_proof_verified: false, // CLI: no live proof verification (D-7 fail-closed)
         };
     }
     let (owner, zone, assurance) = match ns_query_raw(&device_name, &ns, 0x10).await {
@@ -6534,6 +6535,7 @@ async fn resolve_identity_bundle(
         peer_pubkey,
         peer_p256_sec1,
         accept_unattested_presence: false,
+        live_proof_verified: false, // CLI: no live proof verification (D-7 fail-closed)
     }
 }
 

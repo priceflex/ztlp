@@ -1739,6 +1739,7 @@ mod tests {
             peer_pubkey: Some(p256_digest),
             peer_p256_sec1: Some(sec1_pub),
             accept_unattested_presence: false,
+            live_proof_verified: true, // Test uses hardware assurance, expects it to pass through
         };
         let injected = inject_headers(
             &with_att,

@@ -15604,11 +15604,21 @@ async fn run_linux_helper_listener() -> Result<(), Box<dyn std::error::Error>> {
 
     eprintln!("ztlp agent helper: listening on {}", socket_path.display());
 
+    let conn_limit = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
+
     // Accept loop
     loop {
         match listener.accept().await {
             Ok((mut stream, _addr)) => {
+                let permit = match conn_limit.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        let _ = stream.write_all(b"ERR busy\n").await;
+                        continue;
+                    }
+                };
                 tokio::spawn(async move {
+                    let _permit = permit;
                     // Read request with 5s timeout + 4096-byte cap to prevent FD/memory exhaustion
                     let read_result = timeout(Duration::from_secs(5), async {
                         let mut reader = BufReader::new(&mut stream).take(4096);

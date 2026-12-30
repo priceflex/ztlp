@@ -37,6 +37,8 @@ pub use win_parsers::*;
 
 /// End-user Device Security Checklist view-model and OS-specific fix guidance (POS-3).
 pub mod checklist;
+/// Safe, opt-in device posture remediation planner (POS-5).
+pub mod remediation;
 
 /// Result of a single posture check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

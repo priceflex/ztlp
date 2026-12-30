@@ -114,7 +114,6 @@ pub mod fec;
 pub mod enroll_crypto;
 #[allow(unsafe_code)]
 pub mod ffi;
-#[cfg(any(feature = "tokio-runtime", feature = "std"))]
 pub mod gateway_ns_verify;
 pub mod h10_defaults;
 pub mod handshake;
@@ -157,7 +156,6 @@ pub mod pmtu;
 /// the live transport behind an opt-in flag.
 pub mod pq_transport;
 pub mod pqkem;
-#[cfg(any(feature = "tokio-runtime", feature = "std"))]
 pub mod r3_pool_consult;
 pub mod reject;
 pub mod rekey;

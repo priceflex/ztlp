@@ -35,6 +35,9 @@ mod windows;
 mod win_parsers;
 pub use win_parsers::*;
 
+/// End-user Device Security Checklist view-model and OS-specific fix guidance (POS-3).
+pub mod checklist;
+
 /// Result of a single posture check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

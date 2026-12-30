@@ -23,6 +23,9 @@ pub mod config;
 pub mod conn_cache;
 pub mod control;
 pub mod daemon;
+/// HW-15: Level 2 live P-256 device-bound proof verification and D-7
+/// fail-closed assurance downgrade (Level 2 -> Level 1 software).
+pub mod device_bound_proof;
 pub mod discovery;
 pub mod dns;
 #[cfg(unix)]

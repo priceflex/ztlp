@@ -333,3 +333,7 @@ required-features = ["quic-transport", "tokio-runtime"]
 name = "ztlp-winsvc"
 path = "src/bin/ztlp-winsvc.rs"
 required-features = ["tokio-runtime"]
+
+[[test]]
+name = "hw15_level2_live_proof"
+required-features = ["tokio-runtime"]

@@ -387,6 +387,14 @@ defmodule ZtlpNs.RegistrationAuth do
   device's check-in, a gateway refreshing its reservation) keeps the existing
   record's `enrollment_ref`, `assurance`, and `key_source`; the registrant never sends them, so without this a
   refresh would erase them. A record rewritten for a different key gets none.
+
+  HW-11 (v0.43+): KEY records also strip ALL client-supplied `attestation_*` keys
+  and, when `enrolled_refresh?: true`, carry forward the server-verified `attestation_*`
+  fields (`attestation_verified`, `attestation_pending`, `attestation_serial`,
+  `attestation_touch_policy`, `attestation_pin_policy`, `attestation_firmware`,
+  `attestation_slot`, `attestation_leaf`, `attestation_intermediate`) from the
+  existing record. Without this, an enrolled device's hourly signed check-in
+  after a successful attestation upload would erase the verified evidence.
   """
   @spec scrub_enrollment_ref(String.t(), atom(), map(), keyword()) :: map()
   def scrub_enrollment_ref(name, type, data, opts \\ []) do
@@ -402,6 +410,7 @@ defmodule ZtlpNs.RegistrationAuth do
       incoming_presence =
         Map.get(data, "presence_public_key") || Map.get(data, :presence_public_key)
 
+      # HW-11: Strip all client-supplied attestation_* keys from the registrant's payload.
       data =
         data
         |> Map.delete("assurance")
@@ -410,12 +419,22 @@ defmodule ZtlpNs.RegistrationAuth do
         |> Map.delete(:key_source)
         |> Map.delete("presence_public_key")
         |> Map.delete(:presence_public_key)
+        |> strip_attestation_fields()
 
       with {:ok, existing} <- Store.lookup(name, :key),
            true <- same_field?(existing.data, data, "public_key") do
         data = maybe_preserve_field(data, existing.data, "enrollment_ref")
         data = maybe_preserve_field(data, existing.data, "assurance")
         data = maybe_preserve_field(data, existing.data, "key_source")
+
+        # HW-11: When an enrolled device checks in, preserve all server-verified
+        # attestation_* fields from the existing record.
+        data =
+          if enrolled_refresh? do
+            preserve_attestation_fields(data, existing.data)
+          else
+            data
+          end
 
         case Map.get(existing.data, "presence_public_key") do
           nil ->
@@ -442,6 +461,33 @@ defmodule ZtlpNs.RegistrationAuth do
     else
       data
     end
+  end
+
+  # HW-11: Delete all attestation_* keys from a map (string or atom keys).
+  defp strip_attestation_fields(data) do
+    attestation_keys = ~w(attestation_verified attestation_pending attestation_serial
+                          attestation_touch_policy attestation_pin_policy attestation_firmware
+                          attestation_slot attestation_leaf attestation_intermediate)
+
+    Enum.reduce(attestation_keys, data, fn key, acc ->
+      acc
+      |> Map.delete(key)
+      |> Map.delete(String.to_atom(key))
+    end)
+  end
+
+  # HW-11: Carry forward all server-verified attestation_* fields from existing to new data.
+  defp preserve_attestation_fields(new_data, existing_data) do
+    attestation_keys = ~w(attestation_verified attestation_pending attestation_serial
+                          attestation_touch_policy attestation_pin_policy attestation_firmware
+                          attestation_slot attestation_leaf attestation_intermediate)
+
+    Enum.reduce(attestation_keys, new_data, fn key, acc ->
+      case Map.get(existing_data, key) do
+        nil -> acc
+        value -> Map.put(acc, key, value)
+      end
+    end)
   end
 
   @hardware_assurances ~w(hardware tpm secure_enclave yubikey fido2 hardware-attested)

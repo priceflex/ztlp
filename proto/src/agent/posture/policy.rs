@@ -122,9 +122,9 @@ pub fn format_posture_headers(
 
     let eval = evaluate_posture_policy(report, policy);
     let overall = if eval.failed_checks.is_empty() {
-        "compliant"
+        "pass"
     } else {
-        "non-compliant"
+        "fail"
     };
 
     let mut flags: Vec<String> = report
@@ -141,24 +141,18 @@ pub fn format_posture_headers(
         .collect();
     flags.sort();
 
-    let failed_sanitized: Vec<String> = eval
-        .failed_checks
-        .iter()
-        .map(|s| sanitize_header_token(s))
-        .filter(|s| !s.is_empty())
-        .collect();
+    let checked_at_rfc3339 = chrono::DateTime::from_timestamp(report.checked_at as i64, 0)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(|| report.checked_at.to_string());
 
     vec![
         ("X-ZTLP-Posture".to_string(), overall.to_string()),
         ("X-ZTLP-Posture-Flags".to_string(), flags.join(",")),
         (
             "X-ZTLP-Posture-Failed".to_string(),
-            failed_sanitized.join(","),
+            eval.failed_checks.len().to_string(),
         ),
-        (
-            "X-ZTLP-Posture-Checked-At".to_string(),
-            report.checked_at.to_string(),
-        ),
+        ("X-ZTLP-Posture-Checked-At".to_string(), checked_at_rfc3339),
     ]
 }
 
@@ -207,14 +201,14 @@ mod tests {
                 .iter()
                 .find(|(k, _)| k == "X-ZTLP-Posture")
                 .map(|(_, v)| v.as_str()),
-            Some("compliant")
+            Some("pass")
         );
         assert_eq!(
             headers
                 .iter()
                 .find(|(k, _)| k == "X-ZTLP-Posture-Failed")
                 .map(|(_, v)| v.as_str()),
-            Some("")
+            Some("0")
         );
     }
 

@@ -58,17 +58,16 @@ pub(crate) fn effective_level2_assurance_str(raw: &str, live_proof_verified: boo
 
     if matches!(
         normalized.as_str(),
-        "device-bound"
-            | "tpm"
-            | "secure_enclave"
-            | "secure-enclave"
-            | "secureenclave"
-            | "hardware"
-            | "yubikey"
-            | "fido2"
+        "device-bound" | "tpm" | "secure_enclave" | "secure-enclave" | "secureenclave" | "hardware"
     ) {
         if live_proof_verified {
             "device-bound".to_string()
+        } else {
+            "software".to_string()
+        }
+    } else if matches!(normalized.as_str(), "yubikey" | "fido2") {
+        if live_proof_verified {
+            normalized
         } else {
             "software".to_string()
         }

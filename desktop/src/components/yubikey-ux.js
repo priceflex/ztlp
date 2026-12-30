@@ -1,5 +1,6 @@
 // Level 4 YubiKey Status & Tap-Your-YubiKey Prompt Component (HW-13)
-
+// Loaded as a classic script from desktop/src/index.html and exposed on window.YubiKeyUxComponent.
+(function (global) {
 function escapeHtml(text) {
   return String(text ?? "")
     .replace(/&/g, "&amp;")
@@ -9,7 +10,7 @@ function escapeHtml(text) {
     .replace(/'/g, "&#39;");
 }
 
-export function renderYubiKeyStatus(container, statusView, { onEnrollYubiKey } = {}) {
+function renderYubiKeyStatus(container, statusView, { onEnrollYubiKey } = {}) {
   if (!container || !statusView) return;
 
   const badgeClass =
@@ -52,7 +53,7 @@ export function renderYubiKeyStatus(container, statusView, { onEnrollYubiKey } =
   }
 }
 
-export function renderTouchPromptModal(container, instruction, { onCancel } = {}) {
+function renderTouchPromptModal(container, instruction, { onCancel } = {}) {
   if (!container) return;
   container.innerHTML = `
     <div class="yubikey-touch-modal" role="dialog" aria-modal="true">
@@ -66,3 +67,9 @@ export function renderTouchPromptModal(container, instruction, { onCancel } = {}
     cancelBtn.addEventListener("click", () => onCancel());
   }
 }
+
+global.YubiKeyUxComponent = {
+  renderYubiKeyStatus,
+  renderTouchPromptModal,
+};
+})(window);

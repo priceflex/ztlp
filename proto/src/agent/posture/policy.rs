@@ -21,9 +21,11 @@ pub enum PostureMode {
 /// Admin-configured posture policy for an org, group, or service.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PosturePolicy {
+    #[serde(default)]
     pub mode: PostureMode,
     /// Canonical check names that must be `Pass` (or `NotApplicable` only if explicitly allowed;
     /// by default `Fail`, `Unknown`, `NotApplicable`, and missing checks fail closed in Enforce).
+    #[serde(default)]
     pub required_checks: Vec<String>,
     /// Opt-in flag (`--inject-posture-headers`, D-9). Defaults to `false` so existing
     /// `HeaderVerifier` backends are unaffected until opted in.
@@ -210,6 +212,15 @@ mod tests {
                 .map(|(_, v)| v.as_str()),
             Some("")
         );
+    }
+
+    #[test]
+    fn omitted_mode_deserializes_to_audit_default() {
+        let p: PosturePolicy =
+            serde_json::from_str(r#"{"required_checks":["full_disk_encryption"]}"#).unwrap();
+        assert_eq!(p.mode, PostureMode::Audit);
+        assert!(!p.inject_posture_headers);
+        assert_eq!(p.required_checks, vec!["full_disk_encryption"]);
     }
 
     #[test]

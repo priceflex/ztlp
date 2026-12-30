@@ -15617,7 +15617,14 @@ async fn run_linux_helper_listener() -> Result<(), Box<dyn std::error::Error>> {
                     .await;
 
                     let request = match read_result {
-                        Ok(Ok(line)) => line.trim().to_string(),
+                        Ok(Ok(line)) => {
+                            if !line.ends_with('\n') {
+                                let resp = "ERR request-too-long-or-unterminated\n";
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                return;
+                            }
+                            line.trim().to_string()
+                        }
                         Ok(Err(e)) => {
                             let resp = format!("ERR read-failed: {}\n", e);
                             let _ = stream.write_all(resp.as_bytes()).await;

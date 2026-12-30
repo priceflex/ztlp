@@ -974,10 +974,11 @@ defmodule ZtlpNs.Attestation do
     end
   end
 
-  # Decode a DER INTEGER (tag 0x02) from raw extension value bytes.
-  # Handles positive integers (DER requires a leading 0x00 when the high bit is set).
-  defp decode_der_integer(<<2, len, int_bytes::binary-size(len)>>) when len >= 1 and len <= 8 do
-    # Strip leading zero if present (DER spec: required when high bit is set on positive ints).
+  # Decode a YubiKey serial from OID 1.3.6.1.4.1.41482.3.7 extension value bytes.
+  # Supports both DER INTEGER (tag 0x02, length-prefixed; handles leading 0x00 for high bit)
+  # and bare 4-byte big-endian unsigned integer representations.
+  defp decode_der_integer(<<2, len, int_bytes::binary-size(len)>>)
+       when len >= 1 and len <= 8 and len != 2 do
     case int_bytes do
       <<0, bytes::binary>> when byte_size(bytes) >= 1 ->
         {:ok, :binary.decode_unsigned(bytes)}
@@ -985,6 +986,12 @@ defmodule ZtlpNs.Attestation do
       _ ->
         {:ok, :binary.decode_unsigned(int_bytes)}
     end
+  end
+
+  defp decode_der_integer(<<serial::32-big>>), do: {:ok, serial}
+
+  defp decode_der_integer(<<2, 2, int_bytes::binary-size(2)>>) do
+    {:ok, :binary.decode_unsigned(int_bytes)}
   end
 
   defp decode_der_integer(_), do: :error

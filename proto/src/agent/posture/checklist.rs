@@ -194,6 +194,21 @@ pub fn build_checklist_view(
     let mut any_action_needed = false;
     let mut any_unavailable = false;
 
+    let pw_unlockable = report
+        .checks
+        .iter()
+        .find(|c| c.name == "login_password_set")
+        .map(|c| {
+            c.status == CheckStatus::Pass
+                && !c
+                    .observed
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("locked")
+        })
+        .unwrap_or(false);
+
     for check in &report.checks {
         seen_ids.insert(check.name.as_str());
         let badge = match check.status {
@@ -214,12 +229,24 @@ pub fn build_checklist_view(
         if policy_required && matches!(check.status, CheckStatus::Fail | CheckStatus::Unknown) {
             failing_required.push(title_for_check(&check.name));
         }
-        let (fix_steps, settings_deep_link) =
+        let (mut fix_steps, settings_deep_link) =
             if matches!(check.status, CheckStatus::Pass | CheckStatus::NotApplicable) {
                 (Vec::new(), None)
             } else {
                 guidance_for_check(&check.name, platform)
             };
+        if !pw_unlockable
+            && !fix_steps.is_empty()
+            && matches!(
+                check.name.as_str(),
+                "screen_lock_idle_secs" | "password_on_wake"
+            )
+        {
+            fix_steps.insert(
+                0,
+                "First set an unlockable login password (do not enable screen lock before a password is set).".to_string(),
+            );
+        }
         items.push(ChecklistItem {
             id: check.name.clone(),
             title: title_for_check(&check.name),

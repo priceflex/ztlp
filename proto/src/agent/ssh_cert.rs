@@ -336,6 +336,41 @@ pub fn parse_openssh_ed25519_cert(cert_line: &str) -> Result<ParsedOpenSshEd2551
     parse_openssh_cert_structure(&cert_bytes)
 }
 
+/// Parse OpenSSH ed25519 certificate and verify it was signed by a trusted CA.
+///
+/// This is the secure entry point: it parses the certificate, verifies the
+/// Ed25519 signature over the certificate body, AND checks that the CA public
+/// key embedded in the certificate matches the trusted CA public key.
+///
+/// # Arguments
+/// * `cert_line` - The certificate line in OpenSSH format
+/// * `trusted_ca_pubkey` - The expected 32-byte ed25519 public key of the trusted CA
+///
+/// # Returns
+/// * `Ok(ParsedOpenSshEd25519Cert)` if the certificate is valid and signed by the trusted CA
+/// * `Err(String)` if parsing fails, signature is invalid, or CA key does not match
+pub fn verify_openssh_ed25519_cert(
+    cert_line: &str,
+    trusted_ca_pubkey: &[u8; 32],
+) -> Result<ParsedOpenSshEd25519Cert, String> {
+    // Parse and verify signature (this also verifies the signature is valid)
+    let parsed = parse_openssh_ed25519_cert(cert_line)?;
+
+    // Constant-time comparison of CA public keys to prevent timing attacks
+    use subtle::ConstantTimeEq;
+    if parsed
+        .ca_pubkey
+        .as_slice()
+        .ct_eq(trusted_ca_pubkey)
+        .unwrap_u8()
+        != 1
+    {
+        return Err("CA public key does not match trusted CA".to_string());
+    }
+
+    Ok(parsed)
+}
+
 /// Parse the binary OpenSSH certificate structure
 fn parse_openssh_cert_structure(bytes: &[u8]) -> Result<ParsedOpenSshEd25519Cert, String> {
     let mut pos = 0;
@@ -379,21 +414,24 @@ fn parse_openssh_cert_structure(bytes: &[u8]) -> Result<ParsedOpenSshEd25519Cert
         return Err(format!("wrong key type in cert: {}", key_type));
     }
 
-    // Read nonce (32 bytes)
-    if pos + 32 > bytes.len() {
-        return Err("truncated nonce".to_string());
+    // Read nonce (ssh_string, 32 bytes)
+    let nonce_bytes = read_string(bytes, &mut pos)?;
+    if nonce_bytes.len() != 32 {
+        return Err(format!("invalid nonce length: {}", nonce_bytes.len()));
     }
     let mut nonce = [0u8; 32];
-    nonce.copy_from_slice(&bytes[pos..pos + 32]);
-    pos += 32;
+    nonce.copy_from_slice(&nonce_bytes);
 
-    // Read user public key (32 bytes)
-    if pos + 32 > bytes.len() {
-        return Err("truncated user pubkey".to_string());
+    // Read user public key (ssh_string, 32 bytes)
+    let user_pub_bytes = read_string(bytes, &mut pos)?;
+    if user_pub_bytes.len() != 32 {
+        return Err(format!(
+            "invalid user pubkey length: {}",
+            user_pub_bytes.len()
+        ));
     }
     let mut pubkey = [0u8; 32];
-    pubkey.copy_from_slice(&bytes[pos..pos + 32]);
-    pos += 32;
+    pubkey.copy_from_slice(&user_pub_bytes);
 
     // Read serial (u64)
     let serial = read_u64(bytes, &mut pos)?;
@@ -416,11 +454,18 @@ fn parse_openssh_cert_structure(bytes: &[u8]) -> Result<ParsedOpenSshEd25519Cert
     // Read valid_before (u64)
     let valid_before = read_u64(bytes, &mut pos)?;
 
-    // Read critical options (string, empty for our use case)
-    let _critical_opts = read_string(bytes, &mut pos)?;
+    // Read critical options (string, must be empty for our certs)
+    let critical_opts = read_string(bytes, &mut pos)?;
+    if !critical_opts.is_empty() {
+        return Err(format!(
+            "critical options must be empty, got {} bytes",
+            critical_opts.len()
+        ));
+    }
 
-    // Read extensions (string, we don't validate content)
-    let _extensions = read_string(bytes, &mut pos)?;
+    // Read extensions (string containing ssh_string pairs)
+    let extensions_blob = read_string(bytes, &mut pos)?;
+    let _extensions = parse_extensions_blob(&extensions_blob)?;
 
     // Read reserved (string, must be empty)
     let reserved = read_string(bytes, &mut pos)?;
@@ -428,31 +473,25 @@ fn parse_openssh_cert_structure(bytes: &[u8]) -> Result<ParsedOpenSshEd25519Cert
         return Err("reserved field is not empty".to_string());
     }
 
-    // Read signature key type (must be "ssh-ed25519")
-    let sig_key_type_bytes = read_string(bytes, &mut pos)?;
-    let sig_key_type = String::from_utf8(sig_key_type_bytes)
-        .map_err(|_| "invalid UTF-8 in sig_key_type".to_string())?;
-    if sig_key_type != "ssh-ed25519" {
-        return Err(format!("wrong signature key type: {}", sig_key_type));
+    // Read CA key blob (ssh_string containing the CA public key)
+    let ca_key_blob = read_string(bytes, &mut pos)?;
+    let ca_pubkey = parse_ca_key_blob(&ca_key_blob)?;
+
+    // Everything read so far (from start of blob through CA key blob) is the
+    // signed body. The signature follows as a final ssh_string.
+    let signed_body = &bytes[..pos];
+
+    // Read signature (ssh_string wrapping ssh_string("ssh-ed25519") || ssh_string(sig))
+    let sig_blob = read_string(bytes, &mut pos)?;
+    let (sig_alg, signature) = parse_sig_blob(&sig_blob)?;
+    if sig_alg != "ssh-ed25519" {
+        return Err(format!("wrong signature algorithm: {}", sig_alg));
+    }
+    if signature.len() != 64 {
+        return Err(format!("invalid signature length: {}", signature.len()));
     }
 
-    // Read CA public key (32 bytes)
-    if pos + 32 > bytes.len() {
-        return Err("truncated CA pubkey".to_string());
-    }
-    let mut ca_pubkey = [0u8; 32];
-    ca_pubkey.copy_from_slice(&bytes[pos..pos + 32]);
-    pos += 32;
-
-    // Read signature (64 bytes)
-    if pos + 64 > bytes.len() {
-        return Err("truncated signature".to_string());
-    }
-    let mut signature = [0u8; 64];
-    signature.copy_from_slice(&bytes[pos..pos + 64]);
-    pos += 64;
-
-    // Verify there's no extra data
+    // Verify there's no extra data after the signature
     if pos != bytes.len() {
         return Err(format!(
             "trailing data: consumed {} bytes, expected {}",
@@ -461,9 +500,10 @@ fn parse_openssh_cert_structure(bytes: &[u8]) -> Result<ParsedOpenSshEd25519Cert
         ));
     }
 
-    // Verify Ed25519 signature over the certificate body (everything except signature)
-    let body = &bytes[..pos - 64];
-    verify_ed25519_signature(body, &ca_pubkey, &signature)?;
+    // Verify Ed25519 signature over the signed body
+    let mut signature_arr = [0u8; 64];
+    signature_arr.copy_from_slice(&signature);
+    verify_ed25519_signature(signed_body, &ca_pubkey, &signature_arr)?;
 
     Ok(ParsedOpenSshEd25519Cert {
         nonce,
@@ -475,7 +515,7 @@ fn parse_openssh_cert_structure(bytes: &[u8]) -> Result<ParsedOpenSshEd25519Cert
         valid_after,
         valid_before,
         ca_pubkey,
-        signature,
+        signature: signature_arr,
     })
 }
 
@@ -501,6 +541,120 @@ fn parse_principals_list(bytes: &[u8]) -> Result<Vec<String>, String> {
     }
 
     Ok(principals)
+}
+
+/// Parse extensions blob (ssh_string pairs: name + value)
+fn parse_extensions_blob(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut extensions = Vec::new();
+    let mut pos = 0;
+
+    while pos < bytes.len() {
+        // Read extension name
+        if pos + 4 > bytes.len() {
+            return Err("truncated extension name length".to_string());
+        }
+        let name_len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+
+        if pos + name_len > bytes.len() {
+            return Err("truncated extension name".to_string());
+        }
+        let name = String::from_utf8(bytes[pos..pos + name_len].to_vec())
+            .map_err(|_| "invalid UTF-8 in extension name".to_string())?;
+        pos += name_len;
+
+        // Read extension value
+        if pos + 4 > bytes.len() {
+            return Err("truncated extension value length".to_string());
+        }
+        let value_len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+
+        if pos + value_len > bytes.len() {
+            return Err("truncated extension value".to_string());
+        }
+        let value = bytes[pos..pos + value_len].to_vec();
+        pos += value_len;
+
+        extensions.push((name, value));
+    }
+
+    Ok(extensions)
+}
+
+/// Parse CA key blob (ssh_string("ssh-ed25519") || ssh_string(ca_pub_32))
+fn parse_ca_key_blob(bytes: &[u8]) -> Result<[u8; 32], String> {
+    let mut pos = 0;
+
+    // Read key type
+    if pos + 4 > bytes.len() {
+        return Err("truncated key type length".to_string());
+    }
+    let key_type_len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+    pos += 4;
+
+    if pos + key_type_len > bytes.len() {
+        return Err("truncated key type".to_string());
+    }
+    let key_type = String::from_utf8(bytes[pos..pos + key_type_len].to_vec())
+        .map_err(|_| "invalid UTF-8 in key type".to_string())?;
+    pos += key_type_len;
+
+    if key_type != "ssh-ed25519" {
+        return Err(format!("wrong CA key type: {}", key_type));
+    }
+
+    // Read CA public key
+    if pos + 4 > bytes.len() {
+        return Err("truncated CA pubkey length".to_string());
+    }
+    let ca_pub_len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+    pos += 4;
+
+    if ca_pub_len != 32 {
+        return Err(format!("invalid CA pubkey length: {}", ca_pub_len));
+    }
+
+    if pos + 32 > bytes.len() {
+        return Err("truncated CA pubkey".to_string());
+    }
+    let mut ca_pubkey = [0u8; 32];
+    ca_pubkey.copy_from_slice(&bytes[pos..pos + 32]);
+
+    Ok(ca_pubkey)
+}
+
+/// Parse signature blob (ssh_string("ssh-ed25519") || ssh_string(sig_64))
+fn parse_sig_blob(bytes: &[u8]) -> Result<(String, Vec<u8>), String> {
+    let mut pos = 0;
+
+    // Read signature algorithm
+    if pos + 4 > bytes.len() {
+        return Err("truncated sig alg length".to_string());
+    }
+    let alg_len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+    pos += 4;
+
+    if pos + alg_len > bytes.len() {
+        return Err("truncated sig alg".to_string());
+    }
+    let sig_alg = String::from_utf8(bytes[pos..pos + alg_len].to_vec())
+        .map_err(|_| "invalid UTF-8 in sig alg".to_string())?;
+    pos += alg_len;
+
+    // Read signature bytes
+    if pos + 4 > bytes.len() {
+        return Err("truncated signature length".to_string());
+    }
+    let sig_len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+    pos += 4;
+
+    if pos + sig_len > bytes.len() {
+        return Err("truncated signature".to_string());
+    }
+    let signature = bytes[pos..pos + sig_len].to_vec();
+
+    Ok((sig_alg, signature))
 }
 
 /// Verify Ed25519 signature over data using public key
@@ -629,5 +783,183 @@ mod tests {
         assert!(parse_openssh_ed25519_cert("not-a-cert").is_err());
         assert!(parse_openssh_ed25519_cert("ssh-ed25519 AAAA").is_err());
         assert!(parse_openssh_ed25519_cert("").is_err());
+    }
+
+    // ---------------------------------------------------------------------
+    // LNX-3 Greptile fix #4: trusted CA pinning tests
+    // ---------------------------------------------------------------------
+
+    /// Build a genuine OpenSSH PROTOCOL.certkeys v01 certificate line signed
+    /// by a freshly generated CA, matching the Elixir NS mint layout
+    /// byte-for-byte.
+    fn mint_test_cert(
+        ca_priv: &ed25519_dalek::SigningKey,
+        user_pub: &[u8; 32],
+        principals: &[&str],
+    ) -> (String, [u8; 32]) {
+        use ed25519_dalek::Signer;
+
+        fn ssh_string(b: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(4 + b.len());
+            out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+            out.extend_from_slice(b);
+            out
+        }
+
+        let ca_pub: [u8; 32] = ca_priv.verifying_key().to_bytes();
+        let nonce = [0xABu8; 32];
+        let key_id = b"alice";
+        let valid_after: u64 = 1_700_000_000;
+        let valid_before: u64 = 1_700_000_600;
+
+        // principals_blob: each principal wrapped in ssh_string, concatenated
+        let mut principals_blob = Vec::new();
+        for p in principals {
+            principals_blob.extend_from_slice(&ssh_string(p.as_bytes()));
+        }
+
+        // extensions_blob: sorted names, each ssh_string(name) <> ssh_string(empty)
+        let mut extensions_blob = Vec::new();
+        for ext in ["permit-port-forwarding", "permit-pty", "permit-user-rc"] {
+            extensions_blob.extend_from_slice(&ssh_string(ext.as_bytes()));
+            extensions_blob.extend_from_slice(&ssh_string(&[]));
+        }
+
+        // ca_key_blob = ssh_string("ssh-ed25519") <> ssh_string(ca_pub)
+        let ca_key_blob = [ssh_string(b"ssh-ed25519"), ssh_string(&ca_pub)].concat();
+
+        let mut signed_body = Vec::new();
+        signed_body.extend_from_slice(&ssh_string(b"ssh-ed25519-cert-v01@openssh.com"));
+        signed_body.extend_from_slice(&ssh_string(&nonce));
+        signed_body.extend_from_slice(&ssh_string(user_pub));
+        signed_body.extend_from_slice(&12345u64.to_be_bytes()); // serial
+        signed_body.extend_from_slice(&1u32.to_be_bytes()); // SSH_CERT_TYPE_USER
+        signed_body.extend_from_slice(&ssh_string(key_id));
+        signed_body.extend_from_slice(&ssh_string(&principals_blob));
+        signed_body.extend_from_slice(&valid_after.to_be_bytes());
+        signed_body.extend_from_slice(&valid_before.to_be_bytes());
+        signed_body.extend_from_slice(&ssh_string(&[])); // critical options
+        signed_body.extend_from_slice(&ssh_string(&extensions_blob));
+        signed_body.extend_from_slice(&ssh_string(&[])); // reserved
+        signed_body.extend_from_slice(&ssh_string(&ca_key_blob));
+
+        let sig = ca_priv.sign(&signed_body);
+        let sig_blob = [
+            ssh_string(b"ssh-ed25519"),
+            ssh_string(sig.to_bytes().as_slice()),
+        ]
+        .concat();
+
+        let mut cert_blob = signed_body;
+        cert_blob.extend_from_slice(&ssh_string(&sig_blob));
+
+        use base64::{engine::general_purpose, Engine as _};
+        let cert_line = format!(
+            "ssh-ed25519-cert-v01@openssh.com {} ztlp-ssh-ca@example.ztlp",
+            general_purpose::STANDARD.encode(cert_blob)
+        );
+
+        (cert_line, ca_pub)
+    }
+
+    #[test]
+    fn test_verify_openssh_ed25519_cert_trusted_ca_accepts_genuine_cert() {
+        let ca_priv = ed25519_dalek::SigningKey::from_bytes(&[0x11u8; 32]);
+        let user_pub = [0x22u8; 32];
+        let (cert_line, ca_pub) = mint_test_cert(&ca_priv, &user_pub, &["alice", "ops"]);
+
+        let parsed =
+            verify_openssh_ed25519_cert(&cert_line, &ca_pub).expect("trusted CA must accept");
+        assert_eq!(parsed.ca_pubkey, ca_pub);
+        assert_eq!(parsed.pubkey, user_pub);
+        assert_eq!(
+            parsed.principals,
+            vec!["alice".to_string(), "ops".to_string()]
+        );
+        assert_eq!(parsed.key_id, "alice");
+        assert_eq!(parsed.serial, 12345);
+        assert_eq!(parsed.cert_type, 1);
+        assert_eq!(parsed.valid_after, 1_700_000_000);
+        assert_eq!(parsed.valid_before, 1_700_000_600);
+
+        // Plain parse also accepts a genuine cert (signature verifies).
+        assert!(parse_openssh_ed25519_cert(&cert_line).is_ok());
+    }
+
+    #[test]
+    fn test_verify_openssh_ed25519_cert_wrong_ca_is_rejected() {
+        let ca_priv = ed25519_dalek::SigningKey::from_bytes(&[0x11u8; 32]);
+        let user_pub = [0x22u8; 32];
+        let (cert_line, _ca_pub) = mint_test_cert(&ca_priv, &user_pub, &["alice"]);
+
+        // A DIFFERENT but well-formed CA key must be rejected (fail-closed).
+        let wrong_ca = ed25519_dalek::SigningKey::from_bytes(&[0x33u8; 32]);
+        let wrong_ca_pub: [u8; 32] = wrong_ca.verifying_key().to_bytes();
+        let err = verify_openssh_ed25519_cert(&cert_line, &wrong_ca_pub)
+            .expect_err("wrong CA must be rejected");
+        assert!(err.contains("does not match trusted CA"), "got: {}", err);
+    }
+
+    #[test]
+    fn test_verify_openssh_ed25519_cert_rejects_tampered_body() {
+        let ca_priv = ed25519_dalek::SigningKey::from_bytes(&[0x11u8; 32]);
+        let user_pub = [0x22u8; 32];
+        let (cert_line, ca_pub) = mint_test_cert(&ca_priv, &user_pub, &["alice"]);
+
+        // Flip a bit in the base64 payload -> signature must fail to verify.
+        let parts: Vec<&str> = cert_line.split_whitespace().collect();
+        use base64::{engine::general_purpose, Engine as _};
+        let mut blob = general_purpose::STANDARD
+            .decode(parts[1])
+            .expect("valid base64");
+        let mid = blob.len() / 2;
+        blob[mid] ^= 0x01;
+        let tampered = format!(
+            "ssh-ed25519-cert-v01@openssh.com {} comment",
+            general_purpose::STANDARD.encode(blob)
+        );
+
+        assert!(parse_openssh_ed25519_cert(&tampered).is_err());
+        assert!(verify_openssh_ed25519_cert(&tampered, &ca_pub).is_err());
+    }
+
+    #[test]
+    fn test_verify_openssh_ed25519_cert_rejects_empty_signature() {
+        // A cert whose signature field is an empty ssh_string must be rejected
+        // cleanly (no panic) by both entry points.
+        let ca_priv = ed25519_dalek::SigningKey::from_bytes(&[0x11u8; 32]);
+        let user_pub = [0x22u8; 32];
+        let (cert_line, ca_pub) = mint_test_cert(&ca_priv, &user_pub, &["alice"]);
+
+        use base64::{engine::general_purpose, Engine as _};
+        let parts: Vec<&str> = cert_line.split_whitespace().collect();
+        let mut blob = general_purpose::STANDARD
+            .decode(parts[1])
+            .expect("valid base64");
+        // Truncate: drop the trailing signature ssh_string and replace with
+        // empty. The last field is ssh_string(sig_blob) with sig_blob = 83
+        // bytes, so the outer string is 4 + 83 = 87 bytes from the end.
+        blob.truncate(blob.len() - 87);
+        blob.extend_from_slice(&0u32.to_be_bytes()); // empty sig string
+        let truncated = format!(
+            "ssh-ed25519-cert-v01@openssh.com {} comment",
+            general_purpose::STANDARD.encode(blob)
+        );
+
+        assert!(parse_openssh_ed25519_cert(&truncated).is_err());
+        assert!(verify_openssh_ed25519_cert(&truncated, &ca_pub).is_err());
+    }
+
+    #[test]
+    fn test_parsed_struct_fields_are_exposed() {
+        // Ensure the parsed struct is usable by callers (field access smoke test).
+        let ca_priv = ed25519_dalek::SigningKey::from_bytes(&[0x44u8; 32]);
+        let user_pub = [0x55u8; 32];
+        let (cert_line, ca_pub) = mint_test_cert(&ca_priv, &user_pub, &["svc"]);
+        let parsed: ParsedOpenSshEd25519Cert =
+            parse_openssh_ed25519_cert(&cert_line).expect("genuine cert must parse");
+        assert_eq!(parsed.nonce, [0xABu8; 32]);
+        assert_eq!(parsed.ca_pubkey, ca_pub);
+        assert_eq!(parsed.signature.len(), 64);
     }
 }

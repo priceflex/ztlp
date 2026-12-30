@@ -10,29 +10,36 @@ defmodule ZtlpNs.SshCa do
 
   ## OpenSSH Certificate Format
 
-  Certificates use `ssh-ed25519-cert-v01@openssh.com` key type with this binary structure:
-  - string "ssh-ed25519-cert-v01@openssh.com"
-  - 32-byte nonce (crypto-random, ensures unique certificates)
-  - 32-byte user public key (ed25519)
-  - u64 serial (unique certificate identifier)
-  - u32 cert_type (1 = user certificate)
-  - string key_id (typically username)
-  - string principals (encoded list of authorized usernames)
-  - u64 valid_after (unix timestamp)
-  - u64 valid_before (unix timestamp)
-  - string critical_options (empty)
-  - string extensions (permit-pty, permit-user-rc, permit-port-forwarding)
-  - string reserved (must be empty)
-  - string "ssh-ed25519" (CA key type)
-  - 32-byte CA public key
-  - 64-byte Ed25519 signature over all preceding bytes
+  Certificates use `ssh-ed25519-cert-v01@openssh.com` key type and follow the
+  exact OpenSSH `PROTOCOL.certkeys` v01 binary layout (all integers big-endian,
+  all variable-length fields are `ssh_string` = u32 length + bytes):
+
+  - `ssh_string("ssh-ed25519-cert-v01@openssh.com")` — cert key type
+  - `ssh_string(nonce_32)` — 32-byte nonce (crypto-random, unique certs)
+  - `ssh_string(user_pub_32)` — 32-byte user public key (ed25519)
+  - `<<serial::64-big>>` — unique certificate identifier
+  - `<<1::32-big>>` — cert type (SSH_CERT_TYPE_USER)
+  - `ssh_string(key_id)` — key identifier (typically username)
+  - `ssh_string(principals_blob)` — principals_blob is each principal wrapped
+    in its own `ssh_string`, concatenated (list-of-strings encoding)
+  - `<<valid_after::64-big>>` and `<<valid_before::64-big>>` — unix timestamps
+  - `ssh_string(<<>>)` — critical_options (empty)
+  - `ssh_string(extensions_blob)` — each extension is `ssh_string(ext_name) <>
+    ssh_string(<<>>)`; names sorted lexicographically: "permit-port-forwarding",
+    "permit-pty", "permit-user-rc"
+  - `ssh_string(<<>>)` — reserved (must be empty)
+  - `ssh_string(ca_key_blob)` — ca_key_blob is `ssh_string("ssh-ed25519") <>
+    ssh_string(ca_pub_32)`
+  - `ssh_string(sig_blob)` — sig_blob is `ssh_string("ssh-ed25519") <>
+    ssh_string(sig_64)`; sig_64 is the Ed25519 signature over every byte
+    above (the "signed body")
   """
 
   @ed25519_cert_type "ssh-ed25519-cert-v01@openssh.com"
   @ed25519_key_type "ssh-ed25519"
   @user_cert_type 1
 
-  @default_extensions ["permit-pty", "permit-user-rc", "permit-port-forwarding"]
+  @default_extensions ["permit-port-forwarding", "permit-pty", "permit-user-rc"]
 
   @min_ttl_secs 60
   @max_ttl_secs 900
@@ -56,11 +63,15 @@ defmodule ZtlpNs.SshCa do
   @doc """
   Format a CA public key for use in TrustedUserCAKeys file.
 
-  Returns `"ssh-ed25519 <base64> ztlp-ssh-ca@<zone>"`.
+  Returns `"ssh-ed25519 <base64> ztlp-ssh-ca@<zone>"` where `<base64>` is the
+  standard OpenSSH authorized-key encoding: the base64 of the wire blob
+  `ssh_string("ssh-ed25519") <> ssh_string(ca_pubkey_32)` (u32 length prefixes
+  included), exactly as `ssh-keygen -t ed25519` prints public keys.
   """
   @spec format_ca_pubkey(binary(), String.t()) :: String.t()
   def format_ca_pubkey(ca_pubkey_32, zone) when byte_size(ca_pubkey_32) == 32 do
-    b64 = Base.encode64(ca_pubkey_32)
+    blob = ssh_string(@ed25519_key_type) <> ssh_string(ca_pubkey_32)
+    b64 = Base.encode64(blob)
     "#{@ed25519_key_type} #{b64} ztlp-ssh-ca@#{zone}"
   end
 
@@ -115,7 +126,8 @@ defmodule ZtlpNs.SshCa do
         valid_before = now + ttl_secs
 
         try do
-          # Build certificate body (everything except signature)
+          # Build the signed body: exact OpenSSH PROTOCOL.certkeys v01
+          # layout, everything except the trailing signature string.
           body =
             build_cert_body(
               ca_pubkey_32,
@@ -130,8 +142,10 @@ defmodule ZtlpNs.SshCa do
           # Sign the body with Ed25519 using ZtlpNs.Crypto
           signature = ZtlpNs.Crypto.sign(body, ca_privkey_32)
 
-          # Append signature to body
-          cert_blob = body <> encode_string(signature)
+          # Append the signature as ssh_string(sig_blob) where
+          # sig_blob = ssh_string("ssh-ed25519") <> ssh_string(sig_64)
+          sig_blob = ssh_string(@ed25519_key_type) <> ssh_string(signature)
+          cert_blob = body <> ssh_string(sig_blob)
 
           # Encode as OpenSSH cert line
           cert_b64 = Base.encode64(cert_blob)
@@ -188,17 +202,17 @@ defmodule ZtlpNs.SshCa do
       pubkey = req.client_ed25519_pubkey
 
       principals_encoded =
-        Enum.map(principals, fn p -> encode_u16(byte_size(p)) <> p end)
+        Enum.map(principals, fn p -> <<byte_size(p)::16-big, p::binary>> end)
         |> IO.iodata_to_binary()
 
       wire =
         <<@ssh_cert_request_opcode>> <>
-          encode_u16(byte_size(zone_bytes)) <>
+          <<byte_size(zone_bytes)::16-big>> <>
           zone_bytes <>
-          encode_u16(byte_size(user_bytes)) <>
+          <<byte_size(user_bytes)::16-big>> <>
           user_bytes <>
           <<req.ttl_secs::64-big>> <>
-          encode_u16(length(principals)) <>
+          <<length(principals)::16-big>> <>
           principals_encoded <>
           pubkey
 
@@ -211,16 +225,12 @@ defmodule ZtlpNs.SshCa do
   """
   @spec decode_request(binary()) :: {:ok, map()} | {:error, String.t()}
   def decode_request(<<@ssh_cert_request_opcode, rest::binary>>) do
-    try do
-      {zone, rest} = decode_u16_string(rest)
-      {username, rest} = decode_u16_string(rest)
-      <<ttl_secs::64-big, rest::binary>> = rest
-
-      {n_principals, rest} = decode_u16(rest)
-      {principals, rest} = decode_principals(rest, n_principals)
-
-      <<pubkey::binary-32>> = rest
-
+    with {:ok, zone, rest} <- decode_u16_string(rest),
+         {:ok, username, rest} <- decode_u16_string(rest),
+         {:ok, ttl_secs, rest} <- decode_u64(rest),
+         {:ok, n_principals, rest} <- decode_u16(rest),
+         {:ok, principals, rest} <- decode_principals(rest, n_principals),
+         <<pubkey::binary-32>> <- rest do
       {:ok,
        %{
          zone: zone,
@@ -229,7 +239,7 @@ defmodule ZtlpNs.SshCa do
          principals: principals,
          client_ed25519_pubkey: pubkey
        }}
-    rescue
+    else
       _ -> {:error, "malformed request packet"}
     end
   end
@@ -270,24 +280,18 @@ defmodule ZtlpNs.SshCa do
   """
   @spec decode_response(binary()) :: {:ok, map()} | {:error, String.t()}
   def decode_response(<<@ssh_cert_response_opcode, rest::binary>>) do
-    try do
-      <<serial::64-big, valid_after::64-big, valid_before::64-big, cert_len::32-big,
-        rest::binary>> = rest
-
-      if byte_size(rest) < cert_len do
-        {:error, "truncated cert_line"}
-      else
-        <<cert_line::binary-size(cert_len), _::binary>> = rest
-
-        {:ok,
-         %{
-           cert_line: cert_line,
-           serial: serial,
-           valid_after: valid_after,
-           valid_before: valid_before
-         }}
-      end
-    rescue
+    with <<serial::64-big, valid_after::64-big, valid_before::64-big, cert_len::32-big,
+           cert_rest::binary>> <- rest,
+         true <- byte_size(cert_rest) >= cert_len,
+         <<cert_line::binary-size(cert_len), _::binary>> <- cert_rest do
+      {:ok,
+       %{
+         cert_line: cert_line,
+         serial: serial,
+         valid_after: valid_after,
+         valid_before: valid_before
+       }}
+    else
       _ -> {:error, "malformed response packet"}
     end
   end
@@ -329,6 +333,9 @@ defmodule ZtlpNs.SshCa do
     end
   end
 
+  # ssh_string(b) per OpenSSH wire format: u32 big-endian length + bytes.
+  defp ssh_string(b) when is_binary(b), do: <<byte_size(b)::32-big, b::binary>>
+
   defp build_cert_body(
          ca_pubkey_32,
          user_pubkey_32,
@@ -340,63 +347,52 @@ defmodule ZtlpNs.SshCa do
        ) do
     nonce = :crypto.strong_rand_bytes(32)
 
-    # Principals are encoded as a length-prefixed list inside a string
-    principals_blob = encode_principals_list(principals)
+    # principals_blob: each principal wrapped in its own ssh_string,
+    # concatenated (the OpenSSH "list of strings" encoding).
+    principals_blob =
+      Enum.map_join(principals, fn p -> ssh_string(p) end)
 
-    # Standard extensions (permit-pty, permit-user-rc, permit-port-forwarding)
-    extensions_blob = encode_principals_list(@default_extensions)
+    # extensions_blob: each extension is ssh_string(ext_name) <>
+    # ssh_string(<<>>), names sorted lexicographically.
+    extensions_blob =
+      @default_extensions
+      |> Enum.sort()
+      |> Enum.map_join(fn ext -> ssh_string(ext) <> ssh_string(<<>>) end)
+
+    # ca_key_blob: ssh_string("ssh-ed25519") <> ssh_string(ca_pub_32)
+    ca_key_blob = ssh_string(@ed25519_key_type) <> ssh_string(ca_pubkey_32)
 
     <<
-      encode_string(@ed25519_cert_type)::binary,
-      nonce::binary-32,
-      user_pubkey_32::binary-32,
+      ssh_string(@ed25519_cert_type)::binary,
+      ssh_string(nonce)::binary,
+      ssh_string(user_pubkey_32)::binary,
       <<serial::64-big>>,
       <<@user_cert_type::32-big>>,
-      encode_string(key_id)::binary,
-      encode_string(principals_blob)::binary,
+      ssh_string(key_id)::binary,
+      ssh_string(principals_blob)::binary,
       <<valid_after::64-big>>,
       <<valid_before::64-big>>,
       # critical_options (empty)
-      encode_string("")::binary,
+      ssh_string(<<>>)::binary,
       # extensions
-      encode_string(extensions_blob)::binary,
+      ssh_string(extensions_blob)::binary,
       # reserved (must be empty)
-      encode_string("")::binary,
-      encode_string(@ed25519_key_type)::binary,
-      ca_pubkey_32::binary-32
+      ssh_string(<<>>)::binary,
+      # CA key blob
+      ssh_string(ca_key_blob)::binary
     >>
   end
 
-  defp verify_signature(cert_blob, parsed) do
-    # Parse the cert blob to extract the signature and the body it signs
-    # The signature is the last length-prefixed string in the blob
-    {signature, body_to_verify} = extract_signature_and_body(cert_blob)
-
+  defp verify_signature(_cert_blob, parsed) do
+    # parse_cert_blob/1 already validated the signature algorithm and
+    # length and hands back the exact signed body; verify Ed25519 over it.
     try do
-      case ZtlpNs.Crypto.verify(body_to_verify, signature, parsed.ca_pubkey) do
+      case ZtlpNs.Crypto.verify(parsed.signed_body, parsed.signature, parsed.ca_pubkey) do
         true -> :ok
         false -> {:error, :signature_verification_failed}
       end
     rescue
       _ -> {:error, :crypto_verification_error}
-    end
-  end
-
-  defp extract_signature_and_body(cert_blob) do
-    # The signature is encoded as: u32 len || sig bytes (64 bytes for ed25519)
-    # We need to find the last string in the blob
-    blob_size = byte_size(cert_blob)
-
-    # Read the last u32 length prefix (at position blob_size - 4 - 64)
-    sig_offset = blob_size - 4 - 64
-    <<_::binary-size(sig_offset), sig_len::32-big, signature::binary-64>> = cert_blob
-
-    if sig_len == 64 do
-      # Body is everything before the signature string (including its length prefix)
-      body = binary_part(cert_blob, 0, sig_offset)
-      {signature, body}
-    else
-      raise "unexpected signature length: #{sig_len}"
     end
   end
 
@@ -428,119 +424,176 @@ defmodule ZtlpNs.SshCa do
     end
   end
 
-  defp parse_cert_blob(<<rest::binary>>) do
-    try do
-      {key_type, rest} = decode_string(rest)
-      :ok = ensure_key_type(key_type)
+  # Parse an OpenSSH PROTOCOL.certkeys v01 cert blob. Returns the parsed
+  # fields INCLUDING `signed_body` (the exact bytes the signature covers).
+  #
+  # Never raises on malformed input: every failure mode returns an
+  # `{:error, reason}` tuple (see the {:error, ...} contracts below).
+  defp parse_cert_blob(cert_blob) when is_binary(cert_blob) do
+    with {:ok, key_type, rest} <- decode_string(cert_blob),
+         :ok <- ensure_key_type(key_type, @ed25519_cert_type),
+         {:ok, nonce, rest} <- decode_string(rest),
+         :ok <- ensure_exact_size(nonce, 32, "nonce"),
+         {:ok, user_pub, rest} <- decode_string(rest),
+         :ok <- ensure_exact_size(user_pub, 32, "user_pubkey"),
+         {:ok, serial, rest} <- decode_u64(rest),
+         {:ok, cert_type, rest} <- decode_u32(rest),
+         {:ok, key_id, rest} <- decode_string(rest),
+         {:ok, principals_blob, rest} <- decode_string(rest),
+         {:ok, principals} <- decode_principals_list(principals_blob),
+         {:ok, valid_after, rest} <- decode_u64(rest),
+         {:ok, valid_before, rest} <- decode_u64(rest),
+         {:ok, _critical_opts, rest} <- decode_string(rest),
+         {:ok, extensions, rest} <- decode_string(rest),
+         {:ok, reserved, rest} <- decode_string(rest),
+         :ok <- ensure_empty(reserved, "reserved"),
+         {:ok, ca_key_blob, rest} <- decode_string(rest),
+         {:ok, ca_pubkey} <- parse_ca_key_blob(ca_key_blob),
+         {:ok, signed_body, sig_blob} <- split_signature(cert_blob, rest) do
+      case parse_sig_blob(sig_blob) do
+        {:ok, sig_alg, sig_64} ->
+          with :ok <- validate_signature(sig_alg, sig_64) do
+            {:ok,
+             %{
+               nonce: nonce,
+               pubkey: user_pub,
+               serial: serial,
+               cert_type: cert_type,
+               key_id: key_id,
+               principals: principals,
+               valid_after: valid_after,
+               valid_before: valid_before,
+               critical_opts: <<>>,
+               extensions: extensions,
+               ca_pubkey: ca_pubkey,
+               signature: sig_64,
+               signed_body: signed_body
+             }}
+          end
 
-      <<nonce::binary-32, rest::binary>> = rest
-      <<pubkey::binary-32, rest::binary>> = rest
-
-      <<serial::64-big, rest::binary>> = rest
-      <<cert_type::32-big, rest::binary>> = rest
-
-      {key_id, rest} = decode_string(rest)
-      {principals_blob, rest} = decode_string(rest)
-      principals = decode_principals_list(principals_blob)
-
-      <<valid_after::64-big, valid_before::64-big, rest::binary>> = rest
-
-      {critical_opts, rest} = decode_string(rest)
-      {extensions, rest} = decode_string(rest)
-      {reserved, rest} = decode_string(rest)
-      :ok = ensure_empty(reserved, "reserved")
-
-      {sig_key_type, rest} = decode_string(rest)
-      :ok = ensure_key_type(sig_key_type, @ed25519_key_type)
-
-      <<ca_pubkey::binary-32, rest::binary>> = rest
-
-      # Signature is a length-prefixed string per OpenSSH wire format
-      {signature, rest} = decode_string(rest)
-      :ok = ensure_empty(rest, "trailing data")
-
-      {:ok,
-       %{
-         nonce: nonce,
-         pubkey: pubkey,
-         serial: serial,
-         cert_type: cert_type,
-         key_id: key_id,
-         principals: principals,
-         valid_after: valid_after,
-         valid_before: valid_before,
-         critical_opts: critical_opts,
-         extensions: extensions,
-         ca_pubkey: ca_pubkey,
-         signature: signature
-       }}
-    rescue
-      e -> {:error, {:parse_error, inspect(e)}}
+        # An empty or malformed sig_blob is an invalid signature, not a
+        # truncation — the cert simply is not signed with ed25519/64 bytes.
+        {:error, _} ->
+          {:error, :invalid_signature}
+      end
     end
   end
 
-  defp ensure_key_type(key_type, expected \\ @ed25519_cert_type) do
+  defp parse_cert_blob(_), do: {:error, :invalid_cert_blob}
+
+  # The signed body is everything before the trailing signature string;
+  # `rest` (after the CA key blob) must be exactly that one string — no
+  # trailing bytes allowed. Returns {:ok, signed_body, sig_blob} where
+  # signed_body = cert_blob minus the trailing signature string.
+  defp split_signature(_cert_blob, <<>>), do: {:error, :missing_signature}
+
+  defp split_signature(cert_blob, sig_rest) do
+    case decode_string(sig_rest) do
+      {:ok, sig_blob, <<>>} ->
+        # The signature string is the final field: strip it (length prefix
+        # + contents) to recover the exact signed body.
+        {:ok, binary_part(cert_blob, 0, byte_size(cert_blob) - byte_size(sig_rest)), sig_blob}
+
+      {:ok, _sig_blob, _trailing} ->
+        {:error, :trailing_data}
+
+      error ->
+        error
+    end
+  end
+
+  defp parse_ca_key_blob(ca_key_blob) do
+    with {:ok, key_type, rest} <- decode_string(ca_key_blob),
+         :ok <- ensure_key_type(key_type, @ed25519_key_type),
+         {:ok, ca_pub, rest} <- decode_string(rest),
+         :ok <- ensure_exact_size(ca_pub, 32, "ca_pubkey"),
+         :ok <- ensure_empty(rest, "ca_key_blob") do
+      {:ok, ca_pub}
+    end
+  end
+
+  defp parse_sig_blob(sig_blob) do
+    with {:ok, sig_alg, rest} <- decode_string(sig_blob),
+         {:ok, sig_64, rest} <- decode_string(rest),
+         :ok <- ensure_empty(rest, "sig_blob") do
+      {:ok, sig_alg, sig_64}
+    end
+  end
+
+  # Signature validation happens INSIDE the parse, before any verification
+  # is attempted, and returns {:error, ...} tuples — never raises.
+  defp validate_signature("ssh-ed25519", sig) when byte_size(sig) == 64, do: :ok
+  defp validate_signature(_sig_alg, _sig), do: {:error, :invalid_signature}
+
+  defp ensure_key_type(key_type, expected) when is_binary(key_type) do
     if key_type == expected do
       :ok
     else
-      {:error, {:wrong_key_type, key_type, expected}}
+      {:error, {:wrong_key_type, key_type}}
     end
   end
+
+  defp ensure_exact_size(bin, size, _field_name) when byte_size(bin) == size, do: :ok
+
+  defp ensure_exact_size(_bin, _size, field_name),
+    do: {:error, {:invalid_field_size, field_name}}
 
   defp ensure_empty("", _field_name), do: :ok
   defp ensure_empty(_, field_name), do: {:error, {:non_empty_field, field_name}}
 
-  defp encode_string(str) when is_binary(str) do
-    <<byte_size(str)::32-big, str::binary>>
-  end
-
-  defp decode_string(<<len::32-big, rest::binary>>) do
-    if byte_size(rest) < len do
-      raise "truncated string"
-    end
-
+  # Decode one ssh_string; {:error, :truncated_string} when the declared
+  # length runs past the end of the buffer (no raise).
+  defp decode_string(<<len::32-big, rest::binary>>) when byte_size(rest) >= len do
     <<str::binary-size(len), remaining::binary>> = rest
-    {str, remaining}
+    {:ok, str, remaining}
   end
 
-  defp encode_u16(n) when n <= 0xFFFF, do: <<n::16-big>>
-  defp encode_u16(_), do: raise("u16 overflow")
+  defp decode_string(<<_len::32-big, _rest::binary>>), do: {:error, :truncated_string}
+  defp decode_string(_), do: {:error, :truncated_string}
 
-  defp decode_u16(<<n::16-big, rest::binary>>), do: {n, rest}
+  defp decode_u32(<<n::32-big, rest::binary>>), do: {:ok, n, rest}
+  defp decode_u32(_), do: {:error, :truncated_u32}
 
-  defp decode_u16_string(<<len::16-big, rest::binary>>) do
-    if byte_size(rest) < len do
-      raise "truncated string"
-    end
+  defp decode_u64(<<n::64-big, rest::binary>>), do: {:ok, n, rest}
+  defp decode_u64(_), do: {:error, :truncated_u64}
 
+  defp decode_u16(<<n::16-big, rest::binary>>), do: {:ok, n, rest}
+  defp decode_u16(_), do: {:error, :truncated_u16}
+
+  defp decode_u16_string(<<len::16-big, rest::binary>>) when byte_size(rest) >= len do
     <<str::binary-size(len), remaining::binary>> = rest
-    {str, remaining}
+    {:ok, str, remaining}
   end
 
-  defp encode_principals_list(principals) when is_list(principals) do
-    Enum.map(principals, fn p -> encode_string(p) end) |> IO.iodata_to_binary()
-  end
+  defp decode_u16_string(<<_len::16-big, _rest::binary>>), do: {:error, :truncated_string}
+  defp decode_u16_string(_), do: {:error, :truncated_string}
 
-  defp decode_principals(rest, 0), do: {[], rest}
+  defp decode_principals(rest, 0), do: {:ok, [], rest}
 
   defp decode_principals(rest, n) do
-    {len, rest} = decode_u16(rest)
-    <<principal::binary-size(len), remaining::binary>> = rest
-    {principals, rest} = decode_principals(remaining, n - 1)
-    {[principal | principals], rest}
+    with {:ok, len, rest} <- decode_u16(rest),
+         <<principal::binary-size(len), rest::binary>> <- rest do
+      case decode_principals(rest, n - 1) do
+        {:ok, principals, rest2} -> {:ok, [principal | principals], rest2}
+        error -> error
+      end
+    else
+      _ -> {:error, :truncated_principal}
+    end
   end
 
-  defp decode_principals_list(blob) do
-    decode_principals_loop(blob, [])
+  # principals/extensions list-of-strings decoder: walk u32-length-prefixed
+  # strings until the blob is exhausted; bail cleanly on truncation.
+  defp decode_principals_list(<<>>), do: {:ok, []}
+
+  defp decode_principals_list(<<len::32-big, rest::binary>>) when byte_size(rest) >= len do
+    <<item::binary-size(len), remaining::binary>> = rest
+
+    case decode_principals_list(remaining) do
+      {:ok, items} -> {:ok, [item | items]}
+      error -> error
+    end
   end
 
-  defp decode_principals_loop(<<>>, acc), do: Enum.reverse(acc)
-
-  defp decode_principals_loop(rest, acc) do
-    {len, rest} = decode_u32(rest)
-    <<principal::binary-size(len), remaining::binary>> = rest
-    decode_principals_loop(remaining, [principal | acc])
-  end
-
-  defp decode_u32(<<n::32-big, rest::binary>>), do: {n, rest}
+  defp decode_principals_list(_), do: {:error, :truncated_list}
 end

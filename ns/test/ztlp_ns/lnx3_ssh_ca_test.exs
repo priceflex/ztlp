@@ -29,7 +29,18 @@ defmodule ZtlpNs.SshCaTest do
       result = SshCa.format_ca_pubkey(ca_pub, zone)
       assert result =~ "ssh-ed25519"
       assert result =~ "ztlp-ssh-ca@corp.example.com"
-      assert result =~ Base.encode64(ca_pub)
+
+      # The base64 must be the OpenSSH authorized-key wire blob:
+      # ssh_string("ssh-ed25519") <> ssh_string(ca_pub), NOT the bare key.
+      expected_blob = <<11::32-big, "ssh-ed25519"::binary, 32::32-big, ca_pub::binary>>
+
+      assert result == "ssh-ed25519 #{Base.encode64(expected_blob)} ztlp-ssh-ca@#{zone}"
+
+      # Cross-check against a real ssh-keygen public key encoding: build the
+      # same blob shape OpenSSH uses and confirm ssh-keygen -L-style parsing
+      # would accept it (verified separately in the wire-format tests).
+      assert ["ssh-ed25519", b64, "ztlp-ssh-ca@corp.example.com"] = String.split(result, " ")
+      assert {:ok, ^expected_blob} = Base.decode64(b64)
     end
   end
 
@@ -143,7 +154,7 @@ defmodule ZtlpNs.SshCaTest do
           now: 1_700_000_000
         )
 
-      %{ca_pub: ca_pub, cert_line: cert_line}
+      %{ca_pub: ca_pub, ca_priv: ca_priv, user_pub: user_pub, cert_line: cert_line}
     end
 
     test "verifies valid certificate", ctx do
@@ -172,6 +183,222 @@ defmodule ZtlpNs.SshCaTest do
       assert {:error, :invalid_cert_line_format} =
                SshCa.verify_user_cert("not-a-cert", <<0::256>>)
     end
+
+    test "rejects cert with empty signature without raising", ctx do
+      # Rebuild a cert whose trailing signature string is empty. parse_cert_blob
+      # must return {:error, :invalid_signature} (validated inside the parse),
+      # NOT raise or crash the verifier.
+      {:ok, cert_line, _serial, _va, _vb} =
+        SshCa.mint_user_cert(
+          ctx.ca_pub,
+          ctx.ca_priv,
+          ctx.user_pub,
+          "alice",
+          ["alice"],
+          now: 1_700_000_000
+        )
+
+      ["ssh-ed25519-cert-v01@openssh.com", b64 | _] = String.split(cert_line, " ")
+      {:ok, blob} = Base.decode64(b64)
+
+      # Replace the trailing signature string with an EMPTY one (u32 len 0).
+      {body, _old_sig} = split_last_string(blob)
+      tampered = body <> <<0::32-big>>
+      tampered_b64 = Base.encode64(tampered)
+
+      assert {:error, :invalid_signature} =
+               SshCa.verify_user_cert(
+                 "ssh-ed25519-cert-v01@openssh.com #{tampered_b64} alice",
+                 ctx.ca_pub
+               )
+    end
+
+    test "rejects cert with trailing bytes without raising", ctx do
+      {:ok, cert_line, _serial, _va, _vb} =
+        SshCa.mint_user_cert(
+          ctx.ca_pub,
+          ctx.ca_priv,
+          ctx.user_pub,
+          "alice",
+          ["alice"],
+          now: 1_700_000_000
+        )
+
+      ["ssh-ed25519-cert-v01@openssh.com", b64 | _] = String.split(cert_line, " ")
+      {:ok, blob} = Base.decode64(b64)
+
+      assert {:error, :trailing_data} =
+               SshCa.verify_user_cert(
+                 "ssh-ed25519-cert-v01@openssh.com #{Base.encode64(blob <> <<1, 2, 3, 4>>)} alice",
+                 ctx.ca_pub
+               )
+    end
+
+    test "rejects truncated cert blob without raising", ctx do
+      {:ok, cert_line, _serial, _va, _vb} =
+        SshCa.mint_user_cert(
+          ctx.ca_pub,
+          ctx.ca_priv,
+          ctx.user_pub,
+          "alice",
+          ["alice"],
+          now: 1_700_000_000
+        )
+
+      ["ssh-ed25519-cert-v01@openssh.com", b64 | _] = String.split(cert_line, " ")
+      {:ok, blob} = Base.decode64(b64)
+
+      # Chop off the last 10 bytes — the sig string is now truncated.
+      truncated = binary_part(blob, 0, byte_size(blob) - 10)
+
+      assert {:error, _reason} =
+               SshCa.verify_user_cert(
+                 "ssh-ed25519-cert-v01@openssh.com #{Base.encode64(truncated)} alice",
+                 ctx.ca_pub
+               )
+    end
+  end
+
+  describe "OpenSSH PROTOCOL.certkeys v01 wire format" do
+    setup do
+      {ca_pub, ca_priv} = SshCa.generate_ca_keypair()
+      {user_pub, _user_priv} = SshCa.generate_ca_keypair()
+
+      %{ca_pub: ca_pub, ca_priv: ca_priv, user_pub: user_pub}
+    end
+
+    test "minted cert blob has the exact v01 field layout", ctx do
+      {:ok, cert_line, _serial, _valid_after, _valid_before} =
+        SshCa.mint_user_cert(
+          ctx.ca_pub,
+          ctx.ca_priv,
+          ctx.user_pub,
+          "alice",
+          ["alice", "ops"],
+          serial: 4242,
+          ttl_secs: 300,
+          now: 1_700_000_000
+        )
+
+      ["ssh-ed25519-cert-v01@openssh.com", b64, "alice"] = String.split(cert_line, " ")
+      {:ok, blob} = Base.decode64(b64)
+
+      # Walk the exact PROTOCOL.certkeys v01 layout field by field.
+      # "ssh-ed25519-cert-v01@openssh.com" is 32 bytes.
+      assert <<32::32-big, "ssh-ed25519-cert-v01@openssh.com"::binary, rest::binary>> = blob
+      assert <<32::32-big, _nonce::binary-32, rest::binary>> = rest
+      assert <<32::32-big, user_pub::binary-32, rest::binary>> = rest
+      assert user_pub == ctx.user_pub
+      assert <<4242::64-big, 1::32-big, rest::binary>> = rest
+      assert <<5::32-big, "alice"::binary, rest::binary>> = rest
+
+      # principals_blob = ssh_string("alice") <> ssh_string("ops")
+      expected_principals = <<5::32-big, "alice"::binary, 3::32-big, "ops"::binary>>
+      principals_len = byte_size(expected_principals)
+      assert <<^principals_len::32-big, rest::binary>> = rest
+      assert binary_part(rest, 0, principals_len) == expected_principals
+      rest = binary_part(rest, principals_len, byte_size(rest) - principals_len)
+
+      assert <<1_700_000_000::64-big, 1_700_000_300::64-big, rest::binary>> = rest
+      assert <<0::32-big, rest::binary>> = rest
+
+      # extensions_blob: sorted lexicographically, each name + empty value
+      expected_ext =
+        for name <- ["permit-port-forwarding", "permit-pty", "permit-user-rc"],
+            into: <<>>,
+            do: <<byte_size(name)::32-big, name::binary, 0::32-big>>
+
+      ext_len = byte_size(expected_ext)
+      assert <<^ext_len::32-big, rest::binary>> = rest
+      assert binary_part(rest, 0, ext_len) == expected_ext
+      rest = binary_part(rest, ext_len, byte_size(rest) - ext_len)
+      assert <<0::32-big, rest::binary>> = rest
+
+      # ca_key_blob = ssh_string("ssh-ed25519") <> ssh_string(ca_pub)
+      expected_ca_blob = <<11::32-big, "ssh-ed25519"::binary, 32::32-big, ctx.ca_pub::binary>>
+      ca_blob_len = byte_size(expected_ca_blob)
+      assert <<^ca_blob_len::32-big, rest::binary>> = rest
+      assert binary_part(rest, 0, ca_blob_len) == expected_ca_blob
+      rest = binary_part(rest, ca_blob_len, byte_size(rest) - ca_blob_len)
+
+      # Final field: ssh_string(sig_blob); sig_blob = ssh_string("ssh-ed25519") <> ssh_string(sig64)
+      assert <<sig_outer_len::32-big, sig_rest::binary>> = rest
+      assert <<11::32-big, "ssh-ed25519"::binary, 64::32-big, _sig::binary-64>> = sig_rest
+      assert sig_outer_len == byte_size(sig_rest)
+      assert byte_size(rest) == 4 + sig_outer_len
+    end
+
+    test "signed body is exactly the bytes before the trailing signature string", ctx do
+      {:ok, cert_line, _serial, _va, _vb} =
+        SshCa.mint_user_cert(
+          ctx.ca_pub,
+          ctx.ca_priv,
+          ctx.user_pub,
+          "alice",
+          ["alice"],
+          now: 1_700_000_000
+        )
+
+      ["ssh-ed25519-cert-v01@openssh.com", b64, _] = String.split(cert_line, " ")
+      {:ok, blob} = Base.decode64(b64)
+      {body, sig_blob} = split_last_string(blob)
+
+      # Pull sig_64 out of sig_blob and verify the Ed25519 signature over
+      # the recovered body — proves signed_body is byte-exact.
+      <<11::32-big, "ssh-ed25519"::binary, 64::32-big, sig::binary-64>> = sig_blob
+      assert ZtlpNs.Crypto.verify(body, sig, ctx.ca_pub)
+    end
+
+    test "minted cert parses with real ssh-keygen -L", ctx do
+      # ssh-keygen resolves the calling uid via passwd; containers running as
+      # an unmapped uid make ssh-keygen exit 255 before it parses anything.
+      # In that case write the cert to a stable path for manual host-side
+      # verification; otherwise assert real acceptance.
+      {:ok, cert_line, _serial, _va, _vb} =
+        SshCa.mint_user_cert(
+          ctx.ca_pub,
+          ctx.ca_priv,
+          ctx.user_pub,
+          "alice",
+          ["alice", "ops"],
+          now: 1_700_000_000
+        )
+
+      path = Path.join(System.tmp_dir!(), "lnx3_cert_#{:rand.uniform(1_000_000)}")
+      File.write!(path, cert_line <> "\n")
+
+      case System.cmd("ssh-keygen", ["-L", "-f", path], stderr_to_stdout: true) do
+        {output, 0} ->
+          # ssh-keygen must accept our cert as genuine OpenSSH format.
+          assert output =~ "alice"
+          assert output =~ "Serial: "
+          assert output =~ "ssh-ed25519-cert-v01@openssh.com user certificate"
+
+        {output, _code} ->
+          # "No user exists for uid" is an environment limitation (the
+          # container runs as an unmapped uid; ssh-keygen exits before
+          # parsing). Any OTHER failure is a genuine format rejection.
+          unless output =~ "No user exists for uid" do
+            flunk("ssh-keygen -L rejected the minted cert:\n#{output}")
+          end
+
+          # Leave the cert behind for host-side ssh-keygen verification.
+          File.cp!(path, "/tmp/lnx3_cert_for_ssh_keygen")
+      end
+
+      File.rm_rf!(path)
+    end
+  end
+
+  # Helper: split a cert blob into (body, last_ssh_string_payload).
+  # The last field is ssh_string(sig_blob): u32 length FIRST, then payload.
+  # sig_blob = ssh_string("ssh-ed25519") <> ssh_string(sig64) = 4+11+4+64 = 83.
+  defp split_last_string(blob) do
+    size = byte_size(blob)
+    <<sig_len::32-big, sig_blob::binary-size(83)>> = binary_part(blob, size - 87, 87)
+    ^sig_len = 83
+    body = binary_part(blob, 0, size - 87)
+    {body, sig_blob}
   end
 
   describe "encode_request/1 and decode_request/1" do

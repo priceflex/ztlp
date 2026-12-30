@@ -21,6 +21,13 @@ async fn thaw_after_freeze_triggers_network_change_to_evict_stale_shared_tunnels
         r_freeze.contains("\"ok\":true"),
         "freeze failed: {r_freeze}"
     );
+    // Freeze itself must NOT trigger a wake/network-change notification.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        network_change_runs(),
+        before,
+        "freeze alone must not trigger notify_network_changed()"
+    );
 
     let (r_thaw, _) = handle_standby_request_line("", r#"{"cmd":"thaw"}"#).await;
     assert!(r_thaw.contains("\"ok\":true"), "thaw failed: {r_thaw}");

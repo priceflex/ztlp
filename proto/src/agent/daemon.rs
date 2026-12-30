@@ -7943,12 +7943,13 @@ pub fn build_windows_token_sddl(scope: TokenAclScope<'_>) -> Result<String, std:
                 ));
             }
             // Strict validation: split after "S-1-" and verify ALL parts are non-empty ASCII digits.
-            // S-1-5-21-... → parts = ["5", "21", "..."]
+            // S-1-5-18 → parts = ["5", "18"] (well-known SIDs like LocalSystem)
+            // S-1-5-21-... → parts = ["5", "21", "..."] (user SIDs)
             let parts: Vec<&str> = user_sid[4..].split('-').collect();
-            if parts.len() < 3 {
+            if parts.len() < 2 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    "user SID must have >= 3 numeric components",
+                    "user SID must have >= 2 numeric components after 'S-1-'",
                 ));
             }
             if !parts
@@ -8189,7 +8190,6 @@ fn ensure_token_file_windows(path: &Path, token: &str, parent: &Path) -> std::io
             ptr::null_mut(),
         )
     };
-    unsafe { LocalFree(sd_ptr) };
 
     if h_tmp == win32_hardening::INVALID_HANDLE_VALUE {
         let err = std::io::Error::last_os_error();
@@ -8199,11 +8199,13 @@ fn ensure_token_file_windows(path: &Path, token: &str, parent: &Path) -> std::io
             err,
             desired_access
         );
+        unsafe { LocalFree(sd_ptr) };
         return Err(err);
     }
 
     // 5. Verify ACL enforcement BEFORE writing any token bytes.
     // SetSecurityInfo to enforce the protected DACL on the already-created file.
+    // NOTE: sd_ptr must remain alive because dacl_ptr points into its memory.
     let set_ok = unsafe {
         SetSecurityInfo(
             h_tmp,
@@ -8216,8 +8218,9 @@ fn ensure_token_file_windows(path: &Path, token: &str, parent: &Path) -> std::io
             ptr::null_mut(),
         )
     };
+    unsafe { LocalFree(sd_ptr) };
     if set_ok != 0 {
-        let err = std::io::Error::last_os_error();
+        let err = std::io::Error::from_raw_os_error(set_ok);
         warn!(
             "Windows: SetSecurityInfo failed for {} (error {}); refusing to write token",
             tmp_path.display(),
@@ -8239,11 +8242,12 @@ fn ensure_token_file_windows(path: &Path, token: &str, parent: &Path) -> std::io
             ptr::null_mut(),
             ptr::null_mut(),
             &mut verified_dacl,
+            ptr::null_mut(),
             &mut verified_sd,
         )
     };
     if get_ok != 0 || verified_dacl.is_null() {
-        let err = std::io::Error::last_os_error();
+        let err = std::io::Error::from_raw_os_error(get_ok);
         warn!(
             "Windows: GetSecurityInfo verification failed for {} (error {}); refusing to write token",
             tmp_path.display(),
@@ -8678,11 +8682,12 @@ mod win32_hardening {
         pub fn GetSecurityInfo(
             handle: *mut c_void,
             object_type: u32,
-            info: u32,
-            owner: *mut *mut c_void,
-            group: *mut *mut c_void,
-            dacl: *mut *mut c_void,
-            sacl: *mut *mut c_void,
+            security_info: u32,
+            ppsid_owner: *mut *mut c_void,
+            ppsid_group: *mut *mut c_void,
+            ppdacl: *mut *mut c_void,
+            ppsacl: *mut *mut c_void,
+            ppsecurity_descriptor: *mut *mut c_void,
         ) -> i32;
     }
 }
@@ -11212,14 +11217,14 @@ mod unenrolled_standby_tests {
         })
         .expect_err("SID with non-numeric component must be rejected");
         assert!(
-            err.to_string().contains("non-empty ASCII digits") || err.to_string().contains(">= 3")
+            err.to_string().contains("non-empty ASCII digits") || err.to_string().contains(">= 2")
         );
 
         // S-1--: empty component.
         let err = build_windows_token_sddl(TokenAclScope::PerUser { user_sid: "S-1--" })
             .expect_err("SID with empty component must be rejected");
         assert!(
-            err.to_string().contains("non-empty ASCII digits") || err.to_string().contains(">= 3")
+            err.to_string().contains("non-empty ASCII digits") || err.to_string().contains(">= 2")
         );
 
         // S-1-5-abc: non-digit chars in component.
@@ -11231,6 +11236,30 @@ mod unenrolled_standby_tests {
             err.to_string().contains("forbidden characters")
                 || err.to_string().contains("non-empty ASCII digits")
         );
+    }
+
+    #[test]
+    fn b8_build_windows_token_sddl_accepts_well_known_sids() {
+        // S-1-5-18 (LocalSystem) is a valid well-known SID with 2 components after S-1-.
+        let sddl = build_windows_token_sddl(TokenAclScope::PerUser {
+            user_sid: "S-1-5-18",
+        })
+        .expect("S-1-5-18 (LocalSystem) must be accepted as a valid SID");
+        assert!(sddl.contains("(A;;GA;;;S-1-5-18)"));
+
+        // S-1-5-19 (Local Service)
+        let sddl = build_windows_token_sddl(TokenAclScope::PerUser {
+            user_sid: "S-1-5-19",
+        })
+        .expect("S-1-5-19 (Local Service) must be accepted as a valid SID");
+        assert!(sddl.contains("(A;;GA;;;S-1-5-19)"));
+
+        // S-1-5-20 (Network Service)
+        let sddl = build_windows_token_sddl(TokenAclScope::PerUser {
+            user_sid: "S-1-5-20",
+        })
+        .expect("S-1-5-20 (Network Service) must be accepted as a valid SID");
+        assert!(sddl.contains("(A;;GA;;;S-1-5-20)"));
     }
 
     #[test]

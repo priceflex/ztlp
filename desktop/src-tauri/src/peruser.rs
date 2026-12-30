@@ -846,9 +846,9 @@ pub mod win {
                         s.failures += 1;
 
                         // Read last ~8 KiB of log from log_offset_at_spawn onward, classify for persistent permission failure.
-                        let log_path = log_path();
+                        let log_file = log_path();
                         let current_len =
-                            std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+                            std::fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
                         let offset = if current_len < s.log_offset_at_spawn {
                             // Log was rotated (file shrank); reset offset.
                             0
@@ -859,7 +859,7 @@ pub mod win {
                             let tail_len = std::cmp::min(current_len - offset, 8192);
                             let start = current_len - tail_len;
                             use std::io::{Seek, SeekFrom};
-                            let mut f = std::fs::File::open(&log_path).ok();
+                            let mut f = std::fs::File::open(&log_file).ok();
                             f.as_mut()
                                 .map(|f| f.seek(SeekFrom::Start(start)))
                                 .and_then(|_| {
@@ -890,7 +890,7 @@ pub mod win {
                             s.note = Some(format!(
                                 "Agent startup halted: {} (see {})",
                                 persistent_reason.unwrap_or_default(),
-                                log_path().display()
+                                log_file.display()
                             ));
                             return;
                         }
@@ -899,7 +899,7 @@ pub mod win {
                         s.note = Some(format!(
                             "agent exited ({status}); restarting in {}s, see {}",
                             wait.as_secs(),
-                            log_path().display()
+                            log_file.display()
                         ));
                         s.next_try = Some(Instant::now() + wait);
                         return;
@@ -934,12 +934,12 @@ pub mod win {
                 }
                 Err(_) => {}
             }
+            // Sample log offset BEFORE spawn so startup errors written immediately by the child are captured.
+            let offset_before_spawn = std::fs::metadata(log_path()).map(|m| m.len()).unwrap_or(0);
             match spawn_agent() {
                 Ok(child) => {
                     // Record log offset at spawn so we read only bytes from this attempt onward.
-                    let log_path = log_path();
-                    s.log_offset_at_spawn =
-                        std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+                    s.log_offset_at_spawn = offset_before_spawn;
                     s.child = Some(child);
                     s.started_at = Some(Instant::now());
                     s.started_without_machine_ca =

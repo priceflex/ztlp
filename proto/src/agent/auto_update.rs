@@ -108,6 +108,62 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn validate_https_url(raw: &str) -> Result<(), String> {
+    let rest = raw
+        .strip_prefix("https://")
+        .ok_or_else(|| format!("URL '{raw}' must use https://"))?;
+    if rest.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("URL '{raw}' is malformed"));
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!(
+            "URL '{raw}' must have a valid host without userinfo"
+        ));
+    }
+    let host = if authority.starts_with('[') {
+        let close = authority
+            .find(']')
+            .ok_or_else(|| format!("URL '{raw}' has unclosed IPv6 host bracket"))?;
+        let inner = &authority[1..close];
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!("URL '{raw}' has invalid IPv6 host"));
+        }
+        let trailing = &authority[close + 1..];
+        if !trailing.is_empty() {
+            let port_str = trailing
+                .strip_prefix(':')
+                .ok_or_else(|| format!("URL '{raw}' has invalid authority after bracket"))?;
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return Err(format!("URL '{raw}' has invalid port"));
+            }
+        }
+        inner
+    } else {
+        let (h, port_opt) = match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if let Some(p) = port_opt {
+            if p.is_empty() || p.parse::<u16>().is_err() {
+                return Err(format!("URL '{raw}' has invalid port"));
+            }
+        }
+        h
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b':')
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+    {
+        return Err(format!("URL '{raw}' has invalid host '{host}'"));
+    }
+    Ok(())
+}
+
 /// Verify an Ed25519 signature over `payload` BEFORE deserializing and validating
 /// the [`UpdateManifest`]. Fails closed on any signature, JSON, URL, or hash error.
 pub fn parse_and_verify_manifest(
@@ -129,11 +185,8 @@ pub fn parse_and_verify_manifest(
         return Err("update manifest must contain at least one platform artifact".to_string());
     }
     for (platform, artifact) in &manifest.platforms {
-        if !artifact.url.starts_with("https://") {
-            return Err(format!(
-                "platform '{platform}' artifact URL must use https://"
-            ));
-        }
+        validate_https_url(&artifact.url)
+            .map_err(|e| format!("platform '{platform}' artifact invalid URL: {e}"))?;
         if !is_valid_sha256_hex(&artifact.sha256) {
             return Err(format!(
                 "platform '{platform}' artifact sha256 must be 64 hex characters"
@@ -143,9 +196,14 @@ pub fn parse_and_verify_manifest(
     Ok(manifest)
 }
 
-fn escape_xml(input: &str) -> String {
+fn validate_and_escape_xml(input: &str) -> Result<String, String> {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
+        let code = ch as u32;
+        let valid_xml_1_0 = matches!(code, 0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF);
+        if !valid_xml_1_0 {
+            return Err(format!("disallowed XML 1.0 character U+{code:04X}"));
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -155,7 +213,20 @@ fn escape_xml(input: &str) -> String {
             _ => out.push(ch),
         }
     }
-    out
+    Ok(out)
+}
+
+fn format_rss_pub_date(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt.to_rfc2822());
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
+        return Ok(dt.to_rfc2822());
+    }
+    Err(format!(
+        "pub_date '{trimmed}' must be RFC 3339 or RFC 2822 timestamp"
+    ))
 }
 
 /// Render a Sparkle 2 `<rss>` appcast XML document for a verified [`UpdateManifest`].
@@ -171,11 +242,11 @@ pub fn render_sparkle_appcast_xml(
         .platforms
         .get(platform_key)
         .ok_or_else(|| format!("platform '{platform_key}' not present in manifest"))?;
-    let version = escape_xml(&manifest.version);
-    let notes = escape_xml(&manifest.notes);
-    let pub_date = escape_xml(&manifest.pub_date);
-    let url = escape_xml(&artifact.url);
-    let sig = escape_xml(ed_signature_b64.trim());
+    let version = validate_and_escape_xml(&manifest.version)?;
+    let notes = validate_and_escape_xml(&manifest.notes)?;
+    let pub_date = validate_and_escape_xml(&format_rss_pub_date(&manifest.pub_date)?)?;
+    let url = validate_and_escape_xml(&artifact.url)?;
+    let sig = validate_and_escape_xml(ed_signature_b64.trim())?;
     Ok(format!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
 <rss version=\"2.0\" xmlns:sparkle=\"http://www.andymatuschak.org/xml-namespaces/sparkle\">\n\
@@ -185,7 +256,7 @@ pub fn render_sparkle_appcast_xml(
       <title>Version {version}</title>\n\
       <description>{notes}</description>\n\
       <pubDate>{pub_date}</pubDate>\n\
-      <enclosure url=\"{url}\" sparkle:shortVersionString=\"{version}\" sparkle:edSignature=\"{sig}\" type=\"application/octet-stream\" />\n\
+      <enclosure url=\"{url}\" sparkle:version=\"{version}\" sparkle:shortVersionString=\"{version}\" sparkle:edSignature=\"{sig}\" type=\"application/octet-stream\" />\n\
     </item>\n\
   </channel>\n\
 </rss>\n"

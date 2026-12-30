@@ -1,0 +1,1 @@
+{"timestamp":"2026-12-30T08:21:07Z","target":"cert-authority","severity":"info","details":{"method":"noise_xx"},"schema_version":1,"outcome":"success","actor":"device-001@zone.ztlp","component":"ns","event_type":"enroll"}

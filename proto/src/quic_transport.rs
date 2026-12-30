@@ -3744,6 +3744,12 @@ pub mod tokio_endpoint {
 #[cfg(feature = "tokio-runtime")]
 pub use tokio_endpoint::{default_pin_dir, pinned_cert_sha256};
 
+// PQ-8: the locked suite tests
+// (`proto/tests/pq8_negotiated_crypto_suite.rs`) import the handshake
+// helpers through the `noise_over_quic` name; alias it to the real
+// `noise_stream` module so both spellings resolve.
+pub use noise_stream as noise_over_quic;
+
 pub mod noise_stream {
     use super::tokio_endpoint::QuicConnection;
     use super::QuicTransportError;
@@ -3972,6 +3978,8 @@ pub mod noise_stream {
             initiator_session: init_sess.clone(),
             responder_session: init_sess,
             session_id,
+            // Classic exchange: suite 0x0001 by definition (PQ-8).
+            negotiated_suite: SuiteId::DEFAULT_CLASSIC,
         })
     }
 
@@ -4125,7 +4133,7 @@ pub mod noise_stream {
     /// dummy keys from the transcript hash.
     fn hybrid_handshake_result(
         est: &ztlp_crypto::engine::Established,
-        _negotiated: SuiteId,
+        negotiated: SuiteId,
     ) -> HandshakeResult {
         // MAJ[8]: Use the actual directional payload AND domain-separated
         // header-authentication keys from the Established struct so hybrid
@@ -4145,6 +4153,9 @@ pub mod noise_stream {
             initiator_session: session.clone(),
             responder_session: session,
             session_id,
+            // PQ-8: report the suite the hybrid handshake actually
+            // negotiated (`est.suite`), not the configured default.
+            negotiated_suite: negotiated,
         }
     }
 
@@ -4322,6 +4333,8 @@ pub mod noise_stream {
                 initiator_session: resp_sess.clone(),
                 responder_session: resp_sess,
                 session_id,
+                // Classic exchange: suite 0x0001 by definition (PQ-8).
+                negotiated_suite: SuiteId::DEFAULT_CLASSIC,
             },
             service_hash,
             peer_pubkey_hex,

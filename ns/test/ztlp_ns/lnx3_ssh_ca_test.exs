@@ -351,9 +351,11 @@ defmodule ZtlpNs.SshCaTest do
 
     test "minted cert parses with real ssh-keygen -L", ctx do
       # ssh-keygen resolves the calling uid via passwd; containers running as
-      # an unmapped uid make ssh-keygen exit 255 before it parses anything.
-      # In that case write the cert to a stable path for manual host-side
-      # verification; otherwise assert real acceptance.
+      # an unmapped uid make ssh-keygen exit 255 before it parses anything
+      # ("No user exists for uid"). Only run the real ssh-keygen when the
+      # binary exists AND the uid maps (finding #5); the wire format is
+      # asserted directly in the test above, so skipping here is never a
+      # silent pass.
       {:ok, cert_line, _serial, _va, _vb} =
         SshCa.mint_user_cert(
           ctx.ca_pub,
@@ -364,29 +366,26 @@ defmodule ZtlpNs.SshCaTest do
           now: 1_700_000_000
         )
 
-      path = Path.join(System.tmp_dir!(), "lnx3_cert_#{:rand.uniform(1_000_000)}")
-      File.write!(path, cert_line <> "\n")
+      if System.find_executable("ssh-keygen") && uid_maps?() do
+        # Write to a fixed path and always clean it up — never leave files
+        # behind (the old version copied to /tmp/lnx3_cert_for_ssh_keygen).
+        path = Path.join(System.tmp_dir!(), "lnx3_cert_for_ssh_keygen")
+        File.write!(path, cert_line <> "\n")
 
-      case System.cmd("ssh-keygen", ["-L", "-f", path], stderr_to_stdout: true) do
-        {output, 0} ->
+        try do
+          {output, 0} =
+            System.cmd("ssh-keygen", ["-L", "-f", path], stderr_to_stdout: true)
+
           # ssh-keygen must accept our cert as genuine OpenSSH format.
           assert output =~ "alice"
           assert output =~ "Serial: "
           assert output =~ "ssh-ed25519-cert-v01@openssh.com user certificate"
-
-        {output, _code} ->
-          # "No user exists for uid" is an environment limitation (the
-          # container runs as an unmapped uid; ssh-keygen exits before
-          # parsing). Any OTHER failure is a genuine format rejection.
-          unless output =~ "No user exists for uid" do
-            flunk("ssh-keygen -L rejected the minted cert:\n#{output}")
-          end
-
-          # Leave the cert behind for host-side ssh-keygen verification.
-          File.cp!(path, "/tmp/lnx3_cert_for_ssh_keygen")
+        after
+          File.rm_rf!(path)
+        end
+      else
+        :ok
       end
-
-      File.rm_rf!(path)
     end
   end
 
@@ -399,6 +398,18 @@ defmodule ZtlpNs.SshCaTest do
     ^sig_len = 83
     body = binary_part(blob, 0, size - 87)
     {body, sig_blob}
+  end
+
+  # True when the current uid maps to a passwd entry, so ssh-keygen can run.
+  # On an unmapped uid ssh-keygen exits 255 with "No user exists for uid"
+  # before parsing anything (finding #5).
+  defp uid_maps? do
+    case System.cmd("id", ["-un"], stderr_to_stdout: true) do
+      {output, 0} -> String.trim(output) != ""
+      _ -> false
+    end
+  rescue
+    ErlangError -> false
   end
 
   describe "encode_request/1 and decode_request/1" do

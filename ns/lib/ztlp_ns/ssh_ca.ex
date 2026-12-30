@@ -433,7 +433,7 @@ defmodule ZtlpNs.SshCa do
     with {:ok, key_type, rest} <- decode_string(cert_blob),
          :ok <- ensure_key_type(key_type, @ed25519_cert_type),
          {:ok, nonce, rest} <- decode_string(rest),
-         :ok <- ensure_exact_size(nonce, 32, "nonce"),
+         :ok <- ensure_non_empty(nonce, "nonce"),
          {:ok, user_pub, rest} <- decode_string(rest),
          :ok <- ensure_exact_size(user_pub, 32, "user_pubkey"),
          {:ok, serial, rest} <- decode_u64(rest),
@@ -443,7 +443,7 @@ defmodule ZtlpNs.SshCa do
          {:ok, principals} <- decode_principals_list(principals_blob),
          {:ok, valid_after, rest} <- decode_u64(rest),
          {:ok, valid_before, rest} <- decode_u64(rest),
-         {:ok, _critical_opts, rest} <- decode_string(rest),
+         {:ok, critical_opts, rest} <- decode_string(rest),
          {:ok, extensions, rest} <- decode_string(rest),
          {:ok, reserved, rest} <- decode_string(rest),
          :ok <- ensure_empty(reserved, "reserved"),
@@ -463,7 +463,7 @@ defmodule ZtlpNs.SshCa do
                principals: principals,
                valid_after: valid_after,
                valid_before: valid_before,
-               critical_opts: <<>>,
+               critical_opts: critical_opts,
                extensions: extensions,
                ca_pubkey: ca_pubkey,
                signature: sig_64,
@@ -520,6 +520,10 @@ defmodule ZtlpNs.SshCa do
     end
   end
 
+  # Both parse_ca_key_blob/1 and parse_sig_blob/1 above go through
+  # ensure_empty(rest, ...) so any trailing bytes inside the nested CA key /
+  # signature blob are rejected with {:error, {:non_empty_field, _}}.
+
   # Signature validation happens INSIDE the parse, before any verification
   # is attempted, and returns {:error, ...} tuples — never raises.
   defp validate_signature("ssh-ed25519", sig) when byte_size(sig) == 64, do: :ok
@@ -537,6 +541,12 @@ defmodule ZtlpNs.SshCa do
 
   defp ensure_exact_size(_bin, _size, field_name),
     do: {:error, {:invalid_field_size, field_name}}
+
+  # Per OpenSSH PROTOCOL.certkeys the nonce is an arbitrary non-empty byte
+  # string — any length is valid on the wire; we mint 32-byte nonces.
+  defp ensure_non_empty(bin, _field_name) when byte_size(bin) > 0, do: :ok
+
+  defp ensure_non_empty(_bin, field_name), do: {:error, {:empty_field, field_name}}
 
   defp ensure_empty("", _field_name), do: :ok
   defp ensure_empty(_, field_name), do: {:error, {:non_empty_field, field_name}}
